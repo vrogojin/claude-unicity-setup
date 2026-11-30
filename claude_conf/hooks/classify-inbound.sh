@@ -21,7 +21,16 @@
 #
 # Idempotent: only messages with `.authz == null` are processed, and work items are
 # keyed by a deterministic content hash, so repeated runs never double-process.
-# Always exits 0 (never breaks a daemon hook).
+# EXIT CONTRACT (changed): exits non-zero if ANY message could not be durably classified (a work
+# item / quarantine record / queue event / ledger stage failed to write). Such a message is left
+# `.authz == null` — NOT stamped classified — so the next run retries it; the daemon-side hook
+# propagates the failure and keeps the spool record. It used to swallow every write failure and
+# stamp the message classified anyway, i.e. permanent silent loss.
+#
+# WAKE OWNERSHIP: when `.claude/agent/a2a-wake.json` has `enabled:true`, an authorized, SIF-clean,
+# capability-sufficient plain DM is recorded in the durable ledger as `queued` for the headless
+# A2A worker INSTEAD of a legacy work item — exactly ONE owner per inbox item, so an interactive
+# session running /process-agent-requests and the headless worker can never both consume it.
 set -uo pipefail
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
@@ -46,6 +55,37 @@ DEFERRED_DIR="$STATE_DIR/agent-deferred"
 SIF_GUARD="$HOOK_DIR/sif-guard.sh"
 LOCK="$STATE_FILE.classify.lock"
 mkdir -p "$WORKITEMS_DIR" "$QUARANTINE_DIR" 2>/dev/null || true
+
+# Durable lifecycle ledger (lib/a2a-inbox.mjs). Located next to the transport helper, exactly as
+# a2a.sh / team-coord.sh resolve it. Absent → ledger disabled and behavior is the legacy path.
+A2A_INBOX_CLI=""
+if type _tc_sphere_helper >/dev/null 2>&1; then
+  _h="$(_tc_sphere_helper 2>/dev/null)"
+  [ -n "$_h" ] && [ -f "$(dirname "$_h")/a2a-inbox.mjs" ] && A2A_INBOX_CLI="$(dirname "$_h")/a2a-inbox.mjs"
+fi
+A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json"
+A2A_WAKE_ON=0
+if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ] \
+   && [ "$(jq -r '.enabled // false' "$A2A_WAKE_CFG" 2>/dev/null)" = "true" ]; then A2A_WAKE_ON=1; fi
+
+# ledger_stage <msgid> <stage> [verdict-json]
+#   rc 0  = stamped, OR nothing to stamp (no id / no ledger / no spool record for this id — then
+#           LEDGER_ABSENT=1 so the wake branch can fall back to the legacy path)
+#   rc !0 = a real failure; the caller sets CLS_FAIL so the message is retried, never stamped.
+LEDGER_ABSENT=0
+ledger_stage() {
+  local mid="$1" st="$2" verdict="${3:-}" rc
+  LEDGER_ABSENT=0
+  [ -n "$A2A_INBOX_CLI" ] || { LEDGER_ABSENT=1; return 0; }
+  [[ "$mid" =~ ^[0-9a-f]{64}$ ]] || { LEDGER_ABSENT=1; return 0; }
+  if [ -n "$verdict" ]; then
+    node "$A2A_INBOX_CLI" stage "$mid" "$st" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" --verdict "$verdict" >/dev/null 2>&1; rc=$?
+  else
+    node "$A2A_INBOX_CLI" stage "$mid" "$st" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1; rc=$?
+  fi
+  if [ "$rc" -eq 3 ]; then LEDGER_ABSENT=1; return 0; fi
+  return "$rc"
+}
 
 # --- Resolve owner identity (to keep owner messages out of the agent pipeline) ---
 CONFIG_FILE="${CLAUDE_PROJECT_DIR:-}"
@@ -91,18 +131,18 @@ rebuild_pending_surface() {
 }
 
 # Enqueue a work item for an authorized sender (deterministic id ⇒ no duplicates).
-enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill]
-  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" caps="$8" skill="${9:-}"
+enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill] [msgid]
+  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" caps="$8" skill="${9:-}" msgid="${10:-}"
   local id wf
-  # CONTENT-dedup key = sha1(from|body) — the TIMESTAMP is deliberately EXCLUDED.
-  # The same DM can arrive via BOTH the daemon path and the poll fallback with DIFFERENT
-  # receivedAt timestamps (live evidence: byte-identical body + md5, two `receivedAt`s →
-  # two work items). Keying on from|body collapses those to ONE item, so a duplicated
-  # consult/team-verb/ticket is never double-processed. Distinct control messages from the
-  # same sender carry distinct bodies (the verb + payload IS the body), so this never
-  # collapses genuinely-different intents.
-  id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$id" ] || return 0
+  # DEDUP KEY. With a canonical relay event id (daemon path) the key is that id: the same event
+  # redelivered live/replay/retry collapses to ONE item, while two DISTINCT events whose text is
+  # byte-identical stay distinct (the old sha1(from|body) key merged them — and, because a finished
+  # item is "left in place", silently refused to ever process a legitimate repeat of a request).
+  # Only id-less legacy callers fall back to the content key; for those the TIMESTAMP stays
+  # excluded because the same DM can arrive via daemon AND poll with different receivedAt values.
+  if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
+  else id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"; fi
+  [ -n "$id" ] || return 1
   wf="$WORKITEMS_DIR/$id.json"
   [ -f "$wf" ] && return 0   # already queued (or already processed & left in place)
   jq -nc --arg id "$id" --arg from "$from" --arg npub "$npub" --arg name "$name" \
@@ -111,7 +151,8 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
      '{id:$id, status:"queued", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, capabilities:$caps, requestedSkill:$skill, type:$type,
        group:$group, body:$body, receivedAt:$ts, classifiedAt:$now}' > "$wf.tmp.$$" 2>/dev/null \
-     && mv "$wf.tmp.$$" "$wf" 2>/dev/null || rm -f "$wf.tmp.$$" 2>/dev/null || true
+     && mv "$wf.tmp.$$" "$wf" 2>/dev/null || { rm -f "$wf.tmp.$$" 2>/dev/null; return 1; }
+  return 0
 }
 
 # Quarantine an authorized message the content-guard (SIF) flagged: it is NOT dispatched.
@@ -123,10 +164,11 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
 # entry. Distinct flagged messages from the same sender carry distinct bodies, so this
 # never collapses genuinely-different intents.
 quarantine_message() {  # args: from ts body type group name npub sif_verdict_json
-  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" sif="$8"
+  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" sif="$8" msgid="${9:-}"
   local id qf
-  id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$id" ] || return 0
+  if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
+  else id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"; fi
+  [ -n "$id" ] || return 1
   qf="$QUARANTINE_DIR/$id.json"
   [ -f "$qf" ] && return 0
   echo "$sif" | jq -e . >/dev/null 2>&1 || sif='{}'
@@ -136,7 +178,8 @@ quarantine_message() {  # args: from ts body type group name npub sif_verdict_js
      '{id:$id, status:"quarantined", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, type:$type, group:$group, body:$body, receivedAt:$ts,
        quarantinedAt:$now, sif:$sif}' > "$qf.tmp.$$" 2>/dev/null \
-     && mv "$qf.tmp.$$" "$qf" 2>/dev/null || rm -f "$qf.tmp.$$" 2>/dev/null || true
+     && mv "$qf.tmp.$$" "$qf" 2>/dev/null || { rm -f "$qf.tmp.$$" 2>/dev/null; return 1; }
+  return 0
 }
 
 # Stash a first-contact / cap-missing COORDINATION envelope so a later `authorize` can
@@ -216,6 +259,7 @@ if ! [ "$UNCLASSIFIED" -gt 0 ] 2>/dev/null; then
   exit 0
 fi
 
+RC=0          # non-zero if any message could not be durably classified (see EXIT CONTRACT)
 STAMPS='[]'   # [{from, ts, body, authz}] — applied to the file under lock at the end.
 
 # Extract the messages to classify in ONE jq pass — the UNCLASSIFIED ones only, compact,
@@ -240,6 +284,7 @@ while IFS= read -r MSG <&3; do
   TYPE="$(echo "$MSG" | jq -r '.type // ""')"
   GROUP="$(echo "$MSG" | jq -r '.group.name // ""')"
   PRI="$(echo "$MSG" | jq -r '.priority // false')"
+  CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
 
   # --- Optional A2A-over-Nostr envelope --------------------------------------
   # The interop direction is A2A schema carried over Nostr. If the body is a JSON
@@ -251,6 +296,7 @@ while IFS= read -r MSG <&3; do
   ENV_KIND=""
   ENV_TEAM=""
   ENV_NPUB=""
+  ENV_REPLYTO=""
   DISPLAY_BODY="$BODY"
   if echo "$BODY" | jq -e 'type=="object"' >/dev/null 2>&1; then
     ENV_NAME="$(echo "$BODY" | jq -r '(.from // .agentCard.name // .agent.name // .name // "") | tostring' 2>/dev/null)"
@@ -261,6 +307,8 @@ while IFS= read -r MSG <&3; do
     # A self-declared npub in the envelope — display/hint only (identity is the pubkey);
     # used to seed a pending/deferred entry so a later authorize can key it correctly.
     ENV_NPUB="$(echo "$BODY" | jq -r '(.fromNpub // "") | tostring' 2>/dev/null)"
+    ENV_REPLYTO="$(echo "$BODY" | jq -r '(.inReplyTo // "") | tostring' 2>/dev/null)"
+    [ "$ENV_REPLYTO" = "null" ] && ENV_REPLYTO=""
     ENV_MSG="$(echo "$BODY" | jq -r '(.message.text // .message // .task.text // .task // .text // "") | if type=="object" then tojson else tostring end' 2>/dev/null)"
     [ "$REQ_SKILL" = "null" ] && REQ_SKILL=""
     [ "$ENV_KIND" = "null" ] && ENV_KIND=""
@@ -299,7 +347,7 @@ while IFS= read -r MSG <&3; do
       [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
     fi
     if [ "$SIF_Q" = "1" ]; then
-      quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}"
+      quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
     else
       bash "$HOOK_DIR/ticket.sh" "ingest-${ENV_KIND#ticket.}" "$MSG" >/dev/null 2>&1 || true
     fi
@@ -330,9 +378,9 @@ while IFS= read -r MSG <&3; do
                 [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
               fi
               if [ "$SIF_Q" = "1" ]; then
-                quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}"
+                quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
               else
-                team_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || true
+                team_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
               fi
               AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --arg team "$ENV_TEAM" --argjson q "$SIF_Q" \
                 '{role:"agent", status:"authorized", unicityName:$name, teamVerb:$kind, team:$team, sifQuarantined:($q==1), classified:true}')"
@@ -365,9 +413,9 @@ while IFS= read -r MSG <&3; do
               [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
             fi
             if [ "$SIF_Q" = "1" ]; then
-              quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}"
+              quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
             else
-              rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || true
+              rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
             fi
             AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --argjson q "$SIF_Q" \
               '{role:"agent", status:"authorized", unicityName:$name, peerVerb:$kind, sifQuarantined:($q==1), classified:true}')"
@@ -393,9 +441,39 @@ while IFS= read -r MSG <&3; do
             [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
           fi
           if [ "$SIF_Q" = "1" ]; then
-            quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT"
+            quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
           else
-            enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL"
+            # --- Single-owner routing (see WAKE OWNERSHIP above). The headless worker takes a
+            # plain DM ONLY when wake is opted in, the DM carries a canonical id, and the sender
+            # holds the capability it needs (requested skill, else `chat`) and passes the optional
+            # peer allowlist. Anything else keeps the legacy work item (interactive review path),
+            # which is exactly where out-of-scope asks get refused. Receipts never wake anything.
+            WAKE=0; WAKE_KIND="${ENV_KIND:-a2a.message}"
+            if [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
+              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt) WAKE=1 ;; esac
+            fi
+            if [ "$WAKE" = "1" ] && [ "$WAKE_KIND" = "a2a.receipt" ]; then
+              ledger_stage "$MSGID" loop_suppressed '{"wake":false,"kind":"a2a.receipt"}' || CLS_FAIL=1
+            elif [ "$WAKE" = "1" ]; then
+              NEED_CAP="${REQ_SKILL:-chat}"
+              PEER_OK=1
+              if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
+                jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
+              fi
+              if [ "$PEER_OK" = "1" ] && echo "$CAPS" | jq -e --arg c "$NEED_CAP" 'index($c)' >/dev/null 2>&1; then
+                VERDICT="$(jq -nc --arg k "$WAKE_KIND" --arg skill "$REQ_SKILL" --arg rt "$ENV_REPLYTO" \
+                  '{wake:true, kind:$k, skill:$skill, inReplyTo:$rt, noReply:($k=="a2a.reply")}')"
+                ledger_stage "$MSGID" queued "$VERDICT" || CLS_FAIL=1
+                # No spool record (message came via the polling fallback) → nowhere durable for the
+                # worker to find it: hand it to the legacy work item instead of stamping it into a void.
+                [ "$LEDGER_ABSENT" = "1" ] && WAKE=0
+              else
+                WAKE=0   # not eligible → legacy work item below
+              fi
+            fi
+            if [ "$WAKE" != "1" ]; then
+              enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL" "$MSGID" || CLS_FAIL=1
+            fi
           fi
           AUTHZJSON="$(jq -nc --arg name "$NAME" --argjson caps "$CAPS" --arg skill "$REQ_SKILL" --argjson q "$SIF_Q" \
             '{role:"agent", status:"authorized", unicityName:$name, capabilities:$caps, requestedSkill:$skill, sifQuarantined:($q==1), classified:true}')"
@@ -403,6 +481,7 @@ while IFS= read -r MSG <&3; do
         ;;
       denied)
         AUTHZJSON='{"role":"agent","status":"denied","classified":true}'
+        ledger_stage "$MSGID" denied '{"reason":"registry_denied"}' || CLS_FAIL=1
         ;;
       *)  # pending | unknown | peer → queue for owner authorization, act on nothing
         # Impersonation guard: a message CLAIMING a name already tied to a DIFFERENT
@@ -428,6 +507,7 @@ while IFS= read -r MSG <&3; do
           stash_deferred "$FROM" "$TS" "$BODY" "$ENV_NPUB" "$CLAIMED_NAME" "$ENV_KIND" "$MSGID"
           DEFERRED=true
         fi
+        ledger_stage "$MSGID" review '{"reason":"sender_not_authorized"}' || CLS_FAIL=1
         NAME2="$(bash "$REGISTRY" get "$FROM" 2>/dev/null | jq -r '.unicityName // ""' 2>/dev/null || echo "")"
         AUTHZJSON="$(jq -nc --arg name "$NAME2" --arg suspect "$SUSPECT" --argjson deferred "$DEFERRED" \
           '{role:"agent", status:"pending", unicityName:$name, impersonationSuspect:($suspect!=""), deferred:$deferred, classified:true}')"
@@ -435,8 +515,16 @@ while IFS= read -r MSG <&3; do
     esac
   fi
 
-  STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" \
-    --argjson authz "$AUTHZJSON" '. + [{from:$from, ts:$ts, body:$body, authz:$authz}]')"
+  if [ "$CLS_FAIL" = "1" ]; then
+    # A durable write for this message failed: do NOT stamp it. It stays `.authz == null`, so the
+    # next classifier run (daemon hook retry / poll) retries it; all ids are deterministic, so the
+    # retry is idempotent. The non-zero exit makes the failure visible to the daemon.
+    echo "classify-inbound: durable write failed for message ${MSGID:0:12} — left unclassified for retry" >&2
+    RC=1
+    continue
+  fi
+  STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+    --argjson authz "$AUTHZJSON" '. + [{id:$id, from:$from, ts:$ts, body:$body, authz:$authz}]')"
 done 3<<< "$UNCLASSIFIED_MSGS"
 
 # --- Apply authz stamps to the message file atomically (match by content, not index,
@@ -452,7 +540,8 @@ if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
           | if ($m.authz != null) then $m
             else
               ([ $stamps[]
-                 | select(.from == $m.from and .ts == $m.timestamp and .body == $m.body)
+                 | select(if (.id // "") != "" then .id == ($m.id // "")
+                          else (.from == $m.from and .ts == $m.timestamp and .body == $m.body) end)
                  | .authz ] | first) as $a
               | if $a then ($m + {authz:$a}) else $m end
             end)
@@ -466,4 +555,4 @@ if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
 fi
 
 rebuild_pending_surface
-exit 0
+exit "$RC"

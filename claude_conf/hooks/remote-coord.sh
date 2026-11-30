@@ -232,7 +232,7 @@ rc_enqueue_event() {
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
        kind:$kind, consult:$cid, area:$area, envelope:$env,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
-    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || rm -f "$ef.tmp.$$" 2>/dev/null || true
+    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
   printf '%s' "$eid"
 }
 

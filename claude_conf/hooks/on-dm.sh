@@ -1,11 +1,18 @@
 #!/bin/bash
 # Daemon hook: called by sphere-sdk daemon when a DM arrives.
-# Receives message JSON on stdin. Appends to state file and notifies.
-# Always exits 0 (daemon hooks must not fail).
+# Receives message JSON on stdin. Appends to state file, notifies, and runs the classifier.
+#
+# EXIT CONTRACT (changed): the daemon now awaits this hook and treats a non-zero exit as "not yet
+# processed" — the durable spool record is kept and the hook is retried with backoff. So this hook
+# exits 0 ONLY when the message is persisted in the state file (or was already there, matched by
+# canonical id) AND the classifier succeeded. It used to exit 0 on a lock timeout and on a jq
+# failure ("dropping this message"), and ignored classifier failure (`|| true`), so the daemon
+# recorded progress while nothing had been persisted/classified. Notification stays best-effort.
 set -euo pipefail
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$HOOK_DIR/pflock.sh"
 STATE_FILE="$STATE_DIR/agent-messages.json"
 IDENTITY_FILE="$CLAUDE_PROJECT_DIR/.claude/agent/identity.json"
 CONFIG_FILE="$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
@@ -19,6 +26,12 @@ MSG_JSON=$(cat)
 SENDER=$(echo "$MSG_JSON" | jq -r '.pubkey // .from // "unknown"')
 BODY=$(echo "$MSG_JSON" | jq -r '.content // .body // ""')
 TIMESTAMP=$(echo "$MSG_JSON" | jq -r '.created_at // empty')
+# Canonical message id (relay event id, set by the daemon) + intended recipient + correlation id.
+MSG_ID=$(echo "$MSG_JSON" | jq -r '.id // ""')
+MSG_TO=$(echo "$MSG_JSON" | jq -r '.to // ""')
+MSG_CORR=$(echo "$MSG_JSON" | jq -r '.correlation // ""')
+# The daemon passes its own ISO timestamp for relay messages — honor it when created_at is absent.
+[ -n "$TIMESTAMP" ] || TIMESTAMP=$(echo "$MSG_JSON" | jq -r '.timestamp // empty')
 
 # Convert unix timestamp to ISO if numeric
 if [[ "$TIMESTAMP" =~ ^[0-9]+$ ]]; then
@@ -58,6 +71,7 @@ NEW_MSG=$(jq -n \
   --arg body "$BODY" \
   --arg timestamp "$TIMESTAMP" \
   --argjson priority "$IS_PRIORITY" \
+  --arg id "$MSG_ID" --arg to "$MSG_TO" --arg corr "$MSG_CORR" \
   '{
     type: $type,
     from: $from,
@@ -66,7 +80,9 @@ NEW_MSG=$(jq -n \
     timestamp: $timestamp,
     priority: $priority,
     read: false
-  }')
+  } + (if $id != "" then {id: $id} else {} end)
+    + (if $to != "" then {to: $to} else {} end)
+    + (if $corr != "" then {correlation: $corr} else {} end)')
 
 # Cap retained history to the newest N (default 500) so the shared state file can't grow
 # unbounded — see agent-comms-check.sh for the leak this prevents (AGENT_MESSAGES_MAX overrides).
@@ -85,65 +101,88 @@ CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
 DEFAULT_STATE='{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}'
 LOCK="$STATE_FILE.lock"
 
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$LOCK"
-  flock -w 5 9 || { echo "on-dm.sh: lock timeout on $STATE_FILE — dropping this message rather than risk a corrupt write" >&2; exit 0; }
-fi
+# The critical section runs in a subshell holding the lock on fd 9; its exit status is the
+# hook's persistence verdict. _pflock is flock(1) where available and an atomic mkdir spinlock
+# otherwise (macOS) — the old `command -v flock` guard made the lock a no-op there.
+append_message() {
+  _pflock "$LOCK" "${A2A_LOCK_TIMEOUT:-5}" || { echo "on-dm.sh: lock timeout on $STATE_FILE — NOT persisted, exiting non-zero so the daemon retries" >&2; return 75; }
 
-# Read CURRENT fresh, now that we hold the lock. NEVER trust a file that fails to
-# parse as JSON — jq on invalid input produces empty stdout, and blindly writing
-# that back (the previous bug here) truncates the whole state file to a stray
-# newline, which then fails every SUBSEQUENT read forever: a self-perpetuating
-# corruption loop that silently ate every future message (and broke ticket
-# redemption, which reads this same file by index in classify-inbound.sh).
-if [ -f "$STATE_FILE" ] && CURRENT=$(cat "$STATE_FILE") && jq -e . >/dev/null 2>&1 <<<"$CURRENT"; then
-  :
-else
-  [ -f "$STATE_FILE" ] && echo "on-dm.sh: $STATE_FILE was missing or invalid JSON — resetting it (previous content, if any, is lost)" >&2
-  CURRENT="$DEFAULT_STATE"
-fi
+  # Read CURRENT fresh, now that we hold the lock. A file that fails to parse is moved ASIDE
+  # (never truncated/overwritten in place): jq on invalid input yields empty stdout, and writing
+  # that back used to blank the whole state file. The corrupt copy is kept for forensics.
+  if [ -f "$STATE_FILE" ] && CURRENT=$(cat "$STATE_FILE") && jq -e . >/dev/null 2>&1 <<<"$CURRENT"; then
+    :
+  else
+    if [ -f "$STATE_FILE" ]; then
+      mv "$STATE_FILE" "$STATE_FILE.corrupt.$(date +%s).$$" 2>/dev/null || true
+      echo "on-dm.sh: $STATE_FILE was invalid JSON — preserved as $STATE_FILE.corrupt.* and starting a fresh file" >&2
+    fi
+    CURRENT="$DEFAULT_STATE"
+  fi
 
-UPDATED=$(jq \
-  --argjson msg "$NEW_MSG" \
-  --argjson is_priority "$IS_PRIORITY" \
-  --argjson cap "$CAP" \
-  '.messages += [$msg] |
-   .unread = true |
-   .unread_count = (.unread_count + 1) |
-   .priority_count = (if $is_priority then .priority_count + 1 else .priority_count end) |
-   .messages |= .[-$cap:]' \
-  <<<"$CURRENT") || UPDATED=""
+  # Idempotent by canonical id: a hook retry (or a live/replay redelivery of the same event) must
+  # not append a second copy. Messages WITHOUT an id (legacy callers) are always appended.
+  if [ -n "$MSG_ID" ] && jq -e --arg id "$MSG_ID" 'any(.messages[]?; .id == $id)' >/dev/null 2>&1 <<<"$CURRENT"; then
+    return 0
+  fi
 
-# Only ever replace the file with something jq actually produced. A failed/empty
-# UPDATED here must never reach the file — that emptiness is exactly what caused
-# the corruption this whole block now guards against.
-if [ -n "$UPDATED" ] && jq -e . >/dev/null 2>&1 <<<"$UPDATED"; then
-  TMP="$STATE_FILE.tmp.$$"
-  echo "$UPDATED" > "$TMP" && mv "$TMP" "$STATE_FILE"
-else
-  echo "on-dm.sh: failed to build updated state (jq error) — leaving $STATE_FILE untouched, message dropped" >&2
-fi
+  # Cap retained history to the newest N, but evict ONLY already-classified messages, oldest
+  # first. The old `.[-$cap:]` could drop a still-unclassified (never-acted-on) message during a
+  # burst — silent loss. Unclassified messages are never evicted.
+  UPDATED=$(jq \
+    --argjson msg "$NEW_MSG" \
+    --argjson is_priority "$IS_PRIORITY" \
+    --argjson cap "$CAP" \
+    '.messages += [$msg] |
+     .unread = true |
+     .unread_count = (.unread_count + 1) |
+     .priority_count = (if $is_priority then .priority_count + 1 else .priority_count end) |
+     .messages |= (
+       if length <= $cap then . else
+         (length - $cap) as $drop
+         | (reduce .[] as $m ({out: [], dropped: 0};
+             if (.dropped < $drop) and ($m.authz != null) then .dropped += 1 else .out += [$m] end) | .out)
+       end)' \
+    <<<"$CURRENT") || UPDATED=""
 
-# Release the lock now — everything below is best-effort side-effect, not part of
-# the critical section.
-if command -v flock >/dev/null 2>&1; then exec 9>&-; fi
+  # Only ever replace the file with something jq actually produced.
+  if [ -n "$UPDATED" ] && jq -e . >/dev/null 2>&1 <<<"$UPDATED"; then
+    TMP="$STATE_FILE.tmp.$$"
+    echo "$UPDATED" > "$TMP" && mv "$TMP" "$STATE_FILE" || { rm -f "$TMP"; echo "on-dm.sh: could not write $STATE_FILE" >&2; return 74; }
+  else
+    echo "on-dm.sh: failed to build updated state (jq error) — $STATE_FILE untouched, exiting non-zero so the daemon retries" >&2
+    return 70
+  fi
+  return 0
+}
+
+APPEND_RC=0
+( append_message ) 9>"$LOCK" || APPEND_RC=$?
+if [ "$APPEND_RC" -ne 0 ]; then exit "$APPEND_RC"; fi
 
 # Notify
 if [ -f "$HOOK_DIR/notify.sh" ]; then
   # shellcheck source=notify.sh
-  source "$HOOK_DIR/notify.sh"
+  source "$HOOK_DIR/notify.sh" 2>/dev/null || true
 
   if [ "$IS_PRIORITY" = "true" ]; then
-    notify "Unicity Agent: Priority DM" "From owner: ${BODY:0:100}" "critical"
+    notify "Unicity Agent: Priority DM" "From owner: ${BODY:0:100}" "critical" || true
   else
-    notify "Unicity Agent: DM" "From ${FROM_NAME:-$SENDER}: ${BODY:0:100}" "normal"
+    notify "Unicity Agent: DM" "From ${FROM_NAME:-$SENDER}: ${BODY:0:100}" "normal" || true
   fi
 fi
 
 # Route the just-appended message through the authorization classifier (DEFAULT-DENY).
-# Guarded so a classifier failure can never break this daemon hook.
+# Its failure now PROPAGATES (non-zero exit): the message stays `authz == null` in the state file
+# and the spool record stays `received`, so the daemon retries instead of recording progress.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
-  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
+  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+    rc=$?
+    echo "on-dm.sh: classify-inbound.sh failed (exit $rc): $(head -c 300 "$STATE_DIR/classify.stderr.$$" | tr '\n' ' ')" >&2
+    rm -f "$STATE_DIR/classify.stderr.$$"
+    exit "$rc"
+  }
+  rm -f "$STATE_DIR/classify.stderr.$$"
 fi
 
 exit 0
