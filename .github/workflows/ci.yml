@@ -68,6 +68,9 @@ jobs:
       - name: A2A worker + adapters (hermetic, fake harnesses)
         run: node test/a2a-worker.test.mjs
 
+      - name: A2A bridge (hermetic: fake courier, simulated session via the real a2a-session CLI)
+        run: node test/a2a-bridge.test.mjs
+
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
         run: |
           target="$(mktemp -d)"

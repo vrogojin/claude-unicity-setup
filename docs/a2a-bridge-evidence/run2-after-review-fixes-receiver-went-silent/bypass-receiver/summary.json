@@ -1,0 +1,90 @@
+{
+ "when": "2026-11-30T18:40:03.765Z",
+ "receiver": {
+  "entrypoint": "sdk-cli (disposable, idle between messages)",
+  "mode": "bypassPermissions",
+  "model": "haiku"
+ },
+ "bridgeClass": "auto",
+ "count": 8,
+ "passed": 8,
+ "burst": {
+  "n": 3,
+  "passed": 3
+ },
+ "cold": {
+  "sendToIntakeMs": 935,
+  "intakeToDispatchMs": 742,
+  "courierMs": 4575,
+  "dispatchToDeliveredMs": 18667,
+  "deliveredToReadMs": 2188,
+  "sendToReadMs": 22532,
+  "readToAnswerMs": 1576,
+  "sendToReplyMs": 25054,
+  "wallMs": 25225
+ },
+ "warm": {
+  "sendToIntakeMs": {
+   "n": 7,
+   "p50": 901,
+   "p95": 992,
+   "max": 992
+  },
+  "courierMs": {
+   "n": 7,
+   "p50": 4147,
+   "p95": 4368,
+   "max": 4368
+  },
+  "dispatchToDeliveredMs": {
+   "n": 7,
+   "p50": 4155,
+   "p95": 4376,
+   "max": 4376
+  },
+  "deliveredToReadMs": {
+   "n": 7,
+   "p50": 1238,
+   "p95": 1554,
+   "max": 1554
+  },
+  "sendToReadMs": {
+   "n": 7,
+   "p50": 7080,
+   "p95": 7398,
+   "max": 7398
+  },
+  "sendToReplyMs": {
+   "n": 7,
+   "p50": 9484,
+   "p95": 9875,
+   "max": 9875
+  }
+ },
+ "all": {
+  "sendToIntakeMs": {
+   "n": 8,
+   "p50": 901,
+   "p95": 992,
+   "max": 992
+  },
+  "sendToReadMs": {
+   "n": 8,
+   "p50": 7080,
+   "p95": 22532,
+   "max": 22532
+  }
+ },
+ "classUsed": [
+  "bypass"
+ ],
+ "retriedDeliveries": 1,
+ "checks": {
+  "allExchangesCorrectAndCorrelated": true,
+  "burstAllCorrect": true,
+  "durableIntakeP95Le2s": true,
+  "observedWakeP95Le15s": false,
+  "noDuplicateReplies": true
+ },
+ "passedAll": false
+}
