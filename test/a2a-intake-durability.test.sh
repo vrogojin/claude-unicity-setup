@@ -252,7 +252,8 @@ chk "desktop/webhook notification does not contain the peer's message text" '[ -
 
 # ───────────────────────── D. daemon ─────────────────────────
 echo; echo "── D. daemon intake ──"
-start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
+# `exec` so $! is the node process itself — otherwise only the wrapping subshell is killed and the daemon leaks
+start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
 stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; }
 poll_file() { printf '%s' "$1" > "$P/.claude/agent/stub-poll.json"; }
 cursor() { jq -r '.since // empty' "$SD/poll-cursor.json" 2>/dev/null; }
@@ -337,7 +338,7 @@ else if (cmd === 'watch') {
   setInterval(() => {}, 1 << 30);
 }
 JS
-( cd "$P" && node "$L/sphere-daemon.mjs" start --project "$P" --live --interval 5 >"$TMP/daemonE.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID")
+( cd "$P" && exec node "$L/sphere-daemon.mjs" start --project "$P" --live --interval 5 >"$TMP/daemonE.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID")
 START_MS=$(( $(date +%s) * 1000 ))
 wait_for "[ -f \"$INBOX/inbox/$(printf 'e%.0s' $(seq 1 64)).json\" ]" 
 RECV_MS="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1]));console.log(Date.parse(r.receivedAt))' "$INBOX/inbox/$(printf 'e%.0s' $(seq 1 64)).json" 2>/dev/null || echo 0)"
