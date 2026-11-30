@@ -16,6 +16,33 @@ This is the Claude Code configuration repository for the **Unicity Network** eco
 
 Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus 5 to validate); default to Sonnet 5 for implementation with an Opus 5 validation pass, and never ship hard code or a security boundary unvalidated. See `claude_conf/CLAUDE.md` → "Model Orchestration" for the full policy applied in deployed workspaces.
 
+## Commands
+
+There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sphere-sdk`, `nostr-js-sdk`) used by `lib/*.mjs`. Verification is shell syntax checks plus hermetic tests (mirrors `.github/workflows/ci.yml`, which runs on ubuntu **and macOS** — scripts must work on bash 3.2/BSD userland: no `setsid`, `flock`, GNU-only `sed`/`mktemp`).
+
+```bash
+npm install                                   # deps for lib/*.mjs
+bash -n path/to/script.sh                     # syntax-check one shell script
+node --check lib/sphere-daemon.mjs            # syntax-check one JS module
+bash test/team-coordination.test.sh           # run a single test (each test/*.test.sh is standalone, no relay/identity needed)
+node test/poller-nip59.test.mjs               # the one JS test (also wrapped by poller-nip59.test.sh)
+bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
+for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
+./setup.sh /abs/path/to/project --dry-run --yes   # preview an install; target must be a git repo; makes no changes
+./setup.sh --serena-only <repo>               # re-apply only the Serena MCP config
+```
+
+Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_PROJECT_DIR`, and feed crafted inbound messages through the real hooks (e.g. `classify-inbound.sh` → `team-coord.sh`) with outbound in dry-run. Follow that pattern for new tests.
+
+## Architecture notes
+
+- **`claude_conf/` is a source tree, not live config.** `setup.sh` copies it into a target project's `.claude/` (and `.mcp.json` to the project root). Editing `claude_conf/hooks/*` here changes nothing for running sessions until redeployed. Setup is idempotent (`test/setup-idempotency.test.sh`) and guards against clobbering existing files.
+- **Two layers of hooks.** (1) *Workflow gates* wired in `settings.json` (branch-guard, prefer-serena, pre-commit-check, check-diagnostics, steelman-plan, async PostToolUse checkers). (2) *Agent-comms plumbing*: `lib/sphere-daemon.mjs` listens for Nostr DMs/group messages and invokes `on-dm.sh` / `on-group-message.sh`, which route through `classify-inbound.sh` → `agent-registry.sh` (default-deny authorized-agents registry) → capability-scoped processors (`a2a.sh`, `team-coord.sh`, `ticket.sh`/`onboard-teammate.sh` for onboarding tickets). `agent-comms-check.sh` is the polling fallback when the daemon isn't running.
+- **State files** for hook→Stop-hook signalling live under `/tmp/claude/*/` (resolved by `state-dir.sh`); a pending state is a soft nudge after PostToolUse and escalates to a block in `check-diagnostics.sh`. Clear stuck states by removing the relevant JSON there.
+- `lib/sphere-helper.mjs` is the CLI wrapper around sphere-sdk used by hooks and `setup.sh` for identity/DM/group operations.
+- Design docs for the non-obvious subsystems are in `docs/` (`agent-coordination.md`, `team-coordination.md`, `onboarding-ticket-design.md`, `serena-memory-hardening.md`, `TEAMMATE-ONBOARDING.md`, plus an installer incident write-up).
+- Hooks that parse the Bash command line (e.g. `pre-commit-check.sh` extracting `cd` targets) have had injection/eval bugs; use whitelists and `cd --`, never `eval` on command text.
+
 ## Repository Structure
 
 ```
@@ -69,6 +96,9 @@ claude_conf/
 │   ├── team-status/          # /team-status — render team ledgers, lease/epoch, knowledge cards
 │   ├── team-publish/         # /team-publish — distill + broadcast a knowledge card
 │   └── team-dissolve/        # /team-dissolve — retire a team with a retrospective
+├── (hooks/ also holds a2a*.sh, classify-inbound.sh, agent-registry.sh, team-coord.sh, ticket.sh,
+│    onboard-teammate.sh, serena-reaper.sh, sif-guard.sh, recall-prior-work.sh — see Architecture notes;
+│    skills/ also has a2a, issue-ticket, redeem-ticket, consult-coordinator, coordinator-advise, recall-prior-work)
 ├── agent/                     # Agent identity, config, and authorized-agents registry (gitignored)
 ├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record)
 ├── reference/                 # Per-repository API reference docs (loaded on demand)
