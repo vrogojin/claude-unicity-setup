@@ -218,7 +218,7 @@ rc_enqueue_event() {
   local from="$1" ts="$2" env="$3" npub="${4:-}" name="${5:-}"
   _rc_ensure_dir "$CONSULT_EVENTS_DIR"
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
-  [ -n "$eid" ] && [ "$eid" != "null" ] || eid="$(printf '%s|%s' "$from" "$env" | sha1sum 2>/dev/null | cut -c1-16)"
+  { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | sha1sum 2>/dev/null | cut -c1-16)"   # peer-chosen id must be a safe filename token
   [ -n "$eid" ] || return 0
   local ef="$CONSULT_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0

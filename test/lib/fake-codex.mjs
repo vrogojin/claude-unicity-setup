@@ -26,6 +26,7 @@ function handle(m) {
   if (m.method === 'thread/read') { const t = st[p.threadId]; if (!t) return send({ id: m.id, error: { code: -32600, message: 'thread not found' } }); return reply({ thread: { id: t.id, status: { type: ctl().busy ? 'active' : 'idle' }, turns: p.includeTurns ? t.turns : undefined } }); }
   if (m.method === 'turn/interrupt') return reply({});
   if (m.method === 'turn/start') {
+    if (ctl().mode === 'no_response') { log({ ev: 'turn-accepted-silently' }); const st2 = load(); st2[p.threadId].turns.push({ id: 'turn_silent', status: 'inProgress', items: [{ type: 'userMessage', id: 'u', content: p.input }] }); save(st2); return; }   // server took the turn but never answers the request
     const turnId = `turn_${++sid}`; const text = p.input.map((x) => x.text).join('');
     const t = st[p.threadId]; const turn = { id: turnId, status: 'inProgress', items: [{ type: 'userMessage', id: `u${sid}`, content: p.input, clientId: p.clientUserMessageId }] }; t.turns.push(turn); save(st);
     reply({ turn: { id: turnId, status: 'inProgress', items: [] } });

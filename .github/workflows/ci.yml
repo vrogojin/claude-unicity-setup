@@ -58,7 +58,8 @@ jobs:
             test/ticket-secret-gen.test.sh \
             test/gitignore-append.test.sh \
             test/remote-sync-fetch-failure.test.sh \
-            test/a2a-intake-durability.test.sh; do
+            test/a2a-intake-durability.test.sh \
+            test/a2a-wake-ops.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done

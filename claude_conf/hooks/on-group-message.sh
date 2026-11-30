@@ -159,9 +159,9 @@ if [ -f "$HOOK_DIR/notify.sh" ]; then
   source "$HOOK_DIR/notify.sh" 2>/dev/null || true
 
   if [ "$IS_PRIORITY" = "true" ]; then
-    notify "Unicity Agent: Priority Group Message" "From owner in ${GROUP_NAME}: ${BODY:0:100}" "critical" || true
+    notify "Unicity Agent: Priority Group Message" "From owner in ${GROUP_NAME}: $( [ "${A2A_NOTIFY_PREVIEW:-0}" = 1 ] && printf %s "${BODY:0:100}" || echo "new message (${#BODY} chars)")" "critical" || true
   else
-    notify "Unicity Agent: Group" "${GROUP_NAME}: ${BODY:0:100}" "low" || true
+    notify "Unicity Agent: Group" "${GROUP_NAME}: $( [ "${A2A_NOTIFY_PREVIEW:-0}" = 1 ] && printf %s "${BODY:0:100}" || echo "new message (${#BODY} chars)")" "low" || true
   fi
 fi
 

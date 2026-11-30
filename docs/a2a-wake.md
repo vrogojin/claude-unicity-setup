@@ -1,0 +1,160 @@
+# A2A wake — authorized DMs start real Claude Code / Codex turns
+
+A signed DM from an **authorized, opted-in peer** is persisted the moment it arrives, wakes a real
+Claude Code or Codex turn when that agent is idle (or waits, durably, for the next safe turn boundary
+when it is busy), and produces a **correlated reply** the original sender's own harness reads — with no
+human prompt, keystroke injection, email bridge or periodic inbox polling on the normal path.
+
+Transport (Sphere/Nostr NIP-17/59), identities and the authorization model are **unchanged**.
+`classify-inbound.sh` + `agent-registry.sh` + `sif-guard.sh` remain the only deciders. This feature adds
+a durable ledger, a worker and two harness adapters behind them.
+
+## Quick start (already-paired agent, one step)
+
+```bash
+# 1. dedicated, empty workspace the harness will be bound to (never a path a peer can influence)
+mkdir -p ~/a2a-workspace
+# 2. opt in — keeps identity, registry, grants and relays; only adds .claude/agent/a2a-wake.json
+bash .claude/hooks/a2a-wake.sh enable --harness claude --workspace ~/a2a-workspace   # or --harness codex
+# 3. check
+bash .claude/hooks/a2a-wake.sh status
+```
+`enable` installs and starts two systemd user units (daemon + worker; start at boot with linger, restart
+on failure). Without systemd (macOS, WSL1): `bash .claude/hooks/a2a-wake.sh supervise` under nohup/tmux,
+or run `node lib/sphere-daemon.mjs start --project . --live` and `node lib/a2a-worker.mjs run --project .`
+under your own supervisor. Config example: `claude_conf/templates/a2a-wake.example.json`.
+
+## Data flow
+
+```
+relay ─live watch─┐
+                  ├─► daemon.dispatch ──► spool.put (fsync file + dir) ──► mark id seen ──► hook(on-dm.sh)
+relay ─poll/replay┘   (cursor advances only after a COMPLETE poll whose messages are all durable)   │
+                                                                                                     ▼
+                                       classify-inbound.sh  (unchanged authz / SIF / quarantine; now fail-closed)
+                                          │ unknown → review      denied → denied      SIF flag → quarantined
+                                          │ coordination verbs → their existing queues
+                                          │ authorized + opted in + capability ok → ledger `queued`   (single owner)
+                                          │ otherwise → legacy work item (/process-agent-requests)
+                                          ▼
+   fs.watch(spool) ──► worker.drain ──► recheck authz/cap/recipient ──► lease(session) ──► adapter.runTurn
+                                                                                              │
+                              outbox (persisted BEFORE send, stable id) ◄── final answer ◄────┘
+                                  │  send-dm --require-relay-ack (relay-confirmed or retried)
+                                  ▼
+                        peer: a2a.reply ─► its ledger ─► ITS worker wakes a turn that READS it (terminal)
+```
+
+## State machine and recovery semantics
+
+One file per message at `<project>/.claude/agent/a2a/inbox/<relay-event-id>.json` (0600, outside `/tmp`).
+Each stage is stamped separately with a timestamp; none implies the next.
+
+| stage | meaning |
+|---|---|
+| `received` | durable on disk (daemon ack point) |
+| `classified` | legacy hook + classifier succeeded |
+| `queued` | classifier handed it to the worker (verdict recorded) |
+| `leased` → `dispatched` | session lease held → recorded **before** the harness sees anything |
+| `started` | harness turn observed started (Claude: `system/init`; Codex: `turn/started`) + thread/turn ids |
+| `finished` | harness terminal event with success (`completed` only) |
+| `reply_queued` → `replied` | reply persisted in outbox → relay **confirmed** the gift-wrap by id |
+| side states | `skipped` `denied` `review` `quarantined` `failed` `ambiguous` `needs_approval` `loop_suppressed` |
+
+| failure | behaviour |
+|---|---|
+| spool write fails | id **not** marked seen, cursor **not** advanced → re-offered |
+| hook/classifier fails or times out | record stays `received`; retried with backoff; after N attempts `failed` (visible, body retained) |
+| relay partially answers | cursor held; backlog re-queried |
+| daemon restarts | unfinished `received` records replayed from the spool |
+| worker dies at `leased` | re-queued |
+| worker dies at `dispatched`/`started` | read-only reconcile against harness history (Claude transcript / Codex `thread/read`): *model never saw it* → re-dispatch; *finished* → recover answer, **no re-run**; *seen, no terminal event or unverifiable* → `ambiguous` (operator) |
+| harness fails before starting | bounded retry with backoff, then `failed` |
+| harness fails/hangs after starting | `failed` / `ambiguous` — never auto re-run |
+| approval needed | surfaced `needs_approval`; the request is **declined**, never accepted, never retried as a new turn |
+| reply send fails | retried with the same stable id; `failed` outbox record after the bound |
+| authorization revoked/narrowed before dispatch | `skipped`, harness never invoked |
+
+**There is no exactly-once claim across an external harness.** The guarantees are: no silent loss of an
+accepted message, at-most-one confirmed reply per message, and visible `ambiguous`/`failed` states where
+execution cannot be reconciled.
+
+**Identity & dedup.** Canonical id = relay event id (same event live/replay/retry ⇒ one message;
+distinct events with identical text stay distinct). Signed envelope `id` (`a2a:1`) is an additional alias, so a
+relay re-wrapping the same ciphertext (new outer id) or an outbox retry is still one logical message.
+Residual: a plain-text DM (no envelope) re-wrapped by a hostile relay can be delivered once more.
+
+## Envelope (versioned, backwards compatible)
+
+Plain-text DMs still work. `a2a:1` envelopes: `a2a.message{id,correlationId,receipts,text,skill?}`,
+`a2a.receipt{id,inReplyTo,stage:received|processing}`, `a2a.reply{id,correlationId,inReplyTo,text}`.
+Four facts are kept apart: **relay accepted** (sender ledger, relay returned the event) ≠ **durable receipt**
+(`receipt received`) ≠ **processing** (`receipt processing`) ≠ **correlated reply**. Receipts never wake a model;
+a reply wakes one turn that is told it is terminal and must not respond ⇒ no automatic loops.
+
+## Authorization & safety
+
+* Intake classification is the existing default-deny flow. Wake additionally requires `a2a-wake.json enabled`,
+  a DM with a canonical id, the capability (`chat`, or the requested `skill` which must be granted) and the optional
+  `peers` allowlist. Anything else keeps the legacy work-item path. Exactly **one owner** per item.
+* Re-checked at dispatch against the live registry (revocation/narrowing/recipient/allowlist).
+* Peer text is data: fenced, labelled untrusted, delivered on **stdin** (never argv/shell). The harness binary, workspace,
+  session and model come only from local config. Config validation **refuses** `bypassPermissions`,
+  `dangerouslySkipPermissions`, Codex `approvalPolicy: never`, `sandbox: danger-full-access`.
+* Claude turns run with `--setting-sources user` (interactive Stop-gate hooks stay out of headless turns),
+  `--strict-mcp-config`, `--permission-mode default`; a tool the operator did not allow is denied by the harness and
+  reported as `needs_approval`. Codex turns use `approvalPolicy on-request` + `workspace-write` unless set stricter.
+* Logs carry ids/stages/reasons only. Bodies live solely in the 0600 spool; the doctor never prints them.
+  `recordAnswers` (default **off**) is for acceptance testing.
+
+## Claude Code adapter
+
+Headless `claude -p --output-format stream-json --verbose`, dedicated persisted session (`--session-id <uuid>` first,
+`--resume` afterwards; "already in use" falls back to resume). Verified on **2.1.322**. **Channels evaluated, not adopted
+for the core:** a research-preview MCP feature that pushes into an *already running* session started with `--channels`; it
+does not acknowledge delivery, needs claude.ai auth/org enablement, and may change — so it cannot wake a stopped
+session and is not a dependency ([docs](https://code.claude.com/docs/en/channels)). `claude --help` on 2.1.322 does not list it,
+so it was not exercised here. Ownership rule: a session is owned by **either** the headless worker (default) **or** an
+interactive/Channels session, never both — wake mode removes the legacy work item for that message.
+
+## Codex adapter
+
+Codex App Server over stdio, schema generated from the installed build (**codex-cli 0.163.0**, pinned; mismatch ⇒ adapter
+`not ready` unless `codex.pinnedVersion`/`strictVersion` is changed after re-verifying). `initialize`+`initialized`;
+`thread/start` only when no thread id is persisted, else `thread/resume` (a missing thread is an error, never replaced);
+`turn/start` only when `thread/read` says idle; `turn/started`/`turn/completed`/`item/completed` matched on **thread id and turn id**;
+only `completed` counts; answer = that turn's `final_answer` agentMessage. Codex session files are never written. A managed
+ChatGPT Dot waking from A2A is a separate platform integration and is out of scope here.
+
+## Operations
+
+* `a2a-wake.sh status [--json]` / `node lib/a2a-doctor.mjs --project .` — read-only; exit 0 ok · 4 degraded · 3 down. Shows relay/subscription
+  health, last confirmed event, queue depth/oldest age, adapter readiness, worker liveness, last confirmed stage per message id, and a
+  fix for every degraded reason.
+* Operator actions: `node lib/a2a-worker.mjs requeue <id> --project .` (re-arm `ambiguous`/`failed`), `node lib/a2a-inbox.mjs get <id>`.
+* **Rollback to manual**: `a2a-wake.sh disable` — sets `enabled:false`, stops the worker, converts still-queued items into ordinary work items for
+  `/process-agent-requests` (ledger records become `review`), deletes nothing. A disabled worker exits 3 so supervisors do not restart-loop it.
+* **Upgrade**: pull, restart both units (`systemctl --user restart unicity-a2a-*`). The queue is durable; the worker reconciles in-flight items on start.
+  Spool schema `v:1`; unknown fields are ignored. After upgrading a harness CLI, re-run the live gate.
+
+## Tests
+
+```bash
+bash test/a2a-intake-durability.test.sh      # spool, hooks, classifier, daemon (hermetic)
+node test/a2a-worker.test.mjs                # worker + both adapters, fake harnesses (hermetic)
+bash test/a2a-wake-ops.test.sh               # enable / rollback / units (hermetic)
+node test/a2a-live.mjs --count 20            # LIVE gate: real claude + real codex, private relay, throwaway identities
+```
+Fakes (`test/lib/fake-*.mjs`) mirror real protocol shapes and exist only for failure injection; they never count toward the live gate.
+
+## Findings fixed in the existing intake path
+
+Daemon recorded "seen"/advanced its cursor before and regardless of hook success (hook was fire-and-forget); `on-dm.sh`/`on-group-message.sh` exited 0 on lock
+timeout and jq failure and had no lock without `flock` (macOS); classifier failures were swallowed (`|| true`) and write failures were swallowed *then
+stamped classified*; work items were keyed `sha1(from|body)` (merged distinct identical messages, ignored legitimate repeats); the message cap could evict
+unclassified messages; a corrupt state file was truncated; a poll with a silent relay counted as complete; team/consult enqueue swallowed write errors.
+Each has a regression test in `test/a2a-intake-durability.test.sh`.
+
+## Measured results
+
+See `docs/a2a-wake-evidence/` (raw timings, p50/p95/max, redacted per-message stage tables).

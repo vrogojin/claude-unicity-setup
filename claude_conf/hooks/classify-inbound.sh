@@ -309,6 +309,9 @@ while IFS= read -r MSG <&3; do
     ENV_NPUB="$(echo "$BODY" | jq -r '(.fromNpub // "") | tostring' 2>/dev/null)"
     ENV_REPLYTO="$(echo "$BODY" | jq -r '(.inReplyTo // "") | tostring' 2>/dev/null)"
     [ "$ENV_REPLYTO" = "null" ] && ENV_REPLYTO=""
+    # inReplyTo is a peer-controlled correlation label: it later becomes a ledger key and appears in a prompt
+    # header, so only a safe token alphabet is accepted (a crafted "../x" or multi-line value is dropped).
+    [[ "$ENV_REPLYTO" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || ENV_REPLYTO=""
     ENV_MSG="$(echo "$BODY" | jq -r '(.message.text // .message // .task.text // .task // .text // "") | if type=="object" then tojson else tostring end' 2>/dev/null)"
     [ "$REQ_SKILL" = "null" ] && REQ_SKILL=""
     [ "$ENV_KIND" = "null" ] && ENV_KIND=""
@@ -457,6 +460,9 @@ while IFS= read -r MSG <&3; do
             elif [ "$WAKE" = "1" ]; then
               NEED_CAP="${REQ_SKILL:-chat}"
               PEER_OK=1
+              # Destructive/outward capabilities (rebuild-reload-service, review-merge-pr) need OWNER confirmation,
+              # enforced only on the legacy path — a headless wake must never act on them.
+              [ "$(bash "$REGISTRY" is-destructive-cap "$NEED_CAP" 2>/dev/null)" = "yes" ] && PEER_OK=0
               if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
                 jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
               fi
@@ -519,7 +525,20 @@ while IFS= read -r MSG <&3; do
     # A durable write for this message failed: do NOT stamp it. It stays `.authz == null`, so the
     # next classifier run (daemon hook retry / poll) retries it; all ids are deterministic, so the
     # retry is idempotent. The non-zero exit makes the failure visible to the daemon.
-    echo "classify-inbound: durable write failed for message ${MSGID:0:12} — left unclassified for retry" >&2
+    # Retry budget: a message whose write can NEVER succeed (hostile/odd field values) must not make the
+    # classifier fail forever — that would mark every later, healthy message's hook as failed too. After
+    # CLASSIFY_MAX_FAILS attempts it is stamped with a visible failed verdict (and ledger `failed`).
+    FAILDIR="$STATE_DIR/classify-fails"; mkdir -p "$FAILDIR" 2>/dev/null || true
+    FKEY="${MSGID:-$(printf '%s|%s' "$FROM" "$BODY" | sha1sum 2>/dev/null | cut -c1-16)}"; FKEY="${FKEY//[^A-Za-z0-9]/_}"
+    FN="$(( $(cat "$FAILDIR/$FKEY" 2>/dev/null || echo 0) + 1 ))"; echo "$FN" > "$FAILDIR/$FKEY" 2>/dev/null || true
+    if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
+      echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2
+      ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || true
+      STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+        '. + [{id:$id, from:$from, ts:$ts, body:$body, authz:{role:"agent", status:"classify_failed", classified:true}}]')"
+      continue
+    fi
+    echo "classify-inbound: durable write failed for message ${MSGID:0:12} (attempt $FN) — left unclassified for retry" >&2
     RC=1
     continue
   fi

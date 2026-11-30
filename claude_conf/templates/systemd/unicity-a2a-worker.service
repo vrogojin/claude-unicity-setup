@@ -1,0 +1,22 @@
+# Unicity A2A worker (durable queue → Claude Code / Codex turn → reply). Rendered by `a2a-wake.sh install-units`.
+# A restart never loses work: the queue is durable and the worker reconciles in-flight items on start.
+[Unit]
+Description=Unicity A2A worker (@KEY@)
+After=unicity-a2a-daemon-@KEY@.service
+Wants=unicity-a2a-daemon-@KEY@.service
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT@
+Environment=CLAUDE_PROJECT_DIR=@PROJECT@
+Environment=TEAM_SPHERE_HELPER=@LIB@/sphere-helper.mjs
+Environment=NODE_PATH=@LIB@/../node_modules
+Environment=PATH=@PATH@
+ExecStart=@NODE@ @LIB@/a2a-worker.mjs run --project @PROJECT@
+Restart=always
+RestartSec=5
+# exit 3 = a2a-wake.json says enabled:false (manual mode) — do not restart-loop in that state
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=default.target

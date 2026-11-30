@@ -6,7 +6,7 @@
 // is the live acceptance gate (test/a2a-live.sh), which uses the real binaries and never these.
 //
 // Run:  node test/a2a-worker.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -95,9 +95,9 @@ console.log('\n── Claude adapter: lifecycle, framing, correlation ──');
     assert.equal(inv[0].cwd, P.ws); assert.ok(!inv[0].argv.join(' ').includes('CHALLENGE'));
     assert.ok(inv[0].prompt.includes('<peer_message') && inv[0].prompt.includes('UNTRUSTED') && inv[0].prompt.includes('[a2a-msg:'));
   });
-  await t('permissions never broadened: default mode, user settings only, no bypass flag', () => {
+  await t('permissions never broadened: default mode, workspace-scoped settings only (no operator allow-rules), no bypass flag', () => {
     const argv = P.log().find((e) => e.ev === 'invoke').argv.join(' ');
-    assert.ok(argv.includes('--permission-mode default') && argv.includes('--setting-sources user') && !/dangerous|bypass/i.test(argv));
+    assert.ok(argv.includes('--permission-mode default') && argv.includes('--setting-sources project') && !/dangerous|bypass/i.test(argv));
   });
   await t('harness turn id + thread id persisted on the record', () => { const r = P.ib.get(id); assert.ok(r.harnessTurnId && r.harnessThreadId); });
   await t('reply is correlated: same conversation id, inReplyTo = sender envelope id, stable id, kind a2a.reply', () => {
@@ -201,7 +201,8 @@ console.log('\n── crash between dispatch and completion: reconcile, never bl
     mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', '11111111-1111-4111-8111-111111111111'), '1');   // the session exists in the (fake) harness
     return { P, id }; };
   const transcript = (P, lines) => { const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '11111111-1111-4111-8111-111111111111.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n')); };
-  const A = mk(1); await run(A.P);
+  const quietTranscript = (P, lines, ageMs = 60000) => { transcript(P, lines); const f = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-'), '11111111-1111-4111-8111-111111111111.jsonl'); const t = new Date(Date.now() - ageMs); utimesSync(f, t, t); };
+  const A = mk(1); quietTranscript(A.P, [{ type: 'user', message: { content: 'an unrelated earlier prompt' } }]); await run(A.P);
   await t('worker died after dispatch, harness history verifiably lacks the message → safely re-dispatched once', () => { assert.equal(A.P.invokes(), 1); assert.equal(state(A.P, 1), 'replied'); });
   const B = mk(2); transcript(B.P, [{ type: 'user', message: { content: `${'[a2a-msg:' + hex(2).slice(0, 16) + ']'} hi` } }, { type: 'assistant', uuid: 'turn-1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'RECOVERED' }] } }]);
   await run(B.P);
@@ -215,6 +216,73 @@ console.log('\n── crash between dispatch and completion: reconcile, never bl
   const D = mk(4); D.P.ib.rewind(hex(4), 'queued', 'x'); D.P.ib.stage(hex(4), 'leased');
   await run(D.P);
   await t('a `leased` orphan (never reached the harness) is simply re-queued', () => assert.equal(state(D.P, 4), 'replied'));
+}
+
+console.log('\n── review findings: regression tests ──');
+{
+  // absence of evidence is not proof of absence
+  const mk2 = (n) => { const P = mkProject(); P.ctl({}); const id = queue(P, n, env(`q${n}`, 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+    P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '11111111-1111-4111-8111-111111111111', created: true });
+    mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', '11111111-1111-4111-8111-111111111111'), '1'); return P; };
+  const P1 = mk2(1); await run(P1);
+  await t('created session but NO transcript → cannot prove "never ran" → ambiguous, not re-run', () => { assert.equal(state(P1, 1), 'ambiguous'); assert.equal(P1.invokes(), 0); });
+  const P2 = mk2(2); { const dir = join(P2.projectsDir, P2.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '11111111-1111-4111-8111-111111111111.jsonl'), JSON.stringify({ type: 'user', message: { content: 'other' } })); }
+  await run(P2);
+  await t('transcript still being written (fresh mtime, orphaned child may be alive) → ambiguous, not re-run', () => { assert.equal(state(P2, 2), 'ambiguous'); assert.equal(P2.invokes(), 0); });
+
+  // crash after `finished`, before the reply reached the outbox
+  const F = mkProject({ wake: { recordAnswers: true } }); F.ctl({}); const fid = queue(F, 1, env('f1', 'x')); F.ib.stage(fid, 'leased'); F.ib.stage(fid, 'dispatched'); F.ib.stage(fid, 'started'); F.ib.stage(fid, 'finished'); F.ib.update(fid, (r) => { r.answer = 'RECORDED-ANSWER'; return r; });
+  F.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '22222222-2222-4222-8222-222222222222', created: true });
+  await run(F);
+  await t('crash after `finished` but before the outbox: reply is recovered and sent (no harness re-run)', () => {
+    assert.equal(F.invokes(), 0); assert.equal(state(F, 1), 'replied'); assert.equal(JSON.parse(F.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').body).text, 'RECORDED-ANSWER');
+  });
+  const G = mkProject(); G.ctl({}); const gid = queue(G, 1, env('g1', 'x')); G.ib.stage(gid, 'leased'); G.ib.stage(gid, 'dispatched'); G.ib.stage(gid, 'started'); G.ib.stage(gid, 'finished');
+  G.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '22222222-2222-4222-8222-222222222222', created: true });
+  await run(G);
+  await t('…and if the answer is unrecoverable the record is flagged ambiguous, never left silently stranded', () => assert.equal(state(G, 1), 'ambiguous'));
+
+  // destructive capabilities need owner confirmation: never woken
+  const D = mkProject({ authorize: 'chat,rebuild-reload-service' }); D.ctl({});
+  const did = hex(1); D.ib.put({ id: did, type: 'dm', from: PEER, to: SELF, body: env('d1', 'rebuild now', { skill: 'rebuild-reload-service' }) }); D.ib.stage(did, 'classified'); D.ib.stage(did, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: 'rebuild-reload-service', noReply: false } });
+  await run(D);
+  await t('destructive capability (rebuild-reload-service) is NEVER dispatched headlessly, even if granted and queued', () => { assert.equal(state(D, 1), 'skipped'); assert.equal(D.invokes(), 0); assert.match(D.ib.get(did).events.slice(-1)[0].reason, /destructive_capability_requires_owner/); });
+
+  // registry outage is not a revocation
+  const H = mkProject(); H.ctl({}); queue(H, 1, env('h1', 'hi'));
+  const lcH = loadWakeConfig(H.project); const goodHooks = lcH.cfg.hooksDir;
+  const wH = new Worker({ project: H.project, cfg: { ...lcH.cfg, hooksDir: join(H.base, 'nonexistent-hooks') }, log: () => {} }); await wH.start(); await wH.drain(); wH.stop();
+  await t('unreadable registry → message DEFERRED (stays queued, no terminal skip, harness untouched)', () => { assert.equal(state(H, 1), 'queued'); assert.equal(H.invokes(), 0); assert.ok(H.ib.get(hex(1)).events.some((e) => /registry_unavailable/.test(e.stage))); });
+  H.ib.update(hex(1), (r) => { delete r.nextAttemptAt; return r; });
+  await run(H);
+  await t('…and is processed normally once the registry is readable again', () => assert.equal(state(H, 1), 'replied'));
+
+  // hostile inReplyTo can never jam the drain loop or reach the filesystem
+  const J = mkProject(); J.ctl({});
+  queue(J, 1, JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'jj', inReplyTo: '../worker-status', text: 'x' }), { kind: 'a2a.reply', inReplyTo: '../worker-status' });
+  queue(J, 2, env('j2', 'a perfectly normal message after the hostile one'));
+  await run(J);
+  await t('crafted inReplyTo ("../worker-status") does not jam the worker: the next message is still processed', () => { assert.equal(state(J, 2), 'replied'); });
+  await t('…and the prompt header carries no peer-controlled free text', () => { const pr = J.log().filter((e) => e.ev === 'invoke').map((e) => e.prompt).join('\n'); assert.ok(!pr.includes('../worker-status')); });
+
+  // receipts/replies bound to the peer we actually sent to
+  const K = mkProject(); K.ctl({}); const OTHER = 'c'.repeat(64);
+  K.ib.outboundStage('envK', 'publish_attempted', { to: OTHER }, { to: OTHER }); K.ib.outboundStage('envK', 'relay_accepted', {});
+  const kid = hex(5); K.ib.put({ id: kid, type: 'dm', from: PEER, to: SELF, body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id: 'rk', inReplyTo: 'envK', stage: 'received' }) }); K.ib.stage(kid, 'classified'); K.ib.stage(kid, 'loop_suppressed', { verdict: { wake: false, kind: 'a2a.receipt' } });
+  await run(K);
+  await t('a receipt from a DIFFERENT peer cannot advance another peer\'s outbound ledger (spoof blocked)', () => { assert.ok(!K.ib.outboundGet('envK').stages.receipt_received); });
+
+  // two processes hammering one record: the lock must not lose updates
+  const L = mkProject(); const lid = queue(L, 1, env('l1', 'x'));
+  const script = join(L.base, 'hammer.mjs'); writeFileSync(script, `import { Inbox } from '${join(REPO, 'lib/a2a-inbox.mjs')}'; const ib = new Inbox('${join(L.project, '.claude/agent/a2a')}'); for (let i = 0; i < 40; i++) ib.bump('${lid}', 'hook');`);
+  await Promise.all(Array.from({ length: 6 }, () => new Promise((res) => { import('node:child_process').then(({ spawn }) => { const c = spawn('node', [script]); c.on('close', res); }); })));
+  await t('6 concurrent processes × 40 updates on one record: no lost update (lock is race-safe)', () => { assert.equal(L.ib.get(lid).attempts.hook, 240); });
+  await t('claim() is a compare-and-set: exactly one of two claimants wins', () => { const C = L.ib; C.rewind(lid, 'queued', 't'); const a = C.claim(lid); const b = C.claim(lid); assert.deepEqual([a, b], [true, false]); });
+
+  // codex: turn/start accepted but never answered → UNKNOWN, must not be re-dispatched
+  const X = mkProject({ harness: 'codex', wake: { codex: { bin: join(HERE, 'lib/fake-codex.mjs'), requestTimeoutMs: 400 } } }); X.ctl({ mode: 'no_response' }); queue(X, 1, env('x1', 'hi'));
+  await run(X);
+  await t('codex turn/start timed out after being SENT → ambiguous, NOT retried (the turn may be running)', () => { assert.equal(state(X, 1), 'ambiguous'); assert.equal(X.log().filter((e) => e.ev === 'turn/start').length, 1); });
 }
 
 console.log('\n── contention: one owner per session ──');

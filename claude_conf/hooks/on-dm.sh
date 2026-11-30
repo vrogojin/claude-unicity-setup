@@ -166,9 +166,9 @@ if [ -f "$HOOK_DIR/notify.sh" ]; then
   source "$HOOK_DIR/notify.sh" 2>/dev/null || true
 
   if [ "$IS_PRIORITY" = "true" ]; then
-    notify "Unicity Agent: Priority DM" "From owner: ${BODY:0:100}" "critical" || true
+    notify "Unicity Agent: Priority DM" "From owner: $( [ "${A2A_NOTIFY_PREVIEW:-0}" = 1 ] && printf %s "${BODY:0:100}" || echo "new DM (${#BODY} chars)")" "critical" || true
   else
-    notify "Unicity Agent: DM" "From ${FROM_NAME:-$SENDER}: ${BODY:0:100}" "normal" || true
+    notify "Unicity Agent: DM" "From ${FROM_NAME:-${SENDER:0:12}}: $( [ "${A2A_NOTIFY_PREVIEW:-0}" = 1 ] && printf %s "${BODY:0:100}" || echo "new DM (${#BODY} chars)")" "normal" || true
   fi
 fi
 
