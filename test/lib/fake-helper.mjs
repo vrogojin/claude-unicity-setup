@@ -14,3 +14,10 @@ if (cmd === 'send-dm') {
   console.log(JSON.stringify({ status: 'sent', to, event_id: (n + 1).toString(16).padStart(64, 'e'), relay_confirmed: true })); process.exit(0);
 }
 if (cmd === 'check-messages') process.stdout.write('{"messages":[],"complete":true}');
+// signing-key: hermetic stand-in for `sphere-helper signing-key` — returns the throwaway key in FAKE_SIGNING_PRIV (64 hex).
+if (cmd === 'signing-key') {
+  const { pubkeyXOnly } = await import('../../lib/a2a-thread-crypto.mjs');
+  const priv = (process.env.FAKE_SIGNING_PRIV || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(priv)) { console.error('FAKE_SIGNING_PRIV not set'); process.exit(1); }
+  process.stdout.write(JSON.stringify({ public_key_x: pubkeyXOnly(priv), private_key_hex: priv }));
+}

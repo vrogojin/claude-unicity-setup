@@ -1,6 +1,7 @@
 # A2A threads — ordered, causally-delivered conversations (design v2)
 
-Status: DESIGN v2 — revised after independent reviews by Fable 5.2 and Astra (gpt-6-astra); findings are folded in (see §12). Builds on the durable inbox/worker
+Status: IMPLEMENTED (design v2) — see a2a-threads.md for the user/operator guide
+Revised after independent reviews by Fable 5.2 and Astra (gpt-6-astra); findings are folded in (see §12). Builds on the durable inbox/worker
 ([`a2a-wake.md`](a2a-wake.md)) and the bridge ([`a2a-bridge.md`](a2a-bridge.md)).
 Operator decisions: **multi-party from day one**; **hold → recover → deliver flagged after a timeout**; **backward compatible, opt-in**; Nostr transport and the default-deny authorization model unchanged.
 

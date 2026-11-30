@@ -180,3 +180,7 @@ These are pilot numbers on one host with localhost relay latency — not a produ
 **Known limits.** Plain-text DMs re-wrapped by a hostile relay can be delivered once more (envelope DMs cannot). The SDK does not expose the rumor's own
 recipient tag, so the recipient check is wrap-level. `ambiguous` items need an operator decision by design. Claude Channels were evaluated from docs only.
 Codex tests are pinned to 0.163.0 and Claude to 2.1.322; re-run the live gate after upgrading either.
+
+## Threads
+
+Ordered, causally-delivered, multi-party conversations (thread ids, signed messages, gap detection and recovery) are an opt-in layer inside this worker: set `"thread": {"enabled": true}` in `a2a-wake.json`. Off by default; this document's behaviour is unchanged when off. See [`a2a-threads.md`](a2a-threads.md) (guide) and [`a2a-threads-design.md`](a2a-threads-design.md) (design).

@@ -249,6 +249,14 @@ t('SIGKILL a writer mid-loop: store reads cleanly, rebuildIndex restores lookups
 });
 
 const t0 = Date.now();
+t('receipts:false messages are not "pending" once the relay accepted them (no receipt will ever come)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-nr-')); const st = new ThreadStore(root); const tid = 'a'.repeat(64);
+  const mk = (mid, receipts) => { st.putOutManifest(tid, mid, { recipients: ['b'.repeat(64)], json: JSON.stringify({ receipts }), createdAt: Date.now() }); st.markRecipient(tid, mid, 'b'.repeat(64), 'relay_accepted'); };
+  mk('1'.repeat(64), false); mk('2'.repeat(64), true);
+  const p = st.pendingRecipients(); assert.equal(p.length, 1); assert.equal(p[0].mid, '2'.repeat(64));
+  rmSync(root, { recursive: true, force: true });
+});
+
 for (const [name, fn] of tests) {
   try { await fn(); console.log(`PASS ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n  ${e.stack || e}`); }
 }

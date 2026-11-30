@@ -20,5 +20,12 @@
     "approvalPolicy": "on-request",
     "sandbox": "workspace-write",
     "pinnedVersion": "0.163.0"
+  },
+  "thread": {
+    "enabled": false,
+    "gapTimeoutSec": 120,
+    "catchUpSec": 3600,
+    "receiptWaitSec": 90,
+    "contextMessages": 8
   }
 }

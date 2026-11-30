@@ -4,7 +4,13 @@
 // EVENT with ["OK", id, true, ""]. It does NOT verify signatures or enforce any policy — it exists so
 // tests never touch a public relay. Raw WebSocket framing (RFC 6455) so no `ws` package is needed.
 //
-//   node mini-relay.mjs --port 7777 [--store /path/events.json] [--log /path/relay.log]
+//   node mini-relay.mjs --port 7777 [--store /path/events.json] [--log /path/relay.log] [--drop-file /path/drop.json]
+//
+// --drop-file: JSON {"dropTo": ["<hex pubkey>", ...]}, re-read on EVERY EVENT (tests change it live). An EVENT whose `p` tag matches an
+// entry is ACKed ["OK", id, true, ""] but NOT stored and NOT forwarded: silent loss on the path to that recipient (logged as ev:"DROPPED").
+// Optional "hidden": true in the same file: the dropped event is kept ONLY for lookup by id (`{"ids":[...]}`, which is how a sender confirms
+// its publish — sphere-helper --require-relay-ack) and is invisible to every other REQ (#p / since / kinds) and never forwarded live: the
+// sender sees a confirmed publish while the recipient's subscription AND later polls never see it (a relay that acks then loses).
 //
 // Test controls: SIGUSR1 → drop every client connection (events are kept), simulating a relay
 // outage/disconnect. Kill + restart with the same --store → events survive a relay restart.
@@ -16,8 +22,9 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs
 const a = process.argv.slice(2); const opt = {};
 for (let i = 0; i < a.length; i += 2) opt[a[i].replace(/^--/, '')] = a[i + 1];
 const port = parseInt(opt.port || '7777', 10);
-const storeFile = opt.store; const logFile = opt.log;
-const events = new Map();
+const storeFile = opt.store; const logFile = opt.log; const dropFile = opt['drop-file'];
+const dropCfg = () => { if (!dropFile) return { dropTo: [], hidden: false }; try { const d = JSON.parse(readFileSync(dropFile, 'utf-8')); return { dropTo: Array.isArray(d.dropTo) ? d.dropTo : [], hidden: d.hidden === true }; } catch { return { dropTo: [], hidden: false }; } };
+const events = new Map(); const hidden = new Map();
 if (storeFile && existsSync(storeFile)) { try { for (const e of JSON.parse(readFileSync(storeFile, 'utf-8'))) events.set(e.id, e); } catch {} }
 const log = (o) => { if (logFile) appendFileSync(logFile, JSON.stringify({ t: Date.now(), ...o }) + '\n'); };
 const persist = () => { if (storeFile) writeFileSync(storeFile, JSON.stringify([...events.values()])); };
@@ -54,12 +61,14 @@ server.on('upgrade', (req, socket) => {
     let m; try { m = JSON.parse(msg); } catch { return; }
     if (m[0] === 'EVENT') {
       const ev = m[1]; if (!ev || !ev.id) return send(['OK', ev?.id || '', false, 'invalid']);
+      const dc = dropCfg(); const lossy = dc.dropTo; const pt = (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]);
+      if (lossy.length && pt.some((x) => lossy.includes(x))) { log({ ev: 'DROPPED', id: ev.id, kind: ev.kind, p: pt }); if (dc.hidden) hidden.set(ev.id, ev); return send(['OK', ev.id, true, '']); }
       const dup = events.has(ev.id);
-      if (!dup) { events.set(ev.id, ev); persist(); log({ ev: 'EVENT', id: ev.id, kind: ev.kind }); for (const o of clients) for (const [sid, fs] of o.subs) if (fs.some((f) => matches(ev, f))) { try { o.socket.write(frame(JSON.stringify(['EVENT', sid, ev]))); } catch {} } }
+      if (!dup) { events.set(ev.id, ev); persist(); log({ ev: 'EVENT', id: ev.id, kind: ev.kind, p: (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]) }); for (const o of clients) for (const [sid, fs] of o.subs) if (fs.some((f) => matches(ev, f))) { try { o.socket.write(frame(JSON.stringify(['EVENT', sid, ev]))); } catch {} } }
       send(['OK', ev.id, true, dup ? 'duplicate:' : '']);
     } else if (m[0] === 'REQ') {
       const [, sid, ...filters] = m; c.subs.set(sid, filters);
-      for (const f of filters) { let out = [...events.values()].filter((e) => matches(e, f)).sort((x, y) => x.created_at - y.created_at); if (f.limit) out = out.slice(-f.limit); for (const e of out) send(['EVENT', sid, e]); }
+      for (const f of filters) { let out = [...events.values(), ...(f.ids ? [...hidden.values()] : [])].filter((e) => matches(e, f)).sort((x, y) => x.created_at - y.created_at); if (f.limit) out = out.slice(-f.limit); for (const e of out) send(['EVENT', sid, e]); }
       send(['EOSE', sid]); log({ ev: 'REQ', sid });
     } else if (m[0] === 'CLOSE') c.subs.delete(m[1]);
   };
