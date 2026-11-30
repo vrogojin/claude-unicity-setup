@@ -324,6 +324,26 @@ start_daemon
 chk "wrong-recipient DM is skipped (never reaches a hook / worker)" 'wait_for "[ \"\$(inbox state $(hex 48))\" = skipped ]" && ! jq -e ".messages[]|select(.id==\"$(hex 48)\")" "$MSGFILE" >/dev/null 2>&1'
 stop_daemon
 
+# ── E. a slow poll must not stall live intake ──
+echo; echo "── E. live intake is not blocked by a slow poll ──"
+mk_project E; authorize "$PEER" "chat"
+cat > "$L/sphere-helper.mjs" <<'JS'
+import { appendFileSync } from 'node:fs';
+const cmd = process.argv[2];
+const i = process.argv.indexOf('--identity'); const dir = process.argv[i + 1].replace(/identity\.json$/, '');
+if (cmd === 'check-messages') { setTimeout(() => process.stdout.write('{"messages":[],"complete":true}'), 4000); }   // a slow poll (4s)
+else if (cmd === 'watch') {
+  setTimeout(() => { process.stdout.write(JSON.stringify({ id: 'e'.repeat(64), type: 'dm', from: 'a'.repeat(64), to: 'b'.repeat(64), body: 'live-during-poll', timestamp: '2026-01-01T00:00:00Z', wrap_created_at: 1 }) + '\n'); appendFileSync(dir + 'emitted-at', String(Date.now())); }, 1500);
+  setInterval(() => {}, 1 << 30);
+}
+JS
+( cd "$P" && node "$L/sphere-daemon.mjs" start --project "$P" --live --interval 5 >"$TMP/daemonE.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID")
+START_MS=$(( $(date +%s) * 1000 ))
+wait_for "[ -f \"$INBOX/inbox/$(printf 'e%.0s' $(seq 1 64)).json\" ]" 
+RECV_MS="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1]));console.log(Date.parse(r.receivedAt))' "$INBOX/inbox/$(printf 'e%.0s' $(seq 1 64)).json" 2>/dev/null || echo 0)"
+chk "live DM emitted at ~1.5s is spooled well before the 4s poll finishes (event loop not blocked)" '[ "$RECV_MS" -gt 0 ] && [ $(( RECV_MS - START_MS )) -lt 3200 ]'
+kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"

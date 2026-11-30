@@ -1,0 +1,285 @@
+{
+  "generatedAt": "2026-11-30T10:05:57.829Z",
+  "versions": {
+    "claude": "2.1.322 (Claude Code)",
+    "codex": "codex-cli 0.163.0"
+  },
+  "count": 20,
+  "burst": {
+    "claude->codex": {
+      "n": 5,
+      "allReplied": true,
+      "allCorrect": true,
+      "fifoOrder": true,
+      "receipt": {
+        "n": 5,
+        "p50": 898,
+        "p95": 923,
+        "max": 923
+      },
+      "idleToNextDispatch": {
+        "n": 4,
+        "p50": 201,
+        "p95": 248,
+        "max": 248
+      },
+      "rows": [
+        {
+          "id": "aa801632e7a8",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 882,
+          "publish_to_queued": 1572,
+          "waited_before_dispatch": 196,
+          "publish_to_dispatch": 1768
+        },
+        {
+          "id": "2f94ce06a52c",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 898,
+          "publish_to_queued": 1598,
+          "waited_before_dispatch": 2260,
+          "publish_to_dispatch": 3858
+        },
+        {
+          "id": "947407ad9943",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 879,
+          "publish_to_queued": 1578,
+          "waited_before_dispatch": 3361,
+          "publish_to_dispatch": 4939
+        },
+        {
+          "id": "7131ff513774",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 899,
+          "publish_to_queued": 1604,
+          "waited_before_dispatch": 4868,
+          "publish_to_dispatch": 6472
+        },
+        {
+          "id": "458cb63d5b81",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 923,
+          "publish_to_queued": 1594,
+          "waited_before_dispatch": 5999,
+          "publish_to_dispatch": 7593
+        }
+      ]
+    },
+    "codex->claude": {
+      "n": 5,
+      "allReplied": true,
+      "allCorrect": true,
+      "fifoOrder": true,
+      "receipt": {
+        "n": 5,
+        "p50": 930,
+        "p95": 944,
+        "max": 944
+      },
+      "idleToNextDispatch": {
+        "n": 4,
+        "p50": 171,
+        "p95": 179,
+        "max": 179
+      },
+      "rows": [
+        {
+          "id": "b0e3c1481585",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 939,
+          "publish_to_queued": 1625,
+          "waited_before_dispatch": 9647,
+          "publish_to_dispatch": 11272
+        },
+        {
+          "id": "03a910cb5efc",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 887,
+          "publish_to_queued": 1592,
+          "waited_before_dispatch": 12820,
+          "publish_to_dispatch": 14412
+        },
+        {
+          "id": "8b0438ff301e",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 944,
+          "publish_to_queued": 1651,
+          "waited_before_dispatch": 16024,
+          "publish_to_dispatch": 17675
+        },
+        {
+          "id": "177e970bb24b",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 930,
+          "publish_to_queued": 1603,
+          "waited_before_dispatch": 19042,
+          "publish_to_dispatch": 20645
+        },
+        {
+          "id": "6053ba3d1b39",
+          "state": "replied",
+          "answeredCorrectly": true,
+          "publish_to_durable_receipt": 930,
+          "publish_to_queued": 1629,
+          "waited_before_dispatch": 21923,
+          "publish_to_dispatch": 23552
+        }
+      ]
+    }
+  },
+  "relay": "private mini-relay (test/lib/mini-relay.mjs)",
+  "passed": true,
+  "failures": 0,
+  "byDirection": {
+    "claude->codex": {
+      "messages": 20,
+      "warm": {
+        "publish_to_relay_accepted": {
+          "n": 19,
+          "p50": 920,
+          "p95": 1057,
+          "max": 1057
+        },
+        "publish_to_durable_intake": {
+          "n": 19,
+          "p50": 915,
+          "p95": 1054,
+          "max": 1054
+        },
+        "publish_to_queued": {
+          "n": 19,
+          "p50": 1552,
+          "p95": 1742,
+          "max": 1742
+        },
+        "publish_to_harness_start": {
+          "n": 19,
+          "p50": 1775,
+          "p95": 1994,
+          "max": 1994
+        },
+        "publish_to_turn_finished": {
+          "n": 19,
+          "p50": 3489,
+          "p95": 4191,
+          "max": 4191
+        },
+        "publish_to_reply_relay_accepted": {
+          "n": 19,
+          "p50": 4603,
+          "p95": 5188,
+          "max": 5188
+        },
+        "publish_to_reply_durable_at_sender": {
+          "n": 19,
+          "p50": 4598,
+          "p95": 5183,
+          "max": 5183
+        },
+        "publish_to_sender_harness_start": {
+          "n": 19,
+          "p50": 6511,
+          "p95": 6944,
+          "max": 6944
+        },
+        "full_round_trip": {
+          "n": 19,
+          "p50": 9923,
+          "p95": 33549,
+          "max": 33549
+        }
+      },
+      "cold": {
+        "publish_to_relay_accepted": 910,
+        "publish_to_durable_intake": 921,
+        "publish_to_queued": 1571,
+        "publish_to_harness_start": 1854,
+        "publish_to_turn_finished": 4767,
+        "publish_to_reply_relay_accepted": 5708,
+        "publish_to_reply_durable_at_sender": 5704,
+        "publish_to_sender_harness_start": 7444,
+        "full_round_trip": 10379
+      }
+    },
+    "codex->claude": {
+      "messages": 20,
+      "warm": {
+        "publish_to_relay_accepted": {
+          "n": 19,
+          "p50": 920,
+          "p95": 1273,
+          "max": 1273
+        },
+        "publish_to_durable_intake": {
+          "n": 19,
+          "p50": 915,
+          "p95": 1252,
+          "max": 1252
+        },
+        "publish_to_queued": {
+          "n": 19,
+          "p50": 1596,
+          "p95": 2173,
+          "max": 2173
+        },
+        "publish_to_harness_start": {
+          "n": 19,
+          "p50": 2843,
+          "p95": 3841,
+          "max": 3841
+        },
+        "publish_to_turn_finished": {
+          "n": 19,
+          "p50": 5829,
+          "p95": 7092,
+          "max": 7092
+        },
+        "publish_to_reply_relay_accepted": {
+          "n": 19,
+          "p50": 6781,
+          "p95": 8091,
+          "max": 8091
+        },
+        "publish_to_reply_durable_at_sender": {
+          "n": 19,
+          "p50": 6780,
+          "p95": 8085,
+          "max": 8085
+        },
+        "publish_to_sender_harness_start": {
+          "n": 19,
+          "p50": 7686,
+          "p95": 8969,
+          "max": 8969
+        },
+        "full_round_trip": {
+          "n": 19,
+          "p50": 9694,
+          "p95": 11078,
+          "max": 11078
+        }
+      },
+      "cold": {
+        "publish_to_relay_accepted": 915,
+        "publish_to_durable_intake": 911,
+        "publish_to_queued": 1583,
+        "publish_to_harness_start": 2780,
+        "publish_to_turn_finished": 5406,
+        "publish_to_reply_relay_accepted": 6347,
+        "publish_to_reply_durable_at_sender": 6342,
+        "publish_to_sender_harness_start": 7227,
+        "full_round_trip": 9381
+      }
+    }
+  }
+}

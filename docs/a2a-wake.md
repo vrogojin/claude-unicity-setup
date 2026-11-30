@@ -143,8 +143,13 @@ ChatGPT Dot waking from A2A is a separate platform integration and is out of sco
 bash test/a2a-intake-durability.test.sh      # spool, hooks, classifier, daemon (hermetic)
 node test/a2a-worker.test.mjs                # worker + both adapters, fake harnesses (hermetic)
 bash test/a2a-wake-ops.test.sh               # enable / rollback / units (hermetic)
-node test/a2a-live.mjs --count 20            # LIVE gate: real claude + real codex, private relay, throwaway identities
+node test/a2a-transport.test.mjs             # real relay protocol + real DMs: outage, backfill, restart, hostile payloads (no model)
+node test/a2a-live.mjs --count 20 --burst 5  # LIVE gate: real claude + real codex, private relay, throwaway identities,
+                                             #   + busy-agent burst (receipt time, idle→next-dispatch delay)
 ```
+`a2a-live.mjs` exits 0 = passed, 1 = a check failed, 3 = a real harness is unavailable (**gate not passed**, exact blocker printed).
+It needs `claude` and `codex` installed and logged in; it uses throwaway identities and a private relay (`test/lib/mini-relay.mjs`),
+temp workspaces, and never touches live identities, peer grants or the public relay. Each exchange makes ~3 real model turns.
 Fakes (`test/lib/fake-*.mjs`) mirror real protocol shapes and exist only for failure injection; they never count toward the live gate.
 
 ## Findings fixed in the existing intake path
@@ -155,6 +160,23 @@ stamped classified*; work items were keyed `sha1(from|body)` (merged distinct id
 unclassified messages; a corrupt state file was truncated; a poll with a silent relay counted as complete; team/consult enqueue swallowed write errors.
 Each has a regression test in `test/a2a-intake-durability.test.sh`.
 
-## Measured results
+## Measured results (pilot, private relay, real harnesses)
 
-See `docs/a2a-wake-evidence/` (raw timings, p50/p95/max, redacted per-message stage tables).
+Full raw data, per-message stage tables and the history of earlier runs: `docs/a2a-wake-evidence/` (redacted).
+
+| (warm, ms from publish attempt, n=19 + 1 cold per direction) | claude→codex p50 / p95 / max | codex→claude p50 / p95 / max |
+|---|---|---|
+| durable intake | 915 / 1054 / 1054 | 915 / 1252 / 1252 |
+| observed harness start | 1775 / 1994 / 1994 | 2843 / 3841 / 3841 |
+| receiver turn finished | 3489 / 4191 / 4191 | 5829 / 7092 / 7092 |
+| reply durable at originator | 4598 / 5183 / 5183 | 6780 / 8085 / 8085 |
+| originator's harness started reading | 6511 / 6944 / 6944 | 7686 / 8969 / 8969 |
+| full round trip | 9923 / — / 33549* | 9694 / 11078 / 11078 |
+
+\*one slow originating-model reading turn (~27 s); intake and receiver were normal. Targets (p95 ≤ 2 s intake, ≤ 15 s harness start) met in both
+directions. Busy receiver (5-message burst): durable receipt ≈ 0.9 s while busy, next dispatch 171–248 ms after the previous turn finished, FIFO.
+These are pilot numbers on one host with localhost relay latency — not a production guarantee.
+
+**Known limits.** Plain-text DMs re-wrapped by a hostile relay can be delivered once more (envelope DMs cannot). The SDK does not expose the rumor's own
+recipient tag, so the recipient check is wrap-level. `ambiguous` items need an operator decision by design. Claude Channels were evaluated from docs only.
+Codex tests are pinned to 0.163.0 and Claude to 2.1.322; re-run the live gate after upgrading either.

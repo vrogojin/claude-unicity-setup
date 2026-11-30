@@ -285,6 +285,16 @@ console.log('\n── review findings: regression tests ──');
   await t('codex turn/start timed out after being SENT → ambiguous, NOT retried (the turn may be running)', () => { assert.equal(state(X, 1), 'ambiguous'); assert.equal(X.log().filter((e) => e.ev === 'turn/start').length, 1); });
 }
 
+{
+  // observers must never see `finished` before the recorded answer exists (found by the live gate: 2 of 40 exchanges)
+  const P = mkProject({ wake: { recordAnswers: true } }); P.ctl({}); let violations = 0; let seen = 0;
+  const orig = Inbox.prototype.stage;
+  Inbox.prototype.stage = function (id, name, ...rest) { if (name === 'finished') { seen++; if (!this.get(id)?.answer) violations++; } return orig.call(this, id, name, ...rest); };
+  queue(P, 1, env('ans1', 'CHALLENGE:aa')); await run(P);
+  Inbox.prototype.stage = orig;
+  await t('with recordAnswers the answer is persisted BEFORE the record is stamped `finished`', () => { assert.ok(seen >= 1); assert.equal(violations, 0); });
+}
+
 console.log('\n── contention: one owner per session ──');
 {
   const P = mkProject(); P.ctl({});

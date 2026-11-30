@@ -3,7 +3,8 @@
 // transport code, on a PRIVATE relay (test/lib/mini-relay.mjs), with two throwaway identities and
 // two disposable harness sessions. No stubs, no echo scripts, no human in the path after the trigger.
 //
-//   node test/a2a-live.mjs [--count N] [--dirs both|c2x|x2c] [--out DIR] [--port P] [--timeout S]
+//   node test/a2a-live.mjs [--count N] [--burst N] [--dirs both|c2x|x2c] [--out DIR] [--port P] [--timeout S]
+//   --burst N : also send N messages back-to-back to a BUSY receiver and report receipt time + idle→dispatch delay
 //
 // For each message: a FRESH random challenge is generated; the *sending* agent's real harness composes
 // the message that carries it (one real model turn); it is published through the production send path
@@ -30,7 +31,7 @@ import { randomBytes } from 'node:crypto';
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = resolve(HERE, '..');
 const argv = process.argv.slice(2); const opt = {};
 for (let i = 0; i < argv.length; i += 2) opt[argv[i].replace(/^--/, '')] = argv[i + 1];
-const COUNT = parseInt(opt.count || '3', 10); const DIRS = opt.dirs || 'both'; const PORT = parseInt(opt.port || String(18000 + Math.floor(Math.random() * 1000)), 10);
+const COUNT = parseInt(opt.count || '3', 10); const BURST = parseInt(opt.burst || '0', 10); const DIRS = opt.dirs || 'both'; const PORT = parseInt(opt.port || String(18000 + Math.floor(Math.random() * 1000)), 10);
 const TIMEOUT = parseInt(opt.timeout || '180', 10) * 1000;
 const ROOT = mkdtempSync(join(tmpdir(), 'a2a-live-')); const OUT = resolve(opt.out || join(ROOT, 'evidence')); mkdirSync(OUT, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -155,6 +156,8 @@ async function exchange(sender, receiver, idx) {
   return { t, challenge, expected, ok: Object.values(checks).every(Boolean) };
 }
 
+const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)]; };
+const stat = (a) => ({ n: a.length, p50: pct(a, 0.5), p95: pct(a, 0.95), max: a.length ? Math.max(...a) : null });
 const results = []; let failures = 0;
 const plan = [];
 if (DIRS === 'both' || DIRS === 'c2x') plan.push([A, B]);
@@ -170,12 +173,31 @@ for (const [s, r] of plan) {
   }
 }
 
+
+// ---------------- busy-agent burst: durable receipt while busy, delay from idle to next dispatch ----------------
+const burstResults = {};
+async function burst(sender, receiver, n) {
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    const challenge = randomBytes(6).toString('hex');
+    const text = `Convert this string to UPPERCASE and reply with exactly ACK- followed by the uppercased string (nothing else): ${challenge}`;
+    const sent = JSON.parse(execFileSync('node', [join(REPO, 'lib/a2a-send.mjs'), '--project', sender.project, '--to', receiver.hex, '--text', text, '--no-receipts'], { encoding: 'utf-8', env: sender.env }));
+    items.push({ id: sent.id, expected: expectedFor(challenge), publishAt: sent.timings.publishAttempted });
+  }
+  const recs = [];
+  for (const it of items) recs.push(await waitFor(() => readRecs(receiver, 'inbox').find((r) => r.envelopeId === it.id && ['replied', 'failed', 'ambiguous', 'needs_approval', 'skipped'].includes(r.state)), `burst item ${it.id.slice(0, 8)}`, TIMEOUT * 2));
+  const byDisp = [...recs].sort((a, b) => Date.parse(a.stages.dispatched) - Date.parse(b.stages.dispatched));
+  const rows = recs.map((r, i) => ({ id: items[i].id.slice(0, 12), state: r.state, answeredCorrectly: (r.answer || '').includes(items[i].expected), publish_to_durable_receipt: ms(items[i].publishAt, r.stages.received), publish_to_queued: ms(items[i].publishAt, r.stages.queued), waited_before_dispatch: ms(r.stages.queued, r.stages.dispatched), publish_to_dispatch: ms(items[i].publishAt, r.stages.dispatched) }));
+  const gaps = byDisp.slice(1).map((r, i) => ms(byDisp[i].stages.finished, r.stages.dispatched));   // previous turn finished → next dispatched
+  const fifo = items.every((it, i) => byDisp[i].envelopeId === it.id);
+  return { n, allReplied: recs.every((r) => r.state === 'replied'), allCorrect: rows.every((r) => r.answeredCorrectly), fifoOrder: fifo, receipt: stat(rows.map((r) => r.publish_to_durable_receipt)), idleToNextDispatch: stat(gaps), rows };
+}
+if (BURST > 0) for (const [s, r] of plan) { say(`=== busy burst: ${BURST} back-to-back messages to a busy ${r.harness} receiver ===`); try { const b = await burst(s, r, BURST); burstResults[`${s.harness}->${r.harness}`] = b; if (!(b.allReplied && b.allCorrect && b.fifoOrder)) failures++; say(`  burst ${b.allReplied && b.allCorrect && b.fifoOrder ? 'OK' : 'FAIL'}: receipt p95=${b.receipt.p95}ms max=${b.receipt.max}ms; idle→next-dispatch p50=${b.idleToNextDispatch.p50}ms max=${b.idleToNextDispatch.max}ms; fifo=${b.fifoOrder}`); } catch (e) { failures++; burstResults[`${s.harness}->${r.harness}`] = { error: e.message }; say(`  burst ERROR ${e.message}`); } }
+
 // ---------------- report ----------------
-const pct = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)]; };
-const stat = (a) => ({ n: a.length, p50: pct(a, 0.5), p95: pct(a, 0.95), max: a.length ? Math.max(...a) : null });
 const good = results.filter((r) => r.t.ms);
 const dirs = [...new Set(good.map((r) => r.t.direction))];
-const summary = { generatedAt: new Date().toISOString(), versions: VERSIONS, count: COUNT, relay: 'private mini-relay (test/lib/mini-relay.mjs)', passed: failures === 0 && good.length === plan.length * COUNT, failures, byDirection: {} };
+const summary = { generatedAt: new Date().toISOString(), versions: VERSIONS, count: COUNT, burst: burstResults, relay: 'private mini-relay (test/lib/mini-relay.mjs)', passed: failures === 0 && good.length === plan.length * COUNT && (!BURST || Object.values(burstResults).every((b) => b.allReplied && b.allCorrect && b.fifoOrder)), failures, byDirection: {} };
 for (const d of dirs) {
   const rows = good.filter((r) => r.t.direction === d); const warm = rows.filter((r) => !r.t.cold); const cold = rows.filter((r) => r.t.cold);
   const col = (set, k) => set.map((r) => r.t.ms[k]).filter((v) => v != null);
@@ -191,6 +213,7 @@ for (const d of dirs) {
   for (const [k, v] of Object.entries(summary.byDirection[d].warm)) md.push(`| ${k} | ${v.p50 ?? '-'} | ${v.p95 ?? '-'} | ${v.max ?? '-'} | ${summary.byDirection[d].cold[k] ?? '-'} |`);
   md.push('');
 }
+for (const [d, b] of Object.entries(burstResults)) { if (b.error) { md.push(`## busy burst ${d}: ERROR ${b.error}`, ''); continue; } md.push(`## busy burst ${d} (${b.n} back-to-back messages)`, '', `all replied: ${b.allReplied} · all answers correct: ${b.allCorrect} · processed FIFO: ${b.fifoOrder}`, '', '| metric (ms) | p50 | p95 | max |', '|---|---:|---:|---:|', `| publish → durable receipt (while receiver busy) | ${b.receipt.p50} | ${b.receipt.p95} | ${b.receipt.max} |`, `| previous turn finished → next dispatch | ${b.idleToNextDispatch.p50} | ${b.idleToNextDispatch.p95} | ${b.idleToNextDispatch.max} |`, ''); }
 writeFileSync(join(OUT, 'summary.md'), md.join('\n'));
 for (const ag of [A, B]) for (const w of ['daemon', 'worker']) { try { ag.logs[w].p.kill('SIGTERM'); } catch {} }
 await sleep(800);
