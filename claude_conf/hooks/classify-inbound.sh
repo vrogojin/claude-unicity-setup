@@ -453,10 +453,20 @@ while IFS= read -r MSG <&3; do
             # which is exactly where out-of-scope asks get refused. Receipts never wake anything.
             WAKE=0; WAKE_KIND="${ENV_KIND:-a2a.message}"
             if [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
-              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt) WAKE=1 ;; esac
+              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt|a2a.thread.sync|a2a.thread.batch|a2a.thread.merge) WAKE=1 ;; esac
             fi
-            if [ "$WAKE" = "1" ] && [ "$WAKE_KIND" = "a2a.receipt" ]; then
-              ledger_stage "$MSGID" loop_suppressed '{"wake":false,"kind":"a2a.receipt"}' || CLS_FAIL=1
+            # A2A thread CONTROL kinds (sync request / batch response) are protocol traffic between thread-capable agents: they never wake a
+            # model and never become a legacy work item (even when wake is off). They are handled by the worker's thread service, which re-checks
+            # authorization and membership itself. Anything arriving while wake/the ledger is unavailable is dropped as `loop_suppressed`.
+            case "$ENV_KIND" in a2a.thread.sync|a2a.thread.batch)
+              if [ "$WAKE" != "1" ]; then
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$ENV_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
+              fi ;;
+            esac
+            if [ "$WAKE" = "2" ]; then :
+            elif [ "$WAKE" = "1" ] && { [ "$WAKE_KIND" = "a2a.receipt" ] || [ "$WAKE_KIND" = "a2a.thread.sync" ] || [ "$WAKE_KIND" = "a2a.thread.batch" ]; }; then
+              ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k}')" || CLS_FAIL=1
             elif [ "$WAKE" = "1" ]; then
               NEED_CAP="${REQ_SKILL:-chat}"
               PEER_OK=1
@@ -477,7 +487,7 @@ while IFS= read -r MSG <&3; do
                 WAKE=0   # not eligible → legacy work item below
               fi
             fi
-            if [ "$WAKE" != "1" ]; then
+            if [ "$WAKE" != "1" ] && [ "$WAKE" != "2" ]; then
               enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL" "$MSGID" || CLS_FAIL=1
             fi
           fi
