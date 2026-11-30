@@ -86,6 +86,11 @@ CH="$(cat "$TMP"/a2a-sup.*/*.pid 2>/dev/null | tr '\n' ' ')"
 kill -TERM "$SUP" 2>/dev/null; sleep 2
 chk "after stop NO child process is left running" '[ -n "$CH" ] && alive=0 && for c in $CH; do kill -0 "$c" 2>/dev/null && alive=1; done; [ "$alive" = 0 ]'
 chk "after stop the service marker is removed (interactive sessions manage the daemon again)" '[ ! -f "$P/.claude/agent/a2a/managed-by-service" ]'
+: > "$P/.claude/agent/a2a/managed-by-service"          # a marker owned by someone else (systemd units / the bridge)
+( PATH="$SUPBIN:$PATH" TMPDIR="$TMP" exec bash "$P/.claude/hooks/a2a-wake.sh" supervise </dev/null >/dev/null 2>&1 ) &
+SUP2=$!; sleep 3; kill -TERM "$SUP2" 2>/dev/null; sleep 2
+chk "stopping supervise does NOT remove a marker it did not create" '[ -f "$P/.claude/agent/a2a/managed-by-service" ]'
+rm -f "$P/.claude/agent/a2a/managed-by-service"
 
 echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"

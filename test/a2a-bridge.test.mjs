@@ -418,6 +418,7 @@ await t('a permanently dead relay no longer pins the poll cursor forever (bounde
   assert.equal(boundedCursor({ cursorSec: 100, nowSec: now, incompletePolls: 4 }), 100, 'below the threshold: stay put (the silent relay may still answer)');
   assert.equal(boundedCursor({ cursorSec: 100, nowSec: now, incompletePolls: 5 }), now - 7200, 'after 5 incomplete polls: window bounded to the lookback');
   assert.equal(boundedCursor({ cursorSec: now - 60, nowSec: now, incompletePolls: 9 }), now - 60, 'never moves the cursor backwards');
+  assert.equal(boundedCursor({ cursorSec: 100, nowSec: now, incompletePolls: 50, anyRelayAnswered: false }), 100, 'a TOTAL outage (no relay answered) holds the cursor so everything is backfilled on recovery');
 });
 
 console.log('\n── entry points & recovery CLI ──');
@@ -429,6 +430,13 @@ await t('CLIs run when launched through a SYMLINKED path and a path with SPACES 
     if (want !== null) assert.equal(r.status, want, `${script}: ${r.stderr.slice(0, 200)}`);
   }
   const j = JSON.parse(spawnSync('node', [join(link, 'a2a-bridge.mjs'), 'status', '--json'], { encoding: 'utf-8', env: process.env }).stdout); assert.ok('bridge' in j);
+});
+await t('rewind leaves a rescan marker for a running daemon, and refuses a record whose content retention already removed', async () => {
+  const P = mkProject(); const id = queue(P, 91, 'x'); rmSync(join(inboxRootFor(P.project), 'rescan'), { force: true });
+  P.ib.rewind(id, 'received', 'op'); assert.ok(existsSync(join(inboxRootFor(P.project), 'rescan')), 'rescan marker written');
+  const old = queue(P, 92, 'y'); P.ib.stage(old, 'skipped', { reason: 't' }); P.ib.update(old, (r) => { r.receivedAt = new Date(Date.now() - 40 * 86400000).toISOString(); return r; }); await P.ib.redactOld(30);
+  assert.throws(() => P.ib.rewind(old, 'queued', 'op'), /retention/);
+  const rq = spawnSync('node', [join(REPO, 'lib/a2a-worker.mjs'), 'requeue', old, '--project', P.project], { encoding: 'utf-8', env: process.env, timeout: 30000 }); assert.notEqual(rq.status, 0, 'requeue of a redacted record is refused');
 });
 await t('a2a-inbox `rewind` re-arms a record whose intake hook failed (the documented recovery) and resets the hook counter', () => {
   const P = mkProject(); const id = queue(P, 90, 'x'); P.ib.update(id, (r) => { r.attempts.hook = 5; return r; }); P.ib.stage(id, 'failed', { reason: 'hook_failed:test' });

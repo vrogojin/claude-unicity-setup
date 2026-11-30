@@ -1237,10 +1237,11 @@ rc_replay_deferred() {  # <hex>
     fi
 
     if rc_is_verb "$kind"; then
-      rc_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1))
+      rc_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1)) || enq_failed=1
     else
-      team_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1))
+      team_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1)) || enq_failed=1
     fi
+    [ "${enq_failed:-0}" = 1 ] && { enq_failed=0; continue; }   # enqueue FAILED: keep the stash so a later replay retries (never a silent drop)
     rm -f "$f" 2>/dev/null || true
   done
   rmdir "$d" 2>/dev/null || true
