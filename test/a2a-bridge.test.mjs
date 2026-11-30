@@ -12,12 +12,13 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { symlinkSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { Bridge, pointerText } from '../lib/a2a-bridge.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
-import { stateDirFor } from '../lib/sphere-daemon.mjs';
+import { stateDirFor, boundedCursor } from '../lib/sphere-daemon.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-bridge-test-'));
@@ -399,6 +400,41 @@ await t('children and courier do not inherit the registering session\'s identity
 await t('TTL pruning removes old finished deliveries (and their stored prompt/answer), keeps fresh ones', () => {
   const st = new BridgeStore(); const P = mkProject(); const mk = (n, ageDays) => { const id = hex(900 + n); const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' }); st.updateDelivery(put.rec.key, (r) => { r.state = 'delivered'; r.createdAt = new Date(Date.now() - ageDays * 86400000).toISOString(); return r; }); return put.rec.key; };
   const old = mk(1, 10); const fresh = mk(2, 1); const n = st.prune(7); assert.ok(n >= 1); assert.equal(st.getDelivery(old), null); assert.ok(st.getDelivery(fresh));
+});
+
+await t('retention: old FINISHED records lose their content but keep id/state, so a relay replaying the event is still a duplicate (never re-woken)', async () => {
+  const P = mkProject(); const old = (n, state) => { const id = hex(950 + n); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: `secret body ${n}`, wrap_created_at: 1, raw: { text: 'secret raw' } }, { route: 'live' }); P.ib.stage(id, 'classified');
+    if (state === 'replied') { P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); P.ib.stage(id, 'finished'); P.ib.stage(id, 'reply_queued'); P.ib.stage(id, 'replied'); } else if (state === 'ambiguous') { P.ib.stage(id, 'ambiguous', { reason: 't' }); }
+    P.ib.update(id, (r) => { r.receivedAt = new Date(Date.now() - 40 * 86400000).toISOString(); return r; }); return id; };
+  const done = old(1, 'replied'); const keep = old(2, 'ambiguous'); const fresh = hex(990); P.ib.put({ id: fresh, type: 'dm', from: PEER, to: P.selfHex, body: 'fresh body', wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(fresh, 'classified');
+  const n = await P.ib.redactOld(30); assert.ok(n >= 1);
+  assert.equal(P.ib.get(done).body, ''); assert.equal(P.ib.get(done).state, 'replied'); assert.ok(P.ib.get(done).pruned);
+  assert.ok(P.ib.get(keep).body.includes('secret'), 'ambiguous (operator-owned) is never redacted'); assert.equal(P.ib.get(fresh).body, 'fresh body', 'recent records untouched');
+  assert.equal(P.ib.put({ id: done, type: 'dm', from: PEER, to: P.selfHex, body: 'replayed', wrap_created_at: 1 }, { route: 'poll' }).status, 'dup', 'dedup survives redaction');
+  assert.equal(await P.ib.redactOld(0), 0, 'ttl 0 disables');
+});
+await t('a permanently dead relay no longer pins the poll cursor forever (bounded lookback), but a healthy-enough poll never skips ahead early', () => {
+  const now = 1_000_000;
+  assert.equal(boundedCursor({ cursorSec: 100, nowSec: now, incompletePolls: 4 }), 100, 'below the threshold: stay put (the silent relay may still answer)');
+  assert.equal(boundedCursor({ cursorSec: 100, nowSec: now, incompletePolls: 5 }), now - 7200, 'after 5 incomplete polls: window bounded to the lookback');
+  assert.equal(boundedCursor({ cursorSec: now - 60, nowSec: now, incompletePolls: 9 }), now - 60, 'never moves the cursor backwards');
+});
+
+console.log('\n── entry points & recovery CLI ──');
+await t('CLIs run when launched through a SYMLINKED path and a path with SPACES (macOS $TMPDIR is under /var → /private/var); never exit 0 silently', () => {
+  const dir = join(TMP, 'sp ace'); mkdirSync(dir, { recursive: true }); const link = join(dir, 'lib-link'); symlinkSync(join(REPO, 'lib'), link);
+  for (const [script, args, want] of [['a2a-inbox.mjs', ['bogus'], 2], ['a2a-worker.mjs', ['requeue', 'f'.repeat(64), '--project', TMP], 1], ['a2a-bridge.mjs', ['status', '--json'], null]]) {
+    const r = spawnSync('node', [join(link, script), ...args], { encoding: 'utf-8', env: process.env, timeout: 30000 });
+    assert.ok(r.stdout.length + r.stderr.length > 0, `${script}: produced NO output through a symlinked path (silent no-op)`);
+    if (want !== null) assert.equal(r.status, want, `${script}: ${r.stderr.slice(0, 200)}`);
+  }
+  const j = JSON.parse(spawnSync('node', [join(link, 'a2a-bridge.mjs'), 'status', '--json'], { encoding: 'utf-8', env: process.env }).stdout); assert.ok('bridge' in j);
+});
+await t('a2a-inbox `rewind` re-arms a record whose intake hook failed (the documented recovery) and resets the hook counter', () => {
+  const P = mkProject(); const id = queue(P, 90, 'x'); P.ib.update(id, (r) => { r.attempts.hook = 5; return r; }); P.ib.stage(id, 'failed', { reason: 'hook_failed:test' });
+  const r = spawnSync('node', [join(REPO, 'lib/a2a-inbox.mjs'), 'rewind', id, 'received', '--reason', 'operator', '--project', P.project], { encoding: 'utf-8', env: process.env });
+  assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).state, 'received'); assert.equal(P.ib.get(id).attempts.hook, 0);
+  assert.equal(spawnSync('node', [join(REPO, 'lib/a2a-inbox.mjs'), 'rewind', id, 'bogus-stage', '--project', P.project], { encoding: 'utf-8', env: process.env }).status, 1, 'unknown stage is an error');
 });
 
 console.log('\n── burst + order ──');

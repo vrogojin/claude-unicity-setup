@@ -54,7 +54,7 @@ node <clone>/lib/sphere-daemon.mjs stop --project .
 node <clone>/lib/sphere-daemon.mjs start --project . --live &
 node <clone>/lib/a2a-doctor.mjs --project .                # read-only health; exit 0 ok / 4 degraded / 3 down
 ```
-`DEGRADED` with only `wake not configured` style notes is fine at this point. Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice.
+`DEGRADED` with only `wake_not_configured` is fine at this point. Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice.
 
 ## 3. Choose ONE mode per agent
 
@@ -75,7 +75,7 @@ bash .claude/hooks/a2a-wake.sh enable --harness claude --workspace ~/a2a-workspa
 ```
 This writes `.claude/agent/a2a-wake.json` (mode 0600), installs `systemd --user` units where available (start after reboot; `loginctl enable-linger` for boot-time start), and runs the doctor. No re-pairing. Optional: `--peers <hex,hex>` limits who can wake it; `--session NAME`.
 For hosts without systemd: `bash .claude/hooks/a2a-wake.sh supervise` under nohup/tmux.
-Config examples: `claude_conf/templates/a2a-wake.example.json`. Codex needs `codex-cli 0.163.0` (pinned): a different version makes the adapter report *not ready* until you re-verify with `node test/a2a-live.mjs` and set `codex.pinnedVersion` (or `codex.strictVersion: false`) in `a2a-wake.json`.
+Config examples: `claude_conf/templates/a2a-wake.example.json`. Codex needs `codex-cli 0.163.0` (pinned): with another version the adapter reports *not ready* (`adapter_not_ready`) until you re-verify with `node test/a2a-live.mjs` and set `codex.pinnedVersion` in `a2a-wake.json`. Setting `codex.strictVersion: false` instead lets it run on an untested version and the doctor then reports `harness_version_untested`.
 
 ### 3b. Bridge (interactive Claude session)
 
@@ -124,8 +124,10 @@ The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; i
 | `queue_stalled` | messages queued, nothing processing | check the worker/bridge status above |
 | `inflight_stranded` | a record is stuck mid-flight | restart the worker; it reconciles (never blindly re-runs) |
 | `pointer_not_read` | a pointer sits unread (session busy, or held for approval: permission-class mismatch) | approve the dialog, or re-register with the right `--receiver-class` |
+| `bridge_not_running` | registered sessions exist but the bridge is down (queued work is durable) | `bash .claude/hooks/a2a-bridge.sh start` (or `install-unit`) |
+| `messages_failed` / `messages_review` | a message ended `failed` (the recorded reason says why) or was routed to `review` (e.g. rollback, content guard) | `node <clone>/lib/a2a-inbox.mjs get <id> --project .`; for a wake item `a2a-worker.mjs requeue <id>`; for `hook_failed:*` use `a2a-inbox.mjs rewind <id> received --project .` |
 | `session_not_running` | the registered interactive session ended | re-run `register` in the new session; queued messages are delivered then |
-| a message in `ambiguous` | execution could not be reconciled (answer window closed / harness crashed) — **never re-run automatically** | read `node <clone>/lib/a2a-inbox.mjs get <id> --project .`; decide manually; `node <clone>/lib/a2a-worker.mjs requeue <id> --project .` only if you are sure it did not run |
-| a message in `needs_approval` | the woken turn wanted a tool you did not allow | approve in your harness; it is not retried as a new turn |
+| `messages_ambiguous` (a message in `ambiguous`) | execution could not be reconciled (answer window closed / harness crashed) — **never re-run automatically** | read `node <clone>/lib/a2a-inbox.mjs get <id> --project .`; decide manually; `node <clone>/lib/a2a-worker.mjs requeue <id> --project .` only if you are sure it did not run |
+| `messages_needs_approval` (a message in `needs_approval`) | the woken turn wanted a tool you did not allow | approve in your harness; it is not retried as a new turn |
 
 Wake only ever fires for **authorized, opted-in direct messages** — never group chatter, never unknown or denied peers, never the destructive capabilities (`rebuild-reload-service`, `review-merge-pr`), which stay on the owner-confirmed path.

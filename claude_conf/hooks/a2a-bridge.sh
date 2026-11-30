@@ -21,21 +21,21 @@ NODE="$(command -v node)" || { err "node not found"; exit 3; }
 export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
 UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; UNIT="$UDIR/unicity-a2a-bridge.service"
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
-BR="$NODE $LIB/a2a-bridge.mjs"
+BR=("$NODE" "$LIB/a2a-bridge.mjs")
 
 case "${1:-}" in
-  register)   shift; exec $BR register --project "$PROJECT" "$@" ;;
-  unregister) shift; exec $BR unregister --project "$PROJECT" "$@" ;;
-  status)     shift; exec $BR status "$@" ;;
-  start)      exec $BR start ;;
-  stop)       exec $BR stop ;;
+  register)   shift; exec "${BR[@]}" register --project "$PROJECT" "$@" ;;
+  unregister) shift; exec "${BR[@]}" unregister --project "$PROJECT" "$@" ;;
+  status)     shift; exec "${BR[@]}" status "$@" ;;
+  start)      exec "${BR[@]}" start ;;
+  stop)       exec "${BR[@]}" stop ;;
   install-unit)
-    have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '$BR run' under your own supervisor."; exit 1; }
+    have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '${BR[*]} run' under your own supervisor."; exit 1; }
     tpl=""; for d in "$AB_DIR/../templates/systemd" "$LIB/../claude_conf/templates/systemd"; do [ -f "$d/unicity-a2a-bridge.service" ] && { tpl="$d/unicity-a2a-bridge.service"; break; }; done
     [ -n "$tpl" ] || { err "unicity-a2a-bridge.service template not found"; exit 1; }
     mkdir -p "$UDIR"; sed -e "s|@LIB@|$LIB|g" -e "s|@NODE@|$NODE|g" -e "s|@PATH@|$PATH|g" "$tpl" > "$UNIT" || exit 1
     [ -n "${A2A_BRIDGE_DIR:-}" ] && sed -i.bak "/^\[Service\]/a Environment=A2A_BRIDGE_DIR=$A2A_BRIDGE_DIR" "$UNIT" && rm -f "$UNIT.bak"
-    $BR stop >/dev/null 2>&1 || true; sleep 1
+    "${BR[@]}" stop >/dev/null 2>&1 || true; sleep 1
     systemctl --user daemon-reload && systemctl --user enable --now unicity-a2a-bridge.service || exit 1
     loginctl enable-linger "$USER" >/dev/null 2>&1 || echo "NOTE: could not enable linger — the bridge starts at login, not at host boot. Run: sudo loginctl enable-linger $USER" >&2
     echo "installed + started: unicity-a2a-bridge.service" ;;

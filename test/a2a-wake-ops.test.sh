@@ -76,5 +76,16 @@ chk "interactive session end does NOT stop a service-managed daemon" 'out="$(bas
 $W uninstall-units >/dev/null 2>&1
 chk "uninstall removes units + marker, queue untouched"         '[ ! -f "$D" ] && [ ! -f "$WK" ] && [ ! -f "$P/.claude/agent/a2a/managed-by-service" ] && [ "$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d " ")" = "$BEFORE" ]'
 
+echo; echo "── supervise (portable fallback): stop must not orphan the children ──"
+SUPBIN="$TMP/supbin"; mkdir -p "$SUPBIN"; printf '#!/bin/sh\nexec sleep 300\n' > "$SUPBIN/node"; chmod +x "$SUPBIN/node"   # stands in for the daemon and the worker
+rm -f "$P/.claude/agent/a2a/managed-by-service"
+( PATH="$SUPBIN:$PATH" TMPDIR="$TMP" exec bash "$P/.claude/hooks/a2a-wake.sh" supervise </dev/null >/dev/null 2>&1 ) &
+SUP=$!; sleep 3
+chk "supervise started two children and wrote the service marker" '[ -f "$P/.claude/agent/a2a/managed-by-service" ] && [ "$(ls "$TMP"/a2a-sup.*/ 2>/dev/null | grep -c pid)" -ge 2 ]'
+CH="$(cat "$TMP"/a2a-sup.*/*.pid 2>/dev/null | tr '\n' ' ')"
+kill -TERM "$SUP" 2>/dev/null; sleep 2
+chk "after stop NO child process is left running" '[ -n "$CH" ] && alive=0 && for c in $CH; do kill -0 "$c" 2>/dev/null && alive=1; done; [ "$alive" = 0 ]'
+chk "after stop the service marker is removed (interactive sessions manage the daemon again)" '[ ! -f "$P/.claude/agent/a2a/managed-by-service" ]'
+
 echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"

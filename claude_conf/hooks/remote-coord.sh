@@ -200,7 +200,7 @@ _rc_npub_authorized() {
 # can never collide with (and thereby hijack) another peer's or our own local claim.
 _rc_peer_area_id() {  # <from_npub> <raw_area> <mid>
   local f="$1" a="$2" m="$3"; [ -n "$a" ] && [ "$a" != "null" ] || a="$m"
-  printf 'ar%s' "$(printf '%s|%s' "$f" "$a" | sha1sum 2>/dev/null | cut -c1-12)"
+  printf 'ar%s' "$(printf '%s|%s' "$f" "$a" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
 }
 
 # The recorded holderNpub of an area (empty if none) — ownership gate for area verbs.
@@ -218,8 +218,8 @@ rc_enqueue_event() {
   local from="$1" ts="$2" env="$3" npub="${4:-}" name="${5:-}"
   _rc_ensure_dir "$CONSULT_EVENTS_DIR"
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
-  { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | sha1sum 2>/dev/null | cut -c1-16)"   # peer-chosen id must be a safe filename token
-  [ -n "$eid" ] || return 0
+  { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"   # peer-chosen id must be a safe filename token
+  [ -n "$eid" ] || return 1   # no usable id (no hasher?) must surface as a failure, never as a silent drop
   local ef="$CONSULT_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0
   local kind cid area
@@ -255,7 +255,7 @@ rc_consult_open() {  # --to <npub> --intent I [--areas csv --repos csv --changes
   to="$(rc_resolve_target "${to#@}")" || { echo "ERR: could not resolve --to target" >&2; return 1; }
   echo "$changes"   | jq -e . >/dev/null 2>&1 || changes='[]'
   echo "$questions" | jq -e . >/dev/null 2>&1 || questions='[]'
-  local cid; cid="c$(printf '%s%s%s' "$to" "$intent" "$(rc_now)" | sha1sum | cut -c1-10)"
+  local cid; cid="c$(printf '%s%s%s' "$to" "$intent" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"
   local d; d="$(_rc_consults_dir)"; _rc_ensure_dir "$d"
   local areasjson reposjson
   areasjson="$(printf '%s' "$areas" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
@@ -302,7 +302,7 @@ rc_advise() {  # <cid> --advisory TEXT [--conflicts JSON] [--commit "desc|scope"
   local cjson='[]' c desc scope cmid
   for c in ${commits[@]+"${commits[@]}"}; do
     desc="${c%%|*}"; scope="${c#*|}"; [ "$scope" = "$c" ] && scope=""
-    cmid="m$(printf '%s%s' "$cid" "$desc" | sha1sum | cut -c1-8)"
+    cmid="m$(printf '%s%s' "$cid" "$desc" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
     cjson="$(jq -c --arg id "$cmid" --arg d "$desc" --arg s "$scope" '. + [{cmid:$id, description:$d, scope:$s}]' <<<"$cjson")"
     # Mirror into the local commitment ledger (the Stop gate surfaces pending ones).
     _rc_write "$(_rc_commitments_file)" '
@@ -488,7 +488,7 @@ rc_intent_open() {  # --subject S --area csv [--approach A] [--deadline ISO | --
   [ -n "$subject" ] || { echo "ERR: --subject required" >&2; return 1; }
   [[ "$window" =~ ^[0-9]+$ ]] || window=30
   [ -n "$deadline" ] || deadline="$(date -u -d "+${window} minutes" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
-  local iid; iid="i$(printf '%s%s' "$subject" "$(rc_now)" | sha1sum | cut -c1-8)"
+  local iid; iid="i$(printf '%s%s' "$subject" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local scopejson; scopejson="$(printf '%s' "$scope" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   _rc_write "$(_rc_intents_file)" '
     .intents = ((.intents // []) + [{iid:$iid, side:"local", subject:$i, approach:$a,
@@ -556,7 +556,7 @@ rc_split_propose() {  # --subject S --parts 'npub=slice-desc|scope' [--parts ...
     partition="$(jq -c --arg o "$owner" --arg sl "$slice" --arg sc "$pscope" \
       '. + [{owner:$o, slice:$sl, scope:$sc}]' <<<"$partition")"
   done
-  local sid; sid="s$(printf '%s%s' "$subject" "$(rc_now)" | sha1sum | cut -c1-8)"
+  local sid; sid="s$(printf '%s%s' "$subject" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   _rc_write "$(_rc_splits_file)" '
     .splits = ((.splits // []) + [{sid:$sid, side:"local", subject:$subject, about:$about,
       partition:$p, parallelVersions:($pv=="true"), note:$note, status:"proposed", proposedAt:$now}])' \
@@ -638,7 +638,7 @@ rc_conflict_open() {  # --paths csv --parties csv [--about ref --note T] → rec
     --paths) paths="$2"; shift 2;; --parties) parties="$2"; shift 2;;
     --about) about="$2"; shift 2;; --note) note="$2"; shift 2;; *) shift;; esac; done
   [ -n "$paths" ] || { echo "ERR: --paths required" >&2; return 1; }
-  local kid; kid="k$(printf '%s%s' "$paths" "$(rc_now)" | sha1sum | cut -c1-8)"
+  local kid; kid="k$(printf '%s%s' "$paths" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local pj tj
   pj="$(printf '%s' "$paths"   | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   tj="$(printf '%s' "$parties" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
@@ -880,7 +880,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       # owned by a DIFFERENT peer, would otherwise wholesale-overwrite that thread.
       # Namespace any colliding/foreign id by the sender so a peer can only create or
       # refresh ITS OWN thread; merge-patch (never clobber status/advisory) on a resend.
-      [ -n "$cid" ] && [ "$cid" != "null" ] || cid="c$(printf '%s%s' "$from_npub" "$mid" | sha1sum | cut -c1-10)"
+      [ -n "$cid" ] && [ "$cid" != "null" ] || cid="c$(printf '%s%s' "$from_npub" "$mid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"
       local d; d="$(_rc_consults_dir)"; _rc_ensure_dir "$d"
       local cf="$d/$cid.json"
       if [ -f "$cf" ]; then
@@ -888,7 +888,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
         ex_side="$(jq -r '.side // ""' "$cf" 2>/dev/null)"
         ex_owner="$(jq -r '.peerNpub // ""' "$cf" 2>/dev/null)"
         if [ "$ex_side" = "local" ] || { [ -n "$ex_owner" ] && [ "$ex_owner" != "$from_npub" ]; }; then
-          cid="c$(printf '%s|%s' "$from_npub" "$cid" | sha1sum | cut -c1-10)"; cf="$d/$cid.json"
+          cid="c$(printf '%s|%s' "$from_npub" "$cid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"; cf="$d/$cid.json"
         fi
       fi
       if [ -f "$cf" ]; then
@@ -1055,7 +1055,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       if [ -n "$ex_sd" ]; then
         local ex_side="${ex_sd%%|*}" ex_owner="${ex_sd#*|}"
         if [ "$ex_side" = "local" ] || { [ -n "$ex_owner" ] && [ "$ex_owner" != "$from_npub" ]; }; then
-          sid="s$(printf '%s|%s' "$from_npub" "$sid" | sha1sum | cut -c1-8)"
+          sid="s$(printf '%s|%s' "$from_npub" "$sid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
         fi
       fi
       _rc_write "$(_rc_splits_file)" '
@@ -1095,7 +1095,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       local kid; kid="$(jq -r '.kid // ""' <<<"$payload")"; [ -n "$kid" ] && [ "$kid" != "null" ] || kid="k-$mid"
       local ex_ko; ex_ko="$(_rc_conflicts | jq -r --arg k "$kid" '(first(.[] | select(.kid==$k))) as $x | if $x==null then "" else ($x.peerNpub // "-") end')"
       if [ -n "$ex_ko" ] && [ "$ex_ko" != "$from_npub" ]; then
-        kid="k$(printf '%s|%s' "$from_npub" "$kid" | sha1sum | cut -c1-8)"
+        kid="k$(printf '%s|%s' "$from_npub" "$kid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
       fi
       _rc_write "$(_rc_conflicts_file)" '
         .conflicts = ((.conflicts // []) | map(select(.kid != $kid)))
@@ -1224,7 +1224,7 @@ rc_replay_deferred() {  # <hex>
       local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
       if [ "$dec" = "quarantine" ]; then
         _rc_ensure_dir "$qdir"
-        local qid; qid="$(printf '%s|%s|%s' "$hex" "$ts" "$env" | sha1sum 2>/dev/null | cut -c1-16)"
+        local qid; qid="$(printf '%s|%s|%s' "$hex" "$ts" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"
         jq -nc --arg id "$qid" --arg from "$hex" --arg npub "$npub" --arg name "$name" \
            --arg body "$env" --arg kind "$kind" --arg now "$(rc_now)" \
            '{id:$id, status:"quarantined", from_pubkey:$from, npub:$npub, unicityName:$name,

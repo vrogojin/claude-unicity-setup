@@ -94,11 +94,14 @@ case "${1:-}" in
   uninstall-units) cmd_uninstall_units ;;
   supervise)
     # Portable fallback (no systemd): restart-loop with backoff. Run under nohup/tmux or a login item.
-    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    # The node children are recorded by PID and killed by PID on stop (killing only the loop subshells would orphan them),
+    # and the service marker is removed on exit so a later interactive session manages the daemon again.
+    SUPDIR="$(mktemp -d "${TMPDIR:-/tmp}/a2a-sup.XXXXXX")" || exit 1
+    trap 'for f in "$SUPDIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done; kill $(jobs -p) 2>/dev/null; rm -f "$MARK"; rm -rf "$SUPDIR"; exit 0' TERM INT EXIT
     export CLAUDE_PROJECT_DIR="$PROJECT" TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
     : > "$MARK" 2>/dev/null
-    while :; do "$NODE" "$LIB/sphere-daemon.mjs" start --project "$PROJECT" --live; sleep 3; done &
-    while :; do "$NODE" "$LIB/a2a-worker.mjs" run --project "$PROJECT"; rc=$?; [ "$rc" -eq 3 ] && { echo "wake disabled — worker not restarted"; break; }; sleep 5; done &
+    ( while :; do "$NODE" "$LIB/sphere-daemon.mjs" start --project "$PROJECT" --live & echo $! > "$SUPDIR/daemon.pid"; wait $!; sleep 3; done ) &
+    ( while :; do "$NODE" "$LIB/a2a-worker.mjs" run --project "$PROJECT" & echo $! > "$SUPDIR/worker.pid"; wait $!; rc=$?; [ "$rc" -eq 3 ] && { echo "wake disabled — worker not restarted"; break; }; sleep 5; done ) &
     wait ;;
   *) sed -n 2,14p "$0" ;;
 esac
