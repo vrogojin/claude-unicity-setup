@@ -141,7 +141,7 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
   # Only id-less legacy callers fall back to the content key; for those the TIMESTAMP stays
   # excluded because the same DM can arrive via daemon AND poll with different receivedAt values.
   if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
-  else id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"; fi
+  else id="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"; fi
   [ -n "$id" ] || return 1
   wf="$WORKITEMS_DIR/$id.json"
   [ -f "$wf" ] && return 0   # already queued (or already processed & left in place)
@@ -167,7 +167,7 @@ quarantine_message() {  # args: from ts body type group name npub sif_verdict_js
   local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" sif="$8" msgid="${9:-}"
   local id qf
   if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
-  else id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"; fi
+  else id="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"; fi
   [ -n "$id" ] || return 1
   qf="$QUARANTINE_DIR/$id.json"
   [ -f "$qf" ] && return 0
@@ -206,7 +206,7 @@ stash_deferred() {  # from ts body npub name kind eventid
   # arrive via BOTH the daemon path and the poll fallback with DIFFERENT receivedAt
   # timestamps; keying on from|ts|body would then stash it TWICE and replay it twice on a
   # later authorize. Keying on from|body collapses the two delivery paths to ONE stash.
-  [ -n "$eid" ] || eid="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
+  [ -n "$eid" ] || eid="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"
   [ -n "$eid" ] || return 0
   [[ "$eid" =~ ^[0-9a-f]{1,64}$ ]] || { echo "stash: rejecting non-hex eid '$eid'" >&2; return 0; }
 
@@ -529,7 +529,7 @@ while IFS= read -r MSG <&3; do
     # classifier fail forever — that would mark every later, healthy message's hook as failed too. After
     # CLASSIFY_MAX_FAILS attempts it is stamped with a visible failed verdict (and ledger `failed`).
     FAILDIR="$STATE_DIR/classify-fails"; mkdir -p "$FAILDIR" 2>/dev/null || true
-    FKEY="${MSGID:-$(printf '%s|%s' "$FROM" "$BODY" | sha1sum 2>/dev/null | cut -c1-16)}"; FKEY="${FKEY//[^A-Za-z0-9]/_}"
+    FKEY="${MSGID:-$(printf '%s|%s' "$FROM" "$BODY" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)}"; FKEY="${FKEY//[^A-Za-z0-9]/_}"
     FN="$(( $(cat "$FAILDIR/$FKEY" 2>/dev/null || echo 0) + 1 ))"; echo "$FN" > "$FAILDIR/$FKEY" 2>/dev/null || true
     if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
       echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2

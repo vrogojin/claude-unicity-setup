@@ -19,7 +19,7 @@ SD="$(. "$P/.claude/hooks/state-dir.sh" && printf '%s' "$STATE_DIR")"; mkdir -p 
 W="bash $P/.claude/hooks/a2a-wake.sh"
 bash "$P/.claude/hooks/agent-registry.sh" upsert-pending --pubkey "$PEER" --name peer --intro hi >/dev/null 2>&1
 bash "$P/.claude/hooks/agent-registry.sh" authorize "$PEER" chat >/dev/null 2>&1
-ID_SUM="$(sha1sum "$P/.claude/agent/identity.json")"; REG_SUM="$(sha1sum "$AGENT_REGISTRY_FILE")"
+ID_SUM="$(cksum "$P/.claude/agent/identity.json")"; REG_SUM="$(cksum "$AGENT_REGISTRY_FILE")"
 
 echo "── enable: one step, no re-pairing ──"
 chk "relative workspace is refused"            '! $W enable --harness claude --workspace rel/dir --no-services >/dev/null 2>&1'
@@ -28,7 +28,7 @@ chk "unknown harness is refused"               '! $W enable --harness gpt --work
 chk "missing harness binary is refused"        '! $W enable --harness codex --workspace "$WS" --no-services >/dev/null 2>&1 || command -v codex >/dev/null'
 OUT="$($W enable --harness claude --workspace "$WS" --session ops-test --no-services 2>&1)"
 chk "enable writes a2a-wake.json (0600) with enabled:true"  '[ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ] && [ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = claude ] && [ "$(stat -c %a "$P/.claude/agent/a2a-wake.json" 2>/dev/null || stat -f %Lp "$P/.claude/agent/a2a-wake.json")" = 600 ]'
-chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_SUM" = "$(sha1sum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(sha1sum "$AGENT_REGISTRY_FILE")" ]'
+chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
 chk "enable ends with the doctor report (shows ENABLED + degraded reasons with fixes)" 'echo "$OUT" | grep -q "ENABLED" && echo "$OUT" | grep -q "→"'
 chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
 chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
@@ -72,7 +72,7 @@ chk "worker unit runs the worker and is ordered after the daemon, restarts on fa
 chk "disabled-worker exit code 3 is excluded from restart"      'grep -q "RestartPreventExitStatus=3" "$WK"'
 chk "units enabled+started (startup after host restart) and linger requested" 'grep -q "enable --now" "$SYSTEMCTL_LOG"'
 chk "service-managed marker written"                            '[ -f "$P/.claude/agent/a2a/managed-by-service" ]'
-chk "interactive session end does NOT stop a service-managed daemon" 'out="$(bash "$P/.claude/hooks/daemon-session.sh" stop 2>&1)"; echo "$out" | grep -q "service-managed"'
+chk "interactive session end does NOT stop a service-managed daemon" 'out="$(bash "$P/.claude/hooks/daemon-session.sh" stop </dev/null 2>&1)"; echo "$out" | grep -q "service-managed"'
 $W uninstall-units >/dev/null 2>&1
 chk "uninstall removes units + marker, queue untouched"         '[ ! -f "$D" ] && [ ! -f "$WK" ] && [ ! -f "$P/.claude/agent/a2a/managed-by-service" ] && [ "$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d " ")" = "$BEFORE" ]'
 

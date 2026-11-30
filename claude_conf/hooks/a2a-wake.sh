@@ -20,7 +20,7 @@ helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
 [ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
 LIB="$(cd "$(dirname "$helper")" && pwd)"
 NODE="$(command -v node)" || { err "node not found"; exit 3; }
-KEY="$(printf '%s' "$PROJECT" | sha1sum 2>/dev/null | cut -c1-12 || printf '%s' "$PROJECT" | shasum | cut -c1-12)"
+KEY="$(printf '%s' "$PROJECT" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
 UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 MARK="$PROJECT/.claude/agent/a2a/managed-by-service"
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
