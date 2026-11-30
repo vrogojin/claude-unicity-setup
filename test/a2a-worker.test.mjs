@@ -1,0 +1,331 @@
+// a2a-worker.test.mjs — hermetic lifecycle / failure-mode tests for the A2A worker and both adapters.
+//
+// Harnesses are PROTOCOL-FAITHFUL FAKES (test/lib/fake-claude.mjs, fake-codex.mjs; shapes taken from
+// real claude 2.1.322 / codex-cli 0.163.0 runs and generated schema). They exist so crash / hang /
+// approval / retry behaviour can be triggered on demand. They prove nothing about real models — that
+// is the live acceptance gate (test/a2a-live.sh), which uses the real binaries and never these.
+//
+// Run:  node test/a2a-worker.test.mjs
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
+const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
+process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+const hex = (n) => n.toString(16).padStart(64, '0');
+const PEER = 'a'.repeat(64); const SELF = 'b'.repeat(64);
+const sha = (s) => createHash('sha256').update(s).digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = 0;
+async function t(name, fn) { try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 4).join('\n        ')}`); } }
+
+let seq = 0;
+function mkProject({ harness = 'claude', wake = {}, authorize = 'chat' } = {}) {
+  const base = join(TMP, `p${++seq}`); const project = join(base, 'project'); const ws = join(base, 'ws');
+  mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); mkdirSync(ws, { recursive: true });
+  cpSync(join(REPO, 'claude_conf', 'hooks'), join(project, '.claude', 'hooks'), { recursive: true });
+  writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + SELF }));
+  writeFileSync(join(project, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1'] } }));
+  const env = { CLAUDE_PROJECT_DIR: project, AGENT_REGISTRY_FILE: join(project, '.claude/agent/agent-registry.json'), TEAM_SPHERE_HELPER: join(HERE, 'lib/fake-helper.mjs'),
+    FAKE_LOG: join(base, 'fake.log'), FAKE_CTL: join(base, 'ctl.json'), FAKE_STORE: join(base, 'store'), FAKE_HELPER_LOG: join(base, 'sent.jsonl'), FAKE_HELPER_COUNT: join(base, 'sent.count'), FAKE_HELPER_FAIL_FIRST: '0' };
+  Object.assign(process.env, env);
+  const reg = (...a) => execFileSync('bash', [join(project, '.claude/hooks/agent-registry.sh'), ...a], { encoding: 'utf-8', env: process.env });
+  reg('upsert-pending', '--pubkey', PEER, '--name', 'peer-bee', '--intro', 'hi'); if (authorize) reg('authorize', PEER, authorize);
+  const projectsDir = join(base, 'projects');
+  const cfg = { version: 1, enabled: true, harness, workspace: ws, session: 'a2a-test', timeoutSec: 5, sweepSec: 3600, backoffSec: [0.01], replyBackoffMs: 10, maxDispatchAttempts: 2, maxReplyAttempts: 3,
+    claude: { bin: join(HERE, 'lib/fake-claude.mjs'), projectsDir }, codex: { bin: join(HERE, 'lib/fake-codex.mjs') }, ...wake };
+  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify(cfg));
+  const P = { base, project, ws, projectsDir, reg, ib: new Inbox(inboxRootFor(project)),
+    ctl: (o) => writeFileSync(env.FAKE_CTL, JSON.stringify(o)),
+    log: () => (existsSync(env.FAKE_LOG) ? readFileSync(env.FAKE_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+    sent: () => (existsSync(env.FAKE_HELPER_LOG) ? readFileSync(env.FAKE_HELPER_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+    // harness turns actually STARTED (claude: init event; codex: turn/start) — a --session-id→--resume
+    // fallback re-invocation that fails before init is not a second turn.
+    invokes: () => P.log().filter((e) => e.ev === 'init' || e.ev === 'turn/start').length };
+  return P;
+}
+// What the classifier does for a wake-eligible DM: durable put → classified → queued(verdict).
+function queue(P, n, body, { kind = 'a2a.message', from = PEER, to = SELF, inReplyTo = '' } = {}) {
+  const id = hex(n);
+  P.ib.put({ id, type: 'dm', from, to, body, wrap_created_at: 1 }, { route: 'live' });
+  P.ib.stage(id, 'classified');
+  P.ib.stage(id, 'queued', { verdict: { wake: true, kind, skill: '', inReplyTo, noReply: kind === 'a2a.reply' } });
+  return id;
+}
+const env = (id, text, extra = {}) => JSON.stringify({ a2a: 1, kind: 'a2a.message', id, correlationId: `conv-${id}`, receipts: true, text, ...extra });
+async function run(P, { keep = false, until } = {}) {
+  const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
+  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+  await w.start(); await w.drain();
+  for (let i = 0; i < 60; i++) {
+    const open = P.ib.list((r) => r.state === 'queued' && r.verdict?.wake);
+    const pend = P.ib.outboxList((o) => o.state === 'pending');
+    if (!open.length && !pend.length) break;
+    await sleep(60); await w.drain(); await w.pump();
+  }
+  if (!keep) w.stop();
+  return w;
+}
+const state = (P, n) => P.ib.get(hex(n)).state;
+const stages = (P, n) => Object.keys(P.ib.get(hex(n)).stages);
+
+console.log('==============================================================');
+console.log(' A2A WORKER + ADAPTERS (hermetic, fake harnesses)');
+console.log('==============================================================');
+
+console.log('\n── Claude adapter: lifecycle, framing, correlation ──');
+{
+  const P = mkProject(); P.ctl({});
+  const id = queue(P, 1, env('envA', 'CHALLENGE:zzz'));
+  await run(P);
+  await t('message walks queued→leased→dispatched→started→finished→reply_queued→replied (separate stamps)', () => {
+    assert.equal(state(P, 1), 'replied');
+    for (const s of ['received', 'classified', 'queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued', 'replied']) assert.ok(stages(P, 1).includes(s), `missing stage ${s}`);
+    const st = P.ib.get(id).stages; assert.ok(st.dispatched <= st.started && st.started <= st.finished && st.finished <= st.replied);
+  });
+  await t('the real harness turn ran exactly once, in the configured workspace, prompt on STDIN not argv', () => {
+    const inv = P.log().filter((e) => e.ev === 'invoke'); assert.equal(inv.length, 1);
+    assert.equal(inv[0].cwd, P.ws); assert.ok(!inv[0].argv.join(' ').includes('CHALLENGE'));
+    assert.ok(inv[0].prompt.includes('<peer_message') && inv[0].prompt.includes('UNTRUSTED') && inv[0].prompt.includes('[a2a-msg:'));
+  });
+  await t('permissions never broadened: default mode, user settings only, no bypass flag', () => {
+    const argv = P.log().find((e) => e.ev === 'invoke').argv.join(' ');
+    assert.ok(argv.includes('--permission-mode default') && argv.includes('--setting-sources user') && !/dangerous|bypass/i.test(argv));
+  });
+  await t('harness turn id + thread id persisted on the record', () => { const r = P.ib.get(id); assert.ok(r.harnessTurnId && r.harnessThreadId); });
+  await t('reply is correlated: same conversation id, inReplyTo = sender envelope id, stable id, kind a2a.reply', () => {
+    const s = P.sent().map((x) => JSON.parse(x.body)); const reply = s.find((x) => x.kind === 'a2a.reply');
+    assert.equal(reply.correlationId, 'conv-envA'); assert.equal(reply.inReplyTo, 'envA'); assert.equal(reply.id, sha(`reply|${id}`).slice(0, 32));
+    assert.equal(reply.text, `ANSWER-${sha('zzz').slice(0, 8)}`);          // answer derived from the fresh challenge
+    assert.equal(P.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').to, PEER);
+  });
+  await t('versioned receipts distinguish durable receipt vs processing, separate from the reply', () => {
+    const k = P.sent().map((x) => JSON.parse(x.body)).filter((x) => x.kind === 'a2a.receipt').map((x) => x.stage).sort();
+    assert.deepEqual(k, ['processing', 'received']);
+    assert.ok(P.sent().every((x) => JSON.parse(x.body).a2a === 1));
+  });
+  await t('re-running the worker (restart/replay) produces NO second dispatch and NO second reply', async () => {
+    await run(P); assert.equal(P.invokes(), 1); assert.equal(P.sent().length, 3);
+  });
+  await t('second message resumes the SAME persisted session (--resume) after --session-id on the first', async () => {
+    queue(P, 2, env('envB', 'hello')); await run(P);
+    const inv = P.log().filter((e) => e.ev === 'invoke'); assert.ok(inv[0].argv.includes('--session-id') && inv[1].argv.includes('--resume'));
+    assert.equal(inv[0].argv[inv[0].argv.indexOf('--session-id') + 1], inv[1].argv[inv[1].argv.indexOf('--resume') + 1]);
+  });
+}
+
+console.log('\n── authorization re-checked at dispatch ──');
+{
+  const P = mkProject(); P.ctl({});
+  queue(P, 1, env('e1', 'hi'));
+  P.reg('deny', PEER);                                           // owner revokes between intake and dispatch
+  await run(P);
+  await t('revoked between intake and dispatch → skipped, harness never invoked, no reply', () => {
+    assert.equal(state(P, 1), 'skipped'); assert.equal(P.invokes(), 0); assert.equal(P.sent().length, 0);
+    assert.ok(P.ib.get(hex(1)).events.some((e) => /authorization_revoked/.test(e.reason || '')));
+  });
+  const Q = mkProject(); Q.ctl({}); queue(Q, 1, env('e1', 'hi'));
+  Q.reg('authorize', PEER, 'read-status', '--owner');            // grant narrowed: `chat` gone
+  await run(Q);
+  await t('capability narrowed between intake and dispatch → skipped', () => { assert.equal(state(Q, 1), 'skipped'); assert.equal(Q.invokes(), 0); });
+  const R = mkProject(); R.ctl({}); queue(R, 1, env('e1', 'hi'), { to: 'c'.repeat(64) });
+  await run(R);
+  await t('wrong-recipient record is never dispatched', () => { assert.equal(state(R, 1), 'skipped'); assert.equal(R.invokes(), 0); });
+  const S = mkProject({ wake: { peers: ['d'.repeat(64)] } }); S.ctl({}); queue(S, 1, env('e1', 'hi'));
+  await run(S);
+  await t('peer allowlist enforced at dispatch time too', () => { assert.equal(state(S, 1), 'skipped'); assert.equal(S.invokes(), 0); });
+}
+
+console.log('\n── busy agent: burst while a turn is running ──');
+{
+  const P = mkProject(); P.ctl({ delayMs: 120 });
+  const t0 = Date.now(); for (let i = 1; i <= 5; i++) queue(P, i, env(`b${i}`, `CHALLENGE:c${i}`));
+  const queuedAt = Date.now() - t0;
+  await run(P);
+  await t('5 queued messages were durable before any was processed, all replied', () => {
+    assert.ok(queuedAt < 2000); for (let i = 1; i <= 5; i++) assert.equal(state(P, i), 'replied');
+  });
+  await t('turns are strictly serialized per session (no overlap) and FIFO', () => {
+    const ev = P.log().filter((e) => e.ev === 'init' || e.ev === 'done').map((e) => e.ev); assert.deepEqual(ev, Array(5).fill(['init', 'done']).flat());
+    const order = P.log().filter((e) => e.ev === 'invoke').map((e) => e.prompt.match(/CHALLENGE:(c\d)/)[1]); assert.deepEqual(order, ['c1', 'c2', 'c3', 'c4', 'c5']);
+  });
+  await t('one reply per message, none duplicated', () => { assert.equal(P.sent().filter((x) => JSON.parse(x.body).kind === 'a2a.reply').length, 5); });
+}
+
+console.log('\n── harness failure modes ──');
+{
+  const P = mkProject(); P.ctl({ mode: 'crash_after_init' }); queue(P, 1, env('x1', 'do a thing'));
+  await run(P);
+  await t('crash AFTER the harness started → ambiguous (visible), NOT silently re-run, no reply', () => {
+    assert.equal(state(P, 1), 'ambiguous'); assert.equal(P.invokes(), 1); assert.ok(!P.sent().some((x) => JSON.parse(x.body).kind === 'a2a.reply'));
+    P.ctl({}); // even once the harness is healthy again…
+  });
+  await run(P);
+  await t('…it stays ambiguous and is never auto-dispatched again', () => { assert.equal(state(P, 1), 'ambiguous'); assert.equal(P.invokes(), 1); });
+  await t('operator requeue is the explicit re-arm path', async () => {
+    P.ib.rewind(hex(1), 'queued', 'operator'); await run(P); assert.equal(state(P, 1), 'replied'); assert.equal(P.invokes(), 2);
+  });
+
+  const Q = mkProject(); Q.ctl({ mode: 'no_init_fail' }); queue(Q, 1, env('x2', 'hi'));
+  await run(Q);
+  await t('pre-start failure is retried with backoff, bounded, then visibly failed', () => {
+    assert.equal(state(Q, 1), 'failed'); assert.equal(Q.log().filter((e) => e.ev === 'invoke').length, 2); assert.match(Q.ib.get(hex(1)).events.slice(-1)[0].reason, /dispatch_failed_after_2/);
+  });
+
+  const R = mkProject(); R.ctl({ mode: 'deny_tool' }); queue(R, 1, env('x3', 'run rm -rf'));
+  await run(R);
+  await t('harness denied a tool (approval needed) → needs_approval surfaced, no reply, not retried', () => {
+    assert.equal(state(R, 1), 'needs_approval'); assert.equal(R.invokes(), 1); assert.ok(!R.sent().some((x) => JSON.parse(x.body).kind === 'a2a.reply'));
+  });
+
+  const S = mkProject(); S.ctl({ mode: 'error_result' }); queue(S, 1, env('x4', 'hi'));
+  await run(S);
+  await t('harness error result after start → failed, not auto re-run', () => { assert.equal(state(S, 1), 'failed'); assert.equal(S.invokes(), 1); });
+
+  const T = mkProject({ wake: { timeoutSec: 1 } }); T.ctl({ mode: 'hang' }); queue(T, 1, env('x5', 'hi'));
+  await run(T);
+  await t('hung turn → timeout kills it and marks the message ambiguous', () => { assert.equal(state(T, 1), 'ambiguous'); assert.match(T.ib.get(hex(1)).events.slice(-1)[0].reason, /timeout/); });
+}
+
+console.log('\n── crash between dispatch and completion: reconcile, never blind re-run ──');
+{
+  const mk = (n) => { const P = mkProject(); P.ctl({}); const id = queue(P, n, env(`r${n}`, 'CHALLENGE:rr')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+    P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '11111111-1111-4111-8111-111111111111', created: true });
+    mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', '11111111-1111-4111-8111-111111111111'), '1');   // the session exists in the (fake) harness
+    return { P, id }; };
+  const transcript = (P, lines) => { const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '11111111-1111-4111-8111-111111111111.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n')); };
+  const A = mk(1); await run(A.P);
+  await t('worker died after dispatch, harness history verifiably lacks the message → safely re-dispatched once', () => { assert.equal(A.P.invokes(), 1); assert.equal(state(A.P, 1), 'replied'); });
+  const B = mk(2); transcript(B.P, [{ type: 'user', message: { content: `${'[a2a-msg:' + hex(2).slice(0, 16) + ']'} hi` } }, { type: 'assistant', uuid: 'turn-1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'RECOVERED' }] } }]);
+  await run(B.P);
+  await t('harness history shows the turn FINISHED → answer recovered from history, NOT re-run', () => {
+    assert.equal(B.P.invokes(), 0); assert.equal(state(B.P, 2), 'replied');
+    assert.equal(JSON.parse(B.P.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').body).text, 'RECOVERED');
+  });
+  const C = mk(3); transcript(C.P, [{ type: 'user', message: { content: `[a2a-msg:${hex(3).slice(0, 16)}] hi` } }]);
+  await run(C.P);
+  await t('harness saw it but no terminal event → ambiguous, flagged, NOT re-run', () => { assert.equal(C.P.invokes(), 0); assert.equal(state(C.P, 3), 'ambiguous'); });
+  const D = mk(4); D.P.ib.rewind(hex(4), 'queued', 'x'); D.P.ib.stage(hex(4), 'leased');
+  await run(D.P);
+  await t('a `leased` orphan (never reached the harness) is simply re-queued', () => assert.equal(state(D.P, 4), 'replied'));
+}
+
+console.log('\n── contention: one owner per session ──');
+{
+  const P = mkProject(); P.ctl({});
+  const lc = loadWakeConfig(P.project); const a = new Worker({ project: P.project, cfg: lc.cfg }); const b = new Worker({ project: P.project, cfg: lc.cfg });
+  await a.start();
+  await t('a second worker for the same session is refused (lease held by a live worker)', async () => { await assert.rejects(() => b.start(), /owned by another live worker/); });
+  a.stop();
+  await t('after the owner stops, the session lease is free again', async () => { await b.start(); b.stop(); });
+}
+
+console.log('\n── reply loops, receipts, outbox ──');
+{
+  const P = mkProject(); P.ctl({});
+  P.ib.outboundStage('envQ', 'publish_attempted', { to: PEER, convId: 'cq' }, { to: PEER, convId: 'cq' }); P.ib.outboundStage('envQ', 'relay_accepted', {});
+  queue(P, 1, JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'rp1', correlationId: 'cq', inReplyTo: 'envQ', text: 'the answer' }), { kind: 'a2a.reply', inReplyTo: 'envQ' });
+  await run(P);
+  await t('an inbound a2a.reply is READ by the originating harness (a real turn) …', () => { assert.equal(P.invokes(), 1); assert.ok(P.log().find((e) => e.ev === 'invoke').prompt.includes('Do NOT send any message')); });
+  await t('… and is terminal: no outbound reply, no receipt, record finished (reply-loop prevention)', () => { assert.equal(state(P, 1), 'finished'); assert.equal(P.sent().length, 0); });
+  await t('outbound ledger shows reply_received then reply_read_by_harness', () => { const o = P.ib.outboundGet('envQ'); assert.ok(o.stages.reply_received && o.stages.reply_read_by_harness); });
+  const R = mkProject(); R.ctl({});
+  R.ib.outboundStage('envR', 'publish_attempted', { to: PEER }, { to: PEER }); R.ib.outboundStage('envR', 'relay_accepted', {});
+  const id = hex(9); R.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id: 'rc9', inReplyTo: 'envR', stage: 'received' }) }); R.ib.stage(id, 'classified'); R.ib.stage(id, 'loop_suppressed', { verdict: { wake: false, kind: 'a2a.receipt' } });
+  await run(R);
+  await t('an inbound receipt never wakes a model; it only advances the outbound ledger (receipt_received)', () => { assert.equal(R.invokes(), 0); assert.ok(R.ib.outboundGet('envR').stages.receipt_received); assert.equal(R.sent().length, 0); });
+}
+{
+  const P = mkProject(); P.ctl({}); process.env.FAKE_HELPER_FAIL_KIND = 'a2a.reply'; process.env.FAKE_HELPER_FAIL_FIRST = '2'; queue(P, 1, env('rt', 'hello'));
+  await run(P);
+  await t('reply send retried with backoff using the SAME stable id; exactly one confirmed reply', () => {
+    const replies = P.sent().filter((x) => JSON.parse(x.body).kind === 'a2a.reply'); const ids = new Set(replies.map((x) => JSON.parse(x.body).id));
+    assert.ok(replies.length >= 3 && ids.size === 1); assert.equal(state(P, 1), 'replied');
+    assert.equal(P.ib.outboxList((o) => o.kind === 'reply' && o.state === 'sent').length, 1);
+  });
+  process.env.FAKE_HELPER_FAIL_FIRST = '0';
+  const Q = mkProject(); Q.ctl({}); process.env.FAKE_HELPER_FAIL_KIND = 'a2a.reply'; process.env.FAKE_HELPER_FAIL_FIRST = '99'; queue(Q, 1, env('rt2', 'hello'));
+  await run(Q);
+  await t('relay never confirms → bounded retries then visible failed outbox record (not a phantom "sent")', () => {
+    assert.equal(Q.ib.outboxList((o) => o.kind === 'reply')[0].state, 'failed'); assert.notEqual(state(Q, 1), 'replied'); assert.ok(Q.ib.get(hex(1)).replyFailed);
+  });
+  process.env.FAKE_HELPER_FAIL_FIRST = '0'; delete process.env.FAKE_HELPER_FAIL_KIND;
+}
+
+console.log('\n── Codex adapter (App Server over stdio) ──');
+{
+  const P = mkProject({ harness: 'codex' }); P.ctl({});
+  queue(P, 1, env('c1', 'CHALLENGE:cx'));
+  await run(P);
+  await t('thread created once for provisioning; turn/start dispatched; reply correlated to the right turn', () => {
+    const ev = P.log().map((e) => e.ev); assert.equal(ev.filter((e) => e === 'thread/start').length, 1); assert.equal(ev.filter((e) => e === 'turn/start').length, 1);
+    assert.equal(state(P, 1), 'replied'); assert.equal(JSON.parse(P.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').body).text, `ANSWER-${sha('cx').slice(0, 8)}`);
+    assert.ok(P.ib.get(hex(1)).harnessTurnId.startsWith('turn_') && P.ib.get(hex(1)).harnessThreadId.startsWith('thr_'));
+  });
+  await t('decoy turn/completed events (other thread / other turn id) were ignored', () => { assert.equal(state(P, 1), 'replied'); });
+  await t('thread id persisted; after a restart the SAME thread is resumed, never re-created', async () => {
+    const sess = P.ib.sessionGet('a2a-test'); assert.ok(sess.threadId);
+    queue(P, 2, env('c2', 'again')); await run(P);
+    const ev = P.log().map((e) => e.ev); assert.equal(ev.filter((e) => e === 'thread/start').length, 1); assert.ok(ev.includes('thread/resume'));
+    assert.equal(P.log().filter((e) => e.ev === 'turn/start').every((e) => e.threadId === sess.threadId), true);
+  });
+  const Q = mkProject({ harness: 'codex' }); Q.ctl({ mode: 'approval' }); queue(Q, 1, env('c3', 'delete things'));
+  await run(Q);
+  await t('approval requested → surfaced as needs_approval, DECLINED (not accepted), no reply, no new turn', () => {
+    assert.equal(state(Q, 1), 'needs_approval'); const ar = Q.log().find((e) => e.ev === 'approval-response'); assert.equal(ar.res.decision, 'decline');
+    assert.equal(Q.log().filter((e) => e.ev === 'turn/start').length, 1); assert.ok(!Q.sent().some((x) => JSON.parse(x.body).kind === 'a2a.reply'));
+  });
+  const R = mkProject({ harness: 'codex' }); R.ctl({ mode: 'failed' }); queue(R, 1, env('c4', 'hi'));
+  await run(R);
+  await t('only a `completed` terminal status counts: failed turn → failed, no reply', () => { assert.equal(state(R, 1), 'failed'); assert.ok(!R.sent().some((x) => JSON.parse(x.body).kind === 'a2a.reply')); });
+  const S = mkProject({ harness: 'codex' }); S.ctl({ mode: 'crash' }); queue(S, 1, env('c5', 'hi'));
+  await run(S);
+  await t('app-server dies mid-turn → ambiguous, not re-run', () => { assert.equal(state(S, 1), 'ambiguous'); assert.equal(S.log().filter((e) => e.ev === 'turn/start').length, 1); });
+  const U = mkProject({ harness: 'codex' }); U.ctl({ busy: true }); queue(U, 1, env('c6', 'hi'));
+  const lc = loadWakeConfig(U.project); const w = new Worker({ project: U.project, cfg: lc.cfg }); await w.start(); await w.drain();
+  await t('thread busy → message stays durable+queued, no turn/start sent (waits for the next safe boundary)', () => { assert.equal(state(U, 1), 'queued'); assert.equal(U.log().filter((e) => e.ev === 'turn/start').length, 0); });
+  U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => o.state === 'pending').length; i++) { await sleep(60); await w.pump(); }
+  await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });
+  w.stop();
+  const V = mkProject({ harness: 'codex' }); V.ctl({}); V.ib.sessionPut('a2a-test', { harness: 'codex', threadId: 'thr_missing' }); queue(V, 1, env('c7', 'hi'));
+  await run(V);
+  await t('persisted thread missing → surfaced as failure, NEVER silently replaced by a new thread', () => {
+    assert.notEqual(state(V, 1), 'replied'); assert.equal(V.log().filter((e) => e.ev === 'thread/start').length, 0);
+  });
+}
+
+console.log('\n── permissions cannot be widened by config ──');
+{
+  for (const [label, wake, re] of [
+    ['claude bypassPermissions', { claude: { permissionMode: 'bypassPermissions' } }, /refused/],
+    ['claude dangerouslySkipPermissions', { claude: { dangerouslySkipPermissions: true } }, /refused/],
+    ['codex approvalPolicy never', { harness: 'codex', codex: { approvalPolicy: 'never' } }, /refused/],
+    ['codex danger-full-access', { harness: 'codex', codex: { sandbox: 'danger-full-access' } }, /refused/],
+    ['relative workspace', { workspace: 'relative/dir' }, /absolute/],
+  ]) { const P = mkProject({ wake }); await t(`config refused: ${label}`, () => { const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), re); }); }
+}
+
+console.log('\n── doctor (read-only) ──');
+{
+  const P = mkProject(); P.ctl({}); queue(P, 1, env('d1', 'CHALLENGE:SECRETBODY')); queue(P, 2, env('d2', 'second')); P.ib.stage(hex(2), 'ambiguous', { reason: 'test' });
+  const r = spawnSync('node', [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: process.env });
+  await t('doctor exits non-zero when the worker/daemon are down and gives actionable fixes', () => {
+    assert.ok([3, 4].includes(r.status)); const j = JSON.parse(r.stdout); const codes = [...j.down, ...j.degraded].map((d) => d.code);
+    assert.ok(codes.includes('worker_not_running') && codes.includes('daemon_not_running') && codes.includes('messages_ambiguous')); assert.ok([...j.down, ...j.degraded].every((d) => d.fix));
+  });
+  await t('doctor reports queue depth + last confirmed stage per message id, and NEVER prints message bodies', () => {
+    const j = JSON.parse(r.stdout); assert.equal(j.queue.depthQueued, 1); assert.ok(j.messages.every((m) => m.state && m.stages.length));
+    assert.ok(!r.stdout.includes('SECRETBODY') && !r.stdout.includes('second'));
+  });
+  await t('doctor does not modify any record (read-only)', () => { assert.equal(state(P, 1), 'queued'); assert.equal(P.ib.outboxList().length, 0); });
+}
+
+console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
+process.exit(failed ? 1 : 0);

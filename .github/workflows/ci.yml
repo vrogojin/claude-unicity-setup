@@ -64,6 +64,9 @@ jobs:
           done
           exit $rc
 
+      - name: A2A worker + adapters (hermetic, fake harnesses)
+        run: node test/a2a-worker.test.mjs
+
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
         run: |
           target="$(mktemp -d)"
