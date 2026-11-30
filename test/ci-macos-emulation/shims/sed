@@ -1,0 +1,4 @@
+#!/bin/sh
+# BSD sed: `-i` REQUIRES a suffix argument; a bare GNU-style `-i` would swallow the script as the suffix
+for a in "$@"; do [ "$a" = "-i" ] && { echo "sed: 1: invalid command code (bare -i is GNU-only; BSD needs -i <suffix>)" >&2; exit 1; }; done
+exec /bin/busybox sed "$@"

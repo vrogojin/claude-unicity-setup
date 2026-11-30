@@ -6,7 +6,7 @@
 // is the live acceptance gate (test/a2a-live.sh), which uses the real binaries and never these.
 //
 // Run:  node test/a2a-worker.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync } from 'node:fs';
+import { realpathSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -92,7 +92,7 @@ console.log('\n── Claude adapter: lifecycle, framing, correlation ──');
   });
   await t('the real harness turn ran exactly once, in the configured workspace, prompt on STDIN not argv', () => {
     const inv = P.log().filter((e) => e.ev === 'invoke'); assert.equal(inv.length, 1);
-    assert.equal(inv[0].cwd, P.ws); assert.ok(!inv[0].argv.join(' ').includes('CHALLENGE'));
+    assert.equal(realpathSync(inv[0].cwd), realpathSync(P.ws));   // a child's cwd is the RESOLVED path (macOS: /var/folders → /private/var/folders) assert.ok(!inv[0].argv.join(' ').includes('CHALLENGE'));
     assert.ok(inv[0].prompt.includes('<peer_message') && inv[0].prompt.includes('UNTRUSTED') && inv[0].prompt.includes('[a2a-msg:'));
   });
   await t('permissions never broadened: default mode, workspace-scoped settings only (no operator allow-rules), no bypass flag', () => {
