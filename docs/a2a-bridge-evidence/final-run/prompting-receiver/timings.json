@@ -1,0 +1,443 @@
+{
+ "rows": [
+  {
+   "i": 1,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting+bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 901,
+    "intakeToDispatchMs": 737,
+    "courierMs": 4123,
+    "dispatchToDeliveredMs": 4409,
+    "deliveredToReadMs": 1729,
+    "sendToReadMs": 7776,
+    "readToAnswerMs": 1830,
+    "sendToReplyMs": 10548,
+    "wallMs": 10648
+   }
+  },
+  {
+   "i": 2,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 944,
+    "intakeToDispatchMs": 707,
+    "courierMs": 3767,
+    "dispatchToDeliveredMs": 3776,
+    "deliveredToReadMs": 1466,
+    "sendToReadMs": 6893,
+    "readToAnswerMs": 1587,
+    "sendToReplyMs": 9460,
+    "wallMs": 9619
+   }
+  },
+  {
+   "i": 3,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 892,
+    "intakeToDispatchMs": 690,
+    "courierMs": 4264,
+    "dispatchToDeliveredMs": 4271,
+    "deliveredToReadMs": 1263,
+    "sendToReadMs": 7116,
+    "readToAnswerMs": 1434,
+    "sendToReplyMs": 9503,
+    "wallMs": 9692
+   }
+  },
+  {
+   "i": 4,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 916,
+    "intakeToDispatchMs": 690,
+    "courierMs": 4627,
+    "dispatchToDeliveredMs": 4634,
+    "deliveredToReadMs": 1159,
+    "sendToReadMs": 7399,
+    "readToAnswerMs": 1371,
+    "sendToReplyMs": 9721,
+    "wallMs": 9824
+   }
+  },
+  {
+   "i": 5,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 984,
+    "intakeToDispatchMs": 693,
+    "courierMs": 4104,
+    "dispatchToDeliveredMs": 4112,
+    "deliveredToReadMs": 1171,
+    "sendToReadMs": 6960,
+    "readToAnswerMs": 1595,
+    "sendToReplyMs": 9525,
+    "wallMs": 9681
+   }
+  },
+  {
+   "i": 6,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 909,
+    "intakeToDispatchMs": 707,
+    "courierMs": 4462,
+    "dispatchToDeliveredMs": 4471,
+    "deliveredToReadMs": 1200,
+    "sendToReadMs": 7287,
+    "readToAnswerMs": 1344,
+    "sendToReplyMs": 9594,
+    "wallMs": 9717
+   }
+  },
+  {
+   "i": 7,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 973,
+    "intakeToDispatchMs": 724,
+    "courierMs": 4175,
+    "dispatchToDeliveredMs": 4185,
+    "deliveredToReadMs": 1350,
+    "sendToReadMs": 7232,
+    "readToAnswerMs": 1498,
+    "sendToReplyMs": 9677,
+    "wallMs": 9844
+   }
+  },
+  {
+   "i": 8,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 896,
+    "intakeToDispatchMs": 731,
+    "courierMs": 4089,
+    "dispatchToDeliveredMs": 4097,
+    "deliveredToReadMs": 1181,
+    "sendToReadMs": 6905,
+    "readToAnswerMs": 1432,
+    "sendToReplyMs": 9274,
+    "wallMs": 9450
+   }
+  },
+  {
+   "i": 9,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 921,
+    "intakeToDispatchMs": 723,
+    "courierMs": 4577,
+    "dispatchToDeliveredMs": 4587,
+    "deliveredToReadMs": 1306,
+    "sendToReadMs": 7537,
+    "readToAnswerMs": 1426,
+    "sendToReplyMs": 9893,
+    "wallMs": 9999
+   }
+  },
+  {
+   "i": 10,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 996,
+    "intakeToDispatchMs": 702,
+    "courierMs": 4018,
+    "dispatchToDeliveredMs": 4026,
+    "deliveredToReadMs": 1221,
+    "sendToReadMs": 6945,
+    "readToAnswerMs": 1480,
+    "sendToReplyMs": 9360,
+    "wallMs": 9465
+   }
+  },
+  {
+   "i": 11,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 911,
+    "intakeToDispatchMs": 684,
+    "courierMs": 4038,
+    "dispatchToDeliveredMs": 4046,
+    "deliveredToReadMs": 1409,
+    "sendToReadMs": 7050,
+    "readToAnswerMs": 1450,
+    "sendToReplyMs": 9452,
+    "wallMs": 9623
+   }
+  },
+  {
+   "i": 12,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 881,
+    "intakeToDispatchMs": 712,
+    "courierMs": 4668,
+    "dispatchToDeliveredMs": 4676,
+    "deliveredToReadMs": 1262,
+    "sendToReadMs": 7531,
+    "readToAnswerMs": 1618,
+    "sendToReplyMs": 10102,
+    "wallMs": 10242
+   }
+  },
+  {
+   "i": 13,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 953,
+    "intakeToDispatchMs": 717,
+    "courierMs": 4341,
+    "dispatchToDeliveredMs": 4349,
+    "deliveredToReadMs": 1280,
+    "sendToReadMs": 7299,
+    "readToAnswerMs": 2188,
+    "sendToReplyMs": 10426,
+    "wallMs": 10604
+   }
+  },
+  {
+   "i": 14,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 898,
+    "intakeToDispatchMs": 700,
+    "courierMs": 4228,
+    "dispatchToDeliveredMs": 4237,
+    "deliveredToReadMs": 1484,
+    "sendToReadMs": 7319,
+    "readToAnswerMs": 1407,
+    "sendToReplyMs": 9691,
+    "wallMs": 9846
+   }
+  },
+  {
+   "i": 15,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 921,
+    "intakeToDispatchMs": 687,
+    "courierMs": 3923,
+    "dispatchToDeliveredMs": 3931,
+    "deliveredToReadMs": 1341,
+    "sendToReadMs": 6880,
+    "readToAnswerMs": 2753,
+    "sendToReplyMs": 10623,
+    "wallMs": 10720
+   }
+  },
+  {
+   "i": 16,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 902,
+    "intakeToDispatchMs": 714,
+    "courierMs": 4104,
+    "dispatchToDeliveredMs": 4113,
+    "deliveredToReadMs": 1360,
+    "sendToReadMs": 7089,
+    "readToAnswerMs": 1541,
+    "sendToReplyMs": 9589,
+    "wallMs": 9697
+   }
+  },
+  {
+   "i": 17,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 906,
+    "intakeToDispatchMs": 710,
+    "courierMs": 4223,
+    "dispatchToDeliveredMs": 4231,
+    "deliveredToReadMs": 1249,
+    "sendToReadMs": 7096,
+    "readToAnswerMs": 1525,
+    "sendToReplyMs": 9602,
+    "wallMs": 9697
+   }
+  },
+  {
+   "i": 18,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 919,
+    "intakeToDispatchMs": 702,
+    "courierMs": 3995,
+    "dispatchToDeliveredMs": 4003,
+    "deliveredToReadMs": 2337,
+    "sendToReadMs": 7961,
+    "readToAnswerMs": 1842,
+    "sendToReplyMs": 10743,
+    "wallMs": 10883
+   }
+  },
+  {
+   "i": 19,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 873,
+    "intakeToDispatchMs": 709,
+    "courierMs": 4098,
+    "dispatchToDeliveredMs": 4107,
+    "deliveredToReadMs": 1468,
+    "sendToReadMs": 7157,
+    "readToAnswerMs": 1587,
+    "sendToReplyMs": 9670,
+    "wallMs": 9815
+   }
+  },
+  {
+   "i": 20,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 884,
+    "intakeToDispatchMs": 720,
+    "courierMs": 3636,
+    "dispatchToDeliveredMs": 3644,
+    "deliveredToReadMs": 1320,
+    "sendToReadMs": 6568,
+    "readToAnswerMs": 2515,
+    "sendToReplyMs": 10082,
+    "wallMs": 10262
+   }
+  }
+ ],
+ "burst": [
+  {
+   "i": 1001,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 923,
+    "intakeToDispatchMs": 727,
+    "courierMs": 3698,
+    "dispatchToDeliveredMs": 3711,
+    "deliveredToReadMs": 1299,
+    "sendToReadMs": 6660,
+    "readToAnswerMs": 1546,
+    "sendToReplyMs": 9255,
+    "wallMs": 9400
+   }
+  },
+  {
+   "i": 1002,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 931,
+    "intakeToDispatchMs": 3504,
+    "courierMs": 4587,
+    "dispatchToDeliveredMs": 4596,
+    "deliveredToReadMs": 1342,
+    "sendToReadMs": 10373,
+    "readToAnswerMs": 1561,
+    "sendToReplyMs": 12908,
+    "wallMs": 13072
+   }
+  },
+  {
+   "i": 1003,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 900,
+    "intakeToDispatchMs": 7215,
+    "courierMs": 3969,
+    "dispatchToDeliveredMs": 3977,
+    "deliveredToReadMs": 1322,
+    "sendToReadMs": 13414,
+    "readToAnswerMs": 1457,
+    "sendToReplyMs": 15855,
+    "wallMs": 16036
+   }
+  }
+ ]
+}

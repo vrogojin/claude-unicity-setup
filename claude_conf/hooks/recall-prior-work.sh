@@ -53,7 +53,7 @@ KW_COUNT=$(echo "$KEYWORDS" | sed '/^$/d' | wc -l)
 [ "$KW_COUNT" -ge 2 ] || exit 0
 
 # --- Debounce: same keyword set within 10 min → stay quiet ---------------------------
-KW_HASH=$(printf '%s' "$KEYWORDS" | sha1sum 2>/dev/null | cut -c1-16)
+KW_HASH=$(printf '%s' "$KEYWORDS" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)
 MARKER="$STATE_DIR/recall-prior-work.last"
 if [ -f "$MARKER" ]; then
   LAST_HASH=$(cut -d' ' -f1 "$MARKER" 2>/dev/null)

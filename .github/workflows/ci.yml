@@ -57,11 +57,19 @@ jobs:
             test/portable-lock.test.sh \
             test/ticket-secret-gen.test.sh \
             test/gitignore-append.test.sh \
-            test/remote-sync-fetch-failure.test.sh; do
+            test/remote-sync-fetch-failure.test.sh \
+            test/a2a-intake-durability.test.sh \
+            test/a2a-wake-ops.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
           exit $rc
+
+      - name: A2A worker + adapters (hermetic, fake harnesses)
+        run: node test/a2a-worker.test.mjs
+
+      - name: "A2A bridge (hermetic - fake courier, session simulated through the real a2a-session CLI)"
+        run: node test/a2a-bridge.test.mjs
 
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
         run: |

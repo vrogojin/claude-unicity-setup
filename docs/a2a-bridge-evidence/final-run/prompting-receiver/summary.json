@@ -1,0 +1,111 @@
+{
+ "when": "2026-11-30T19:10:26.318Z",
+ "receiver": {
+  "entrypoint": "sdk-cli (disposable, idle between messages)",
+  "mode": "default",
+  "model": "haiku"
+ },
+ "bridgeClass": "auto",
+ "count": 20,
+ "passed": 20,
+ "burst": {
+  "n": 3,
+  "passed": 3
+ },
+ "cold": {
+  "sendToIntakeMs": 901,
+  "intakeToDispatchMs": 737,
+  "courierMs": 4123,
+  "dispatchToDeliveredMs": 4409,
+  "deliveredToReadMs": 1729,
+  "sendToReadMs": 7776,
+  "readToAnswerMs": 1830,
+  "sendToReplyMs": 10548,
+  "wallMs": 10648
+ },
+ "warm": {
+  "sendToIntakeMs": {
+   "n": 19,
+   "p50": 911,
+   "p95": 996,
+   "max": 996
+  },
+  "courierMs": {
+   "n": 19,
+   "p50": 4104,
+   "p95": 4668,
+   "max": 4668
+  },
+  "dispatchToDeliveredMs": {
+   "n": 19,
+   "p50": 4113,
+   "p95": 4676,
+   "max": 4676
+  },
+  "deliveredToReadMs": {
+   "n": 19,
+   "p50": 1306,
+   "p95": 2337,
+   "max": 2337
+  },
+  "sendToReadMs": {
+   "n": 19,
+   "p50": 7116,
+   "p95": 7961,
+   "max": 7961
+  },
+  "sendToReplyMs": {
+   "n": 19,
+   "p50": 9670,
+   "p95": 10743,
+   "max": 10743
+  }
+ },
+ "all": {
+  "sendToIntakeMs": {
+   "n": 20,
+   "p50": 909,
+   "p95": 984,
+   "max": 996
+  },
+  "sendToReadMs": {
+   "n": 20,
+   "p50": 7116,
+   "p95": 7776,
+   "max": 7961
+  }
+ },
+ "classUsed": [
+  "prompting+bypass",
+  "prompting"
+ ],
+ "retriedDeliveries": 0,
+ "checks": {
+  "allExchangesCorrectAndCorrelated": true,
+  "burstAllCorrect": true,
+  "durableIntakeP95Le2s": true,
+  "observedWakeP95Le15s": true,
+  "noDuplicateReplies": true
+ },
+ "passedAll": true,
+ "receiverDiag": {
+  "exited": null,
+  "events": {
+   "system:peer_message_hold": 1,
+   "command_lifecycle": 45,
+   "system:init": 23,
+   "system:thinking_tokens": 4,
+   "assistant": 70,
+   "rate_limit_event": 1,
+   "user": 46,
+   "result:success": 22
+  },
+  "lastResultish": [
+   "{\"duration_api_ms\":83147,\"stop_reason\":\"end_turn\",\"session_id\":\"530cf129-98fe-447e-84e1-11f12d3bebd2\",\"total_cost_usd\":0.03189908000000001,\"usage\":{\"input_tokens\":8,\"cache_creation_input_tokens\":1381,\"cache_read_input_tokens\":142665,\"output_tokens\":367,\"output_tokens_details\":{\"thinking_tokens\":0},\"server_tool_use\":{\"web_search_requests\":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_c",
+   "{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":\"/tmp/a2a-bridge-live-NNOMVx/receiver\",\"session_id\":\"530cf129-98fe-447e-84e1-11f12d3bebd2\",\"tools\":[\"Task\",\"Bash\",\"CronCreate\",\"CronDelete\",\"CronList\",\"DesignSync\",\"Edit\",\"EnterWorktree\",\"ExitWorktree\",\"ListAgents\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"Read\",\"RemoteTrigger\",\"ReportFindings\",\"ScheduleWakeup\",\"SendMessage\",\"Skill\",\"TaskStop\",\"ToolSearch",
+   "{\"duration_api_ms\":86899,\"stop_reason\":\"end_turn\",\"session_id\":\"530cf129-98fe-447e-84e1-11f12d3bebd2\",\"total_cost_usd\":0.03383063000000001,\"usage\":{\"input_tokens\":8,\"cache_creation_input_tokens\":1395,\"cache_read_input_tokens\":146825,\"output_tokens\":367,\"output_tokens_details\":{\"thinking_tokens\":0},\"server_tool_use\":{\"web_search_requests\":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_c",
+   "{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":\"/tmp/a2a-bridge-live-NNOMVx/receiver\",\"session_id\":\"530cf129-98fe-447e-84e1-11f12d3bebd2\",\"tools\":[\"Task\",\"Bash\",\"CronCreate\",\"CronDelete\",\"CronList\",\"DesignSync\",\"Edit\",\"EnterWorktree\",\"ExitWorktree\",\"ListAgents\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"Read\",\"RemoteTrigger\",\"ReportFindings\",\"ScheduleWakeup\",\"SendMessage\",\"Skill\",\"TaskStop\",\"ToolSearch"
+  ],
+  "stderr": ""
+ }
+}

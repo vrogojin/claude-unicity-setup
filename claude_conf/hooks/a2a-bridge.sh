@@ -1,0 +1,46 @@
+#!/bin/bash
+# a2a-bridge.sh — operator/skill entry point for the per-host A2A bridge.
+#
+#   a2a-bridge.sh register [--receiver-class bypass|prompting] [--replace] [--takeover]
+#         Run INSIDE the interactive Claude Code session that should be woken by remote peers. Finds the host's
+#         bridge (starts one if none is running), registers this session under this project's Nostr identity,
+#         and switches this agent's wake config to the `session` harness. Grants/identity/relays are untouched.
+#   a2a-bridge.sh unregister      roll this agent back to MANUAL processing (queued work becomes ordinary work items)
+#   a2a-bridge.sh status [--json] bridge + registered sessions + delivery queue (exit 0 ok / 4 degraded / 3 down)
+#   a2a-bridge.sh start | stop    start (detached, idempotent) / stop the host bridge
+#   a2a-bridge.sh install-unit | uninstall-unit    systemd --user unit so the bridge starts at boot/login (Linux/WSL)
+set -uo pipefail
+AB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+. "$AB_DIR/team-coord.sh" 2>/dev/null || true
+PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
+err() { echo "ERROR(a2a-bridge): $*" >&2; }
+helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
+[ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
+LIB="$(cd "$(dirname "$helper")" && pwd)"
+NODE="$(command -v node)" || { err "node not found"; exit 3; }
+export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; UNIT="$UDIR/unicity-a2a-bridge.service"
+have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+BR=("$NODE" "$LIB/a2a-bridge.mjs")
+
+case "${1:-}" in
+  register)   shift; exec "${BR[@]}" register --project "$PROJECT" "$@" ;;
+  unregister) shift; exec "${BR[@]}" unregister --project "$PROJECT" "$@" ;;
+  status)     shift; exec "${BR[@]}" status "$@" ;;
+  start)      exec "${BR[@]}" start ;;
+  stop)       exec "${BR[@]}" stop ;;
+  install-unit)
+    have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '${BR[*]} run' under your own supervisor."; exit 1; }
+    tpl=""; for d in "$AB_DIR/../templates/systemd" "$LIB/../claude_conf/templates/systemd"; do [ -f "$d/unicity-a2a-bridge.service" ] && { tpl="$d/unicity-a2a-bridge.service"; break; }; done
+    [ -n "$tpl" ] || { err "unicity-a2a-bridge.service template not found"; exit 1; }
+    mkdir -p "$UDIR"; sed -e "s|@LIB@|$LIB|g" -e "s|@NODE@|$NODE|g" -e "s|@PATH@|$PATH|g" "$tpl" > "$UNIT" || exit 1
+    [ -n "${A2A_BRIDGE_DIR:-}" ] && sed -i.bak "/^\[Service\]/a Environment=A2A_BRIDGE_DIR=$A2A_BRIDGE_DIR" "$UNIT" && rm -f "$UNIT.bak"
+    "${BR[@]}" stop >/dev/null 2>&1 || true; sleep 1
+    systemctl --user daemon-reload && systemctl --user enable --now unicity-a2a-bridge.service || exit 1
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || echo "NOTE: could not enable linger — the bridge starts at login, not at host boot. Run: sudo loginctl enable-linger $USER" >&2
+    echo "installed + started: unicity-a2a-bridge.service" ;;
+  uninstall-unit)
+    have_systemd && systemctl --user disable --now unicity-a2a-bridge.service >/dev/null 2>&1; rm -f "$UNIT"; have_systemd && systemctl --user daemon-reload
+    echo "unit removed (registrations and queue untouched)" ;;
+  *) sed -n 2,13p "$0" ;;
+esac

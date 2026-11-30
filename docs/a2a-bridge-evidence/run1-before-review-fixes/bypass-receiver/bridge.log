@@ -1,0 +1,16 @@
+2026-11-30T18:00:36.999Z started daemon for 8173d66e pid 110837
+2026-11-30T18:00:37.003Z started worker for 8173d66e pid 110838
+2026-11-30T18:00:37.004Z bridge up pid 110829 root <tmp>/bridge courier=haiku
+2026-11-30T18:00:50.897Z delivered pointer fa61e44fde → session (3985 ms)
+2026-11-30T18:01:11.017Z pointer fa61e44fde unread after 20s as "prompting" → retrying as "bypass"
+2026-11-30T18:01:14.962Z delivered pointer fa61e44fde → session (3938 ms)
+2026-11-30T18:01:25.812Z delivered pointer 2c25a8550c → session (3970 ms)
+2026-11-30T18:01:35.336Z delivered pointer 59cbe53b30 → session (3921 ms)
+2026-11-30T18:01:44.463Z delivered pointer 12e198996a → session (3939 ms)
+2026-11-30T18:01:53.213Z delivered pointer dad072eafc → session (3439 ms)
+2026-11-30T18:02:02.267Z delivered pointer eff14bd67a → session (3722 ms)
+2026-11-30T18:02:11.721Z delivered pointer 7424f4694e → session (4094 ms)
+2026-11-30T18:02:20.749Z delivered pointer 005b24fc96 → session (3735 ms)
+2026-11-30T18:02:29.993Z delivered pointer 5374d94735 → session (3679 ms)
+2026-11-30T18:02:36.489Z delivered pointer 7b12a443e1 → session (3632 ms)
+2026-11-30T18:02:42.982Z delivered pointer baf1ef4251 → session (3660 ms)

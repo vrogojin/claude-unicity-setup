@@ -1,0 +1,3 @@
+#!/bin/sh
+for a in "$@"; do [ "$a" = "-r" ] && { echo "xargs: illegal option -- r" >&2; exit 1; }; done
+exec /bin/busybox xargs "$@"

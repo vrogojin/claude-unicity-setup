@@ -1,0 +1,20 @@
+test/a2a-daemon-lifecycle.test.sh EXIT=0
+test/a2a-dm-body-file.test.sh EXIT=0
+test/a2a-intake-durability.test.sh EXIT=0
+test/a2a-wake-ops.test.sh EXIT=0
+test/daemon-liveness.test.sh EXIT=0
+test/gitignore-append.test.sh EXIT=0
+test/onboarding-ticket.test.sh EXIT=0
+test/poller-nip59.test.sh EXIT=0
+test/portable-lock.test.sh EXIT=0
+test/remote-sync-fetch-failure.test.sh EXIT=0
+test/serena-reaper.test.sh EXIT=0
+test/setup-idempotency.test.sh EXIT=0
+test/team-coordination.test.sh EXIT=0
+test/ticket-secret-gen.test.sh EXIT=0
+test/a2a-worker.test.mjs EXIT=0
+test/a2a-transport.test.mjs EXIT=0
+test/a2a-bridge.test.mjs EXIT=0
+test/poller-nip59.test.mjs EXIT=0
+REGRESSION-DONE
+ALL-DONE

@@ -16,6 +16,44 @@ This is the Claude Code configuration repository for the **Unicity Network** eco
 
 Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus 5 to validate); default to Sonnet 5 for implementation with an Opus 5 validation pass, and never ship hard code or a security boundary unvalidated. See `claude_conf/CLAUDE.md` → "Model Orchestration" for the full policy applied in deployed workspaces.
 
+## Commands
+
+There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sphere-sdk`, `nostr-js-sdk`) used by `lib/*.mjs`. Verification is shell syntax checks plus hermetic tests (mirrors `.github/workflows/ci.yml`, which runs on ubuntu **and macOS** — scripts must work on bash 3.2/BSD userland: no `setsid`, `flock`, GNU-only `sed`/`mktemp`).
+
+```bash
+npm install                                   # deps for lib/*.mjs
+bash -n path/to/script.sh                     # syntax-check one shell script
+node --check lib/sphere-daemon.mjs            # syntax-check one JS module
+bash test/team-coordination.test.sh           # run a single test (each test/*.test.sh is standalone, no relay/identity needed)
+node test/poller-nip59.test.mjs               # the one JS test (also wrapped by poller-nip59.test.sh)
+bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
+for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
+node test/a2a-worker.test.mjs                 # A2A worker + Claude/Codex adapters (hermetic, fake harnesses)
+node test/a2a-bridge.test.mjs                 # per-host bridge: courier pointer delivery, session adapter, class learning (hermetic)
+node test/a2a-bridge-live.mjs --count 20      # LIVE bridge gate: real relay + real courier + a disposable idle Claude session; exits 3 if claude is unavailable
+bash .claude/hooks/a2a-bridge.sh register     # run INSIDE an interactive session: join the host bridge so remote peers can wake it; `unregister` = manual
+node test/a2a-transport.test.mjs              # real relay protocol + real DMs: outage/backfill/restart/hostile payloads (no model)
+node test/a2a-live.mjs --count 20 --burst 5   # LIVE gate: real claude + codex, private relay; exits 3 if a harness is unavailable
+bash .claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace /abs/dir   # opt an already-paired agent in; `disable` = rollback to manual
+node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 0 ok / 4 degraded / 3 down)
+./setup.sh /abs/path/to/project --dry-run --yes   # preview an install; target must be a git repo; makes no changes
+./setup.sh --serena-only <repo>               # re-apply only the Serena MCP config
+```
+
+Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_PROJECT_DIR`, and feed crafted inbound messages through the real hooks (e.g. `classify-inbound.sh` → `team-coord.sh`) with outbound in dry-run. Follow that pattern for new tests.
+
+## Architecture notes
+
+- **`claude_conf/` is a source tree, not live config.** `setup.sh` copies it into a target project's `.claude/` (and `.mcp.json` to the project root). Editing `claude_conf/hooks/*` here changes nothing for running sessions until redeployed. Setup is idempotent (`test/setup-idempotency.test.sh`) and guards against clobbering existing files.
+- **Two layers of hooks.** (1) *Workflow gates* wired in `settings.json` (branch-guard, prefer-serena, pre-commit-check, check-diagnostics, steelman-plan, async PostToolUse checkers). (2) *Agent-comms plumbing*: `lib/sphere-daemon.mjs` listens for Nostr DMs/group messages and invokes `on-dm.sh` / `on-group-message.sh`, which route through `classify-inbound.sh` → `agent-registry.sh` (default-deny authorized-agents registry) → capability-scoped processors (`a2a.sh`, `team-coord.sh`, `ticket.sh`/`onboard-teammate.sh` for onboarding tickets). `agent-comms-check.sh` is the polling fallback when the daemon isn't running.
+- **State files** for hook→Stop-hook signalling live under `/tmp/claude/*/` (resolved by `state-dir.sh`); a pending state is a soft nudge after PostToolUse and escalates to a block in `check-diagnostics.sh`. Clear stuck states by removing the relevant JSON there.
+- **A2A wake** (`docs/a2a-wake.md`): `lib/a2a-inbox.mjs` is the durable spool + lifecycle ledger (one fsync'd file per message under `.claude/agent/a2a/`, keyed by relay event id — the legacy `/tmp` state file is no longer the only copy). The daemon persists *before* marking seen/advancing its cursor; `classify-inbound.sh` stays the sole authorization decider and now fails closed; `lib/a2a-worker.mjs` + `lib/a2a-adapters/{claude,codex}.mjs` wake real turns. Hooks' exit codes are meaningful now (non-zero ⇒ daemon retries from the spool). Never reintroduce `|| true` on a persistence step, and keep poll/IO in the daemon async (a blocking call stalls live intake).
+- **A2A bridge** (`docs/a2a-bridge.md`): one per host; supervises each registered session's own daemon+worker and wakes *interactive* Claude sessions with a short pointer sent by a throw-away headless courier (`claude -p --tools SendMessage`, no history, never sees message text) via Claude Code cross-session messaging. The `session` worker harness (`lib/a2a-adapters/session.mjs`) turns "pointer delivered + answer file written by `lib/a2a-session.mjs reply`" into the normal relay-confirmed reply. Cross-session messages are held when sender/receiver permission classes differ — keep the courier's mode matched to the receiver's class (`auto` learns it).
+- `lib/sphere-helper.mjs` is the CLI wrapper around sphere-sdk used by hooks and `setup.sh` for identity/DM/group operations.
+- **Upgrading agents' A2A setup:** `docs/a2a-upgrade.md` (the one document an agent follows; keep it in sync when commands/flags change).
+- Design docs for the non-obvious subsystems are in `docs/` (`agent-coordination.md`, `team-coordination.md`, `onboarding-ticket-design.md`, `serena-memory-hardening.md`, `TEAMMATE-ONBOARDING.md`, plus an installer incident write-up).
+- Hooks that parse the Bash command line (e.g. `pre-commit-check.sh` extracting `cd` targets) have had injection/eval bugs; use whitelists and `cd --`, never `eval` on command text.
+
 ## Repository Structure
 
 ```
@@ -69,6 +107,9 @@ claude_conf/
 │   ├── team-status/          # /team-status — render team ledgers, lease/epoch, knowledge cards
 │   ├── team-publish/         # /team-publish — distill + broadcast a knowledge card
 │   └── team-dissolve/        # /team-dissolve — retire a team with a retrospective
+├── (hooks/ also holds a2a*.sh, classify-inbound.sh, agent-registry.sh, team-coord.sh, ticket.sh,
+│    onboard-teammate.sh, serena-reaper.sh, sif-guard.sh, recall-prior-work.sh — see Architecture notes;
+│    skills/ also has a2a, issue-ticket, redeem-ticket, consult-coordinator, coordinator-advise, recall-prior-work)
 ├── agent/                     # Agent identity, config, and authorized-agents registry (gitignored)
 ├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record)
 ├── reference/                 # Per-repository API reference docs (loaded on demand)

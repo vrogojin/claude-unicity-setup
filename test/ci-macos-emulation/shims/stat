@@ -1,0 +1,7 @@
+#!/bin/sh
+# BSD stat: `-f <fmt>` formats the file; GNU `-c` does not exist. Translate the one BSD form we use and reject -c.
+case "$1" in
+  -c) echo "stat: illegal option -- c" >&2; exit 1;;
+  -f) fmt="$2"; shift 2; case "$fmt" in %Lp) exec /bin/busybox stat -c %a "$@";; %z) exec /bin/busybox stat -c %s "$@";; *) echo "stat: unsupported BSD format in emulation: $fmt" >&2; exit 1;; esac;;
+esac
+exec /bin/busybox stat "$@"

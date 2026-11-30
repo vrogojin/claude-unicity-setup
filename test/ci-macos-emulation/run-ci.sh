@@ -1,0 +1,24 @@
+#!/bin/bash
+# Runs the portability CI steps (.github/workflows/ci.yml) inside the macOS-emulation container, against /src (mounted read-only).
+# Keep the test list in sync with ci.yml.
+export PATH="/opt/shims:$PATH"
+export TMPDIR=/vfolders/zz/T/                       # a SYMLINKED temp dir ending in "/", like macOS ($TMPDIR -> /var/folders/.. -> /private/var/..)
+export HOME=${HOME:-/tmp/home} GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@x GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@x
+W="${WORK:-/tmp/work}"; rm -rf "$W" && cp -a /src "$W" && cd "$W" || exit 2
+echo "bash: $(/bin/bash --version | head -1)"; echo "node: $(node --version)"; for t in sha1sum flock setsid timeout; do printf '  %-8s %s\n' "$t" "$(command -v $t >/dev/null 2>&1 && $t --version >/dev/null 2>&1 && echo present || echo '(absent/unusable — as on macOS)')"; done
+rc=0
+echo "== syntax sweep (shell) =="; while IFS= read -r f; do /bin/bash -n "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.sh' -not -path './.git/*')
+echo "== syntax check (JS) =="; while IFS= read -r f; do node --check "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.mjs' -not -path './.git/*' -not -path './node_modules/*')
+echo "== hermetic tests =="
+for t in test/portable-lock.test.sh test/ticket-secret-gen.test.sh test/gitignore-append.test.sh test/remote-sync-fetch-failure.test.sh test/a2a-intake-durability.test.sh test/a2a-wake-ops.test.sh; do
+  [ -f "$t" ] || continue
+  echo "-- $t"; if bash "$t" </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS $t"; else echo "  FAIL $t"; grep -E "FAIL|Error|illegal|not found" /tmp/out.$$ | head -12 | sed 's/^/      /'; rc=1; fi
+done
+for t in test/a2a-worker.test.mjs test/a2a-bridge.test.mjs; do
+  [ -f "$t" ] || continue
+  echo "-- $t"; if node "$t" </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS $t"; else echo "  FAIL $t"; grep -E "FAIL|Error|illegal|not found" /tmp/out.$$ | head -12 | sed 's/^/      /'; rc=1; fi
+done
+echo "== setup.sh --dry-run smoke =="; target="$(mktemp -d)"; git init -q "$target"
+if bash setup.sh "$target" --dry-run --yes </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS setup dry-run"; else echo "  FAIL setup dry-run"; tail -8 /tmp/out.$$ | sed 's/^/      /'; rc=1; fi
+echo; [ $rc -eq 0 ] && echo "EMULATED-CI: ALL PASSED" || echo "EMULATED-CI: FAILURES PRESENT"
+exit $rc

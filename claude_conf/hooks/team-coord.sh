@@ -133,8 +133,8 @@ team_enqueue_event() {
   local from="$1" ts="$2" env="$3" npub="${4:-}" name="${5:-}"
   _tc_ensure_dir "$TEAM_EVENTS_DIR"
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
-  [ -n "$eid" ] && [ "$eid" != "null" ] || eid="$(printf '%s|%s' "$from" "$env" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$eid" ] || return 0
+  { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"   # peer-chosen id must be a safe filename token
+  [ -n "$eid" ] || return 1   # no usable id (no hasher?) must surface as a failure, never as a silent drop
   local ef="$TEAM_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0
   local kind team task epoch
@@ -142,14 +142,14 @@ team_enqueue_event() {
   kind="$(team_canon_verb "$kind")"
   team="$(printf '%s' "$env" | jq -r '.team // ""')"
   task="$(printf '%s' "$env" | jq -r '.task // ""')"
-  epoch="$(printf '%s' "$env" | jq -r '.epoch // 0')"
+  epoch="$(printf '%s' "$env" | jq -r '.epoch // 0')"; [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=0   # --argjson needs a number
   jq -nc --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --arg kind "$kind" --arg team "$team" --arg task "$task" --argjson epoch "${epoch:-0}" \
      --argjson env "$env" --arg ts "$ts" --arg now "$(now_iso)" \
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
        kind:$kind, team:$team, task:$task, epoch:$epoch, envelope:$env,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
-    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || rm -f "$ef.tmp.$$" 2>/dev/null || true
+    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
   printf '%s' "$eid"
 }
 
@@ -298,7 +298,7 @@ team_task_add() {  # --team <id> --subject S [--objective O --scope SC --artifac
     --budget) budget="$2"; shift 2;; --blocked-by) blocked="$2"; shift 2;; *) shift;; esac; done
   [ -n "$id" ] && [ -n "$subject" ] || { echo "ERR: --team and --subject required" >&2; return 1; }
   local f; f="$(team_dir "$id")/tasks.json"; [ -f "$f" ] || printf '[]' > "$f"
-  local tid; tid="t$(printf '%s' "$subject$(now_iso)$RANDOM" | sha1sum | cut -c1-8)"
+  local tid; tid="t$(printf '%s' "$subject$(now_iso)$RANDOM" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local blockedjson; blockedjson="$(printf '%s' "$blocked" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   _tc_write "$f" '. + [ {
       taskId:$tid, subject:$subject, objective:$objective, exclusiveScope:$scope,
@@ -435,7 +435,7 @@ team_kb_add() {  # --team id --fact F [--confidence C --source S --author-npub N
   [ -n "$author" ] || author="$(team_self_npub)"
   [ -n "$lam" ] || lam="$(team_lamport_next "$id")"
   [ -n "$title" ] || title="$(printf '%s' "$fact" | head -c 60 | tr '\n' ' ')"
-  local cid; cid="kb-$(printf '%s%s%s' "$fact" "$author" "$lam" | sha1sum | cut -c1-12)"
+  local cid; cid="kb-$(printf '%s%s%s' "$fact" "$author" "$lam" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
   local d; d="$(team_dir "$id")/knowledge"; _tc_ensure_dir "$d"
   local kf="$d/$cid.md"
   {

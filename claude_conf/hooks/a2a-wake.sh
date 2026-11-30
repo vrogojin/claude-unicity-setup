@@ -1,0 +1,108 @@
+#!/bin/bash
+# a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
+#
+#   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
+#   a2a-wake.sh status [--json]    read-only health (a2a-doctor)
+#   a2a-wake.sh install-units      systemd --user units: start at boot/login, restart on failure (Linux/WSL)
+#   a2a-wake.sh uninstall-units    stop + remove the units
+#   a2a-wake.sh supervise          portable restart-loop for hosts without systemd (macOS, WSL1)
+#
+# `enable` is the ONE configuration step for an already-paired agent: it keeps the existing identity,
+# registry, grants and relays (no re-pairing) and only adds .claude/agent/a2a-wake.json.
+set -uo pipefail
+AW_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+. "$AW_HOOK_DIR/team-coord.sh" 2>/dev/null || true     # defines _tc_sphere_helper (helper resolver)
+PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
+CFG="$PROJECT/.claude/agent/a2a-wake.json"
+err() { echo "ERROR(a2a-wake): $*" >&2; }
+helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
+[ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
+LIB="$(cd "$(dirname "$helper")" && pwd)"
+NODE="$(command -v node)" || { err "node not found"; exit 3; }
+KEY="$(printf '%s' "$PROJECT" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
+UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+MARK="$PROJECT/.claude/agent/a2a/managed-by-service"
+have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+
+write_cfg() { # harness workspace session peers_csv enabled
+  local h="$1" ws="$2" sess="$3" peers="$4" en="$5" tmp
+  mkdir -p "$(dirname "$CFG")"; tmp="$CFG.tmp.$$"
+  local base='{}'; [ -f "$CFG" ] && base="$(cat "$CFG")"
+  printf '%s' "$base" | jq --arg h "$h" --arg ws "$ws" --arg s "$sess" --arg peers "$peers" --argjson en "$en" '
+      . + {version:1, enabled:$en, harness:$h, workspace:$ws, session:$s}
+      | (if $peers != "" then .peers = ($peers | split(",") | map(select(length==64))) else . end)' > "$tmp" \
+    && chmod 600 "$tmp" && mv "$tmp" "$CFG"
+}
+
+cmd_install_units() {
+  have_systemd || { err "systemd --user is not available here. Use: a2a-wake.sh supervise   (or run the two node commands from your own supervisor — docs/a2a-wake.md)"; return 1; }
+  mkdir -p "$UDIR" "$PROJECT/.claude/agent/a2a"
+  local t
+  for t in daemon worker; do
+    # templates ship beside the deployed hooks (.claude/templates) and in the clone (claude_conf/templates)
+    local tpl=""; for d in "$AW_HOOK_DIR/../templates/systemd" "$LIB/../claude_conf/templates/systemd"; do [ -f "$d/unicity-a2a-$t.service" ] && { tpl="$d/unicity-a2a-$t.service"; break; }; done
+    [ -n "$tpl" ] || { err "systemd template unicity-a2a-$t.service not found"; return 1; }
+    sed -e "s|@KEY@|$KEY|g" -e "s|@PROJECT@|$PROJECT|g" -e "s|@LIB@|$LIB|g" -e "s|@NODE@|$NODE|g" -e "s|@PATH@|$PATH|g" \
+      "$tpl" > "$UDIR/unicity-a2a-$t-$KEY.service" || return 1
+  done
+  : > "$MARK"
+  systemctl --user daemon-reload
+  # An interactive-session daemon may already hold the pidfile; hand over cleanly.
+  "$NODE" "$LIB/sphere-daemon.mjs" stop --project "$PROJECT" >/dev/null 2>&1 || true
+  systemctl --user enable --now "unicity-a2a-daemon-$KEY.service" "unicity-a2a-worker-$KEY.service" || return 1
+  loginctl enable-linger "$USER" >/dev/null 2>&1 || echo "NOTE: could not enable linger — services start at login, not at host boot. Run: sudo loginctl enable-linger $USER" >&2
+  echo "installed + started: unicity-a2a-daemon-$KEY.service unicity-a2a-worker-$KEY.service"
+}
+cmd_uninstall_units() {
+  if have_systemd; then systemctl --user disable --now "unicity-a2a-worker-$KEY.service" "unicity-a2a-daemon-$KEY.service" >/dev/null 2>&1 || true; fi
+  rm -f "$UDIR/unicity-a2a-worker-$KEY.service" "$UDIR/unicity-a2a-daemon-$KEY.service" "$MARK"
+  have_systemd && systemctl --user daemon-reload
+  echo "units removed (queue untouched)"
+}
+stop_worker() {
+  if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
+  local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null   # by PID, never pkill -f
+  return 0
+}
+
+case "${1:-}" in
+  enable)
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    while [ $# -gt 0 ]; do case "$1" in
+      --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
+      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    case "$H" in claude|codex) ;; *) err "--harness claude|codex required"; exit 2;; esac
+    case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
+    [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
+    command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
+    [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
+    write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }
+    echo "wrote $CFG (harness=$H session=$SESS workspace=$WS) — existing identity/registry/grants untouched"
+    if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually (docs/a2a-wake.md): node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &"; fi
+    sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;
+  disable)
+    [ -f "$CFG" ] && { tmp="$CFG.tmp.$$"; jq '.enabled=false' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG"; }
+    stop_worker
+    # new DMs now take the legacy path (classifier reads enabled:false); move what is still waiting
+    "$NODE" "$LIB/a2a-worker.mjs" rollback --project "$PROJECT"
+    echo "wake DISABLED. Queued items were converted to ordinary work items for /process-agent-requests; nothing was deleted."
+    echo "In-flight/ambiguous/needs_approval items remain in the ledger (see: a2a-wake.sh status). Re-enable any time with: a2a-wake.sh enable …" ;;
+  status) shift; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" "$@" ;;
+  install-units) cmd_install_units ;;
+  uninstall-units) cmd_uninstall_units ;;
+  supervise)
+    # Portable fallback (no systemd): restart-loop with backoff. Run under nohup/tmux or a login item.
+    # The node children are recorded by PID and killed by PID on stop (killing only the loop subshells would orphan them),
+    # and the service marker is removed on exit so a later interactive session manages the daemon again.
+    SUPDIR="$(mktemp -d "${TMPDIR:-/tmp}/a2a-sup.XXXXXX")" || exit 1
+    MARK_MINE=0; [ -e "$MARK" ] || MARK_MINE=1      # the marker is also written by the systemd units and the bridge: only remove what THIS run created
+    trap 'for f in "$SUPDIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done; kill $(jobs -p) 2>/dev/null; [ "$MARK_MINE" = 1 ] && rm -f "$MARK"; rm -rf "$SUPDIR"; exit 0' TERM INT EXIT
+    export CLAUDE_PROJECT_DIR="$PROJECT" TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+    : > "$MARK" 2>/dev/null
+    ( while :; do "$NODE" "$LIB/sphere-daemon.mjs" start --project "$PROJECT" --live & echo $! > "$SUPDIR/daemon.pid"; wait $!; rm -f "$SUPDIR/daemon.pid"; sleep 3; done ) &
+    ( while :; do "$NODE" "$LIB/a2a-worker.mjs" run --project "$PROJECT" & echo $! > "$SUPDIR/worker.pid"; wait $!; rc=$?; rm -f "$SUPDIR/worker.pid"; [ "$rc" -eq 3 ] && { echo "wake disabled — worker not restarted"; break; }; sleep 5; done ) &
+    wait ;;
+  *) sed -n 2,14p "$0" ;;
+esac

@@ -1,0 +1,96 @@
+#!/bin/bash
+# a2a-wake-ops.test.sh — hermetic proof of the operator workflow: one-step opt-in for an already-paired
+# agent (no re-pairing), rollback to manual WITHOUT deleting queued work, and service-unit rendering.
+set -uo pipefail
+FAIL=0
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=1; }
+chk()  { if eval "$2"; then pass "$1"; else fail "$1 — [$2]"; fi; }
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/a2a-ops.XXXXXX")"; trap 'rm -rf "$TMP" $SD' EXIT
+P="$TMP/project"; WS="$TMP/ws"; BIN="$TMP/bin"; mkdir -p "$P/.claude/agent" "$WS" "$BIN" "$TMP/xdg"
+cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"; cp -r "$REPO/claude_conf/templates" "$P/.claude/templates"
+SELF="$(printf 'b%.0s' $(seq 1 64))"; PEER="$(printf 'a%.0s' $(seq 1 64))"
+printf '{"public_key":"02%s","npub":"npub1x"}' "$SELF" > "$P/.claude/agent/identity.json"
+printf '{"agent_nametag":"me","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
+printf '#!/bin/sh\necho fake\n' > "$BIN/claude"; chmod +x "$BIN/claude"
+export PATH="$BIN:$PATH" CLAUDE_PROJECT_DIR="$P" TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-registry.json" XDG_CONFIG_HOME="$TMP/xdg"
+SD="$(. "$P/.claude/hooks/state-dir.sh" && printf '%s' "$STATE_DIR")"; mkdir -p "$SD"
+W="bash $P/.claude/hooks/a2a-wake.sh"
+bash "$P/.claude/hooks/agent-registry.sh" upsert-pending --pubkey "$PEER" --name peer --intro hi >/dev/null 2>&1
+bash "$P/.claude/hooks/agent-registry.sh" authorize "$PEER" chat >/dev/null 2>&1
+ID_SUM="$(cksum "$P/.claude/agent/identity.json")"; REG_SUM="$(cksum "$AGENT_REGISTRY_FILE")"
+
+echo "── enable: one step, no re-pairing ──"
+chk "relative workspace is refused"            '! $W enable --harness claude --workspace rel/dir --no-services >/dev/null 2>&1'
+chk "missing workspace dir is refused"         '! $W enable --harness claude --workspace "$TMP/nope" --no-services >/dev/null 2>&1'
+chk "unknown harness is refused"               '! $W enable --harness gpt --workspace "$WS" --no-services >/dev/null 2>&1'
+chk "missing harness binary is refused"        '! $W enable --harness codex --workspace "$WS" --no-services >/dev/null 2>&1 || command -v codex >/dev/null'
+OUT="$($W enable --harness claude --workspace "$WS" --session ops-test --no-services 2>&1)"
+chk "enable writes a2a-wake.json (0600) with enabled:true"  '[ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ] && [ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = claude ] && [ "$(stat -c %a "$P/.claude/agent/a2a-wake.json" 2>/dev/null || stat -f %Lp "$P/.claude/agent/a2a-wake.json")" = 600 ]'
+chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
+chk "enable ends with the doctor report (shows ENABLED + degraded reasons with fixes)" 'echo "$OUT" | grep -q "ENABLED" && echo "$OUT" | grep -q "→"'
+chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
+chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
+
+echo "── disable = rollback to manual, nothing deleted ──"
+cat > "$TMP/seed.mjs" <<JS
+import { Inbox } from '$REPO/lib/a2a-inbox.mjs';
+const ib = new Inbox('$P/.claude/agent/a2a'); const h = (n) => n.toString(16).padStart(64, '0');
+for (const [n, st] of [[1, 'queued'], [2, 'queued'], [3, 'replied'], [4, 'ambiguous']]) {
+  ib.put({ id: h(n), type: 'dm', from: '$PEER', to: '$SELF', body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e' + n, text: 'hello ' + n }) });
+  ib.stage(h(n), 'classified'); ib.stage(h(n), 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', noReply: false } });
+  if (st === 'replied') { ib.stage(h(n), 'finished'); ib.stage(h(n), 'replied'); } if (st === 'ambiguous') ib.stage(h(n), 'ambiguous', { reason: 'x' });
+}
+JS
+node "$TMP/seed.mjs"
+BEFORE="$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d ' ')"
+$W disable >/dev/null 2>&1
+st() { node "$REPO/lib/a2a-inbox.mjs" state "$(printf '%064x' "$1")" --project "$P"; }
+chk "config now enabled:false"                                '[ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = false ]'
+chk "queued items became legacy work items for /process-agent-requests" '[ -f "$SD/agent-workitems/$(printf "%064x" 1).json" ] && [ -f "$SD/agent-workitems/$(printf "%064x" 2).json" ] && [ "$(jq -r .status "$SD/agent-workitems/$(printf "%064x" 1).json")" = queued ] && [ "$(jq -r .body "$SD/agent-workitems/$(printf "%064x" 1).json")" = "hello 1" ]'
+chk "work item carries the CURRENT registry grant (not a stale snapshot)" '[ "$(jq -r ".capabilities[0]" "$SD/agent-workitems/$(printf "%064x" 1).json")" = chat ]'
+chk "rolled-back ledger records are marked review (visible), not dropped" '[ "$(st 1)" = review ] && [ "$(st 2)" = review ]'
+chk "replied / ambiguous items were NOT touched"             '[ "$(st 3)" = replied ] && [ "$(st 4)" = ambiguous ]'
+chk "nothing was deleted from the durable spool"             '[ "$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d " ")" = "$BEFORE" ]'
+chk "disable is idempotent"                                  '$W disable >/dev/null 2>&1 && [ "$(st 1)" = review ]'
+chk "a disabled worker exits 3 (so a supervisor does not restart-loop it)" '(cd "$P" && node "$REPO/lib/a2a-worker.mjs" run --project "$P" >/dev/null 2>&1; [ $? -eq 3 ])'
+
+echo "── service units ──"
+cat > "$BIN/systemctl" <<'SH'
+#!/bin/sh
+echo "$*" >> "$SYSTEMCTL_LOG"
+case "$*" in *show-environment*) exit 0;; *is-enabled*) exit 0;; esac
+exit 0
+SH
+printf '#!/bin/sh\nexit 0\n' > "$BIN/loginctl"; chmod +x "$BIN/systemctl" "$BIN/loginctl"; export SYSTEMCTL_LOG="$TMP/systemctl.log"
+$W install-units >/dev/null 2>&1
+UD="$TMP/xdg/systemd/user"; D="$(ls "$UD"/unicity-a2a-daemon-*.service 2>/dev/null | head -1)"; WK="$(ls "$UD"/unicity-a2a-worker-*.service 2>/dev/null | head -1)"
+chk "daemon + worker units rendered with absolute paths and no leftover placeholders" '[ -f "$D" ] && [ -f "$WK" ] && ! grep -q "@[A-Z]*@" "$D" "$WK"'
+chk "daemon unit runs the live subscription for THIS project"  'grep -q "sphere-daemon.mjs start --project $P --live" "$D"'
+chk "worker unit runs the worker and is ordered after the daemon, restarts on failure" 'grep -q "a2a-worker.mjs run --project $P" "$WK" && grep -q "^After=unicity-a2a-daemon" "$WK" && grep -q "^Restart=always" "$WK"'
+chk "disabled-worker exit code 3 is excluded from restart"      'grep -q "RestartPreventExitStatus=3" "$WK"'
+chk "units enabled+started (startup after host restart) and linger requested" 'grep -q "enable --now" "$SYSTEMCTL_LOG"'
+chk "service-managed marker written"                            '[ -f "$P/.claude/agent/a2a/managed-by-service" ]'
+chk "interactive session end does NOT stop a service-managed daemon" 'out="$(bash "$P/.claude/hooks/daemon-session.sh" stop </dev/null 2>&1)"; echo "$out" | grep -q "service-managed"'
+$W uninstall-units >/dev/null 2>&1
+chk "uninstall removes units + marker, queue untouched"         '[ ! -f "$D" ] && [ ! -f "$WK" ] && [ ! -f "$P/.claude/agent/a2a/managed-by-service" ] && [ "$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d " ")" = "$BEFORE" ]'
+
+echo; echo "── supervise (portable fallback): stop must not orphan the children ──"
+SUPBIN="$TMP/supbin"; mkdir -p "$SUPBIN"; printf '#!/bin/sh\nexec sleep 300\n' > "$SUPBIN/node"; chmod +x "$SUPBIN/node"   # stands in for the daemon and the worker
+rm -f "$P/.claude/agent/a2a/managed-by-service"
+( PATH="$SUPBIN:$PATH" TMPDIR="$TMP" exec bash "$P/.claude/hooks/a2a-wake.sh" supervise </dev/null >/dev/null 2>&1 ) &
+SUP=$!; sleep 3
+chk "supervise started two children and wrote the service marker" '[ -f "$P/.claude/agent/a2a/managed-by-service" ] && [ "$(ls "$TMP"/a2a-sup.*/ 2>/dev/null | grep -c pid)" -ge 2 ]'
+CH="$(cat "$TMP"/a2a-sup.*/*.pid 2>/dev/null | tr '\n' ' ')"
+kill -TERM "$SUP" 2>/dev/null; sleep 2
+chk "after stop NO child process is left running" '[ -n "$CH" ] && alive=0 && for c in $CH; do kill -0 "$c" 2>/dev/null && alive=1; done; [ "$alive" = 0 ]'
+chk "after stop the service marker is removed (interactive sessions manage the daemon again)" '[ ! -f "$P/.claude/agent/a2a/managed-by-service" ]'
+: > "$P/.claude/agent/a2a/managed-by-service"          # a marker owned by someone else (systemd units / the bridge)
+( PATH="$SUPBIN:$PATH" TMPDIR="$TMP" exec bash "$P/.claude/hooks/a2a-wake.sh" supervise </dev/null >/dev/null 2>&1 ) &
+SUP2=$!; sleep 3; kill -TERM "$SUP2" 2>/dev/null; sleep 2
+chk "stopping supervise does NOT remove a marker it did not create" '[ -f "$P/.claude/agent/a2a/managed-by-service" ]'
+rm -f "$P/.claude/agent/a2a/managed-by-service"
+
+echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
+exit "$FAIL"

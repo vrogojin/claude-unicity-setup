@@ -155,6 +155,13 @@ ds_stop() {
     _ds_log "session $sid ended; $live live session(s) remain → leaving daemon running"
     return 0
   fi
+  # A daemon owned by a service manager (systemd/supervisor — see a2a-wake.sh install-units) must
+  # keep running with NO interactive session open: waking an idle agent is the whole point. Never
+  # stop it from a session hook; the service manager owns its lifecycle.
+  if [ -f "$proj/.claude/agent/a2a/managed-by-service" ]; then
+    _ds_log "daemon is service-managed (a2a-wake) → leaving it running"
+    return 0
+  fi
   # Last one out → stop the daemon.
   local daemon; daemon="$(_ds_daemon)"
   if [ -n "$daemon" ]; then

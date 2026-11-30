@@ -291,6 +291,17 @@ Inbound (pre-dispatch) and outbound (`/dm-agent`) message bodies are also run th
 flagged outbound is not sent; off by default, fail-open on dev / fail-closed in prod. Full
 model: **`docs/agent-coordination.md`**.
 
+### Waking on incoming A2A messages (opt-in)
+
+Inbound DMs are now saved durably (`.claude/agent/a2a/`) the moment they arrive. Waking is **opt-in**:
+`bash .claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace <dedicated dir>` runs a headless
+worker that answers authorized peers on its own; `bash .claude/hooks/a2a-bridge.sh register` (run inside an
+interactive Claude session) lets authorized peers wake *that* session. Both keep the default-deny registry,
+never widen permissions, treat peer text as untrusted, and roll back with `a2a-wake.sh disable` /
+`a2a-bridge.sh unregister` (queued work is never deleted). Health: `node <clone>/lib/a2a-doctor.mjs --project .`.
+**To upgrade an existing agent follow `docs/a2a-upgrade.md` in your unicity-setup clone**
+(`git pull && ./setup.sh <project> --yes`, restart the daemon, pick one mode). Design: `docs/a2a-wake.md`, `docs/a2a-bridge.md`.
+
 ### Self-Organizing Teams (Contract-Net over A2A)
 
 Authorized peers can form **goal-scoped teams** that decompose work, auction tasks
@@ -338,5 +349,7 @@ To clear a pending-authorization block without deciding: `/deny-agent <name-or-n
 - `docs/sphere-guide.md` — sphere app development guide
 - `docs/developer-guidelines.md` — Cross-repo coding standards (TypeScript, Go, Rust, C++)
 - `docs/agent-coordination.md` — Owner-in-the-loop coordination model: authorization registry, capabilities, inbound/outbound flows
+- `docs/a2a-upgrade.md` — **Upgrade instructions for agents**: pull/redeploy, restart, choose worker vs bridge, verify, roll back, troubleshoot
+- `docs/a2a-wake.md` / `docs/a2a-bridge.md` — A2A wake design: durable spool + worker (Claude/Codex), per-host bridge for interactive Claude sessions
 - `docs/team-coordination.md` — Self-organizing teams (Contract-Net over A2A): verbs+capability gate, DAG auctions, coordinator lease/epoch fencing, knowledge cards
 - `reference/<repo>.md` — Per-repository API reference (see `reference/TEMPLATE.md` for format)

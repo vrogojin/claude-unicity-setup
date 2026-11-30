@@ -55,7 +55,9 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
     [ "$(date +%s)" -ge "$deadline" ] && return 1
     sleep "$nap"
   done
-  echo "$$" > "$d/pid" 2>/dev/null || true
+  # record the REAL holder: inside a ( … ) subshell $$ is the PARENT shell's pid (still alive if only the subshell dies), which would make the lock
+  # un-stealable; `sh -c 'echo $PPID'` yields the subshell's own pid on bash 3.2 (no $BASHPID) and BSD alike.
+  sh -c 'echo $PPID' > "$d/pid" 2>/dev/null || true
   trap 'rm -rf "'"$d"'" 2>/dev/null || true' EXIT   # auto-release on subshell exit
   return 0
 }

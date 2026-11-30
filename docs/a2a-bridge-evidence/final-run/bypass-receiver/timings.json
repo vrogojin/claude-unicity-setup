@@ -1,0 +1,215 @@
+{
+ "rows": [
+  {
+   "i": 1,
+   "ok": true,
+   "state": "replied",
+   "cls": "prompting+bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 930,
+    "intakeToDispatchMs": 699,
+    "courierMs": 3732,
+    "dispatchToDeliveredMs": 4023,
+    "deliveredToReadMs": 1690,
+    "sendToReadMs": 7342,
+    "readToAnswerMs": 2432,
+    "sendToReplyMs": 10731,
+    "wallMs": 10889
+   }
+  },
+  {
+   "i": 2,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 979,
+    "intakeToDispatchMs": 731,
+    "courierMs": 4431,
+    "dispatchToDeliveredMs": 4438,
+    "deliveredToReadMs": 1274,
+    "sendToReadMs": 7422,
+    "readToAnswerMs": 2366,
+    "sendToReplyMs": 10823,
+    "wallMs": 10958
+   }
+  },
+  {
+   "i": 3,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 976,
+    "intakeToDispatchMs": 715,
+    "courierMs": 4288,
+    "dispatchToDeliveredMs": 4295,
+    "deliveredToReadMs": 1362,
+    "sendToReadMs": 7348,
+    "readToAnswerMs": 1450,
+    "sendToReplyMs": 9820,
+    "wallMs": 9977
+   }
+  },
+  {
+   "i": 4,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 977,
+    "intakeToDispatchMs": 721,
+    "courierMs": 4029,
+    "dispatchToDeliveredMs": 4037,
+    "deliveredToReadMs": 1237,
+    "sendToReadMs": 6972,
+    "readToAnswerMs": 1444,
+    "sendToReplyMs": 9377,
+    "wallMs": 9500
+   }
+  },
+  {
+   "i": 5,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 954,
+    "intakeToDispatchMs": 685,
+    "courierMs": 4513,
+    "dispatchToDeliveredMs": 4521,
+    "deliveredToReadMs": 1213,
+    "sendToReadMs": 7373,
+    "readToAnswerMs": 1405,
+    "sendToReplyMs": 9735,
+    "wallMs": 9890
+   }
+  },
+  {
+   "i": 6,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 954,
+    "intakeToDispatchMs": 717,
+    "courierMs": 4185,
+    "dispatchToDeliveredMs": 4193,
+    "deliveredToReadMs": 1315,
+    "sendToReadMs": 7179,
+    "readToAnswerMs": 1363,
+    "sendToReplyMs": 9499,
+    "wallMs": 9596
+   }
+  },
+  {
+   "i": 7,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 911,
+    "intakeToDispatchMs": 700,
+    "courierMs": 4271,
+    "dispatchToDeliveredMs": 4280,
+    "deliveredToReadMs": 1271,
+    "sendToReadMs": 7162,
+    "readToAnswerMs": 1601,
+    "sendToReplyMs": 9689,
+    "wallMs": 9785
+   }
+  },
+  {
+   "i": 8,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 985,
+    "intakeToDispatchMs": 721,
+    "courierMs": 3851,
+    "dispatchToDeliveredMs": 3859,
+    "deliveredToReadMs": 1246,
+    "sendToReadMs": 6811,
+    "readToAnswerMs": 1476,
+    "sendToReplyMs": 9274,
+    "wallMs": 9421
+   }
+  }
+ ],
+ "burst": [
+  {
+   "i": 1001,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 939,
+    "intakeToDispatchMs": 709,
+    "courierMs": 3818,
+    "dispatchToDeliveredMs": 3826,
+    "deliveredToReadMs": 1372,
+    "sendToReadMs": 6846,
+    "readToAnswerMs": 2450,
+    "sendToReplyMs": 10273,
+    "wallMs": 10417
+   }
+  },
+  {
+   "i": 1002,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 883,
+    "intakeToDispatchMs": 3644,
+    "courierMs": 4604,
+    "dispatchToDeliveredMs": 4612,
+    "deliveredToReadMs": 1486,
+    "sendToReadMs": 10625,
+    "readToAnswerMs": 1483,
+    "sendToReplyMs": 13117,
+    "wallMs": 13276
+   }
+  },
+  {
+   "i": 1003,
+   "ok": true,
+   "state": "replied",
+   "cls": "bypass",
+   "attempts": 1,
+   "correlated": true,
+   "t": {
+    "sendToIntakeMs": 937,
+    "intakeToDispatchMs": 7306,
+    "courierMs": 4163,
+    "dispatchToDeliveredMs": 4170,
+    "deliveredToReadMs": 1255,
+    "sendToReadMs": 13668,
+    "readToAnswerMs": 1450,
+    "sendToReplyMs": 16066,
+    "wallMs": 16200
+   }
+  }
+ ]
+}

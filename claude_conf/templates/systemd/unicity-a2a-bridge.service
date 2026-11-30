@@ -1,0 +1,21 @@
+# Unicity A2A bridge — ONE per host. Supervises the daemon + worker of every session registered with it and
+# delivers wake-up pointers to interactive Claude Code sessions. Rendered by `a2a-bridge.sh install-unit`.
+# Registrations and queued work are durable; a restart loses nothing.
+[Unit]
+Description=Unicity A2A bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=TEAM_SPHERE_HELPER=@LIB@/sphere-helper.mjs
+Environment=NODE_PATH=@LIB@/../node_modules
+Environment=PATH=@PATH@
+ExecStart=@NODE@ @LIB@/a2a-bridge.mjs run
+Restart=always
+RestartSec=5
+# exit 0 when another bridge already holds the host lease → do not restart-loop
+RestartPreventExitStatus=0
+
+[Install]
+WantedBy=default.target
