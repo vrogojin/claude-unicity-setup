@@ -95,7 +95,7 @@ async function startWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
   const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return w;
 }
-const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) { await w.drain(); await w.pump(); const open = P.ib.list((r) => ['queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued'].includes(r.state) && r.verdict?.wake); const pend = P.ib.outboxList((o) => o.state === 'pending'); if (!open.length && !pend.length) return; if (Date.now() - t0 > ms) return; await sleep(50); } };
+const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) { await w.drain(); await w.pump(); const open = P.ib.list((r) => ['queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued'].includes(r.state) && r.verdict?.wake); const pend = P.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)); if (!open.length && !pend.length) return; if (Date.now() - t0 > ms) return; await sleep(50); } };
 
 console.log('==============================================================');
 console.log(' A2A BRIDGE TESTS (courier + session adapter, fake courier)');

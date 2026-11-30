@@ -66,7 +66,7 @@ async function run(P, { keep = false, until } = {}) {
   await w.start(); await w.drain();
   for (let i = 0; i < 60; i++) {
     const open = P.ib.list((r) => r.state === 'queued' && r.verdict?.wake);
-    const pend = P.ib.outboxList((o) => o.state === 'pending');
+    const pend = P.ib.outboxList((o) => ['pending', 'sending'].includes(o.state));
     if (!open.length && !pend.length) break;
     await sleep(60); await w.drain(); await w.pump();
   }
@@ -369,7 +369,7 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   const U = mkProject({ harness: 'codex' }); U.ctl({ busy: true }); queue(U, 1, env('c6', 'hi'));
   const lc = loadWakeConfig(U.project); const w = new Worker({ project: U.project, cfg: lc.cfg }); await w.start(); await w.drain();
   await t('thread busy → message stays durable+queued, no turn/start sent (waits for the next safe boundary)', () => { assert.equal(state(U, 1), 'queued'); assert.equal(U.log().filter((e) => e.ev === 'turn/start').length, 0); });
-  U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => o.state === 'pending').length; i++) { await sleep(60); await w.pump(); }
+  U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)).length; i++) { await sleep(60); await w.pump(); }
   await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });
   w.stop();
   const V = mkProject({ harness: 'codex' }); V.ctl({}); V.ib.sessionPut('a2a-test', { harness: 'codex', threadId: 'thr_missing' }); queue(V, 1, env('c7', 'hi'));

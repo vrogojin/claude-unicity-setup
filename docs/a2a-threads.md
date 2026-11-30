@@ -233,8 +233,8 @@ when the answer was truncated):
   "kind": "a2a.thread.batch",
   "rid": "0123456789abcdef",
   "tid": "87783d4cc6a8366e3f07859767daebb6c2c6cf8adfa58235bf7986cb6c669fc0",
-  "messages": ["{\"a2a\":1,\"kind\":\"a2a.message\", ...the genesis above, verbatim...}",
-               "{\"a2a\":1,\"kind\":\"a2a.reply\", ...the reply above, verbatim...}"],
+  "messages": [{"a2a": 1, "kind": "a2a.message", "...": "the genesis above, as an object"},
+               {"a2a": 1, "kind": "a2a.reply", "...": "the reply above, as an object"}],
   "part": 1,
   "of": 1
 }
@@ -299,7 +299,7 @@ Returned by `validateEnvelope` (messages) and `validateControl` (control kinds);
 
 | Reason | Meaning |
 |---|---|
-| `too_large` | serialized envelope over 40 000 bytes (batch DM: over 40 000 bytes as well) |
+| `too_large` | serialized envelope over 40 000 bytes (batch DM: over 60 000 bytes) |
 | `bad_json`, `dup_key`, `bad_surrogate`, `bad_number`, `too_deep`, `trailing` | strict-parse failures (section 4.4) |
 | `not_object` | the JSON value is not an object |
 | `no_thread_header` | no `thread` key: a legacy message (not an error; `legacy:true`, delivered as before) |
@@ -340,7 +340,7 @@ Reasons added by the service once a message is structurally valid (also surfaced
 | `to` | 0..7 | core |
 | parents per message | 1..16 | core |
 | `want` / `heads` in a sync | 32 / 16 | core |
-| batch DM | 40 000 bytes, at most 64 messages, `part/of` at most 5 | core, service |
+| batch DM | 60 000 bytes, at most 64 messages, `part/of` at most 5 (a single message envelope is still limited to 40 000 bytes) | core, service |
 | thread JSON nesting | 16 | core |
 | unresolved placeholders attributable to one author | 8 (`maxUnresolvedPerAuthor`) then `gap_budget` | service |
 | placeholders per thread | 64 (`maxPlaceholdersPerThread`) then `gap_cap` | service |
@@ -463,7 +463,7 @@ Recovery is on demand only (no periodic gossip), bounded and jittered.
    `negativeCacheSec` (600 s); consecutive asks for a placeholder are at least `syncMinIntervalSec` (10 s) plus a
    0..2 s deterministic jitter apart. Wants are grouped per (thread, peer) into one `a2a.thread.sync`.
 2. **Batch response.** The responder returns the causal closure of `want` plus everything it has that is not an ancestor of the
-   requester's `heads`, oldest first, split into at most 5 `a2a.thread.batch` DMs (each at most 40 000 bytes, 64 messages).
+   requester's `heads`, oldest first, split into at most 5 `a2a.thread.batch` DMs (each at most 60 000 bytes, 64 messages). Entries are envelope **objects**, not escaped strings (a string entry is still accepted when ingesting). At most `maxBatchEntriesPerCall` (32) new entries are verified per call; the rest is deferred to a continuation sync.
    If more remains, the last part carries `cursor` and the requester asks again (continuation, at most 20 per (thread, peer)).
 3. **Entries** are validated (`validateEnvelope`, any author; the entry's thread must equal the batch's), injected through the
    classifier, and a `rescan` marker wakes the daemon intake. An invalid entry costs the responder a strike; 3 strikes
@@ -581,7 +581,8 @@ values are **not type-checked**, so change them only with care.
 | `maxInvalidPerPeerPerMin` | `10` | invalid headers per peer per minute before skipping |
 | `serveMaxPerReqPerTidSec` | `10` | seconds between answers to one (requester, tid) |
 | `serveMaxPerMin` | `20` | global answers per minute |
-| `batchMaxBytes` | `40000` | size ceiling of one batch DM |
+| `batchMaxBytes` | `60000` | size ceiling of one batch DM |
+| `controlSweepSec` | `10` | worker only: longest gap between scans for thread control records when the inbox watcher is quiet |
 | `negativeCacheSec` | `600` | do not re-ask a peer for the same mid within this time |
 | `maxResends` | `3` | sender-driven resends per (mid, recipient) |
 | `strikesToIgnore` | `3` | invalid batch entries before a peer is ignored |
@@ -636,6 +637,33 @@ converted like any queued item.
 * A **multi-party** thread (3 or more participants) can only be started when every other participant is thread-capable.
 * A legacy sender's plain DMs are always handled as before.
 
+### 7.8 Authorization, skill and merge handling (classifier and worker)
+
+* **Skill enforcement uses `thread.skill`.** In a thread envelope the signed skill is `thread.skill`; a top-level `skill` is rejected
+  by the strict schema and is **ignored** by `classify-inbound.sh` when a `thread` object is present. The classifier derives the
+  requested capability from `thread.skill` only, then applies the usual rules: the sender must hold that capability (else `chat`)
+  and a destructive capability (`review-merge-pr`, `rebuild-reload-service`) never wakes the headless worker (legacy owner-confirm
+  path). The service re-checks: a signed skill that differs from `verdict.skill` is skipped with flag `skill_mismatch`.
+* **Content guard covers the topic.** For a thread envelope the SIF scan sees `text`, a newline and the genesis `thread.topic`, so a
+  flagged topic quarantines the message (the topic enters every later prompt).
+* **`a2a.thread.merge`** carries no text. It is queued for the worker (where it becomes context only, never a wake) **only when
+  `a2a-wake.json` has `thread.enabled == true`**; otherwise it is recorded `loop_suppressed {ignored:true}`.
+* **Authorization is re-checked at send time.** Before the worker pump (or `a2a-thread resend` / `a2a-send`) transmits any queued
+  thread byte (`thread-msg`, `thread-ctl`, `reply_cc`, and a `reply` carrying a thread header) it asks that the recipient is
+  **currently** an authorized peer with `chat` (registry read uncached, and `svc.canSendTo`). A recipient that was revoked after the
+  message was queued gets nothing: the outbox record is `held` with `lastError: recipient_not_authorized`, the manifest recipient
+  is `failed` (outstanding, not final) and a log line is written. After re-authorizing, `a2a-thread.sh resend` re-arms exactly those
+  held records (a record held by the outbound content guard is never re-armed this way). Legacy kinds (plain reply, receipt) are unaffected.
+* **One outbox claim protocol.** The worker pump and the CLI both claim a record by moving `pending` to `sending` with `sendingAt` and a
+  `claimToken` inside the per-record lock, then verify their token won. A `sending` claim older than 120 s belongs to a crashed
+  sender and is reclaimed by either side. A concurrent worker and CLI therefore send a record exactly once.
+* **Reply pin is honoured everywhere.** `recover()` re-emits a record whose signed reply is already pinned (states `leased`,
+  `dispatched`, `started`, `finished`) from the pin (`recovered_from_reply_pin`) before it consults harness history, so a pinned
+  reply is never left `ambiguous`. `emit()` never falls back to a plain reply once a pin exists (it heals and relies on the pin), and
+  never on `unauthorized_participants` / `not_participant` (no reply at all; the ledger gets a `reply_refused` event).
+* **Hot-path cost.** The worker's 2 s thread tick calls `tick()` only; control records are scanned when the inbox watcher fires or at
+  most every `thread.controlSweepSec` (default 10 s), through a stat-keyed cache so an unchanged 3,000-record spool is not re-parsed.
+
 ## 8. Security model and threats
 
 Transport (NIP-17/59) authenticates the sender of a direct delivery; the signature authenticates forwarded copies. Thread
@@ -652,7 +680,7 @@ messages never bypass `classify-inbound.sh`. Peer text, including topic and exce
 | History privacy | serving requires an authorized participant on both sides; only that thread; unknown/unauthorized get silence | any participant can re-share what it received with other participants (inherent) |
 | Replay | dedup by `mid` and by relay event id; same `mid` is never delivered twice; `tid` binds commits | a replayed message is accepted as a duplicate and ignored; timestamps do not stop a replay of a never-seen message |
 | Timestamp forgery | `ts` is display/tie-break only; never security, causality or recovery windows | misleading display order among concurrent messages |
-| Amplification (a small request causing a large response, or reflection) | serve limits (5 batch DMs x 40 000 bytes per request, 1 per 10 s per (requester, tid), 20/min), silence for non-participants, responses go only to the authenticated requester | up to ~200 KB per allowed request from a participant |
+| Amplification (a small request causing a large response, or reflection) | serve limits (5 batch DMs x 60 000 bytes per request, 1 per 10 s per (requester, tid), 20/min), silence for non-participants, responses go only to the authenticated requester | up to ~300 KB per allowed request from a participant |
 | Authorization drift (a participant revoked mid-thread) | authorization is rechecked at send, serve and delivery; revoked authors resolve as `opaque` | messages from them already delivered stay in history |
 | Loss of deniability | documented trade-off | signatures prove authorship to any third party who sees the message |
 
@@ -774,7 +802,7 @@ Where the code and `a2a-threads-design.md` differ, the code wins.
 | Legacy-reply annotations | thread-less replies attach as local annotations | **not implemented**: a thread-less reply is an ordinary message |
 | Peer capability | learned from a valid thread header | learned only from a valid **direct** header (not from recovered copies) or `a2a-thread.sh peer --capable` |
 | Doctor | "lists undelivered (mid, recipient) pairs" | the doctor reports counts and age; the pairs are listed by `a2a-thread.sh pending` |
-| Retention | "follows `A2A_RETENTION_DAYS`" | `ThreadStore.redactOld` exists but is not scheduled; only spool records are redacted by the daemon |
-| Resend for messages that never get a receipt | resend when no receipt arrives | replies and merges are sent with `receipts:false`, and so are `--no-receipts` messages; the recipient never sends a receipt for them, so they stay `relay_accepted`, are resent up to 3 times (harmless, deduplicated by `mid`) and appear in `thread_pending_recipients` after 300 s |
+| Retention | "follows `A2A_RETENTION_DAYS`" | the worker schedules `ThreadStore.redactOld(A2A_RETENTION_DAYS)` hourly (default 30 days; content is redacted, ids and skeleton are kept for dedup); the daemon redacts spool records |
+| Resend for messages that never get a receipt | resend when no receipt arrives | replies and merges are sent with `receipts:false`, and so are `--no-receipts` messages. A `relay_accepted` recipient of such a message is **done** (no receipt will ever come): it is not resent and is not counted in `thread_pending_recipients` |
 | Recipient capability at send | recipients must be "thread-capable at send time" | only a new thread with more than two participants checks capability; a reply into an existing thread checks authorization only (resend and sync still skip non-capable peers) |
-| CI | test suites listed | `.github/workflows/ci.yml` lists `test/a2a-thread-worker.test.mjs`, which was not present when this guide was written (the step reports `MISSING` and fails until it lands) |
+| CI | test suites listed | `.github/workflows/ci.yml` runs every thread suite including `test/a2a-thread-worker.test.mjs` and the shell test `test/a2a-thread-classifier.test.sh` |

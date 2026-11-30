@@ -279,7 +279,29 @@ t('validateControl: sync / batch accept and reject', () => {
   assert.equal(rr({ ...batch, part: 3 }), 'bad_part');
   assert.equal(rr({ ...batch, part: 0 }), 'bad_part');
   assert.equal(rr({ ...batch, of: 6, part: 1 }), 'bad_part');
-  assert.equal(rr({ ...batch, messages: [G.json, G.json, G.json, G.json, 'x'.repeat(40000)] }), 'too_large');
+  assert.equal(rr({ ...batch, messages: [G.json, G.json, G.json, G.json, 'x'.repeat(60000)] }), 'too_large');
+});
+
+
+// A12: batches carry envelope OBJECTS and may exceed MAX_ENVELOPE_BYTES (one maximum envelope must always fit one batch)
+t('limits: batch ceiling 60000 (< NIP-44 65535), envelope stays 40000; a ~40 KB envelope fits a batch', () => {
+  assert.equal(LIMITS.MAX_ENVELOPE_BYTES, 40000); assert.equal(LIMITS.MAX_BATCH_BYTES, 60000);
+  let n = 0; let big = null;
+  for (let c = 4000; c < 6000; c += 40) {                      // control chars cost 6 bytes each once JSON-escaped
+    try { big = buildMessage({ privHex: sk('alice'), kind: 'a2a.message', tid: G.tid, parents: [G.mid], to: [B], ts: TS + 5, text: 'x'.repeat(16000 - c) + '\u0001'.repeat(c) }); n = c; } catch { break; }
+  }
+  assert.ok(big && Buffer.byteLength(big.json) > 39000 && Buffer.byteLength(big.json) <= 40000, `envelope ${big && Buffer.byteLength(big.json)} B`);
+  const asObj = { a2a: 1, kind: 'a2a.thread.batch', rid: 'abcdefgh12', tid: G.tid, messages: [big.envelope], part: 1, of: 1 };
+  const bytes = Buffer.byteLength(JSON.stringify(asObj));
+  assert.ok(bytes > 39000 && bytes < 41000, `object entry adds no escaping overhead (${bytes})`);
+  const vo = validateControl(JSON.stringify(asObj), { transportSender: A }); assert.ok(vo.ok, vo.reason);
+  assert.ok(validateEnvelope(vo.ctl.messages[0]).ok, 'the object entry re-validates as an envelope');
+  const asStr = { ...asObj, messages: [big.json] };            // the OLD shape (JSON string entries) double-escapes and blows the ceiling
+  assert.ok(Buffer.byteLength(JSON.stringify(asStr)) > bytes + 1000);
+  assert.ok(validateControl(JSON.stringify({ ...asObj, messages: [big.envelope, G.envelope] }), { transportSender: A }).ok, 'two entries (~40.9 KB) still parse');
+  assert.equal(validateControl(JSON.stringify({ ...asObj, messages: [big.envelope, big.envelope] }), { transportSender: A }).ok, false, 'over 60000 is too_large');
+  assert.equal(strictParse('x'.repeat(40001)).reason, 'too_large', 'envelope parse ceiling unchanged');
+  void n;
 });
 
 // ------------------------------------------------------------ synthetic messages for graph tests

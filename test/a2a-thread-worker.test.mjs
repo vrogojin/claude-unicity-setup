@@ -56,7 +56,7 @@ function mkProject({ thread = {}, enableThreads = true, wake = {}, authorize = [
   for (const [i, p] of authorize.entries()) { reg('upsert-pending', '--pubkey', p.hex, '--name', `peer-${i}-${hex8(p.hex)}`, '--intro', 'hi'); reg('authorize', p.hex, 'chat'); }
   const cfg = { version: 1, enabled: true, harness, workspace: ws, session: 'a2a-test', timeoutSec: 8, sweepSec: 3600, backoffSec: [0.01], replyBackoffMs: 10, maxDispatchAttempts: 2, maxReplyAttempts: 3,
     claude: { bin: join(HERE, 'lib/fake-claude.mjs'), projectsDir: join(base, 'projects') }, codex: { bin: join(HERE, 'lib/fake-codex.mjs') },
-    ...(enableThreads ? { thread: { enabled: true, gapTimeoutSec: 1.5, catchUpSec: 3600, receiptWaitSec: 2, ...thread } } : {}), ...wake };
+    ...(enableThreads ? { thread: { enabled: true, gapTimeoutSec: 1.5, catchUpSec: 3600, receiptWaitSec: 2, controlSweepSec: 0.4, ...thread } } : {}), ...wake };
   writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify(cfg));
   const readJsonl = (f) => (existsSync(f) ? readFileSync(f, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   const P = { base, project, ws, reg, ib: new Inbox(inboxRootFor(project)), store: new ThreadStore(inboxRootFor(project)), hooks: join(project, '.claude/hooks'),
@@ -91,7 +91,7 @@ function stageCtl(P, from, kind, bodyObj) {
   return id;
 }
 const syncBody = (tid, o = {}) => ({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid${String(++seq).padStart(8, '0')}`, tid, heads: [], want: [], ...o });
-const batchBody = (tid, raws, o = {}) => ({ a2a: 1, kind: 'a2a.thread.batch', rid: `rid${String(++seq).padStart(8, '0')}`, tid, messages: raws, part: 1, of: 1, ...o });
+const batchBody = (tid, raws, o = {}) => ({ a2a: 1, kind: 'a2a.thread.batch', rid: `rid${String(++seq).padStart(8, '0')}`, tid, messages: raws.map((r) => JSON.parse(r)), part: 1, of: 1, ...o });
 
 async function mkWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
@@ -399,7 +399,7 @@ await t('10. thread control is served by the WORKER while a long harness turn ru
     assert.ok(!P.log().some((e) => e.ev === 'done'), 'the harness turn has NOT finished yet');
     assert.equal(stateOf(P, id), 'started');
     const b = batches()[0]; assert.equal(b.to, P1.hex); assert.equal(b.env.tid, g.tid);
-    assert.ok(b.env.messages.includes(g.json), 'the batch carries the stored raw genesis');
+    assert.ok(b.env.messages.some((x) => (typeof x === 'string' ? x : JSON.stringify(x)) === g.json || JSON.stringify(x) === JSON.stringify(JSON.parse(g.json))), 'the batch carries the stored genesis');
     assert.equal(P.ib.get(okSync).applied, true);
     assert.equal(P.ib.get(nonPart).applied, true); assert.equal(P.ib.get(stranger).applied, true);
     assert.deepEqual(P.sent().filter((x) => x.to === P2.hex || x.to === P4.hex), [], 'no output for a non-participant / unauthorized requester');
@@ -418,6 +418,10 @@ await t('11. batch from a participant carrying a third participant\'s message =>
   const w = await mkWorker(P);
   try {
     assert.ok(await until(w, () => stateOf(P, gid) === 'context_only'));
+    // a batch is only accepted when it answers a sync WE sent or a live gap: P1 cites m11 (addressed to P3, so context-only) => placeholder
+    const cite = child(P1, g.tid, [g.mid, m.mid], [P3.hex], { text: 'cites m11' });
+    const cid = recvT(P, P1, cite);
+    assert.ok(await until(w, () => ['context_only', 'queued'].includes(stateOf(P, cid)) && P.store.loadPlaceholders(g.tid)[m.mid] !== undefined));
     const good = stageCtl(P, P1, 'a2a.thread.batch', batchBody(g.tid, [m.json]));
     const j = JSON.parse(m2.json); j.thread.sig = (j.thread.sig[0] === '0' ? '1' : '0') + j.thread.sig.slice(1);
     const evil = stageCtl(P, P1, 'a2a.thread.batch', batchBody(g.tid, [JSON.stringify(j)]));
@@ -483,6 +487,176 @@ await t('13. doctor is read-only and prints the thread section', async () => {
   const Q = mkProject({ enableThreads: false });
   const r2 = spawnSync('node', [join(REPO, 'lib', 'a2a-doctor.mjs'), '--project', Q.project, '--json'], { encoding: 'utf-8', env: process.env, timeout: 30000 });
   assert.equal(JSON.parse(r2.stdout).threads, undefined);
+});
+
+// ====================================================================================================  review-fix regressions
+const outboxFiles = (P) => readdirSync(P.ib.dirs.outbox).filter((f) => f.endsWith('.json'));
+const sifStub = (P) => writeFileSync(join(P.hooks, 'sif-guard.sh'), '#!/bin/bash\nB="$(cat)"\ncase "$B" in *EVIL*) echo \'{"decision":"quarantine"}\'; exit 10;; esac\necho \'{"decision":"pass"}\'; exit 0\n', { mode: 0o755 });
+async function ownThreadMessage(P, to = [P1.hex], text = 'hello peer') {
+  const rt = await openThreadRuntime({ project: P.project, hooksDir: P.hooks, helper: join(HERE, 'lib/fake-helper.mjs'), requireSigning: true });
+  const made = rt.svc.createMessage({ tid: null, topic: 'sendtime', participants: [SELFX, ...to].sort(), to, text, receipts: true });
+  rt.close(); return made;
+}
+
+await t('14. send-time authorization: a recipient revoked after queueing never receives the bytes (worker pump, also after restart)', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const made = await ownThreadMessage(P);
+  assert.equal(P.ib.outboxList((o) => o.state === 'pending').length, 1);
+  P.reg('deny', P1.hex);                                                             // revoked AFTER the message was queued
+  for (let round = 0; round < 2; round++) {                                         // 2nd round = restarted worker
+    const w = await mkWorker(P);
+    try { await w.pump(); await sleep(100); await w.pump(); } finally { w.stop(); }
+    assert.deepEqual(P.sent(), [], `nothing transmitted (round ${round})`);
+  }
+  const o = P.ib.outboxList()[0];
+  assert.equal(o.state, 'held'); assert.equal(o.lastError, 'recipient_not_authorized'); assert.equal(o.attempts, 0);
+  const st = P.store.getOutManifest(made.tid, made.mid).state[P1.hex].state;
+  assert.equal(st, 'failed', 'manifest recipient marked failed (outstanding, not final)');
+  assert.ok(P.store.pendingRecipients().some((p) => p.mid === made.mid && p.recipient === P1.hex));
+});
+
+await t('14b. send-time authorization: legacy (non-thread) outbox kinds are unaffected', async () => {
+  const P = mkProject({ authorize: [] });                                            // P1 is NOT authorized
+  const w = await mkWorker(P);
+  try {
+    P.ib.outboxPut({ id: 'a1'.repeat(16), kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'x', text: 'plain legacy reply' }) });
+    await w.pump();
+  } finally { w.stop(); }
+  assert.equal(P.sent().length, 1);
+});
+
+await t('15. a held reply_cc (msgId = reply mid, no inbox record) does not end the pump pass: later records still go out', async () => {
+  const P = mkProject({ authorize: [P1, P2] }); sifStub(P);
+  const w = await mkWorker(P);
+  try {
+    const th = { tid: 'a'.repeat(64), v: 1 };
+    P.ib.outboxPut({ id: 'b1'.repeat(16), kind: 'reply_cc', to: P2.hex, convId: 'a'.repeat(64), msgId: 'd'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'd'.repeat(64), text: 'EVIL cc', thread: th }) });
+    await sleep(15);
+    P.ib.outboxPut({ id: 'b2'.repeat(16), kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'y', text: 'fine' }) });
+    await w.pump();
+  } finally { w.stop(); }
+  assert.equal(P.ib.outboxList((o) => o.id === 'b1'.repeat(16))[0].state, 'held');
+  assert.equal(P.sent().length, 1, 'the later record was still sent'); assert.equal(P.sent()[0].to, P1.hex);
+});
+
+await t('16. outbox claim: worker and a racing second sender send each record exactly once; a crashed sender\'s stale claim is reclaimed', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const ids = [];
+  for (let i = 0; i < 12; i++) { const id = (i.toString(16).padStart(2, '0')).repeat(16); ids.push(id); P.ib.outboxPut({ id, kind: 'receipt', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id, stage: 'received' }) }); }
+  const racer = join(P.base, 'racer.mjs'); const claimed = join(P.base, 'racer.claimed');
+  writeFileSync(racer, `import { Inbox } from ${JSON.stringify(join(REPO, 'lib/a2a-inbox.mjs'))}; import { claimOutbox } from ${JSON.stringify(join(REPO, 'lib/a2a-thread-runtime.mjs'))};
+import { appendFileSync } from 'node:fs'; const ib = new Inbox(${JSON.stringify(inboxRootFor(P.project))});
+for (const id of ${JSON.stringify(ids)}) { const o = claimOutbox(ib, id); if (!o) continue; appendFileSync(${JSON.stringify(claimed)}, id + '\\n'); await new Promise((r) => setTimeout(r, 120)); ib.outboxUpdate(id, (x) => { x.state = 'sent'; delete x.sendingAt; delete x.claimToken; return x; }); }`);
+  const w = await mkWorker(P);
+  try {
+    const child = new Promise((res) => { const c = spawnSync ? null : null; res(c); });
+    const { spawn } = await import('node:child_process');
+    const cp = spawn('node', [racer], { env: process.env, stdio: 'ignore' }); const done = new Promise((r) => cp.on('close', r));
+    await sleep(40);
+    for (let i = 0; i < 4; i++) { await w.pump(); await sleep(30); }
+    await done; void child;
+  } finally { w.stop(); }
+  const byRacer = existsSync(claimed) ? readFileSync(claimed, 'utf-8').trim().split('\n').filter(Boolean) : [];
+  const byWorker = P.sent().map((s) => s.env.id);
+  for (const id of ids) assert.equal(byRacer.filter((x) => x === id).length + byWorker.filter((x) => x === id).length, 1, `record ${id.slice(0, 4)} sent exactly once`);
+  assert.ok(byRacer.length > 0 && byWorker.length > 0, `both senders took part (racer ${byRacer.length}, worker ${byWorker.length})`);
+  // stale claim from a crashed sender is reclaimed by the worker; a FRESH claim is left alone
+  const P2p = mkProject({ authorize: [P1] }); const w2 = await mkWorker(P2p);
+  try {
+    const mk = (id) => P2p.ib.outboxPut({ id, kind: 'receipt', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id, stage: 'received' }) });
+    const stale = 'ee'.repeat(16); const fresh = 'ff'.repeat(16); mk(stale); mk(fresh);
+    P2p.ib.outboxUpdate(stale, (x) => { x.state = 'sending'; x.sendingAt = Date.now() - 130000; x.claimToken = 'dead'; return x; });
+    P2p.ib.outboxUpdate(fresh, (x) => { x.state = 'sending'; x.sendingAt = Date.now() - 5000; x.claimToken = 'live'; return x; });
+    await w2.pump();
+    assert.equal(P2p.ib.outboxList((o) => o.id === stale)[0].state, 'sent'); assert.equal(P2p.ib.outboxList((o) => o.id === fresh)[0].state, 'sending');
+    assert.deepEqual(P2p.sent().map((s) => s.env.id), [stale]);
+  } finally { w2.stop(); }
+});
+
+// A finished/dispatched record whose signed reply is already pinned must be recovered from the pin, never left ambiguous.
+async function pinScenario(mutate, minReplies = 2) {
+  const P = mkProject({ authorize: [P1] });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:pin' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  try { assert.ok(await until(w, stageDone(P, id, 'replied'))); } finally { w.stop(); }
+  const first = replies(P); assert.equal(first.length, 1); const body0 = first[0].body;
+  assert.ok(P.store.getReplyPin(g.tid, g.mid), 'reply is pinned');
+  rmSync(join(P.base, 'projects'), { recursive: true, force: true }); rmSync(join(P.base, 'store'), { recursive: true, force: true });   // harness history is gone: only the pin can recover it
+  mutate(P, id);
+  const invokesBefore = P.invokes();
+  const w2 = await mkWorker(P);                                                     // start() runs recover()
+  try { assert.ok(await until(w2, stageDone(P, id, 'replied'), 8000), `recovered (state ${stateOf(P, id)})`); } finally { w2.stop(); }
+  assert.equal(P.invokes(), invokesBefore, 'harness not re-run');
+  const all = replies(P); assert.ok(all.length >= minReplies && all.every((r) => r.body === body0), 'identical pinned bytes, no second reply identity');
+  assert.notEqual(stateOf(P, id), 'ambiguous');
+  return { P, id };
+}
+const rewindRec = (state, drop) => (P, id) => P.ib.update(id, (r) => { r.state = state; for (const s of drop) delete r.stages[s]; return r; });
+await t('17a. recover(): crash after pinReply, before any outbox record => re-queued from the pin (never ambiguous)', async () => {
+  await pinScenario((P, id) => { rewindRec('dispatched', ['finished', 'reply_queued', 'replied'])(P, id); for (const f of outboxFiles(P)) rmSync(join(P.ib.dirs.outbox, f)); });
+});
+await t('17b. recover(): crash after the outbox write, before reply_queued (state finished, no answer recorded) => recovered from the pin', async () => {
+  await pinScenario(rewindRec('finished', ['reply_queued', 'replied']), 1);   // the outbox record survived and is already sent
+});
+await t('17c. recover(): a leased record with a pin is also completed from the pin', async () => {
+  await pinScenario((P, id) => { rewindRec('leased', ['dispatched', 'started', 'finished', 'reply_queued', 'replied'])(P, id); for (const f of outboxFiles(P)) rmSync(join(P.ib.dirs.outbox, f)); });
+});
+
+await t('18a. emit(): failure AFTER the pin never downgrades to a plain reply (one reply identity)', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:nodowngrade' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  const orig = w.threads.prepareReply.bind(w.threads);
+  w.threads.prepareReply = (rec, text) => { orig(rec, text); const e = new Error('simulated crash after the outbox write'); e.code = 'io'; throw e; };
+  try { assert.ok(await until(w, stageDone(P, id, 'replied'))); } finally { w.stop(); }
+  const r = replies(P); assert.equal(r.length, 1, 'exactly one reply'); assert.ok(r[0].env.thread && r[0].env.thread.tid === g.tid, 'it is the signed thread reply');
+  assert.equal(P.ib.outboxList((o) => o.id === sha(`reply|${id}`).slice(0, 32)).length, 0, 'no plain-reply outbox record was created');
+});
+await t('18b. emit(): an authorization refusal (revoked author) sends NO reply at all (not even a plain one) and the ledger records why', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:revoked' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  w.threads.prepareReply = () => { const e = new Error('unauthorized addressee'); e.code = 'unauthorized_participants'; throw e; };
+  try { await until(w, () => !!P.ib.get(id).stages.finished); await sleep(300); await w.pump(); } finally { w.stop(); }
+  assert.deepEqual(P.sent().filter((x) => x.to === P1.hex && x.env?.kind === 'a2a.reply'), [], 'no reply to the revoked author');
+  assert.equal(P.ib.outboxList((o) => o.kind !== 'receipt').length, 0);
+  assert.ok(P.ib.get(id).events.some((e) => e.stage === 'reply_refused' && /unauthorized_participants/.test(e.reason)), 'ledger records the reason');
+});
+await t('18c. emit(): author revoked while the turn runs => nothing is ever sent to the author', async () => {
+  const P = mkProject({ authorize: [P1] }); P.ctl({ delayMs: 1200 });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:revoke-mid-turn' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  try {
+    const dp = w.drain();
+    const t0 = Date.now(); while (!P.log().some((e) => e.ev === 'init') && Date.now() - t0 < 5000) await sleep(30);
+    P.reg('deny', P1.hex);
+    await dp; await sleep(300); await w.pump();
+  } finally { w.stop(); }
+  assert.deepEqual(P.sent().filter((x) => x.to === P1.hex && x.env?.kind === 'a2a.reply'), []);
+  assert.notEqual(stateOf(P, id), 'replied');
+});
+
+await t('19. thread tick cost stays small with a 3,000-record spool (cached scan; no full parse per tick)', async () => {
+  const P = mkProject({ authorize: [P1], thread: { controlSweepSec: 10 } });
+  for (let i = 0; i < 3000; i++) {
+    const id = sha(`bulk${i}`); const rec = { v: 1, id, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `b${i}`, text: 'x'.repeat(300) }), receivedAt: new Date(1700000000000 + i).toISOString(), state: 'replied', stages: { received: 'x' }, events: [], attempts: {}, verdict: { wake: true, kind: 'a2a.message' } };
+    writeFileSync(join(P.ib.dirs.inbox, `${id}.json`), JSON.stringify(rec));
+  }
+  const w = await mkWorker(P);
+  try {
+    let t0 = Date.now(); w.threadControl(); await w.tcchain; const cold = Date.now() - t0;
+    t0 = Date.now(); w.threadControl(); await w.tcchain; const warm = Date.now() - t0;
+    t0 = Date.now(); for (let i = 0; i < 5; i++) w.threadTick(); await w.tcchain; const ticks = Date.now() - t0;
+    t0 = Date.now(); P.ib.list(() => true); const naive = Date.now() - t0;
+    console.log(`        (3000 records: naive full parse ${naive} ms, cached scan cold ${cold} ms / warm ${warm} ms, 5 ticks ${ticks} ms)`);
+    assert.ok(warm < Math.max(150, naive * 0.6), `warm scan ${warm} ms vs naive ${naive} ms`);
+    assert.ok(ticks < 100, `5 idle ticks cost ${ticks} ms (the control sweep is skipped between the 10 s windows)`);
+    const t1 = Date.now(); const q = w.scanInbox((r) => r.state === 'queued'); assert.equal(q.length, 0); assert.ok(Date.now() - t1 < Math.max(150, naive * 0.6));
+  } finally { w.stop(); }
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

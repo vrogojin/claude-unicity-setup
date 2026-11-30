@@ -229,6 +229,52 @@ await t('claim: a running worker pump is not double-sent (state sending is skipp
   assert.ok(claimOutbox(P.ib, id));                                            // crashed sender: reclaimable
 });
 
+await t('send-time authorization: CLI resend never transmits to a recipient revoked since queueing; re-authorizing re-arms it', async () => {
+  const P = mkProject({ authorize: [P1] });
+  P.store.setPeer(P1, { capable: true });
+  P.env.FAKE_HELPER_FAIL_FIRST = '1';
+  const r = P.send(['--new-thread', '--topic', 'Revoke', '--to', 'peer-1', '--text', 'queued then revoked']);
+  assert.equal(r.status, 2); const out = JSON.parse(r.stdout);
+  assert.equal(P.sent().length, 1);                                         // the one failed attempt
+  P.reg('deny', P1);                                                        // revoked while the record sits pending
+  P.env.FAKE_HELPER_FAIL_FIRST = '0';
+  const rs = await cli(P, 'resend', '--json');
+  assert.equal(rs.code, 2); const rj = JSON.parse(rs.out);
+  assert.equal(rj.resent[0].relayAccepted, false); assert.equal(rj.resent[0].error, 'recipient_not_authorized');
+  assert.equal(P.sent().length, 1, 'nothing more was transmitted');
+  const o = P.ib.outboxList()[0]; assert.equal(o.state, 'held'); assert.equal(o.lastError, 'recipient_not_authorized');
+  assert.equal(P.store.getOutManifest(out.tid, out.mid).state[P1].state, 'failed');
+  const again = await cli(P, 'resend', '--json'); assert.equal(again.code, 2); assert.equal(P.sent().length, 1);
+  P.reg('authorize', P1, 'chat', '--owner');                                // owner re-authorizes: the held record can now be re-sent
+  const ok = await cli(P, 'resend', '--json'); assert.equal(ok.code, 0, ok.err + ok.out);
+  assert.equal(P.sent().length, 2); assert.equal(P.ib.outboxList()[0].state, 'sent');
+});
+
+await t('send-time authorization: sendOutboxRecord with a refusing canSendTo holds the record and never calls send (direct runtime API)', async () => {
+  const { sendOutboxRecord, claimOutbox } = await import('../lib/a2a-thread-runtime.mjs');
+  const P = mkProject({ authorize: [] });
+  const id = 'd'.repeat(32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
+  const o = claimOutbox(P.ib, id); let called = 0;
+  const r = await sendOutboxRecord({ inbox: P.ib, store: P.store, o, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => { called++; return { ok: true, eventId: 'e'.repeat(64) }; }, canSendTo: () => false });
+  assert.equal(called, 0); assert.equal(r.held, true); assert.equal(P.ib.outboxList()[0].state, 'held');
+  // legacy kinds are not gated
+  const id2 = 'e'.repeat(32); P.ib.outboxPut({ id: id2, kind: 'receipt', to: P1, convId: 'c', msgId: 'm', body: '{}' });
+  const o2 = claimOutbox(P.ib, id2);
+  const r2 = await sendOutboxRecord({ inbox: P.ib, store: P.store, o: o2, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => ({ ok: true, eventId: 'e'.repeat(64) }), canSendTo: () => false });
+  assert.equal(r2.relayAccepted, true);
+});
+
+await t('claim protocol: claimed record carries sendingAt + claimToken; an outbound-SIF hold is never re-armed by resend states', async () => {
+  const { claimOutbox, CLAIM_STALE_MS } = await import('../lib/a2a-thread-runtime.mjs');
+  const P = mkProject();
+  const id = 'f'.repeat(32); P.ib.outboxPut({ id, kind: 'reply', to: P1, convId: 'c', msgId: 'm', body: '{}' });
+  const o = claimOutbox(P.ib, id); assert.equal(o.state, 'sending'); assert.ok(o.sendingAt > 0); assert.match(o.claimToken, /^[0-9a-f]{16}$/);
+  assert.equal(CLAIM_STALE_MS, 120000);
+  const id2 = '9'.repeat(32); P.ib.outboxPut({ id: id2, kind: 'reply', to: P1, convId: 'c', msgId: 'm', body: '{}' });
+  P.ib.outboxUpdate(id2, (x) => { x.state = 'held'; x.lastError = 'outbound_sif_quarantine'; return x; });
+  assert.equal(claimOutbox(P.ib, id2, { states: ['pending', 'failed', 'held'] }), null);
+});
+
 // ---------------------------------------------------------------- CLI
 await t('CLI: usage errors and not-found exit codes', async () => {
   const P = mkProject();

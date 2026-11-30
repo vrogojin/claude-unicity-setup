@@ -111,19 +111,29 @@ t('listMessages ordering by (ts, mid)', () => {
   assert.deepEqual(s.listMessages(TID).map((r) => r.msg.mid), [hex('7'), hex('3'), hex('9'), hex('1')]);
   assert.deepEqual(s.listMessages(hex('5')), []);
 });
-t('index: findMessage, rebuild, loss, fallback', () => {
+t('index: findMessage, rebuild, loss, fallback (append-only index.lines)', () => {
   const { root, s } = fresh();
-  const T2 = hex('b');
+  const T2 = hex('b'); const ip = join(root, 'threads', 'index.lines');
   s.putMessage(mk(hex('4')), 'r', prov); s.putMessage(mk(hex('5'), { tid: T2 }), 'r', prov);
   assert.equal(s.findMessage(hex('5')).tid, T2); assert.equal(s.findMessage(hex('4')).msg.mid, hex('4'));
   assert.equal(s.findMessage(hex('6')), null);
-  writeFileSync(join(root, 'threads', 'index.json'), '{"trunc');   // corrupt index
-  assert.equal(s.findMessage(hex('5')).tid, T2, 'falls back to scan when index corrupt');
+  assert.equal(readFileSync(ip, 'utf-8'), `${hex('4')} ${TID}\n${hex('5')} ${T2}\n`, 'one appended line per message');
+  const s2 = new ThreadStore(root);
+  writeFileSync(ip, 'garbage line\n');                                  // corrupt index
+  assert.equal(s2.findMessage(hex('5')).tid, T2, 'falls back to scan when index corrupt');
+  assert.equal(readFileSync(ip, 'utf-8'), `${hex('4')} ${TID}\n${hex('5')} ${T2}\n`, 'rebuilt from msgs/ on corruption');
   assert.equal(s.rebuildIndex(), 2);
-  assert.deepEqual(JSON.parse(readFileSync(join(root, 'threads', 'index.json'), 'utf-8')), { [hex('4')]: TID, [hex('5')]: T2 });
-  writeFileSync(join(root, 'threads', 'index.json'), '{}');       // stale/empty index
-  assert.equal(s.findMessage(hex('4')).tid, TID, 'miss falls back to probe and heals');
-  assert.equal(JSON.parse(readFileSync(join(root, 'threads', 'index.json'), 'utf-8'))[hex('4')], TID);
+  const s3 = new ThreadStore(root);
+  writeFileSync(ip, `${hex('4')} ${TID}\n`);                            // truncated: lost the second entry
+  assert.equal(s3.findMessage(hex('4')).tid, TID);
+  writeFileSync(ip, '');                                               // truncated to nothing
+  assert.equal(s3.findMessage(hex('5')).tid, T2, 'miss falls back to probe and heals');
+  assert.ok(readFileSync(ip, 'utf-8').includes(`${hex('5')} ${T2}`));
+  rmSync(ip);                                                           // index lost entirely
+  assert.equal(new ThreadStore(root).findMessage(hex('4')).tid, TID);
+  // a put does NOT rewrite the file: size grows by exactly one line
+  const before = statSync(ip).size; s.putMessage(mk(hex('6')), 'r', prov);
+  assert.equal(statSync(ip).size - before, 130);
 });
 t('manifests, markRecipient, pendingRecipients', () => {
   const { s } = fresh(); let now = 100; const s2 = new ThreadStore(s.a2aRoot, { now: () => now });
@@ -148,11 +158,12 @@ t('manifests, markRecipient, pendingRecipients', () => {
 t('redactOld keeps skeleton, skips pending/keep/young', () => {
   const { s } = fresh(); const DAY = 86400000; const now = 1.7e12; const s2 = new ThreadStore(s.a2aRoot, { now: () => now });
   const old = now - 60 * DAY;
-  s2.putMessage(mk(hex('1'), { ts: old, parents: [hex('0')] }), 'RAW', prov);
-  s2.putMessage(mk(hex('2'), { ts: old }), 'RAW', prov);          // pending
-  s2.putMessage(mk(hex('3'), { ts: old }), 'RAW', prov);          // keep
-  s2.putMessage(mk(hex('4'), { ts: now - DAY }), 'RAW', prov);    // young
-  s2.putMessage(mk(hex('5'), { ts: Math.floor(old / 1000) }), 'RAW', prov); // seconds-style ts
+  const po = { ...prov, receivedAt: old }; const py = { ...prov, receivedAt: now - DAY };   // retention ages by when WE stored it
+  s2.putMessage(mk(hex('1'), { ts: old, parents: [hex('0')] }), 'RAW', po);
+  s2.putMessage(mk(hex('2'), { ts: old }), 'RAW', po);          // pending
+  s2.putMessage(mk(hex('3'), { ts: old }), 'RAW', po);          // keep
+  s2.putMessage(mk(hex('4'), { ts: now - DAY }), 'RAW', py);    // young
+  s2.putMessage(mk(hex('5'), { ts: Math.floor(old / 1000) }), 'RAW', po); // seconds-style ts
   s2.putOutManifest(TID, hex('2'), { recipients: [B], json: 'J', createdAt: 1 });
   s2.putOutManifest(TID, hex('1'), { recipients: [B], json: 'J', createdAt: 1 }); s2.markRecipient(TID, hex('1'), B, 'receipted');
   s2.pinReply(TID, hex('8'), { mid: hex('1'), json: 'PINNED' });
@@ -224,7 +235,7 @@ t('crash injection: failure before rename/link leaves store consistent', () => {
   assert.equal(s.putMessage(mk(hex('2')), 'r', prov).status, 'new', 'retry succeeds after the failed attempt');
   assert.equal(readdirSync(join(root, 'threads', 'tmp')).length, 0, 'tmp cleaned on failure');
   // crash AFTER the message was created but BEFORE the index update: simulate by deleting the index entry
-  writeFileSync(join(root, 'threads', 'index.json'), JSON.stringify({}));
+  writeFileSync(join(root, 'threads', 'index.lines'), '');
   assert.equal(s.findMessage(hex('1')).tid, TID); assert.equal(s.putMessage(mk(hex('1')), 'r', prov).status, 'dup');
   // lock released after fn throws
   assert.throws(() => s.withThreadLock(TID, () => { throw new Error('inner'); }), /inner/);
@@ -254,6 +265,77 @@ t('receipts:false messages are not "pending" once the relay accepted them (no re
   const mk = (mid, receipts) => { st.putOutManifest(tid, mid, { recipients: ['b'.repeat(64)], json: JSON.stringify({ receipts }), createdAt: Date.now() }); st.markRecipient(tid, mid, 'b'.repeat(64), 'relay_accepted'); };
   mk('1'.repeat(64), false); mk('2'.repeat(64), true);
   const p = st.pendingRecipients(); assert.equal(p.length, 1); assert.equal(p[0].mid, '2'.repeat(64));
+  rmSync(root, { recursive: true, force: true });
+});
+
+
+t('FIX12 redactOld ages by when WE stored it, never by the sender-claimed ts (ts:0 is not blanked)', () => {
+  const { s } = fresh(); const DAY = 86400000; const now = 1.7e12; const s2 = new ThreadStore(s.a2aRoot, { now: () => now });
+  s2.putMessage(mk(hex('1'), { ts: 0 }), 'RAW', { ...prov, receivedAt: now - 1000 });            // peer claims ts:0, arrived a second ago
+  s2.putMessage(mk(hex('2'), { ts: now }), 'RAW', { ...prov, receivedAt: now - 40 * DAY });        // claims "now", stored 40 days ago
+  s2.putMessage(mk(hex('3'), { ts: 0 }), 'RAW', { ...prov, receivedAt: now - 40 * DAY });
+  s2.putOutManifest(TID, hex('3'), { recipients: [B], json: 'J', createdAt: now - 40 * DAY }); s2.markRecipient(TID, hex('3'), B, 'receipted');
+  assert.equal(s2.redactOld(30), 2);
+  assert.equal(s2.getMessage(TID, hex('1')).raw, 'RAW', 'ts:0 young message survives');
+  assert.equal(s2.getMessage(TID, hex('2')).raw, '', 'old by storage time => redacted');
+  assert.equal(s2.getMessage(TID, hex('3')).raw, '');
+});
+t('FIX12 ONE completion predicate: a receipts:false message is done at relay_accepted for pendingRecipients AND redactOld', () => {
+  const { s } = fresh(); const DAY = 86400000; const now = 1.7e12; const s2 = new ThreadStore(s.a2aRoot, { now: () => now }); const old = { ...prov, receivedAt: now - 60 * DAY };
+  const env = (r) => JSON.stringify({ a2a: 1, receipts: r });
+  for (const [m, r] of [[hex('1'), false], [hex('2'), true]]) {
+    s2.putMessage(mk(hex(m[0]), { ts: now }), env(r), old); s2.putOutManifest(TID, m, { recipients: [B], json: env(r), createdAt: now - 60 * DAY }); s2.markRecipient(TID, m, B, 'relay_accepted');
+  }
+  assert.deepEqual(s2.pendingRecipients().map((p) => p.mid), [hex('2')]);
+  assert.equal(s2.redactOld(30), 1, 'the receipts:false one is complete => redactable (old code kept it forever)');
+  assert.equal(s2.getMessage(TID, hex('1')).raw, ''); assert.equal(s2.getMessage(TID, hex('2')).raw, env(true));
+  assert.deepEqual(s2.pendingRecipients().map((p) => p.mid), [hex('2')], 'cache invalidated/consistent after redaction');
+  s2.markRecipient(TID, hex('2'), B, 'failed', { final: true });
+  assert.equal(s2.redactOld(30), 1); assert.deepEqual(s2.pendingRecipients(), []);
+});
+t('FIX16b usage() is a running counter (bumped by writes) that matches a fresh disk walk; redaction invalidates it', () => {
+  const { root, s } = fresh(); const now = 1.7e12; const DAY = 86400000; const s2 = new ThreadStore(root, { now: () => now });
+  s2.usage();                                                                                    // start counting
+  for (let i = 1; i <= 50; i++) s2.putMessage(mk(H(i), { text: 'x'.repeat(2000 + i), author: i % 2 ? A : B }), 'r', { ...prov, receivedAt: now - 60 * DAY });
+  s2.putThreadMeta(TID, { topic: 't' }); s2.putOutManifest(TID, H(1), { recipients: [B], json: 'j', createdAt: 1 }); s2.pinReply(TID, H(2), { mid: H(3), json: 'pin' });
+  const fresh1 = new ThreadStore(root, { now: () => now }).usage(); const u = s2.usage();
+  assert.deepEqual(u.perAuthor, fresh1.perAuthor); assert.deepEqual(u.perThread, fresh1.perThread);
+  assert.equal(u.totalBytes, fresh1.totalBytes, 'running counter == disk walk');
+  const before = s2.usage().totalBytes;
+  assert.ok(s2.redactOld(30) > 0); assert.ok(s2.usage().totalBytes < before, 'recomputed after redaction');
+  // hourly recompute picks up another process' writes
+  let n2 = now; const s3 = new ThreadStore(root, { now: () => n2 }); const base = s3.usage().totalBytes;
+  new ThreadStore(root).putMessage(mk(H(99), { text: 'y'.repeat(5000) }), 'r', prov);
+  assert.equal(s3.usage().totalBytes, base, 'not rescanned within the hour'); n2 += 3600001; assert.ok(s3.usage().totalBytes >= base + 5000);
+});
+t('FIX16c pendingRecipients() cost does not grow with the number of manifests EVER written (2,000 manifests)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-pend-')); let now = 1.7e12; const st = new ThreadStore(root, { now: () => now });
+  const td = join(root, 'threads', TID, 'out'); mkdirSync(td, { recursive: true });
+  const done = (mid) => JSON.stringify({ v: 1, tid: TID, mid, recipients: [B], json: '{"receipts":true}', createdAt: 1, state: { [B]: { state: 'receipted', since: 1, attempts: 1 } } });
+  for (let i = 1; i <= 2000; i++) writeFileSync(join(td, `${H(i)}.json`), done(H(i)));              // 2,000 completed manifests on disk
+  for (let i = 5001; i <= 5005; i++) st.putOutManifest(TID, H(i), { recipients: [A], json: '{"receipts":true}', createdAt: 5 });
+  const t0 = process.hrtime.bigint(); const first = st.pendingRecipients(); const msFirst = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.equal(first.length, 5);
+  const t1 = process.hrtime.bigint(); for (let i = 0; i < 20; i++) st.pendingRecipients(); const msTick = Number(process.hrtime.bigint() - t1) / 1e6 / 20;
+  // what the old implementation paid on EVERY tick: parse every manifest
+  const t2 = process.hrtime.bigint(); const all = st.listOutManifests(); const msOld = Number(process.hrtime.bigint() - t2) / 1e6;
+  console.log(`   timing: rescan ${msFirst.toFixed(1)} ms, cached tick ${msTick.toFixed(2)} ms, old-style full parse ${msOld.toFixed(1)} ms (${all.length} manifests)`);
+  assert.ok(msTick < 20, `cached pendingRecipients ${msTick} ms`);
+  // freshness: a state change by another instance shows up immediately for cached manifests; new manifests after the rescan interval
+  new ThreadStore(root).markRecipient(TID, H(5001), A, 'receipted');
+  assert.equal(st.pendingRecipients().length, 4);
+  new ThreadStore(root).putOutManifest(TID, H(5100), { recipients: [A], json: '{"receipts":true}', createdAt: 5 });
+  assert.equal(st.pendingRecipients().length, 4, 'another process\' new manifest is picked up by the next rescan');
+  now += 61000; assert.equal(st.pendingRecipients().length, 5);
+  st.markRecipient(TID, H(5002), A, 'receipted'); assert.equal(st.pendingRecipients().length, 4, 'own markRecipient updates the cache at once');
+  rmSync(root, { recursive: true, force: true });
+});
+t('FIX16a put cost is O(1): appending to the index never rewrites it (1,500 messages)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-idx-')); const st = new ThreadStore(root);
+  const t0 = Date.now(); for (let i = 1; i <= 1500; i++) st.putMessage(mk(H(i), { text: 'z' }), 'r', prov); const ms = Date.now() - t0;
+  console.log(`   timing: 1,500 putMessage in ${ms} ms (index lines ${readFileSync(join(root, 'threads', 'index.lines'), 'utf-8').split('\n').length - 1})`);
+  assert.equal(readFileSync(join(root, 'threads', 'index.lines'), 'utf-8').split('\n').length - 1, 1500);
+  assert.equal(new ThreadStore(root).findMessage(H(1234)).tid, TID);
   rmSync(root, { recursive: true, force: true });
 });
 

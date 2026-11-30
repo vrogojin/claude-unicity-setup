@@ -171,6 +171,7 @@ The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; i
 | `thread_ignored_peers` | a peer sent repeated invalid thread data and is ignored for 1 h | `bash .claude/hooks/a2a-thread.sh verify <tid>`; check the sender |
 | `thread_stats_unavailable` | the thread stores could not be read | check `.claude/agent/a2a/threads` and the `thread` config |
 | `thread_signing_unavailable` / `thread_runtime_failed` (worker status) | no signing key (cannot create or answer thread messages) / thread layer failed to start (thread gating off) | make `sphere-helper signing-key` work for the identity; read the worker log |
+| outbox record `held` with `lastError: recipient_not_authorized` | a thread recipient was revoked (or lost `chat`) after the message was queued; nothing was sent | `/authorize-agent <name> chat` then `bash .claude/hooks/a2a-thread.sh resend` (a record held by the outbound content guard is not re-armed) |
 | CLI exit codes of `a2a-thread.sh` | 0 ok, 2 usage/refusal or resend left a recipient undelivered, 3 not found, 4 `verify` found problems | read the printed reason |
 
 Wake only ever fires for **authorized, opted-in direct messages** — never group chatter, never unknown or denied peers, never the destructive capabilities (`rebuild-reload-service`, `review-merge-pr`), which stay on the owner-confirmed path.
