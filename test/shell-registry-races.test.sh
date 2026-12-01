@@ -37,6 +37,8 @@ if (cmd === 'check-messages') {
   try { process.stdout.write(readFileSync(dir + 'stub-poll.json', 'utf-8')); } catch { process.stdout.write('{"messages":[]}'); }
 }
 JS
+  # a2a-wake.sh takes LIB from the helper's directory and now calls lib/a2a-worker.mjs (check-workspace): link the real modules next to the fake helper
+  for _f in "$REPO"/lib/*.mjs; do _b="$(basename "$_f")"; [ -e "$L/$_b" ] || ln -s "$_f" "$L/$_b"; done
   printf '{"public_key":"02%s","npub":"npub1selfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}' "$SELF" > "$P/.claude/agent/identity.json"
   printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
   HK="$P/.claude/hooks"
@@ -312,7 +314,7 @@ chk "1c: ...but the owner can authorize it by pubkey" '[ "$(bash "$RG" status "$
 export AGENT_REGISTRY_FILE="$P/.claude/agent/k3d.json"
 bash "$RG" upsert-pending --pubkey "$FFFF" --name erin >/dev/null
 bash "$RG" authorize "$TEAMM" chat --owner >/dev/null; bash "$RG" set-name "$TEAMM" erin >/dev/null
-chk "1c: by-name resolution prefers the verified entry" '[ "$(bash "$RG" get erin | jq -r .pubkey)" = "$TEAMM" ]'
+chk "1c: a name shared by a verified and a pending entry is AMBIGUOUS for get (no verified-wins)" '! bash "$RG" get erin >/dev/null 2>&1'
 # 1e: control characters are normalised BEFORE the comparison
 export AGENT_REGISTRY_FILE="$P/.claude/agent/k4.json"
 bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: alice" >/dev/null
@@ -321,6 +323,62 @@ chk "1e: ali<ctrl>ce is stored as alice and flagged as impersonating" '[ "$(jq -
 CTLN="$(printf 'AL\001ICE')"
 chk "1e: find-name normalises its argument too" '[ "$(bash "$RG" find-name "$CTLN" | jq length)" -ge 1 ]'
 chk "1e: whitespace-collapsed name matches" '[ "$(bash "$RG" find-name "  alice  " | jq length)" -ge 1 ]'
+# 1f: impersonator vs the real teammate: by-name deny/authorize must NEVER pick either
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k7.json"
+bash "$RG" authorize "$TEAMM" chat,consult --owner --note "teammate: alice" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name alice >/dev/null
+bash "$RG" deny alice >/dev/null 2>"$TMP/k.err"; RCK=$?
+chk "1f: deny <shared name> is refused (non-zero), names the public key" '[ "$RCK" != 0 ] && grep -qi "public key" "$TMP/k.err" && grep -q "$FFFF" "$TMP/k.err" && grep -q "$TEAMM" "$TMP/k.err"'
+chk "1f: the teammate keeps status+capabilities, the stranger stays pending" '[ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" get "$TEAMM" | jq -c .capabilities)" = "[\"chat\",\"consult\"]" ] && [ "$(bash "$RG" status "$FFFF")" = pending ]'
+bash "$RG" authorize alice chat --owner >/dev/null 2>"$TMP/k.err"; RCK=$?
+chk "1f: authorize <shared name> is refused too; teammate caps untouched" '[ "$RCK" != 0 ] && grep -qi "public key" "$TMP/k.err" && [ "$(bash "$RG" get "$TEAMM" | jq -c .capabilities)" = "[\"chat\",\"consult\"]" ] && [ "$(bash "$RG" status "$FFFF")" = pending ]'
+bash "$RG" set-name alice zed >/dev/null 2>&1; RCK=$?
+chk "1f: set-name <shared name> is refused" '[ "$RCK" != 0 ]'
+bash "$RG" deny "$FFFF" >/dev/null 2>&1
+chk "1f: deny BY PUBLIC KEY denies exactly the impostor" '[ "$(bash "$RG" status "$FFFF")" = denied ] && [ "$(bash "$RG" status "$TEAMM")" = authorized ]'
+# denied teammate + pending impostor: authorize <name> must not un-deny the teammate
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k8.json"
+bash "$RG" authorize "$TEAMM" chat --owner --note "teammate: alice" >/dev/null; bash "$RG" deny "$TEAMM" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name alice >/dev/null
+bash "$RG" authorize alice chat,consult --owner >/dev/null 2>&1; RCK=$?
+chk "1f: authorize <name> does not un-deny the denied teammate nor grant the impostor" '[ "$RCK" != 0 ] && [ "$(bash "$RG" status "$TEAMM")" = denied ] && [ "$(bash "$RG" status "$FFFF")" = pending ]'
+bash "$RG" authorize "$FFFF" chat --owner >/dev/null 2>&1
+chk "1f: authorize BY PUBLIC KEY still works" '[ "$(bash "$RG" status "$FFFF")" = authorized ]'
+
+# 2: list/upsert-pending scale linearly with the number of pending entries
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k9.json"
+NPEND=3000
+jq -n --argjson n "$NPEND" '{version:1, updated_at:"x", agents: ([range(0;$n)] | map({key: ("a" + ((. + 100000) | tostring) + ("0" * 58)), value: {status:"pending", unicityName:("peer" + (. | tostring)), capabilities:[], firstSeen:"x", intro:"", note:""}}) | from_entries)}' > "$AGENT_REGISTRY_FILE"
+bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: peer7" >/dev/null
+T0=$(date +%s); NP="$(bash "$RG" list pending | jq length)"; T1=$(date +%s)
+chk "2: list pending with $NPEND entries correct ($NP) and fast ($((T1-T0))s < 5s)" '[ "$NP" -eq "$NPEND" ] && [ $((T1-T0)) -lt 5 ]'
+T0=$(date +%s); bash "$RG" upsert-pending --pubkey "$FFFF" --name peer7 >/dev/null; T1=$(date +%s)
+chk "2: upsert-pending with $NPEND entries fast ($((T1-T0))s < 5s) and flags the look-alike" '[ $((T1-T0)) -lt 5 ] && [ "$(bash "$RG" get "$FFFF" | jq -r .impersonationSuspect)" = true ]'
+# get-authorized (outbound by-name lookup): strangers sharing a name never make the teammate ambiguous
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k12.json"
+bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: alice" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name alice >/dev/null
+chk "get-authorized alice -> the authorized teammate (stranger invisible)" '[ "$(bash "$RG" get-authorized alice | jq -r .pubkey)" = "$TEAMM" ]'
+chk "get-authorized never returns the pending stranger by its key" '! bash "$RG" get-authorized "$FFFF" >/dev/null 2>&1'
+
+# 3: hard cap on pending entries (AR_MAX_PENDING, default 500): oldest pending evicted, others untouched
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k10.json"
+jq -n '{version:1, updated_at:"x", agents: ([range(0;1500)] | map({key: ("b" + ((. + 100000) | tostring) + ("0" * 58)), value: {status:"pending", unicityName:("p" + (. | tostring)), capabilities:[], firstSeen:"x", lastSeen:("2020-01-01T00:00:" + ((. + 100000) | tostring)), intro:"", note:""}}) | from_entries)}' > "$AGENT_REGISTRY_FILE"
+bash "$RG" authorize "$TEAMN" chat --owner >/dev/null; bash "$RG" authorize "$BOB" chat --owner >/dev/null; bash "$RG" deny "$BOB" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name newcomer >/dev/null 2>"$TMP/k.err"
+chk "3: 1500 pending + 1 new key => exactly the default cap (500) pending remain" '[ "$(bash "$RG" list pending | jq length)" = 500 ]'
+chk "3: the newcomer is kept; the newest old entries survive, the oldest are gone" '[ "$(bash "$RG" status "$FFFF")" = pending ] && [ "$(bash "$RG" status "b$((100000+1499))$(printf 0%.0s $(seq 1 58))")" = pending ] && [ "$(bash "$RG" status "b100000$(printf 0%.0s $(seq 1 58))")" = unknown ]'
+chk "3: authorized and denied entries untouched" '[ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" status "$BOB")" = denied ]'
+chk "3: registry file stays small (< 400 KB) and one counts-only log line was written" '[ "$(wc -c < "$AGENT_REGISTRY_FILE")" -lt 400000 ] && [ "$(grep -c "pending cap" "$TMP/k.err")" = 1 ] && ! grep -q newcomer "$TMP/k.err"'
+bash "$RG" upsert-pending --pubkey "$FFFF" --name newcomer >/dev/null 2>&1
+chk "3: a re-sighted pending key is not duplicated and evicts nothing" '[ "$(bash "$RG" list pending | jq length)" = 500 ] && [ "$(jq "[.agents|keys[]|select(.==\"$FFFF\")]|length" "$AGENT_REGISTRY_FILE")" = 1 ]'
+T0=$(date +%s); bash "$RG" list pending >/dev/null; T1=$(date +%s)
+chk "3: list pending after the cap is fast" '[ $((T1-T0)) -lt 2 ]'
+# small cap, many distinct keys through the real CLI
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k11.json"
+bash "$RG" authorize "$TEAMN" chat --owner >/dev/null
+i=0; while [ "$i" -lt 60 ]; do i=$((i+1)); AR_MAX_PENDING=10 bash "$RG" upsert-pending --pubkey "c$((100000+i))$(printf 0%.0s $(seq 1 58))" --name "s$i" >/dev/null 2>&1; done
+chk "3: 60 distinct keys with AR_MAX_PENDING=10 end with exactly 10 pending + the authorized one" '[ "$(bash "$RG" list pending | jq length)" = 10 ] && [ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" status "c$((100000+60))$(printf 0%.0s $(seq 1 58))")" = pending ]'
 # 7: a legacy registry holding a peer-claimed npub on the wrong entry
 export AGENT_REGISTRY_FILE="$P/.claude/agent/k5.json"
 bash "$RG" authorize "$BOB" chat --owner >/dev/null; bash "$RG" upsert-pending --pubkey "$FFFF" --name zed >/dev/null

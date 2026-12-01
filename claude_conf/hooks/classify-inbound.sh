@@ -279,15 +279,31 @@ is_coord_verb() {  # kind
 # because each stage is a node call; the rest is picked up by the next run. A failed stage is retried next run and never fails the hook.
 overflow_ledger_sweep() {
   [ -f "$STATE_FILE" ] || return 0
-  local idsf="$STATE_DIR/.ovf-ids.$$" donef="$STATE_DIR/.ovf-done.$$" id n=0 max="${CLASSIFY_LEDGER_MAX:-40}" t0
+  local idsf="$STATE_DIR/.ovf-ids.$$" donef="$STATE_DIR/.ovf-done.$$" id n=0 max="${CLASSIFY_LEDGER_MAX:-40}" t0 vdir="$STATE_DIR/ovf-verified" vs="${CLASSIFY_LEDGER_VERIFY_S:-300}" st
   case "$max" in ''|*[!0-9]*) max=40 ;; esac
-  jq -r '.messages[]? | select(.authz.status == "overflow" and (.authz.ledgered != true)) | (.id // "")' "$STATE_FILE" 2>/dev/null \
-    | grep -E '^[0-9a-f]{64}$' > "$idsf" 2>/dev/null
+  case "$vs" in ''|*[!0-9]*) vs=300 ;; esac
+  # Every overflow-stamped message with a canonical id: the not-yet-ledgered ones are staged; the already-ledgered ones are VERIFIED against the
+  # ledger itself (an operator `rewind <id> received` while the backlog is still over the cap re-delivers as "duplicate, done", the stamp keeps
+  # ledgered:true, and without this check the record would stay invisible to the doctor's messages_review). A verified id is not re-checked for
+  # CLASSIFY_LEDGER_VERIFY_S seconds (one node call each); the whole pass is bounded by CLASSIFY_LEDGER_MAX and the time budget.
+  jq -r '.messages[]? | select(.authz.status == "overflow") | ((.id // "") + " " + (if .authz.ledgered == true then "1" else "0" end))' "$STATE_FILE" 2>/dev/null \
+    | grep -E '^[0-9a-f]{64} [01]$' > "$idsf" 2>/dev/null
   if [ ! -s "$idsf" ]; then rm -f "$idsf" "$donef"; return 0; fi
-  : > "$donef"; t0="$(date +%s)"
-  while IFS= read -r id; do
+  : > "$donef"; t0="$(date +%s)"; mkdir -p "$vdir" 2>/dev/null || true
+  local led
+  while IFS=' ' read -r id led; do
     [ "$n" -lt "$max" ] || break
     [ $(( $(date +%s) - t0 )) -lt $(( ${CLASSIFY_BUDGET_S:-25} / 2 )) ] || break
+    if [ "$led" = 1 ]; then
+      [ -n "$A2A_INBOX_CLI" ] || continue
+      if [ "$vs" -gt 0 ] && [ -f "$vdir/$id" ] && [ -z "$(find "$vdir/$id" -mmin +$(( (vs + 59) / 60 )) 2>/dev/null)" ]; then continue; fi
+      n=$((n + 1))
+      st="$(node "$A2A_INBOX_CLI" state "$id" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" 2>/dev/null)" || continue
+      if [ "$st" = absent ] || [ "$st" = review ]; then : > "$vdir/$id" 2>/dev/null; continue; fi
+      # the record is NOT in review any more (re-armed): stage it again; the marker stays true
+      ledger_stage "$id" review '{"reason":"state_backlog_overflow"}' && : > "$vdir/$id" 2>/dev/null
+      continue
+    fi
     if ledger_stage "$id" review '{"reason":"state_backlog_overflow"}'; then printf '%s\n' "$id" >> "$donef"; n=$((n + 1)); fi
   done < "$idsf"
   if [ -s "$donef" ]; then
@@ -375,7 +391,16 @@ while IFS= read -r MSG <&3; do
   # capability enum), and a human-readable message. Plain-text bodies fall through.
   # The claimed name is display/intent only — NEVER an identity (that is the pubkey).
   CLAIMED_NAME="$FROMNAME"
-  case " $REEVAL_IDS " in *" $MSGID "*) [ -n "$MSGID" ] && { ledger_rearm "$MSGID" || CLS_FAIL_T=1; } ;; esac
+  REARM_GAVE_UP=0
+  case " $REEVAL_IDS " in *" $MSGID "*) [ -n "$MSGID" ] && {
+    # a failing re-arm is retried, but BOUNDED (CLASSIFY_REARM_MAX, default 5 attempts per id): then it gives up, the message is stamped rearmFailed
+    if ledger_rearm "$MSGID"; then rm -f "$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}" 2>/dev/null
+    else
+      mkdir -p "$STATE_DIR/classify-fails" 2>/dev/null || true
+      _rf="$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}"; _rn=$(( $(cat "$_rf" 2>/dev/null || echo 0) + 1 )); echo "$_rn" > "$_rf" 2>/dev/null || true
+      if [ "$_rn" -ge "${CLASSIFY_REARM_MAX:-5}" ]; then REARM_GAVE_UP=1; echo "classify-inbound: ledger re-arm failed $_rn times for message ${MSGID:0:12} — giving up (stamped rearmFailed)" >&2
+      else CLS_FAIL_T=1; fi
+    fi; } ;; esac
   REQ_SKILL=""
   ENV_KIND=""
   ENV_TEAM=""
@@ -663,6 +688,7 @@ while IFS= read -r MSG <&3; do
     RC=1
     continue
   fi
+  [ "$REARM_GAVE_UP" = 1 ] && AUTHZJSON="$(printf '%s' "$AUTHZJSON" | jq -c '.rearmFailed = true' 2>/dev/null || printf '%s' "$AUTHZJSON")"
   stamp_body_file
   jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
     --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"

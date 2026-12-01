@@ -41,6 +41,15 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   verified entry's label is flagged `impersonationSuspect` and cannot be authorized by name, outbound `--to <name>` resolves only to
   authorized entries, and every npub shown or used is derived from the entry's key (old registries keep stale claimed text, which is
   now ignored). Names and intros stored for unknown senders are length-capped.
+* **Security: team coordination no longer trusts the identity a peer claims.** The sender of every team/consult verb is the transport key
+  (the registry derives the npub from it), never `fromNpub`/`holderNpub`/`coordinatorNpub`. A lease must be claimed by its own sender,
+  expire within 30 days and can be renewed only by its holder; a takeover is accepted only after the current lease expired. Snapshots,
+  cfp/award/accept/reject are accepted only from the current coordinator, progress/result only from the task's assignee; a snapshot can
+  never create or change a task assigned to us. Every peer-fed jq program uses `--arg`/`--argjson` (a crafted `task.award` could run
+  arbitrary jq and read environment variables).
+* **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
+  Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
+  forged ones are dropped and counted (`invalid_events`).
 * **Security: the content guard (SIF) can no longer be bypassed by padding.** The request was passed to `curl` as one argument, so ~11 KB of
   control characters made it fail open; it is now sent from a file.
 * **Intake no longer has message-size cliffs.** No message- or list-sized value goes through `jq`/bash command-line arguments any more
@@ -50,7 +59,14 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   per hook, under the daemon's 60 s timeout. The backlog cap never overflows owner/priority messages or messages from authorized senders;
   an overflowed message is staged `review` (reason `state_backlog_overflow`) in the ledger so `a2a-doctor` shows it, and a re-delivered
   one is re-evaluated. (The polling fallback has no spool, so overflowed stranger messages there are logged and not recoverable.)
-* `setup.sh` restores the agent state files and removes its secret-bearing snapshot on **any** exit, including a failed copy.
+* **Bounded growth under hostile traffic:** the registry keeps at most 500 pending entries (oldest evicted, never an authorized/denied entry);
+  the spool redacts `skipped`/`denied`/`failed` records after 7 days and `review`/`quarantined` after 14, stores each body once, and keeps
+  a per-sender quota for unauthorized senders (200 full records, then body-less skeletons); `a2a-doctor` streams the spool (flat memory) and
+  reports `spool_unauth_quota` / `spool_bytes`. Tunables: `AR_MAX_PENDING`, `A2A_SPOOL_REDACT_DAYS`, `A2A_UNAUTH_PER_SENDER`,
+  `A2A_UNAUTH_SKELETON_MAX`, `A2A_SPOOL_WARN_MB`.
+* **macOS:** ticket redemption computed an empty expiry (GNU `date -d`, python3 fallback) and denied every ticket as "expired" on a Mac without
+  Xcode tools; `steelman-plan.sh` used GNU `stat -c`. Both are portable now. CI installs the npm dependencies (the suites need the SDK).
+* `setup.sh` restores the agent state files and removes its secret-bearing snapshot on **any** exit, including a failed copy; it refuses jq < 1.6.
 * `a2a-wake.sh disable` fails closed (exit 3, `enabled` restored) when it cannot verify that the pid it would stop is the worker.
 
 ### Behaviour changes to know about
@@ -58,7 +74,8 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * A registry write that cannot get its lock **fails with exit 75** instead of proceeding unlocked.
 * A `denied` peer is never re-authorized by an automatic path; only `authorize --owner` does.
 * A classifier stamp failure is retried (the message stays unclassified) instead of being marked classified.
-* A team lease is renewed only by its holder; claiming over a still-valid lease is refused. An event is marked seen only after its
+* A team lease is renewed only by its holder; claiming over a still-valid lease is refused; a lease expiry more than 30 days ahead is rejected. Team snapshots/awards from anyone but the coordinator are ignored.
+* `deny`/`authorize`/`set-name` by a NAME that more than one entry claims is refused (use the public key); the pending list shows full keys. An event is marked seen only after its
   writes succeeded; a poison event is parked after 5 attempts (`event-fail`).
 * `a2a-wake.sh disable` waits up to 30 s for the worker and exits 3 (restoring `enabled`) if it does not stop.
 * A crashed turn with no process proof is `ambiguous` (operator decision) unless the build proved it never spawned.

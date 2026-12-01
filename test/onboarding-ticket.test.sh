@@ -311,6 +311,17 @@ bash "$REG" authorize "$SH" consult --owner >/dev/null 2>&1 && ok "owner --owner
 [ "$(jq -r '.count // 0' "$SURF" 2>/dev/null)" = "0" ] && ok "surface cleared after owner un-deny" || bad "surface not cleared"
 rm -f "$SURF"  # clean our shared-STATE_DIR footprint (repo-default dir, like section 14)
 
+echo "== _tk_epoch_to_iso works without GNU 'date -d', BSD 'date -r' and python3 (macOS without Xcode tools made every ticket look expired) =="
+mkdir -p "$SBX/nodate"; REALDATE="$(command -v date)"
+printf '#!/bin/sh\ncase "$*" in *"-d "*|*"-r "*) exit 1;; esac\nexec %s "$@"\n' "$REALDATE" > "$SBX/nodate/date"; chmod +x "$SBX/nodate/date"
+BADE=0
+for t in 0 59 86399 86400 951782400 951868800 1709164800 1796130000 2000000000 4102444799; do
+  GOT="$( PATH="$SBX/nodate:$PATH" bash -c ". '$TICKET' >/dev/null 2>&1; _tk_epoch_to_iso $t" )"; WANT="$("$REALDATE" -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$GOT")"
+  [ "$GOT" = "$WANT" ] || { BADE=1; echo "    epoch $t: got [$GOT] want [$WANT]"; }
+done
+[ "$BADE" = 0 ] && ok "pure-bash epoch->ISO equals the reference for 10 samples (leap day, 2038+, 2099 included)" || bad "epoch->ISO mismatch without date -d/-r"
+[ -z "$(PATH="$SBX/nodate:$PATH" bash -c ". '$TICKET' >/dev/null 2>&1; _tk_epoch_to_iso notanumber" 2>/dev/null)" ] && ok "a non-numeric epoch yields nothing (never a bogus date)" || bad "non-numeric epoch accepted"
+
 echo ""
 echo "════════════════════════════════════════"
 echo "  onboarding-ticket: $PASS passed, $FAIL failed"

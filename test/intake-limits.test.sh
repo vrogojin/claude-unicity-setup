@@ -195,12 +195,48 @@ OVFID="$(jq -r '[.messages[] | select(.authz.status == "overflow")][0].id // ""'
 chk "strangers WERE overflowed (non-exempt victims exist)" '[ -n "$OVFID" ]'
 chk "an overflowed stranger is ledger-visible: state review, reason state_backlog_overflow" '[ "$(inbox state "$OVFID")" = review ] && inbox get "$OVFID" | jq -e "(.verdict.reason // .reason) == \"state_backlog_overflow\"" >/dev/null'
 chk "overflow stamps are marked ledgered (no re-staging next run)" '[ "$(jq "[.messages[] | select(.authz.status == \"overflow\" and .authz.ledgered != true)] | length" "$MSGFILE")" = 0 ]'
+# an operator re-arms an overflowed record (rewind to received) while the backlog is STILL over the cap: the next intake run must put it back into review
+chk "(setup) the overflowed record is in review before the re-arm" '[ "$(inbox state "$OVFID")" = review ]'
+inbox rewind "$OVFID" received >/dev/null 2>&1
+chk "(setup) the re-armed record left review" '[ "$(inbox state "$OVFID")" = received ]'
+jq -nc --arg id "$OVFID" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"s",type:"dm"}' > "$TMP/rearm-still-over.json"
+# keep the backlog genuinely over the cap (3 unclassified strangers vs cap 1) so the stamp is NOT lifted by the re-delivery
+jq --arg s "$STRANGER" '.messages += [range(0;3) as $i | {type:"dm",from:$s,from_name:"",body:"q",timestamp:"2026-01-01T00:00:02Z",priority:false,read:false,id:("0000000000000000000000000000000000000000000000000000000000000a0" + ($i|tostring))}]' "$MSGFILE" > "$MSGFILE.n" && mv "$MSGFILE.n" "$MSGFILE"
+CLASSIFY_LEDGER_VERIFY_S=0 CLASSIFY_MAX_UNCLASSIFIED=1 CLASSIFY_BUDGET_S=60 bash "$HK/on-dm.sh" < "$TMP/rearm-still-over.json" 2>"$TMP/err.txt"; rc=$?
+chk "re-arm while still over the cap: hook exit 0" '[ "$rc" = 0 ]'
+chk "re-arm while still over the cap: the ledger record is back in review (state_backlog_overflow), visible to the doctor" '[ "$(inbox state "$OVFID")" = review ] && inbox get "$OVFID" | jq -e "(.verdict.reason // .reason) == \"state_backlog_overflow\"" >/dev/null'
+chk "re-arm while still over the cap: the message stays overflow-stamped and ledgered (idempotent, not duplicated)" '[ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)] | length" "$MSGFILE")" = 1 ] && [ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = overflow ]'
 # re-delivery of an overflowed id with the backlog now below the cap: re-evaluated, not "duplicate, done"
 jq -nc --arg id "$OVFID" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"s",type:"dm"}' > "$TMP/redeliver.json"
 CLASSIFY_MAX_UNCLASSIFIED=500 bash "$HK/on-dm.sh" < "$TMP/redeliver.json" 2>"$TMP/err.txt"; rc=$?
 chk "re-delivery of an overflowed id: exit 0" '[ "$rc" = 0 ]'
 chk "re-delivery: classified for real (pending), not left overflow, not duplicated" '[ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = pending ] && [ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)] | length" "$MSGFILE")" = 1 ]'
 chk "re-delivery: the ledger record left the overflow review (now sender_not_authorized)" 'inbox get "$OVFID" | jq -e "(.verdict.reason // .reason) == \"sender_not_authorized\"" >/dev/null'
+# a re-arm that keeps failing (the rewind itself fails) is bounded: 5 attempts, then the message is stamped rearmFailed and no longer retried
+mk_project seven_c
+FAKELIB="$TMP/fakelib"; mkdir -p "$FAKELIB"; : > "$FAKELIB/sphere-helper.mjs"
+cat > "$FAKELIB/a2a-inbox.mjs" <<EOF2
+import { spawnSync } from 'node:child_process';
+if (process.argv[2] === 'rewind') { console.error('simulated: record pruned / rewind failed'); process.exit(1); }
+const r = spawnSync(process.execPath, ['$REPO/lib/a2a-inbox.mjs', ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+EOF2
+export TEAM_SPHERE_HELPER="$FAKELIB/sphere-helper.mjs"
+RID="$(hex 950)"
+jq -nc --arg id "$RID" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"s",type:"dm"}' > "$TMP/rf.json"
+inbox put < "$TMP/rf.json" >/dev/null
+inbox stage "$RID" review --verdict '{"reason":"state_backlog_overflow"}' >/dev/null
+jq -nc --arg s "$STRANGER" --arg id "$RID" '{type:"dm",from:$s,from_name:"",body:"s",timestamp:"2026-01-01T00:00:01Z",priority:false,read:false,id:$id,authz:{role:"agent",status:"overflow",classified:true,ledgered:true}}' \
+  | jq -sc '{unread:true,unread_count:1,priority_count:0,messages:.}' > "$MSGFILE"
+CLASSIFY_MAX_UNCLASSIFIED=500 bash "$HK/on-dm.sh" < "$TMP/rf.json" 2>"$TMP/err.txt"; rc=$?
+chk "failing re-arm, attempt 1: not stamped (left unclassified for retry), hook reports failure" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz // \"null\" | tostring" "$MSGFILE")" = null ]'
+for k in 2 3 4; do bash "$HK/classify-inbound.sh" >/dev/null 2>&1; done
+chk "failing re-arm, attempt 4: still unclassified (retried)" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz // \"null\" | tostring" "$MSGFILE")" = null ]'
+bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err5.txt"
+chk "failing re-arm, attempt 5: gives up (stamped authz.rearmFailed:true) and logs one line" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz.rearmFailed" "$MSGFILE")" = true ] && [ "$(grep -c "giving up" "$TMP/err5.txt")" = 1 ]'
+bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err6.txt"; rc=$?
+chk "after giving up it is never retried (run 6 is quiet and exits 0)" '[ "$rc" = 0 ] && ! grep -q "re-arm" "$TMP/err6.txt"'
+export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"
 # an overflowed AUTHORIZED peer message (state written by an older version) is re-evaluated even while the backlog is above the cap
 mk_project seven_b
 export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"

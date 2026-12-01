@@ -422,7 +422,7 @@ rc_area_ack() {  # <areaId> [advice] — advisory response to a claim: computed 
   local id="$1" advice="${2:-}"
   local scope; scope="$(_rc_areas | jq -r --arg id "$id" '.[] | select(.areaId==$id) | (.scope // []) | join(",")')"
   local overlaps; overlaps="$(rc_area_check "$scope" | jq -c --arg id "$id" 'map(select(.areaId != $id) | {areaId, holderNpub, holderName, scope})')"
-  _rc_area_patch "$id" ".ackAt=\"$(rc_now)\"" >/dev/null 2>&1
+  _rc_area_patch "$id" '.ackAt=$now' --arg now "$(rc_now)" >/dev/null 2>&1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.ack --area "$id" \
     --payload "$(jq -nc --argjson o "${overlaps:-[]}" --arg a "$advice" '{overlaps:$o, advice:$a}')"
@@ -433,12 +433,12 @@ rc_area_heartbeat() {  # <areaId> [--ttl-hours H] — renew our claim's lease; r
   while [ $# -gt 0 ]; do case "$1" in --ttl-hours) ttl="$2"; shift 2;; *) shift;; esac; done
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=72
   local exp; exp="$(_rc_plus_seconds $((ttl*3600)))" || { echo "ERR: cannot compute lease expiry" >&2; return 1; }
-  _rc_area_patch "$id" ".status=\"active\" | .lease={expiresAt:\"$exp\"} | .heartbeatAt=\"$(rc_now)\"" || return 1
+  _rc_area_patch "$id" '.status="active" | .lease={expiresAt:$exp} | .heartbeatAt=$now' --arg exp "$exp" --arg now "$(rc_now)" || return 1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.heartbeat --area "$id" --payload "$(jq -nc --arg e "$exp" '{lease:{expiresAt:$e}}')"
 }
 rc_area_release() {  # <areaId> — local-side release; returns area.release envelope
-  _rc_area_patch "$1" ".status=\"released\" | .releasedAt=\"$(rc_now)\"" || return 1
+  _rc_area_patch "$1" '.status="released" | .releasedAt=$now' --arg now "$(rc_now)" || return 1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.release --area "$1" --payload '{}'
 }
@@ -789,7 +789,7 @@ rc_resolve_target() {
   # (a pending/unknown entry's name is peer-claimed text); the npub is the registry's own
   # derivation from the entry KEY, never stored text.
   local cached
-  cached="$(bash "$RC_REGISTRY" get "$target" 2>/dev/null | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"
+  cached="$(bash "$RC_REGISTRY" get-authorized "$target" 2>/dev/null | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"   # authorized entries ONLY: a stranger's claimed name must neither win nor make the teammate "ambiguous"
   case "$cached" in
     npub1*) printf '%s' "$cached"; return 0;;
   esac
@@ -895,13 +895,22 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   # The envelope's fromNpub is peer-claimed: when the wrapper names the transport pubkey, the
   # sender's npub is derived from THAT key (registry), and the claim is used only if the
   # key is unknown to the registry.
+  # With a transport key the identity is ONLY what the key derives to: an unknown key yields "" (never the claim).
+  # The claim survives solely for a bare local envelope or a non-hex test-fixture "key" (a real transport key is 64 hex).
   local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
   if [ -n "$fp" ] && [ "$fp" != "null" ]; then
     local dn; dn="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
-    [ -n "$dn" ] && from_npub="$dn"
+    if [ -n "$dn" ]; then from_npub="$dn"
+    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then from_npub=""
+    fi
   fi
-  if [ -z "$from_npub" ] || [ "$from_npub" = "null" ]; then
+  if [ -z "$from_npub" ] || [ "$from_npub" = "null" ] || ! [[ "$from_npub" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
     from_npub=""
+  fi
+  # A real transport key whose identity cannot be derived: the ownership gates below treat an empty sender as "unknown, skip the
+  # check", so acting on such a verb would bypass them. Refuse it (consumed, not retried).
+  if [ -z "$from_npub" ] && [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "IGNORED: $kind — sender identity could not be derived from the transport key" >&2; return 0
   fi
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }

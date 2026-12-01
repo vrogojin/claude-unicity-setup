@@ -459,5 +459,28 @@ await t('rollbackToManual is compare-and-set: a record a worker already claimed 
   } finally { if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR; else process.env.CLAUDE_PROJECT_DIR = saved; }
 });
 
+await t('check-workspace CLI (the one implementation used by a2a-wake.sh enable) agrees with workspaceRuleViolation / loadWakeConfig', () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-cw-'))); const home = join(base, 'home'); const project = join(base, 'proj');
+  mkdirSync(home); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude', 'agent', 'identity.json'), '{}');
+  const ded = join(base, 'ded'); mkdirSync(ded);
+  const holder = join(base, 'holder'); mkdirSync(join(holder, 'x', 'other', '.claude', 'agent'), { recursive: true }); writeFileSync(join(holder, 'x', 'other', '.claude', 'agent', 'identity.json'), '{}');
+  const inside = join(holder, 'x', 'other', 'sub'); mkdirSync(inside);
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'a2a-worker.mjs');
+  const run = (ws) => spawnSync(process.execPath, [cli, 'check-workspace', '--project', project, '--workspace', ws], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
+  const saved = process.env.HOME; process.env.HOME = home;
+  try {
+    for (const [ws, want] of [[ded, true], ['/', false], [home, false], [project, false], [base, false], [holder, false], [inside, false], ['relative/dir', false], [join(base, 'nope'), false]]) {
+      const r = run(ws);
+      assert.equal(r.status === 0, want, `${ws}: cli status ${r.status} ${r.stderr}`);
+      if (!want) { assert.equal(r.status, 2); assert.ok(r.stderr.trim().length > 0, 'the rule text is on stderr'); }
+      if (existsSync(ws) && ws.startsWith('/')) assert.equal(workspaceRuleViolation(ws, project) === '', want, `${ws}: library verdict`);
+    }
+    writeFileSync(join(project, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ harness: 'claude', workspace: inside }));
+    assert.ok(!loadWakeConfig(project).ok, 'config validation refuses what the CLI refuses');
+    writeFileSync(join(project, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ harness: 'claude', workspace: ded }));
+    assert.ok(!loadWakeConfig(project).errors.some((e) => /workspace rule/.test(e)), 'and allows what the CLI allows');
+  } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; rmSync(base, { recursive: true, force: true }); }
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

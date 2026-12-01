@@ -281,6 +281,28 @@ printf '#!/bin/sh\nexit 0\n' > "$SBX/bin13/claude"; chmod +x "$SBX/bin13/claude"
 OUT13="$(PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$SBX/ws13" --no-services 2>&1)"; RC13=$?
 check "[ $RC13 -ne 0 ] && grep -q 'must not contain another project' <<< \"\$OUT13\"" "enable refuses a workspace with a project below it"
 
+echo "== T12b: disable succeeds when the worker exits between the liveness check and ps; enable and the worker's check-workspace CLI give the same verdict =="
+mkdir -p "$SBX/bin12b"; printf '#!/bin/sh\nsleep 2\nexit 1\n' > "$SBX/bin12b/ps"; chmod +x "$SBX/bin12b/ps"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"'"$SBX"'/ws12"}' > "$P12/.claude/agent/a2a-wake.json"
+GONE12="$(sh -c 'sleep 1 >/dev/null 2>&1 & echo $!')"   # an orphan: reaped by init as soon as it exits (no zombie that kill -0 still sees)
+echo '{"pid":'"$GONE12"'}' > "$P12/.claude/agent/a2a/worker-status.json"
+OUT12B="$(PATH="$SBX/bin12b:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" disable 2>&1)"; RC12B=$?
+check "[ $RC12B -eq 0 ]" "disable succeeds when the pid vanished while ps ran (rc=$RC12B)"
+check "[ \"\$(jq -r .enabled '$P12/.claude/agent/a2a-wake.json')\" = false ]" "enabled=false stays (the rollback happened)"
+mkdir -p "$SBX/home12" "$SBX/ded12" "$SBX/ws13/a/b/proj/sub"
+for case12 in "ded12:allowed" "/:refused" "home12:refused" "proj12:refused" ".:refused" "ws13:refused" "ws13/a/b/proj/sub:refused"; do
+  d="${case12%%:*}"; want="${case12##*:}"
+  case "$d" in /*) w="$d";; .) w="$SBX";; *) w="$SBX/$d";; esac
+  OUTE="$(HOME="$SBX/home12" PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$w" --no-services 2>&1)"; ERC=$?
+  # the refusal is the CLI's rule text (one implementation); an allowed workspace gets past the rules (the enable then writes the config)
+  HOME="$SBX/home12" node "$REPO/lib/a2a-worker.mjs" check-workspace --project "$P12" --workspace "$w" >/dev/null 2>&1; CRC=$?
+  if [ "$want" = allowed ]; then
+    check "[ $CRC -eq 0 ] && grep -q '^wrote ' <<< \"\$OUTE\"" "workspace '$d': allowed by the CLI and by enable"
+  else
+    check "[ $CRC -eq 2 ] && [ $ERC -eq 2 ] && grep -q 'workspace rule' <<< \"\$OUTE\"" "workspace '$d': refused by the CLI (rc=$CRC) and by enable (rc=$ERC) with the rule text"
+  fi
+done
+
 echo "== T13: an abort WHILE the agent-state snapshot is being taken never deletes the project's real state files =="
 if [ "$(id -u)" = 0 ]; then echo "  SKIP: running as root (file modes are not enforced)"; else
 SRC13="$REPO/.setup-snap-abort-test.$$"; mkdir -p "$SRC13"; cp "$REPO/setup.sh" "$SRC13/"; cp -r "$REPO/claude_conf" "$SRC13/claude_conf"; ln -s "$REPO/lib" "$SRC13/lib"; [ -e "$REPO/node_modules" ] && ln -s "$REPO/node_modules" "$SRC13/node_modules"

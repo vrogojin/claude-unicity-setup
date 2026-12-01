@@ -86,7 +86,19 @@ _tk_ttl_to_exp() {
 }
 
 # epoch → ISO for the ledger; ISO compare done lexically (both are Z-UTC).
-_tk_epoch_to_iso() { date -u -d "@$1" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || python3 -c "import time;print(time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime($1)))"; }
+# epoch seconds -> ISO-8601 UTC. GNU `date -d @N`, then BSD/macOS `date -r N`, then pure bash arithmetic (civil-from-days): NEVER rely on python3
+# (not guaranteed on macOS) — an empty result here made every ticket look expired ("expired" denies) on a Mac without Xcode tools.
+_tk_epoch_to_iso() {
+  local t="$1" s days rem z era doe yoe y doy mp d m
+  case "$t" in ''|*[!0-9]*) return 1;; esac
+  s="$(date -u -d "@$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)" && [ -n "$s" ] && { printf '%s\n' "$s"; return 0; }
+  s="$(date -u -r "$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)" && [ -n "$s" ] && { printf '%s\n' "$s"; return 0; }
+  days=$(( t / 86400 )); rem=$(( t % 86400 )); z=$(( days + 719468 )); era=$(( z / 146097 )); doe=$(( z - era * 146097 ))
+  yoe=$(( (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 )); y=$(( yoe + era * 400 )); doy=$(( doe - (365 * yoe + yoe / 4 - yoe / 100) ))
+  mp=$(( (5 * doy + 2) / 153 )); d=$(( doy - (153 * mp + 2) / 5 + 1 )); if [ "$mp" -lt 10 ]; then m=$(( mp + 3 )); else m=$(( mp - 9 )); fi
+  [ "$m" -le 2 ] && y=$(( y + 1 ))
+  printf '%04d-%02d-%02dT%02d:%02d:%02dZ\n' "$y" "$m" "$d" $(( rem / 3600 )) $(( rem % 3600 / 60 )) $(( rem % 60 ))
+}
 
 # ── rate limit (issuer side; before any secret comparison) ───────────────────────────
 # Returns 0 = under limit (proceed), 1 = over limit (silent drop, no deny/oracle).
