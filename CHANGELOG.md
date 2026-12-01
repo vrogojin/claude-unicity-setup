@@ -35,6 +35,15 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   so a stray file in a clone can never overwrite a project's peer grants (#82).
 * The classifier handles large backlogs: stamps go through a file (no 128 KB argument limit), messages are processed newest first
   within a time budget, and a spent budget is not an error (#83).
+* **Security: a peer can no longer get authorized under someone else's npub.** The registry used to match the *peer-claimed* npub stored
+  on a pending entry before decoding the npub the owner typed, so `/authorize-agent <teammate-npub>` could grant a stranger's key. An npub
+  now resolves by its decoded key only, and a stored npub is kept only if it decodes to the entry's own pubkey (present since the first
+  registry release; fixed here). Names and intros stored for unknown senders are length-capped.
+* **Intake no longer has message-size cliffs.** No message- or list-sized value goes through `jq`/bash command-line arguments any more
+  (a single 25 KB message of control characters used to fail intake permanently; ~230 unknown senders silently froze the owner's pending
+  list; ~7 large DMs broke the polling fallback). The unclassified backlog the legacy state file carries is capped (500, oldest overflow
+  is stamped `overflow` and stays in the durable spool). The stamp pass is linear. Measured: 3000 messages x 20 KB (61 MB) runs in ~30 s
+  per hook, under the daemon's 60 s timeout.
 
 ### Behaviour changes to know about
 
@@ -46,6 +55,10 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * `a2a-wake.sh disable` waits up to 30 s for the worker and exits 3 (restoring `enabled`) if it does not stop.
 * A crashed turn with no process proof is `ambiguous` (operator decision) unless the build proved it never spawned.
 * With threads enabled, `a2a-send` refuses plain messages unless `--legacy`.
+* **A wake worker's workspace may not be `/`, your home directory, the project, an ancestor of the project, or a directory that is or
+  sits inside another project** (a dedicated directory such as `~/a2a-workspaces/<name>` is what the docs always asked for). A worker
+  whose existing config violates this reports `wake_config_invalid` and does not start until you point it at a dedicated directory.
+* `setup.sh`'s state guard also protects `a2a-wake.json`; the settings merge still re-adds template permissions you had removed (risk R17).
 * The daemon pidfile now carries a process identity (line 1 is still the pid); the daemon's `stop` verifies it.
 
 ### Compatibility
