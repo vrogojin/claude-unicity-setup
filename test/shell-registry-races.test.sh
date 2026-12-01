@@ -143,6 +143,22 @@ for p in "${BGPIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; sleep 
 CLASSIFY_MAX_FAILS=2 CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$REG" bash "$HK/classify-inbound.sh" >/dev/null 2>&1
 chk "once the lock is free the same message classifies normally (pending sender)" '[ "$(jq -r ".messages[0].authz.status // \"none\"" "$MSGFILE")" = pending ]'
 
+echo "── H. classify-inbound with a LARGE backlog: stamps via a file (no E2BIG), time-budgeted, newest first, drains over runs ──"
+mk_project h
+reg ensure >/dev/null 2>&1
+HBODY="$(head -c 900 /dev/zero | tr '\0' 'x')"
+jq -n --arg b "$HBODY" --arg f "$STRANGER" '{unread:true,unread_count:150,priority_count:0,messages:[range(0;150)|{id:("m\(.)"),type:"dm",from:$f,from_name:"",body:$b,timestamp:"2026-01-01T00:00:00Z",priority:false,read:false}]}' > "$MSGFILE"
+chk "the backlog is bigger than the kernel's 128 KB single-argument limit" '[ "$(jq -c "[.messages[]|{id,from,ts:.timestamp,body}]" "$MSGFILE" | wc -c)" -gt 131072 ]'
+CLASSIFY_BUDGET_S=2 CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$REG" bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/h.err"; RCH=$?
+DONE1="$(jq '[.messages[]|select(.authz!=null)]|length' "$MSGFILE")"
+chk "one budget-limited run exits 0 (a backlog is not a failure) and applied its stamps" '[ "$RCH" = 0 ] && [ "$DONE1" -gt 0 ]'
+chk "...but did not do everything in that run (bounded work per hook call)" '[ "$DONE1" -lt 150 ]'
+chk "the NEWEST message (the one that triggered the hook) is always handled first" '[ "$(jq -r ".messages[149].authz.status // \"none\"" "$MSGFILE")" = pending ]'
+chk "the budget message is reported, not an error" 'grep -q "time budget" "$TMP/h.err"'
+N=0; while [ "$(jq '[.messages[]|select(.authz==null)]|length' "$MSGFILE")" -gt 0 ] && [ "$N" -lt 80 ]; do N=$((N+1)); CLASSIFY_BUDGET_S=3 CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$REG" bash "$HK/classify-inbound.sh" >/dev/null 2>&1 || break; done
+chk "repeated runs drain the whole backlog ($N more runs)" '[ "$(jq "[.messages[]|select(.authz==null)]|length" "$MSGFILE")" = 0 ] && [ "$(jq "[.messages[]|select(.authz.status==\"pending\")]|length" "$MSGFILE")" = 150 ]'
+chk "no stamps temp file is left behind" '[ -z "$(ls -a "$SD" | grep "^.classify-stamps")" ]'
+
 echo "── G. no hard links (A2A_FORCE_NO_LINK=1): create-once publication still works and never replaces ──"
 mk_project g
 export A2A_FORCE_NO_LINK=1
