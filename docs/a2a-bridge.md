@@ -125,7 +125,7 @@ maxDeliveryAttempts, backoffSec, deliveryTtlDays}`; per-agent `a2a-wake.json` �
 maxInFlight}`. Bridge dir: `~/.local/state/unicity-a2a-bridge` (override `A2A_BRIDGE_DIR`).
 
 ### Upgrade / rollback
-Upgrade: merge, re-run `setup.sh` (new hook + skill + unit template), `register` from each session. Existing
+Upgrade: follow [`a2a-upgrade.md`](a2a-upgrade.md) (snapshot, stop the bridge/daemons/workers, pull, `setup.sh`, verify, restart) — do not just merge and re-run `setup.sh` on a live host — then `register` from each session. Existing
 `a2a-wake.sh` claude/codex workers are untouched. Rollback per agent: `unregister`. Rollback entirely: `a2a-bridge.sh stop`
 (+ `uninstall-unit`); registrations and queued work remain on disk.
 

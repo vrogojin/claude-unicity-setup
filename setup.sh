@@ -23,7 +23,8 @@
 #        explicit SETUP_* env override  >  existing value  >  safe default
 #    ("set but empty" env override clears a value; an UNSET var never does.)
 #
-#    PRESERVED (never silently overwritten):
+#    PRESERVED (never silently overwritten — enforced even if claude_conf/agent/
+#    holds stray copies: the four agent state files are restored after the copy):
 #      .claude/agent/identity.json        keypair + mnemonic + nametag.
 #                                         Regenerated ONLY via FORCE_NEW_IDENTITY=1
 #                                         or an explicit interactive "yes".
@@ -59,6 +60,8 @@
 #      values are filled with safe defaults; a fresh identity is minted ONLY
 #      when none exists. This is the documented safe upgrade path:
 #          git pull && ./setup.sh <target-project-dir> --yes
+#      (on a LIVE host follow docs/a2a-upgrade.md instead: snapshot, stop the
+#      supervisors/worker/daemon first, verify after — a bare pull + setup is not enough)
 #      (--interactive forces prompts even without a TTY, reading stdin.)
 #    --dry-run: prints what a real run WOULD do, faithfully — with an existing
 #      identity/nametag/config it previews KEEPING them — and writes nothing.
@@ -86,7 +89,7 @@
 #
 #  USAGE
 #    First install (human):    ./setup.sh /abs/path/to/project
-#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes
+#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes   (live host: docs/a2a-upgrade.md)
 #    Preview any run:          ./setup.sh /abs/path/to/project --dry-run
 #    Serena config only:       ./setup.sh /abs/path/to/project --serena-only
 #    One-command onboarding:   ./setup.sh /abs/path/to/project --ticket 'ut2_…'
@@ -578,9 +581,11 @@ if [ ! -d "$TARGET_DIR/.git" ]; then
 fi
 
 # Copy claude_conf/ → <target>/.claude/. This refreshes FRAMEWORK-OWNED files
-# only (hooks, skills, settings.json, CLAUDE.md — see header): claude_conf/
-# contains no identity.json/config.json/daemon.json/agent-registry.json, so
-# agent state under .claude/agent/ is never touched by this copy.
+# only (hooks, skills, settings.json, CLAUDE.md — see header). claude_conf/ is NOT
+# supposed to contain identity.json/config.json/daemon.json/agent-registry.json;
+# if a stray (git-ignored) copy exists there the copy would overwrite the project's
+# live state, so those four files are snapshotted before it and restored after it
+# (see AGENT_STATE_FILES below). docs/a2a-upgrade.md has the full procedure.
 if [ -d "$CLAUDE_DIR" ]; then
   if [ "$NONINTERACTIVE" = "true" ]; then
     info "Existing .claude/ found — refreshing framework files (agent identity/config preserved)"
@@ -603,7 +608,27 @@ if [ -f "$CLAUDE_DIR/settings.local.json" ] && jq -e 'type == "object"' "$CLAUDE
   OLD_SETTINGS_LOCAL=$(cat "$CLAUDE_DIR/settings.local.json")
 fi
 
+# AGENT STATE must survive the copy no matter what the source tree contains. claude_conf/agent/ is not supposed to hold identity.json / config.json /
+# daemon.json / agent-registry.json, but a stray (git-ignored, untracked) local copy there would silently overwrite the project's live peer
+# authorizations / identity. Snapshot the project's runtime state files before the copy and put them back after it; a state file that did NOT
+# exist in the project is removed again if the copy brought one in (it is runtime-generated, never framework-owned).
+AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json"
+AGENT_STATE_SNAP=""
+if [ "$DRY_RUN" != "true" ]; then
+  AGENT_STATE_SNAP="$(mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP"
+  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f"; done
+fi
 run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
+if [ "$DRY_RUN" != "true" ] && [ -n "$AGENT_STATE_SNAP" ]; then
+  for f in $AGENT_STATE_FILES; do
+    if [ -f "$AGENT_STATE_SNAP/$f" ]; then
+      cmp -s "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f" 2>/dev/null || { cp -p "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f.restore.$$" && mv "$CLAUDE_DIR/agent/$f.restore.$$" "$CLAUDE_DIR/agent/$f"; warn "restored $f (the framework copy tried to replace it — check $CONF_DIR/agent for a stray file)"; }
+    else
+      [ -f "$CLAUDE_DIR/agent/$f" ] && { rm -f "$CLAUDE_DIR/agent/$f"; warn "removed stray $f that the framework copy brought into a project that had none"; }
+    fi
+  done
+  rm -rf "$AGENT_STATE_SNAP"
+fi
 ok "Copied claude_conf/ → .claude/"
 
 if [ "$DRY_RUN" = "true" ]; then
