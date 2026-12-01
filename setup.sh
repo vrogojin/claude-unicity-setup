@@ -575,6 +575,16 @@ fi
 # ============================================================
 info "Phase 1: Deploying configuration files..."
 
+# Tool preflight. The hooks use `jq --rawfile/--slurpfile` (jq >= 1.6) and the daemon/worker need Node >= 20: fail early and clearly instead of
+# failing per message later (every authorized work-item write would fail on jq 1.5).
+if ! command -v jq >/dev/null 2>&1; then die "jq is required (>= 1.6) — install it and re-run"; fi
+_jqv="$(jq --version 2>/dev/null | sed 's/^jq-//')"
+case "$_jqv" in 1.[0-5]|1.[0-5].*|0.*) die "jq $_jqv is too old: the hooks need jq >= 1.6 (--rawfile) — upgrade it and re-run";; esac
+if command -v node >/dev/null 2>&1; then
+  _nv="$(node --version 2>/dev/null | sed 's/^v//; s/\..*//')"
+  case "$_nv" in ''|*[!0-9]*) ;; *) [ "$_nv" -ge 20 ] || warn "node v$_nv found; the daemon and worker need Node >= 20";; esac
+else warn "node not found: the daemon, worker and helper need Node >= 20"; fi
+
 # Validate target is a git repo
 if [ ! -d "$TARGET_DIR/.git" ]; then
   die "Target directory is not a git repository: $TARGET_DIR"
@@ -633,16 +643,23 @@ _agent_state_restore() {
     fi
   done
   if [ "$bad" = 0 ]; then rm -rf "$AGENT_STATE_SNAP"
-  else err "could not restore the agent state — the original files are kept in $AGENT_STATE_SNAP (contains secrets; restore them by hand, then delete it)"; fi
+  else AGENT_STATE_KEEP=1; err "could not restore the agent state — the original files are kept in $AGENT_STATE_SNAP (contains secrets; restore them by hand, then delete it)"; fi
 }
-_setup_on_exit() { _agent_state_restore; [ -n "${TICKET_TMP:-}" ] && rm -f "$TICKET_TMP"; return 0; }
+# A snapshot that was never armed (aborted while it was still being taken: unreadable file, ENOSPC, Ctrl-C) is NOT a restore point (it is partial)
+# and holds secrets: just remove it. Never touch the real agent files in that case.
+_setup_on_exit() {
+  _agent_state_restore
+  [ "${AGENT_STATE_KEEP:-0}" = 1 ] || { [ -n "${AGENT_STATE_SNAP:-}" ] && rm -rf "$AGENT_STATE_SNAP"; }
+  [ -n "${TICKET_TMP:-}" ] && rm -f "$TICKET_TMP"
+  return 0
+}
 trap _setup_on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if [ "$DRY_RUN" != "true" ]; then
   AGENT_STATE_SNAP="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP" || die "cannot create the agent-state snapshot directory"
-  AGENT_STATE_ARMED=1
-  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && { cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f" || die "cannot snapshot $f"; }; done
+  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && { cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f" || die "cannot snapshot $f (nothing was changed)"; }; done
+  AGENT_STATE_ARMED=1   # armed only once the snapshot is COMPLETE: restore must never treat a partial snapshot as 'the project had no such file'
 fi
 run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
 _agent_state_restore

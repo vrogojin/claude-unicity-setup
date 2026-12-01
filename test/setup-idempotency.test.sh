@@ -278,6 +278,31 @@ printf '#!/bin/sh\nexit 0\n' > "$SBX/bin13/claude"; chmod +x "$SBX/bin13/claude"
 OUT13="$(PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$SBX/ws13" --no-services 2>&1)"; RC13=$?
 check "[ $RC13 -ne 0 ] && grep -q 'must not contain another project' <<< \"\$OUT13\"" "enable refuses a workspace with a project below it"
 
+echo "== T13: an abort WHILE the agent-state snapshot is being taken never deletes the project's real state files =="
+if [ "$(id -u)" = 0 ]; then echo "  SKIP: running as root (file modes are not enforced)"; else
+SRC13="$REPO/.setup-snap-abort-test.$$"; mkdir -p "$SRC13"; cp "$REPO/setup.sh" "$SRC13/"; cp -r "$REPO/claude_conf" "$SRC13/claude_conf"; ln -s "$REPO/lib" "$SRC13/lib"; [ -e "$REPO/node_modules" ] && ln -s "$REPO/node_modules" "$SRC13/node_modules"
+trap 'rm -rf "$SBX" "${SRC9:-}" "${SRC13:-}"' EXIT
+P13="$SBX/proj13"; seed_configured "$P13"
+echo '{"version":1,"updated_at":"2026-12-01T00:00:00Z","agents":{"abc":{"status":"authorized","capabilities":["chat"]}}}' > "$P13/.claude/agent/agent-registry.json"
+echo '{"harness":"claude"}' > "$P13/.claude/agent/a2a-wake.json"
+B13="$(cd "$P13/.claude/agent" && sha256sum identity.json agent-registry.json a2a-wake.json daemon.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json a2a-wake.json daemon.json)"
+chmod 000 "$P13/.claude/agent/config.json"        # the snapshot loop cannot read this one
+TD13="$SBX/tmp13"; mkdir -p "$TD13"
+OUT13="$(TMPDIR="$TD13" bash "$SRC13/setup.sh" "$P13" --yes </dev/null 2>&1)"; RC13=$?
+chmod 600 "$P13/.claude/agent/config.json"
+A13="$(cd "$P13/.claude/agent" && sha256sum identity.json agent-registry.json a2a-wake.json daemon.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json a2a-wake.json daemon.json)"
+check "[ $RC13 -ne 0 ]" "setup fails (it could not snapshot an unreadable state file)"
+check "[ \"\$B13\" = \"\$A13\" ]" "identity, registry, wake config and daemon.json are all still there and byte-identical (nothing was 'removed as stray')"
+check "[ -z \"\$(ls \"$TD13\" | grep unicity-agent-state)\" ]" "the partial snapshot (it holds secrets) was removed"
+check "! grep -q 'removed stray' <<< \"\$OUT13\"" "no 'removed stray' warning"
+fi
+
+echo "== T14: setup refuses a jq that is too old for --rawfile =="
+mkdir -p "$SBX/oldjq"; printf '#!/bin/sh\necho jq-1.5\n' > "$SBX/oldjq/jq"; chmod +x "$SBX/oldjq/jq"
+P14="$SBX/proj14"; seed_configured "$P14"
+OUT14="$(PATH="$SBX/oldjq:$PATH" bash "$SETUP" "$P14" --dry-run --yes </dev/null 2>&1)"; RC14=$?
+check "[ $RC14 -ne 0 ] && grep -q 'too old' <<< \"\$OUT14\"" "jq 1.5 is rejected with a clear message"
+
 echo ""
 echo "== setup-idempotency: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]
