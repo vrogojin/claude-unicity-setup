@@ -55,7 +55,8 @@ tenv() { # <kind> <skill|-> <topic|-> [extra top-level JSON object]
   local th='{"v":1,"tid":"'"$(printf 'f%.0s' $(seq 1 64))"'","author":"'"$(printf '1%.0s' $(seq 1 64))"'","to":[],"ts":1,"sig":"00"}'
   th="$(echo "$th" | jq -c --arg s "$2" --arg t "$3" '(if $s=="-" then . else . + {skill:$s} end) | (if $t=="-" then . else . + {topic:$t} end)')"
   TSEQ="$(od -An -N4 -tx1 /dev/urandom | tr -d " \n")"
-  jq -nc --arg k "$1" --arg id "m$TSEQ" --argjson th "$th" --argjson x "${4:-{\}}" '({a2a:1,kind:$k,id:$id,text:"do the thing",thread:$th} + $x)'
+  local extra="${4:-}"; [ -n "$extra" ] || extra='{}'   # NOT "${4:-{\}}": an escaped brace inside a default-value expansion differs between bash 3.2 and 5
+  jq -nc --arg k "$1" --arg id "m$TSEQ" --argjson th "$th" --argjson x "$extra" '({a2a:1,kind:$k,id:$id,text:"do the thing",thread:$th} + $x)'
 }
 state() { inbox state "$(hex "$1")"; }
 verdict() { inbox get "$(hex "$1")" | jq -r "$2"; }
