@@ -203,13 +203,32 @@ _ar_write() {
   ) 9>"$lock"
 }
 
+# _ar_snapshot: read the registry ONCE into $_AR_SNAP and validate that SAME copy (so a read error can never be diagnosed by a LATER,
+# different read). Returns 0 = usable (a missing file is an empty registry), 5 = read error (unreadable, directory, broken symlink,
+# empty file, invalid JSON or wrong shape). Callers then set _AR_USE_SNAP=1 so _ar_read/_ar_resolve_key query the snapshot.
+_ar_snapshot() {
+  _AR_SNAP=""
+  local f="$AGENT_REGISTRY_FILE"
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    [ -f "$f" ] && [ -r "$f" ] || return 5
+    _AR_SNAP="$(cat "$f" 2>/dev/null)" || return 5
+    [ -n "$_AR_SNAP" ] || return 5
+    printf '%s' "$_AR_SNAP" | jq -e '(type=="object") and ((.agents // null)|type=="object")' >/dev/null 2>&1 || return 5
+  else
+    _AR_SNAP="$_AR_EMPTY"
+  fi
+  return 0
+}
+
 _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argument; a missing registry reads as empty (no unlocked init)
   local args=( "$@" ) n
   n=${#args[@]}
   [ "$n" -ge 1 ] || return 1
   local filter="${args[$((n-1))]}"
   unset 'args[$((n-1))]'
-  if [ -f "$AGENT_REGISTRY_FILE" ]; then
+  if [ "${_AR_USE_SNAP:-0}" = 1 ]; then
+    printf '%s' "$_AR_SNAP" | jq ${args[@]+"${args[@]}"} "$filter" 2>/dev/null
+  elif [ -f "$AGENT_REGISTRY_FILE" ]; then
     jq ${args[@]+"${args[@]}"} "$filter" "$AGENT_REGISTRY_FILE" 2>/dev/null
   else
     printf '%s' "$_AR_EMPTY" | jq ${args[@]+"${args[@]}"} "$filter" 2>/dev/null
@@ -257,7 +276,8 @@ _ar_resolve_key() {
   case "$q" in
     npub1*) q="$(_ar_npub_to_hex "$q" 2>/dev/null || true)"; [ -n "$q" ] || return 1;;
   esac
-  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" "$_AR_JQ_DEFS"'
+  local _rk _rkrc
+  _rk="$({ if [ "${_AR_USE_SNAP:-0}" = 1 ]; then printf '%s' "$_AR_SNAP"; elif [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" "$_AR_JQ_DEFS"'
     .agents as $a
     | ($q | ascii_downcase) as $ql
     | ($q | norm) as $qn
@@ -273,7 +293,10 @@ _ar_resolve_key() {
     else
       ( byname // byprefix )
     end
-  ' 2>/dev/null | head -1
+  ' 2>/dev/null)"; _rkrc=$?
+  # jq's own status is kept (a jq failure => 5, distinct from "no match" => empty, 0) for callers that must tell them apart.
+  [ "$_rkrc" = 0 ] || return 5
+  printf '%s\n' "$_rk" | head -1
 }
 
 # _ar_ambig_msg <query> : stderr explanation for an ambiguous query, listing each candidate's
@@ -565,6 +588,12 @@ _ar_cli() {
       fi
       echo ok
       ;;
+    to-hex)  # to-hex <npub|64-hex> → the lowercase 64-hex key (exit 1 when it is neither); used to compare identities across forms
+      case "${1:-}" in
+        npub1*) local th; th="$(_ar_npub_to_hex "$1" 2>/dev/null || true)"; [ -n "$th" ] || return 1; printf '%s\n' "$th" | tr 'A-F' 'a-f';;
+        *) [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]] || return 1; printf '%s\n' "$1" | tr 'A-F' 'a-f';;
+      esac
+      ;;
     caps) printf '%s\n' "$AGENT_CAPABILITIES" ;;
     caps-destructive) printf '%s\n' "$AGENT_CAPS_DESTRUCTIVE" ;;
 
@@ -587,18 +616,15 @@ _ar_cli() {
       # status==authorized (a concurrent deny between two reads can never yield a denied object). A READ ERROR (unreadable /
       # corrupt registry, jq failure) exits 5 and is distinct from a genuine "no authorized match" (exit 1, `{}`).
       local aout arc
-      if [ -f "$AGENT_REGISTRY_FILE" ]; then
-        aout="$(jq -c --arg q "$aq" "$_AR_JQ_DEFS"'
+      _ar_snapshot || { echo '{}'; return 5; }   # same-snapshot validity + query: a transient read error is NEVER a miss
+      aout="$(printf '%s' "$_AR_SNAP" | jq -c --arg q "$aq" "$_AR_JQ_DEFS"'
           ($q | ascii_downcase) as $ql | ($q | norm) as $qn
           | [ .agents | to_entries[] | select(.value.status == "authorized") ] as $au
           | def one($l): if ($l | length) == 1 then $l[0] else empty end;
             ( if ($ql | test("^[0-9a-f]{64}$")) then one([ $au[] | select(.key | ascii_downcase == $ql) | .key ])
               else ( one([ $au[] | select($qn != "" and (.value | lbl) == $qn) | .key ] | unique)
                      // (if ($q | hexlike) then one([ $au[] | select(.key | ascii_downcase | startswith($ql)) | .key ] | unique) else empty end) ) end ) as $k
-          | $au[] | select(.key == $k) | .value | select(.status == "authorized") | .pubkey = $k' "$AGENT_REGISTRY_FILE" 2>/dev/null)"; arc=$?
-      else
-        aout="$(printf '%s' "$_AR_EMPTY" | jq -c --arg q "$aq" '.agents | empty' 2>/dev/null)"; arc=$?
-      fi
+          | $au[] | select(.key == $k) | .value | select(.status == "authorized") | .pubkey = $k' 2>/dev/null)"; arc=$?
       [ "$arc" = 0 ] || { echo '{}'; return 5; }
       aout="$(printf '%s\n' "$aout" | head -1)"
       [ -n "$aout" ] || { echo '{}'; return 1; }
@@ -615,9 +641,17 @@ _ar_cli() {
       ;;
 
     has-cap)  # has-cap <query> <cap> → prints yes|no, exit 0 yes / 1 no / 5 registry READ ERROR (prints "error"; not a denial)
-      if registry_has_cap "${1:-}" "${2:-}"; then echo yes
-      elif _ar_file_unreadable; then echo error; return 5
-      else echo no; return 1; fi
+      # ONE snapshot for validity + key resolution + capability lookup; each jq's own status is checked (a failed lookup is 5, never "no").
+      local hk hkrc hok hrc
+      _ar_snapshot || { echo error; return 5; }
+      _AR_USE_SNAP=1
+      hk="$(_ar_resolve_key "${1:-}")"; hkrc=$?
+      [ "$hkrc" = 5 ] && { echo error; return 5; }
+      { [ -n "$hk" ] && [ "$hk" != "__AMBIGUOUS__" ]; } || { echo no; return 1; }
+      hok="$(_ar_read -r --arg k "$hk" --arg c "${2:-}" \
+        '(.agents[$k] | select(.status=="authorized") | .capabilities // [] | index($c)) // empty')"; hrc=$?
+      [ "$hrc" = 0 ] || { echo error; return 5; }
+      if [ -n "$hok" ]; then echo yes; else echo no; return 1; fi
       ;;
 
     is-destructive-cap)

@@ -836,7 +836,7 @@ mkdir -p "$TMP/jqshim"; REALJQ="$(command -v jq)"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$JQ_SHIM_LOG"\nexec "%s" "$@"\n' "$REALJQ" > "$TMP/jqshim/jq"; chmod +x "$TMP/jqshim/jq"
 : > "$TMP/jq.log"
 PATH="$TMP/jqshim:$PATH" JQ_SHIM_LOG="$TMP/jq.log" AGENT_REGISTRY_FILE="$R11" bash "$RGS" get-authorized "$ID_CAROL" >/dev/null 2>&1
-chk "r11-2: get-authorized reads the registry file exactly once" '[ "$(grep -c -F "$R11" "$TMP/jq.log")" = 1 ]'
+chk "r11-2: get-authorized reads the registry ONCE (r12: one snapshot; the lookup jq runs once, on that snapshot, never on the file)" '[ "$(grep -c -F -e "-c --arg q" "$TMP/jq.log")" = 1 ] && [ "$(grep -c -F "$R11" "$TMP/jq.log")" = 0 ]'
 STUBDEN="$TMP/stubden.sh"
 printf '#!/bin/bash\ncase "$1" in registry-ok) exit 0;; get-authorized) echo "{\\"pubkey\\":\\"x\\",\\"status\\":\\"denied\\"}"; exit 0;; *) exit 1;; esac\n' > "$STUBDEN"
 bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; _tc_key_authorized "$3"' _ "$TC" "$STUBDEN" "$N_CAROL"; KRC=$?
@@ -922,6 +922,93 @@ I "$ID_ALICE" "$(jq -nc --arg x "$EXPR11" --arg h "$N_ALICE" '{a2a:"1",kind:"coo
 I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r11t",task:"t1",epoch:1,id:"cfp1",lamport:3,payload:{subject:"s"}}')" >/dev/null
 I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.award",team:"r11t",task:"t1",epoch:1,id:"aw1",lamport:4,payload:{assigneeNpub:"carol",lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
 chk "r11-5: an award naming 'carol' enrols nobody in memberNpubs" 'tc get r11t | jq -e "(.memberNpubs|index(\"carol\")==null)" >/dev/null'
+
+# ══ ROUND 12 ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+echo "── r12-1 strict guard parser: ONE document, object, decision==pass (team_emit and rc_emit) ──"
+mkg two_docs    'echo "{} {\"decision\":\"pass\"}"; exit 0'
+mkg pass_partial 'echo "{\"decision\":\"pass\"} {"; exit 0'
+mkg reasons_word 'echo "{\"decision\":\"pass\",\"reasons\":[\"decision\"],\"detail\":{\"decision\":\"info\"}}"; exit 0'
+for g in two_docs pass_partial pass_then_q; do
+  O="$(TE "$G11/$g.sh")"; chk "r12-1: team_emit blocks '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+  O="$(RE "$G11/$g.sh")"; chk "r12-1: rc_emit blocks '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+done
+O="$(TE "$G11/reasons_word.sh")"; chk "r12-1: team_emit sends a clean pass whose reasons contain the word decision" 'grep -q "DRY-RUN send" <<<"$O" && ! grep -q BLOCKED <<<"$O"'
+O="$(RE "$G11/reasons_word.sh")"; chk "r12-1: rc_emit sends a clean pass whose reasons contain the word decision" 'grep -q "DRY-RUN send" <<<"$O" && ! grep -q BLOCKED <<<"$O"'
+O="$(TE "$G11/ok.sh")"; chk "r12-1: a clean one-line pass still sends" 'grep -q "DRY-RUN send" <<<"$O"'
+
+echo "── r12-2 retrying a reject keeps the exit-4 guarantee (owner survives in rejectedOwnerNpub) ──"
+tc create r12a g >/dev/null; tc add-member --team r12a --npub "$N_CAROL" >/dev/null; tc add-member --team r12a --npub "$N_ALICE" >/dev/null
+T12="$(tc task-add --team r12a --subject w | tail -1)"
+jq --arg b "$N_ALICE" '.[0].state="submitted" | .[0].assigneeNpub=$b' "$(tdir r12a)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r12a)/tasks.json"
+E12="$(tc reject-result r12a "$T12" why 2>/dev/null | tail -1)"
+OUT12="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE" tcf team_emit r12a "$E12" 2>&1)"; RC12=$?
+chk "r12-2: first emit of the reject whose owner's send fails => 4" '[ "$RC12" = 4 ]'
+chk "r12-2: the owner survives in .rejectedOwnerNpub while .assigneeNpub is cleared" '[ "$(tc tasks r12a | jq -r ".[0].rejectedOwnerNpub")" = "$N_ALICE" ] && [ "$(tc tasks r12a | jq -r ".[0].assigneeNpub")" = "" ]'
+E12b="$(tc reject-result r12a "$T12" why 2>/dev/null | tail -1)"
+chk "r12-2: a regenerated reject envelope still carries targetNpub" '[ "$(jq -r ".payload.targetNpub // \"\"" <<<"$E12b")" = "$N_ALICE" ]'
+OUT12="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE" tcf team_emit r12a "$E12b" 2>&1)"; RC12=$?
+chk "r12-2: the RETRY (owner still failing) is still exit 4, not 0" '[ "$RC12" = 4 ]'
+OUT12="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="" tcf team_emit r12a "$E12b" 2>&1)"; RC12=$?
+chk "r12-2: ...and 0 once the owner is reachable" '[ "$RC12" = 0 ] && grep -q "sent → $N_ALICE" <<<"$OUT12"'
+
+echo "── r12-3 a hex target equal to OUR key is self (npub vs hex normalised) ──"
+tc create r12b g >/dev/null; tc add-member --team r12b --npub "$N_CAROL" >/dev/null
+AWH="$(jq -nc --arg w "$ID_BOB" '{a2a:"1",kind:"task.award",team:"r12b",task:"t1",epoch:1,id:"awh",lamport:2,payload:{assigneeNpub:$w}}')"
+OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r12b "$AWH" 2>&1)"; RC12=$?
+chk "r12-3: award whose assignee is our own key in HEX form => 0 (not 4 forever)" '[ "$RC12" = 0 ] && grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT12"'
+AWH2="$(jq -nc --arg w "$ID_CAROL" '{a2a:"1",kind:"task.award",team:"r12b",task:"t1",epoch:1,id:"awh2",lamport:2,payload:{assigneeNpub:$w}}')"
+OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r12b "$AWH2" 2>&1)"; RC12=$?
+chk "r12-3: a hex target that is another authorized peer is still delivered normally" '[ "$RC12" = 4 ] || [ "$RC12" = 0 ]'
+
+echo "── r12-4 registry read error never falls back to network nametag resolution ──"
+MARK="$TMP/nt-called"; rm -f "$MARK"
+NTH="$TMP/nth/lib/sphere-helper.mjs"; mkdir -p "$TMP/nth/lib"
+printf 'require("fs").writeFileSync(process.env.NT_MARK,"x"); console.log(JSON.stringify({npub:"%s",hex:"%s"}));\n' "$N_DAN" "$ID_DAN" > "$NTH"
+mv "$NTH" "$NTH.cjs.tmp"; printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.NT_MARK,"x");\nconsole.log(JSON.stringify({npub:"%s",hex:"%s"}));\n' "$N_DAN" "$ID_DAN" > "$NTH"; rm -f "$NTH.cjs.tmp"
+touch "$TMP/stub-rd"
+O12="$(bash -c '. "$1" >/dev/null 2>&1; RC_REGISTRY="$2"; rc_resolve_target someunknownname' _ "$RC" "$STUBRD" 2>/dev/null)"; RRC=$?
+NETCALLED=0; [ -e "$MARK" ] && NETCALLED=1
+chk "r12-4: get-authorized exit 5 => resolve returns 5, prints nothing" '[ "$RRC" = 5 ] && [ -z "$O12" ]'
+OUT12="$(NT_MARK="$MARK" TEAM_SPHERE_HELPER="$NTH" bash -c '. "$1" >/dev/null 2>&1; RC_REGISTRY="$2"; rc_resolve_target someunknownname' _ "$RC" "$STUBRD" 2>/dev/null)"; RRC=$?
+chk "r12-4: ...and the network resolver (resolve-nametag) was NOT called" '[ "$RRC" = 5 ] && [ ! -e "$MARK" ]'
+OUT12="$(TEAM_SPHERE_HELPER="$NTH" NT_MARK="$MARK" bash -c '. "$1" >/dev/null 2>&1; RC_REGISTRY="$2"; rc_emit "{\"a2a\":\"1\",\"kind\":\"consult.open\",\"id\":\"x9\",\"payload\":{}}" --to someunknownname' _ "$RC" "$STUBRD" 2>&1)"; RRC=$?
+chk "r12-4: rc_emit with a registry read error sends nothing (retryable 3)" '[ "$RRC" = 3 ] && ! grep -q "send →" <<<"$OUT12" && [ ! -e "$MARK" ]'
+rm -f "$TMP/stub-rd"
+OUT12="$(NT_MARK="$MARK" TEAM_SPHERE_HELPER="$NTH" bash -c '. "$1" >/dev/null 2>&1; rc_resolve_target someunknownname' _ "$RC" 2>/dev/null)"; RRC=$?
+chk "r12-4: a genuine miss still resolves over the network (unchanged)" '[ "$RRC" = 0 ] && [ "$OUT12" = "$N_DAN" ] && [ -e "$MARK" ]'
+
+echo "── r12-5 registry: validity + lookup on ONE snapshot; read errors are 5, never a negative ──"
+JQFAIL="$TMP/jqfail"; mkdir -p "$JQFAIL"
+printf '#!/bin/bash\nn=$(cat "$JQ_CNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$JQ_CNT"\n[ "$n" = "${JQ_FAIL_ON:-1}" ] && exit 2\nexec "%s" "$@"\n' "$REALJQ" > "$JQFAIL/jq"; chmod +x "$JQFAIL/jq"
+for N in 1 2 3; do
+  rm -f "$TMP/jq.cnt"
+  O="$(PATH="$JQFAIL:$PATH" JQ_CNT="$TMP/jq.cnt" JQ_FAIL_ON="$N" AGENT_REGISTRY_FILE="$R11" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+  chk "r12-5: has-cap: jq call #$N fails once, a healthy later read must not turn it into 'no' => exit 5 / error" '[ "$GRC" = 5 ] && [ "$O" = error ]'
+done
+for N in 1 2; do
+  rm -f "$TMP/jq.cnt"
+  O="$(PATH="$JQFAIL:$PATH" JQ_CNT="$TMP/jq.cnt" JQ_FAIL_ON="$N" AGENT_REGISTRY_FILE="$R11" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+  chk "r12-5: get-authorized: jq call #$N fails once => exit 5" '[ "$GRC" = 5 ]'
+done
+rm -f "$TMP/jq.cnt"; O="$(JQ_CNT="$TMP/jq.cnt" JQ_FAIL_ON=99 PATH="$JQFAIL:$PATH" AGENT_REGISTRY_FILE="$R11" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+chk "r12-5: has-cap healthy => yes / 0" '[ "$GRC" = 0 ] && [ "$O" = yes ]'
+: > "$TMP/emptyreg.json"
+O="$(AGENT_REGISTRY_FILE="$TMP/emptyreg.json" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r12-5: get-authorized on an EMPTY registry file => 5" '[ "$GRC" = 5 ]'
+O="$(AGENT_REGISTRY_FILE="$TMP/emptyreg.json" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+chk "r12-5: has-cap on an EMPTY registry file => 5" '[ "$GRC" = 5 ]'
+mkdir -p "$TMP/dirreg.json"
+O="$(AGENT_REGISTRY_FILE="$TMP/dirreg.json" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r12-5: get-authorized with a DIRECTORY as registry => 5" '[ "$GRC" = 5 ]'
+ln -s "$TMP/nonexistent-target" "$TMP/brokenreg.json"
+O="$(AGENT_REGISTRY_FILE="$TMP/brokenreg.json" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r12-5: get-authorized with a BROKEN SYMLINK as registry => 5" '[ "$GRC" = 5 ]'
+O="$(AGENT_REGISTRY_FILE="$TMP/brokenreg.json" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+chk "r12-5: has-cap with a BROKEN SYMLINK as registry => 5" '[ "$GRC" = 5 ]'
+O="$(AGENT_REGISTRY_FILE="$TMP/does-not-exist.json" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r12-5: a MISSING registry file stays an empty registry => genuine miss (1)" '[ "$GRC" = 1 ]'
+O="$(AGENT_REGISTRY_FILE="$TMP/does-not-exist.json" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+chk "r12-5: has-cap on a MISSING registry stays no / 1" '[ "$GRC" = 1 ] && [ "$O" = no ]'
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

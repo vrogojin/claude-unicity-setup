@@ -176,6 +176,19 @@ _tc_key_authorized() {
   [ "$rc" = 0 ] || return 1
   [ -n "$o" ] && jq -e '.status == "authorized"' <<<"$o" >/dev/null 2>&1   # the returned entry itself must be authorized
 }
+# Canonical comparable form of an identity token: the lowercase 64-hex key for a 64-hex or a decodable npub, else the token itself.
+_tc_key_canon() {
+  local t="${1:-}" h=""
+  if [[ "$t" =~ ^[0-9a-fA-F]{64}$ ]]; then printf '%s' "$t" | tr 'A-F' 'a-f'; return; fi
+  case "$t" in npub1*) [ -f "${TC_REGISTRY:-}" ] && h="$(bash "$TC_REGISTRY" to-hex "$t" 2>/dev/null)";; esac
+  [ -n "$h" ] && printf '%s' "$h" || printf '%s' "$t"
+}
+_tc_is_self() {  # <token> — 0 iff it names OUR identity in any canonical form (npub or hex)
+  local me; me="$(team_self_npub)"
+  [ -n "${1:-}" ] && [ -n "$me" ] || return 1
+  [ "$1" = "$me" ] && return 0
+  [ "$(_tc_key_canon "$1")" = "$(_tc_key_canon "$me")" ]
+}
 # OUTBOUND CONTENT GUARD (shared contract with a2a.sh / remote-coord.sh): a send is allowed ONLY IF the guard script (when it exists)
 # exits 0 AND its whole stdout is exactly ONE line of JSON whose .decision is the string "pass". Non-zero exit, empty / multi-line /
 # unparseable / contradictory output, or any other decision blocks. A MISSING guard script allows the send only when SIF is not
@@ -199,8 +212,12 @@ _tc_sif_outbound_allows() {
   [ "$grc" = 0 ] || return 1
   [ -n "$out" ] || return 1
   case "$out" in *$'\n'*) return 1;; esac
-  [ "$(printf '%s' "$out" | grep -o '"decision"' | wc -l | tr -d ' ')" -le 1 ] || return 1   # duplicate decision keys are contradictory
-  printf '%s' "$out" | jq -e 'type=="object" and (.decision == "pass")' >/dev/null 2>&1
+  # ONE document, an object, .decision == "pass": slurp the WHOLE captured output (so `{} {"decision":"pass"}` or a trailing/partial
+  # second document cannot pass on the last result alone); no substring counting (a clean pass may mention "decision" in .reasons).
+  # exactly ONE top-level "decision" key (a duplicate-key object like {"decision":"quarantine","decision":"pass"} is contradictory; jq's
+  # normal parse is last-wins, --stream still reports both). Nested occurrences (e.g. inside .reasons) do not count.
+  [ "$(printf '%s' "$out" | jq -c --stream 'select(length == 2 and (.[0] | length) == 1 and .[0][0] == "decision")' 2>/dev/null | wc -l | tr -d ' ')" = 1 ] || return 1
+  printf '%s' "$out" | jq -e -s 'length == 1 and (.[0] | type == "object") and (.[0].decision == "pass")' >/dev/null 2>&1
 }
 # The member list a coordinator announces (heartbeat / award / snapshot): coordinator + memberNpubs + legacy roster + ourselves.
 # Bounded; only safe identity tokens.
@@ -602,9 +619,10 @@ _tc_award_locked() {  # <teamId> <taskId> <winner|""> <exp> — prints "<epoch> 
   printf '%s %s' "$epoch" "$winner"
 }
 
-# The task's current assignee (the result's owner) when it is a canonical key, else "". Captured BEFORE a reject clears it.
+# The task's current assignee (the result's owner) when it is a canonical key, else "". A reject clears .assigneeNpub but records it in
+# .rejectedOwnerNpub, so a RETRY of the reject envelope (the caller re-emits after exit 4) still names the owner as its delivery target.
 _tc_task_owner() {  # <team> <task>
-  local o; o="$(team_tasks "$1" 2>/dev/null | jq -r --arg t "$2" '[.[] | select(.taskId==$t) | .assigneeNpub // ""][0] // ""' 2>/dev/null)"
+  local o; o="$(team_tasks "$1" 2>/dev/null | jq -r --arg t "$2" '[.[] | select(.taskId==$t) | (if (.assigneeNpub // "") != "" then .assigneeNpub else (.rejectedOwnerNpub // "") end)][0] // ""' 2>/dev/null)"
   _tc_key_tok "$o" && printf '%s' "$o"
   return 0
 }
@@ -615,7 +633,7 @@ team_accept_result() {  # <teamId> <taskId> [note]
 }
 team_reject_result() {  # <teamId> <taskId> [note]
   local _own; _own="$(_tc_task_owner "$1" "$2")"
-  _tc_task_patch "$1" "$2" '.state="todo" | .verdict="rejected" | .assigneeNpub="" | .lease=null | .reviewedAt=$now | .reviewNote=$note' --arg now "$(now_iso)" --arg note "${3:-}" \
+  _tc_task_patch "$1" "$2" '.state="todo" | .verdict="rejected" | (if (.assigneeNpub // "") != "" then .rejectedOwnerNpub=.assigneeNpub else . end) | .assigneeNpub="" | .lease=null | .reviewedAt=$now | .reviewNote=$note' --arg now "$(now_iso)" --arg note "${3:-}" \
     && { team_render "$1" >/dev/null 2>&1 || true; team_envelope "$1" "task.result_reject" --task "$2" --payload "$(jq -nc --arg n "${3:-}" --arg t "$_own" '{verdict:"rejected", note:$n} + (if $t != "" then {targetNpub:$t} else {} end)')"; }
 }
 
@@ -821,7 +839,7 @@ team_emit() {
     fi
   fi
   local sent=0 fail=0 n tfail=0
-  [ -n "$target" ] && [ "$target" != "$(team_self_npub)" ] && [ "$tfail" = 0 ] && { _tc_in_list "$target" ${recips[@]+"${recips[@]}"} || { tfail=1; echo "team_emit: '$kind' target is not an authorized recipient — NOT delivered" >&2; }; }
+  [ -n "$target" ] && ! _tc_is_self "$target" && [ "$tfail" = 0 ] && { _tc_in_list "$target" ${recips[@]+"${recips[@]}"} || { tfail=1; echo "team_emit: '$kind' target is not an authorized recipient — NOT delivered" >&2; }; }
   for n in "${recips[@]}"; do
     # Egress content-guard (same posture as /dm-agent). Envelope JSON is the body; strict one-line-"pass" contract.
     if ! _tc_sif_outbound_allows "$TC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); [ "$n" = "$target" ] && tfail=1; continue; fi

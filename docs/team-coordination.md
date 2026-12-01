@@ -184,14 +184,23 @@ Coordinator legitimacy is a **lease**, not a title:
   one received it. **Target-bearing verbs** (`task.award` -> the winner, `task.result_accept` / `task.result_reject` -> the result's
   owner, carried as `payload.targetNpub`) must reach their target: if that send fails, is SIF-blocked, or the target is not an
   authorized recipient, `emit` exits **4** even when others received it, so `/team-work` retries instead of stalling until the lease
-  expires. `emit` exit codes: 0 delivered, 1 nothing delivered, 3 transport/registry unavailable (retry), 4 target not reached (retry).
+  expires. `reject-result` clears `assigneeNpub` (the task returns to `todo`) but records the owner in `rejectedOwnerNpub`, so re-running
+  `emit "$(reject-result ...)"` after a failed send builds the same envelope with the same `targetNpub` and keeps exiting 4 until the owner
+  is reached. A target that is OUR OWN key (given as npub or as 64-hex, compared in canonical hex form) needs no send and does not force exit 4.
+  `emit` exit codes: 0 delivered, 1 nothing delivered, 3 transport/registry unavailable (retry), 4 target not reached (retry).
 - **Registry read errors vs negative answers.** `agent-registry.sh get-authorized` selects and returns the entry from ONE registry
   read and only returns an entry whose `status` is `authorized` (callers re-verify). A registry that cannot be READ at lookup time
   (even right after a passing `registry-ok` probe) is distinct from "not authorized": `get-authorized` and `has-cap` exit 5
   (`has-cap` prints `error`), `status --strict` exits 5 (plain `status` keeps printing `unknown`, exit 0). A broadcast then sends
-  nothing and returns 3; a held event is KEPT, never dropped, until the registry answers.
+  nothing and returns 3; a held event is KEPT, never dropped, until the registry answers. `get-authorized` and `has-cap` read the file ONCE
+  into a snapshot and run the validity check and the lookup on that same copy (each jq status is checked), so a transient failure can never be
+  re-diagnosed by a later healthy read as "no"; an unreadable file, empty file, directory, broken symlink or invalid JSON is exit 5, while a
+  MISSING file is an empty registry (genuine miss, exit 1). `remote-coord.sh` `rc_resolve_target` aborts with status 5 (callers return 3: retry)
+  when `get-authorized` exits 5: nothing is resolved over the network and nothing is sent; only a genuine miss falls back to nametag resolution.
 - **Outbound content guard.** A team/remote-coord send is allowed only if the guard exits 0 AND its whole stdout is exactly one
-  JSON line with `.decision == "pass"`; anything else blocks. A missing guard script blocks only when SIF is enabled and required.
+  JSON document: the output is slurped as a whole and must be exactly ONE object with `.decision == "pass"` and exactly one top-level `decision`
+  key (so `{} {"decision":"pass"}`, a trailing partial document, or a duplicate-key object blocks, while a clean pass whose `reasons` merely
+  mention the word decision is sent); anything else blocks. A missing guard script blocks only when SIF is enabled and required.
 - **Held events** (`held.json`): a `task.progress`, `task.result` or `coord.lease` from a sender that is not yet a member is held
   with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender displaces only its own older entries for the per-sender cap; once the 50-entry total cap is full of
   OTHER senders' entries, a new entry still evicts the oldest overall, so a flood from many senders can displace anyone's entries), 7 days

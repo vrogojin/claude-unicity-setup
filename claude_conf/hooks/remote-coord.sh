@@ -285,7 +285,7 @@ rc_enqueue_event() {
 # apply the matching backend changes". side:remote = they opened it with us (we are
 # the coordinator); side:local = we opened it with a remote coordinator.
 rc_consult_open() {  # --to <npub> --intent I [--areas csv --repos csv --changes J --questions J --urgency u]
-  local to="" intent="" areas="" repos="" changes='[]' questions='[]' urgency="normal"
+  local to="" intent="" areas="" repos="" changes='[]' questions='[]' urgency="normal" _rrc
   while [ $# -gt 0 ]; do case "$1" in
     --to) to="$2"; shift 2;; --intent) intent="$2"; shift 2;; --areas) areas="$2"; shift 2;;
     --repos) repos="$2"; shift 2;; --changes) changes="$2"; shift 2;;
@@ -293,7 +293,8 @@ rc_consult_open() {  # --to <npub> --intent I [--areas csv --repos csv --changes
   [ -n "$to" ] && [ -n "$intent" ] || { echo "ERR: --to <npub|nametag> and --intent required" >&2; return 1; }
   # Accept a nametag as the target: resolve (+cache) to an npub so the stored thread and
   # every later emit reference the canonical key. An npub/hex passes through unchanged.
-  to="$(rc_resolve_target "${to#@}")" || { echo "ERR: could not resolve --to target" >&2; return 1; }
+  to="$(rc_resolve_target "${to#@}")"; _rrc=$?
+  [ "$_rrc" = 0 ] || { echo "ERR: could not resolve --to target" >&2; [ "$_rrc" = 5 ] && return 3; return 1; }
   echo "$changes"   | jq -e . >/dev/null 2>&1 || changes='[]'
   echo "$questions" | jq -e . >/dev/null 2>&1 || questions='[]'
   local cid; cid="c$(printf '%s%s%s' "$to" "$intent" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"
@@ -799,8 +800,13 @@ rc_resolve_target() {
   # Nametag path. Cache hit? Only an AUTHORIZED registry entry is an outbound target by name
   # (a pending/unknown entry's name is peer-claimed text); the npub is the registry's own
   # derivation from the entry KEY, never stored text.
-  local cached
-  cached="$(bash "$RC_REGISTRY" get-authorized "$target" 2>/dev/null | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"   # authorized entries ONLY: a stranger's claimed name must neither win nor make the teammate "ambiguous"
+  local cached craw crc
+  craw="$(bash "$RC_REGISTRY" get-authorized "$target" 2>/dev/null)"; crc=$?
+  # get-authorized exit 5 = the registry could not be READ (not a miss): resolving the name over the NETWORK now would send to whoever
+  # currently holds it instead of the authorized peer. Abort with a distinct, retryable status (5); nothing is resolved or sent.
+  if [ "$crc" = 5 ]; then echo "ERR: registry unreadable while resolving '$target' — nothing resolved or sent (retry)" >&2; return 5; fi
+  cached=""
+  [ "$crc" = 0 ] && cached="$(printf '%s' "$craw" | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"   # authorized entries ONLY: a stranger's claimed name must neither win nor make the teammate "ambiguous"
   case "$cached" in
     npub1*) printf '%s' "$cached"; return 0;;
   esac
@@ -838,8 +844,8 @@ rc_emit() {
   else
     [ -n "$to" ] || { echo "ERR: --to <npub|nametag> (or --to-all-peers) required" >&2; return 1; }
     # Accept a nametag (or @nametag) as well as an npub/hex: resolve+cache → npub.
-    local resolved; resolved="$(rc_resolve_target "${to#@}")" \
-      || { echo "ERR: could not resolve recipient '$to' (not an npub/hex, and nametag resolution failed)" >&2; return 1; }
+    local resolved _rrc; resolved="$(rc_resolve_target "${to#@}")"; _rrc=$?
+    [ "$_rrc" = 0 ] || { echo "ERR: could not resolve recipient '$to' (not an npub/hex, and nametag resolution failed)" >&2; [ "$_rrc" = 5 ] && return 3; return 1; }
     recips=("$resolved")
   fi
   local kind; kind="$(jq -r '.kind' <<<"$env")"
