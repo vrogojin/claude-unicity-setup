@@ -205,16 +205,18 @@ await t('2c. a thread header the gate rejects (bad signature) is NOT called lega
   try {
     assert.ok(await until(w, stageDone(P, id, 'replied')), 'replied');
     const pr = P.prompts()[0];
-    assert.ok(pr.includes('unusable thread header') && !pr.includes('LEGACY MESSAGE'), 'claimed-but-invalid header: note only');
-    const mkReply = (outConv, tag) => {
-      P.ib.outboundStage(`o${tag}`.padEnd(32, '0'), 'relay_accepted', { relayEventId: 'e' }, { to: P1.hex, convId: outConv, sent: 'q' });
+    assert.ok(pr.includes('unusable thread header') && !pr.includes('LEGACY MESSAGE'), 'claimed-but-invalid header: note, not the legacy block');
+    assert.ok(pr.includes('until the peer has resent the message with a valid thread header') && /sent for you as a plain reply/.test(pr) && !pr.includes('signed reply pinned'), 'invalid header is no less restricted than a legacy message; rule 1 says plain reply');
+    const mkReply = (outConv, tag, outId, irt) => {
+      P.ib.outboundStage(outId, 'relay_accepted', { relayEventId: 'e' }, { to: P1.hex, convId: outConv, sent: 'q' });
       const rid = sha(`rep${tag}${++seq}`);
-      P.ib.put({ id: rid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: tag.repeat(32).slice(0, 32), correlationId: 'c', inReplyTo: `o${tag}`.padEnd(32, '0'), text: `PLAINREPLY-${tag}` }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
-      P.ib.stage(rid, 'classified'); P.ib.stage(rid, 'queued', { verdict: { wake: true, kind: 'a2a.reply', skill: '', inReplyTo: `o${tag}`.padEnd(32, '0'), noReply: true } });
+      P.ib.put({ id: rid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: tag.repeat(32).slice(0, 32), correlationId: 'c', inReplyTo: irt, text: `PLAINREPLY-${tag}` }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+      P.ib.stage(rid, 'classified'); P.ib.stage(rid, 'queued', { verdict: { wake: true, kind: 'a2a.reply', skill: '', inReplyTo: irt, noReply: true } });
       return rid;
     };
     P.store.putThreadMeta('f'.repeat(64), { topic: 'x', participants: [SELFX, P1.hex].sort(), author: P1.hex, ts: 1000 });   // a real stored thread id
-    const r1 = mkReply('c-plain-convo', 'a'); const r2 = mkReply('f'.repeat(64), 'b');
+    const MID = 'b'.repeat(64);   // thread sends are keyed sha256(mid|recipient); the peer's plain reply cites the mid
+    const r1 = mkReply('c-plain-convo', 'a', 'oa'.padEnd(32, '0'), 'oa'.padEnd(32, '0')); const r2 = mkReply('f'.repeat(64), 'b', sha(`${MID}|${P1.hex}`).slice(0, 32), MID);
     assert.ok(await until(w, () => P.prompts().length >= 3), 'both replies delivered');
     const p1 = P.prompts().find((x) => x.includes('PLAINREPLY-a')); const p2 = P.prompts().find((x) => x.includes('PLAINREPLY-b'));
     assert.ok(!p1.includes('LEGACY MESSAGE'), 'reply to our own plain (--legacy) send is expected, not legacy');
