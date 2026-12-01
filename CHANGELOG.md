@@ -53,19 +53,23 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   unauthorized senders (the table is in [`docs/a2a-threads.md`](docs/a2a-threads.md) section 7.4a). The worker's per-peer wake rate default is
   60 turns/min (it defers, never drops), the thread-per-peer cap counts the last 30 days instead of a lifetime, and authorized peers, the
   owner and our own key are exempt from the unauthorized-sender spool quota.
-* **Security: team membership and failover.** A team keeps a membership set of key-derived identities (the coordinator that invited us, the
-  roster the current coordinator announces in heartbeats, awards and snapshots, award winners; teams created before this release count their
-  legacy roster and task assignees). A lease, claim or takeover from a non-member is ignored (a claim from a not-yet-known peer is held and
-  re-evaluated when the roster grows). Takeover by a member after expiry works but is manual (`claim-coord`); broadcasts reach every known
-  member; the new coordinator accepts results for its predecessor's awards. Team events are deduplicated by (sender key, envelope id), so a
-  peer cannot suppress the coordinator's messages by reusing ids. Progress/result are accepted only from the task's assignee. Bids must be
-  plain numbers 0..1000000 (a bad score used to count as 0) and auto-award considers members only, so a bid can no longer buy membership;
-  awarding a non-member needs `award --winner-npub`. Members are only added, never removed (no revoke verb yet).
+* **Security: team membership and failover.** Team membership keys come only from transport identities. A coordinator's roster is adopted only
+  while its lease is valid, and an award enrols its winner only while the awarding coordinator's lease is valid (teams created before this
+  release count their legacy roster and task assignees). A lease claim, result or progress from a not-yet-member is held (50 events, 5 per
+  sender, 7 days; a dissolved team holds nothing) and replayed on the same membership rule after re-checking that the sender is still
+  authorized in our registry with the verb's capability, so a denied or revoked sender is dropped. Broadcast verbs go only to roster peers
+  authorized in our own registry (a registry failure sends nothing and is retryable); directed and coordinator-bound sends are unchanged.
+  Takeover by a member after expiry works but is manual (`claim-coord`); the new coordinator accepts results for its predecessor's awards.
+  Team events are deduplicated by (sender key, envelope id). Progress/result are accepted only from the task's assignee. Bids must be plain
+  numbers 0..1000000 (a bad score used to count as 0) and auto-award considers members only; awarding a non-member needs
+  `award --winner-npub`. Members are only added, never removed (no revoke verb yet).
 * **Pending-cap holds are actionable.** `a2a-doctor` reports `pending_cap_held` (full public key and count per held sender, never bodies);
   `agent-registry.sh held` lists them, `authorize <pubkey>` re-evaluates their held messages (`requeue-held <pubkey>` does it alone), and a reserved
-  slice of the pending list (`AR_PENDING_RESERVE`, `AR_PENDING_RESERVE_MIN_AGE`) keeps new contacts admissible during a flood.
-* Thread limits check authorization with one registry call per 10 s (a hostile author count no longer stalls the worker), and the
-  30-day thread window counts our receipt time, not the sender's signed timestamp.
+  slice of the pending list (`AR_PENDING_RESERVE`, `AR_PENDING_RESERVE_MIN_AGE`) reduces, but does not eliminate, the chance that a flood displaces a genuine
+  new contact. The commands work from any shell (the project is derived from the registry location).
+* Thread limits check authorization from one registry snapshot per 10 s (a hostile author count no longer stalls the worker; a large
+  registry or a failing refresh keeps the last good snapshot for up to 10 minutes), and the 30-day thread window counts our receipt time,
+  not the sender's signed timestamp.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).

@@ -169,11 +169,25 @@ Coordinator legitimacy is a **lease**, not a title:
 - **Failover requirements.** A member can take over a dead coordinator without any manual snapshot **if** it received at least
   one heartbeat/award/snapshot from the live coordinator (they now carry the roster) and the lease then expired; it must run
   `claim-coord` -- taking over is a deliberate member action, not automatic. A claim from a
-  peer that is not yet a member is **held** (`held.json`, max 50) and re-evaluated when the roster grows, not marked seen. The
+  peer that is not yet a member is **held** and re-evaluated when the roster grows, not marked seen (rules below). The
   new coordinator accepts results for awards of the old coordinator from the assignee if it knows it as a member. Still manual:
   re-CFP of tasks whose award it cannot confirm, and re-inviting peers it never heard of.
+- **Roster adoption**: a roster is adopted only from the current coordinator while its lease is unexpired. An award adds its
+  assignee as a member only if the awarding coordinator's lease is **currently valid** (a lapsed coordinator's award still records
+  the task mirror but enrols nobody); the award itself must also pass the coordinator check.
+- **Held events** (`held.json`): a `task.progress`, `task.result` or `coord.lease` from a sender that is not yet a member is held
+  with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender can only displace its own older entries), 7 days
+  maximum age; drops are logged as counts only. A dissolved team neither holds nor replays. Replay uses the **same membership
+  predicate** as the hold check (coordinator, `memberNpubs`, legacy roster, task assignees, ourselves) and **re-checks our
+  registry first**: the sender's key must still be `authorized` with the capability its verb needs (`team-coordinate` for
+  progress/lease, `task-bid` for results); otherwise the entry is dropped (a registry that cannot answer keeps the entry for a later
+  attempt). A replayed result is applied only if the task is assigned to that sender (the normal reporter check), so no result is
+  applied from a never-awarded sender. Held entries of a sender denied later are discarded at the next replay, not at the moment of
+  the deny.
 - **Recipients**: broadcast verbs (`claim`, `kb.publish`, ...) go to the union of the key-derived member set and the legacy roster,
-  never to ourselves; member-to-coordinator verbs go to the coordinator.
+  never to ourselves, **filtered to peers authorized in our own registry** (a roster key announced by a remote coordinator that we
+  have not authorized receives nothing; a registry that cannot answer means nothing is sent and the call fails, so it can be retried).
+  Member-to-coordinator verbs go to the coordinator, and an explicit `--to` is not filtered.
 
 ---
 

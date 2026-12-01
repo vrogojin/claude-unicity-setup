@@ -135,6 +135,20 @@ _ar_registry_path() {
 
 AGENT_REGISTRY_FILE="$(_ar_registry_path)"
 
+# Project root used for the config / inbox paths. CLAUDE_PROJECT_DIR when set; otherwise DERIVED FROM THE REGISTRY FILE LOCATION
+# (<project>/.claude/agent/agent-registry.json -> <project>), the same fallback _ar_registry_path uses, so a terminal run
+# (no CLAUDE_PROJECT_DIR) reads the same project it writes. Only if the registry sits elsewhere (override) does it fall back to $PWD.
+_ar_project_root() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then printf '%s' "$CLAUDE_PROJECT_DIR"; return 0; fi
+  local d p
+  d="$(cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd -P || true)"
+  if [ -n "$d" ] && [ "$(basename "$d")" = agent ]; then
+    p="$(dirname "$d")"
+    if [ "$(basename "$p")" = .claude ]; then dirname "$p"; return 0; fi
+  fi
+  printf '%s' "$PWD"
+}
+
 # --- Atomic, locked read-modify-write --------------------------------------------
 _ar_now() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 
@@ -175,6 +189,8 @@ _ar_write() {
     _pflock "$lock" "${AR_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-registry: lock timeout on $f — NOT written" >&2; exit 75; }
     _ar_init_locked || { echo "agent-registry: cannot initialize $f" >&2; exit 74; }
     if jq "$@" "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+      # counts-only eviction notices emitted by a filter via debug("AR_EVICT ...") (never any key, name or message text)
+      grep -o 'AR_EVICT reserve=[0-9]* total=[0-9]*' "$tmp.err" 2>/dev/null | head -1 | sed 's/^AR_EVICT/agent-registry: pending cap evicted from the reserved slice:/' >&2 || true
       rm -f "$tmp.err" 2>/dev/null || true
       mv "$tmp" "$f" || { rm -f "$tmp" 2>/dev/null || true; exit 74; }
     else
@@ -415,7 +431,7 @@ _ar_inbox_cli() {
   [ -n "$c" ] && [ -f "$c" ] && { printf '%s' "$c"; return 0; }
   h="${TEAM_SPHERE_HELPER:-}"
   if [ -z "$h" ] || [ ! -f "$h" ]; then
-    local cfg="${CLAUDE_PROJECT_DIR:-}/.claude/agent/config.json"
+    local cfg; cfg="$(_ar_project_root)/.claude/agent/config.json"
     [ -f "$cfg" ] && h="$(jq -r '.transport.helper_path // ""' "$cfg" 2>/dev/null || echo "")"
   fi
   [ -n "$h" ] && [ -f "$(dirname "$h")/a2a-inbox.mjs" ] && { printf '%s' "$(dirname "$h")/a2a-inbox.mjs"; return 0; }
@@ -424,7 +440,7 @@ _ar_inbox_cli() {
 _ar_held_run() {  # <list|requeue> [pubkey]  → JSON on stdout
   local cli; cli="$(_ar_inbox_cli)" || { echo '[]'; return 0; }
   command -v node >/dev/null 2>&1 || { echo '[]'; return 0; }
-  AR_INBOX_MOD="$cli" AR_INBOX_PROJECT="${CLAUDE_PROJECT_DIR:-$PWD}" AR_HELD_MODE="$1" AR_HELD_KEY="${2:-}" node --input-type=module -e '
+  AR_INBOX_MOD="$cli" AR_INBOX_PROJECT="$(_ar_project_root)" AR_HELD_MODE="$1" AR_HELD_KEY="${2:-}" node --input-type=module -e '
     import { pathToFileURL } from "node:url";
     const m = await import(pathToFileURL(process.env.AR_INBOX_MOD).href);
     const ib = new m.Inbox(m.inboxRootFor(process.env.AR_INBOX_PROJECT));
@@ -676,14 +692,18 @@ _ar_cli() {
                 # No evictable entry => the NEW entry is refused (rc 6), the cap holds.
                 ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending" and .key != $k)
                     | { key: .key, fs: (.value.firstSeen // ""), flag: (.value.impersonationSuspect // false),
+                        one: (((.value.lastSeen // "") == "") or (.value.lastSeen == (.value.firstSeen // ""))),
                         age: (try (($now | fromdateiso8601) - ((.value.firstSeen // "") | fromdateiso8601)) catch 999999999) } ] ) as $pend
                 | ( [ $pend[] | select(.age >= $minage) | { key: .key, o: [ (if .flag then 0 else 1 end), .fs ] } ] | sort_by(.o) | map(.key) ) as $cand
-                | ( ( $pend | sort_by(.fs) | reverse | .[0:$reserve] ) | map(select(.age >= $resmin)) | sort_by(.fs) | map(.key)
+                | ( ( $pend | sort_by(.fs) | reverse | .[0:$reserve] ) | map(select(.age >= $resmin))
+                    | sort_by([ (if .flag then 0 else 1 end), (if .one then 0 else 1 end), .fs ]) | map(.key)
                     | map(select(. as $x | ($cand | index($x)) == null)) ) as $cand2
                 | ( $cand + $cand2 ) as $cand
                 | ($np - $cap) as $need
                 | if ($cand | length) < $need then error("PENDING_CAP_FULL")
                   else ( $cand | .[0:$need] ) as $ev
+                    | ( [ $ev[] | select(. as $x | ($cand2 | index($x)) != null) ] | length ) as $nres
+                    | (if $nres > 0 then ("AR_EVICT reserve=" + ($nres | tostring) + " total=" + ($ev | length | tostring) | debug) else null end) as $_
                     | reduce $ev[] as $x (.; del(.agents[$x]))
                   end
               else . end

@@ -470,6 +470,18 @@ OUTU="$(node "$REPO/lib/a2a-worker.mjs" frobnicate --project "$P" 2>&1)"; RCU=$?
 OUTE="$(node "$REPO/lib/a2a-worker.mjs" --project "$P" 2>&1)"; RCE=$?
 chk "M3: the real a2a-worker.mjs exits 64 with usage for an unknown or empty command (never starts the worker)" '[ "$RCU" = 64 ] && [ "$RCE" = 64 ] && grep -q usage <<< "$OUTU"'
 
+echo "── L5. reserved slice: single-contact entries are evicted before ones with later activity; eviction is logged (counts only) ──"
+mk_project l5
+RG="$HK/agent-registry.sh"; export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/l5.json"
+jq -n '(now) as $n | def at($s): ($n - $s | todate); {version:1,updated_at:"",agents:(
+  [ ["a",9000,9000],["b",8000,8000],["c",7000,7000],["d",5000,60],["e",4000,4000] ] | map({key:(.[0]*64), value:{pubkey:(.[0]*64),status:"pending",unicityName:("n"+.[0]),capabilities:[],firstSeen:at(.[1]),lastSeen:at(.[2]),intro:"",note:""}}) | from_entries)}' > "$AGENT_REGISTRY_FILE"
+export AR_MAX_PENDING=5 AR_PENDING_RESERVE=2
+NEW5="$(printf '%064x' 981)"
+bash "$RG" upsert-pending --pubkey "$NEW5" --name new5 >/dev/null 2>"$TMP/l5.err"; RL5=$?
+chk "L5: newcomer admitted; the single-contact slice entry (e) is evicted, NOT the older entry with later activity (d)" '[ "$RL5" = 0 ] && [ "$(bash "$RG" status "$(printf "e%.0s" $(seq 1 64))")" = unknown ] && [ "$(bash "$RG" status "$(printf "d%.0s" $(seq 1 64))")" = pending ] && [ "$(bash "$RG" status "$NEW5")" = pending ]'
+chk "L5: the reserve-slice eviction was logged with counts only (no key/name)" 'grep -q "evicted from the reserved slice: reserve=1 total=1" "$TMP/l5.err" && ! grep -q "new5\|ddddd" "$TMP/l5.err"'
+unset AR_MAX_PENDING AR_PENDING_RESERVE CLAUDE_PROJECT_DIR AGENT_REGISTRY_FILE
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS: shell-registry-races"; else echo "FAILED: shell-registry-races"; fi
 exit "$FAIL"

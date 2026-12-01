@@ -424,7 +424,8 @@ for K in task.cfp task.award task.progress task.bid task.result task.result_acce
 done
 AFTER="$(jq -c '[.[] | select(.taskId=="'"$TK"'") | {taskId,state,verdict,assigneeNpub}]' "$(tdir r4f)/tasks.json")"
 chk "r4 jq fuzz: the done task's state/verdict/assignee are unchanged after hostile payloads through every verb" '[ "$AFTER" = "$SNAPF" ]'
-chk "r4 jq fuzz: every task id that exists is a safe token (hostile ids with quotes/parens/backslashes never became tasks)" '[ "$(tc tasks r4f | jq -r "[.[] | select(.taskId | test(\"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$\") | not)] | length")" = 0 ]'
+bad_ids() { tc tasks r4f | jq -r '[.[] | select(.taskId | test("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$") | not)] | length'; }   # helper: nested quoting inside "$( )" differs on bash 3.2
+chk "r4 jq fuzz: every task id that exists is a safe token (hostile ids with quotes/parens/backslashes never became tasks)" '[ "$(bad_ids)" = 0 ]'
 chk "r4 jq fuzz: no task carries an injected field" '[ "$(tc tasks r4f | jq -r "[.[] | select(has(\"leak\") or has(\"y\"))] | length")" = 0 ]'
 chk "r4 jq fuzz: the canary environment variable appears nowhere in the team store" '! grep -rqF -- "$SECRET_TOKEN_DEMO" "$TEAM_ROOT"'
 chk "r4 jq fuzz: no shell command in a hostile string was executed" '[ ! -e "$PWN" ]'
@@ -661,6 +662,77 @@ tc award r8o "$TO" >/dev/null 2>&1; rco=$?
 chk "r8b: with only non-member bids auto-award refuses (and adds nobody)" '[ "$rco" != 0 ] && [ "$(tc get r8o | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)")" = null ]'
 tc award r8o "$TO" --winner-npub "$N_CAROL" >/dev/null 2>&1
 chk "r8b: an EXPLICIT --winner-npub award of a non-member is still possible (coordinator action)" '[ "$(tc tasks r8o | jq -r ".[0].assigneeNpub")" = "$N_CAROL" ]'
+
+# ── ROUND 9: held events are re-authorized, an expired coordinator enrols nobody, broadcast only to authorized peers, held bounds ──
+echo "── r9 held re-authorization / award enrolment / egress filter / held bounds ──"
+ID_DAN="$(printf '3%.0s' $(seq 1 64))"; N_DAN="$(b32 "$ID_DAN")"
+bash "$RGS" authorize "$ID_DAN" team-coordinate,task-bid,knowledge-share --owner >/dev/null
+EXPIRED='2001-01-01T00:00:00Z'
+expire() { jq --arg x "$EXPIRED" '.lease.expiresAt=$x' "$(tdir "$1")/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir "$1")/team.json"; }
+mkmember() { jq --arg c "$2" '.memberNpubs += [$c]' "$(tdir "$1")/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir "$1")/team.json"; }
+# 1a. a claim is held; the sender is DENIED; it then becomes a member: the replay must drop it, not hand over the team
+tc join --team r9a --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1; expire r9a
+I "$ID_DAN" "$(LS r9a "$N_DAN" d-claim 2 4)" >/dev/null
+chk "r9a: the claim of a not-yet-member is held" '[ "$(jq length "$(tdir r9a)/held.json")" = 1 ] && [ "$(jq -r ".[0].fp" "$(tdir r9a)/held.json")" = "$ID_DAN" ]'
+bash "$RGS" deny "$ID_DAN" >/dev/null
+mkmember r9a "$N_DAN"
+I "$ID_BOB" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9a",id:"kb-9a",lamport:6,payload:{fact:"f"}}')" >/dev/null   # any later ingest re-evaluates
+chk "r9a: a sender denied after the hold is NOT replayed (coordinator unchanged) and its entry is dropped" '[ "$(tc get r9a | jq -r .coordinatorNpub)" = "$N_ALICE" ] && [ "$(jq length "$(tdir r9a)/held.json")" = 0 ]'
+# the same flow with the sender still authorized DOES replay (control)
+tc join --team r9b --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1; expire r9b
+I "$ID_CAROL" "$(LS r9b "$N_CAROL" c-claim 2 4)" >/dev/null; mkmember r9b "$N_CAROL"
+I "$ID_BOB" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9b",id:"kb-9b",lamport:6,payload:{fact:"f"}}')" >/dev/null
+chk "r9b: control — a still-authorized sender's held claim is replayed" '[ "$(tc get r9b | jq -r .coordinatorNpub)" = "$N_CAROL" ]'
+# a revoked CAPABILITY (still authorized but no team-coordinate) is dropped too
+ID_EVE="$(printf '4%.0s' $(seq 1 64))"; N_EVE="$(b32 "$ID_EVE")"
+bash "$RGS" authorize "$ID_EVE" team-coordinate --owner >/dev/null
+tc join --team r9c --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1; expire r9c
+I "$ID_EVE" "$(LS r9c "$N_EVE" e-claim 2 4)" >/dev/null
+bash "$RGS" authorize "$ID_EVE" task-bid --owner >/dev/null 2>&1
+mkmember r9c "$N_EVE"
+I "$ID_BOB" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9c",id:"kb-9c",lamport:6,payload:{fact:"f"}}')" >/dev/null
+chk "r9c: a sender that lost the capability its verb needs is not replayed" '[ "$(bash "$RGS" has-cap "$ID_EVE" team-coordinate)" = no ] && [ "$(tc get r9c | jq -r .coordinatorNpub)" = "$N_ALICE" ]'
+# 1b. an award from a coordinator whose lease has EXPIRED does not enrol its assignee
+tc join --team r9d --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1; expire r9d
+I "$ID_ALICE" "$(jq -nc --arg c "$N_DAN" '{a2a:"1",kind:"task.award",team:"r9d",task:"t1",epoch:1,id:"a-aw",lamport:2,payload:{assigneeNpub:$c,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
+chk "r9d: an award from an expired-lease coordinator does not make its assignee a member" '[ "$(tc get r9d | jq --arg c "$N_DAN" ".memberNpubs|index(\$c)")" = null ]'
+# 2. egress: broadcast reaches only peers authorized in OUR registry; a registry failure sends nothing
+N_MAL="npub1mallory0000000000000000000000000000000000000000000000"
+tc create r9e g >/dev/null; tc add-member --team r9e --npub "$N_CAROL" >/dev/null; tc add-member --team r9e --npub "$N_MAL" >/dev/null
+OUT9="$(tcf team_emit r9e '{"kind":"kb.publish","team":"r9e","payload":{}}' 2>&1)"
+chk "r9e: a roster key that is not authorized in our registry receives no broadcast" 'grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT9" && ! grep -q "DRY-RUN send → $N_MAL" <<<"$OUT9"'
+OUT9B="$(bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY=/nonexistent/registry.sh; team_emit r9e "{\"kind\":\"kb.publish\",\"team\":\"r9e\",\"payload\":{}}"' _ "$TC" 2>&1)"; RC9B=$?
+chk "r9e: a registry failure sends NOTHING and fails (retry-able)" '[ "$RC9B" != 0 ] && ! grep -q "DRY-RUN send" <<<"$OUT9B"'
+OUT9C="$(tcf team_emit r9e '{"kind":"task.result","team":"r9e","payload":{}}' --to "$N_MAL" 2>&1)"
+chk "r9e: a directed send (--to) is not filtered" 'grep -q "DRY-RUN send → $N_MAL" <<<"$OUT9C"'
+# 3. held bounds: per-sender cap; one sender cannot push out another's entry
+tc create r9f g >/dev/null
+HEV() { jq -nc --arg id "$1" '{a2a:"1",kind:"task.progress",team:"r9f",task:"tk",epoch:1,id:$id,lamport:3,payload:{note:"p"}}'; }
+I "$ID_BOB" "$(HEV bob-1)" >/dev/null
+for i in 1 2 3 4 5 6 7; do I "$ID_CAROL" "$(HEV car-$i)" >/dev/null; done
+chk "r9f: at most 5 held entries per sender (newest kept) and another sender's entry survives" '[ "$(jq "[.[]|select(.from==\"$N_CAROL\")]|length" "$(tdir r9f)/held.json")" = 5 ] && [ "$(jq "[.[]|select(.from==\"$N_BOB\")]|length" "$(tdir r9f)/held.json")" = 1 ] && jq -e "map(.skey|endswith(\"car-7\"))|any" "$(tdir r9f)/held.json" >/dev/null && ! jq -e "map(.skey|endswith(\"car-1\"))|any" "$(tdir r9f)/held.json" >/dev/null'
+# age limit: a held entry older than 7 days is dropped at the next re-evaluation (counts logged)
+jq '.[0].ts = 1000' "$(tdir r9f)/held.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r9f)/held.json"
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9f",id:"kb-9f",lamport:7,payload:{fact:"f"}}')" >/dev/null
+chk "r9f: an entry older than the age limit is dropped" '[ "$(jq length "$(tdir r9f)/held.json")" = 5 ]'
+# dissolved teams neither hold nor replay
+tc create r9g g >/dev/null; tc dissolve r9g >/dev/null
+I "$ID_CAROL" "$(jq -nc '{a2a:"1",kind:"task.progress",team:"r9g",task:"tk",epoch:1,id:"g-1",lamport:3,payload:{}}')" >/dev/null
+chk "r9g: a dissolved team holds nothing" '[ ! -s "$(tdir r9g)/held.json" ] || [ "$(jq length "$(tdir r9g)/held.json")" = 0 ]'
+# same membership predicate: an ASSIGNEE-only member's held result replays; a never-awarded sender's result is never applied
+tc create r9h g >/dev/null; T9="$(tc task-add --team r9h --subject w | tail -1)"
+jq --arg t "$T9" --arg b "$N_BOB" '.[0].state="awarded" | .[0].assigneeNpub=$b' "$(tdir r9h)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r9h)/tasks.json"
+RES9() { jq -nc --arg t "$T9" --arg id "$1" '{a2a:"1",kind:"task.result",team:"r9h",task:$t,epoch:1,id:$id,lamport:9,payload:{summary:"x"}}'; }
+printf '%s' "[{\"skey\":\"$(tcf _tc_sender_token "$ID_CAROL"):c-res\",\"from\":\"$N_CAROL\",\"fp\":\"$ID_CAROL\",\"ts\":$(date -u +%s),\"env\":$(RES9 c-res)}]" > "$(tdir r9h)/held.json"
+mkmember r9h "$N_CAROL"
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9h",id:"kb-9h",lamport:7,payload:{fact:"f"}}')" >/dev/null
+chk "r9h: a held result from a member that was never awarded the task is NOT applied (and consumed)" '[ "$(tc tasks r9h | jq -r ".[0].state")" = awarded ] && [ "$(jq length "$(tdir r9h)/held.json")" = 0 ]'
+tc create r9i g >/dev/null; T9="$(tc task-add --team r9i --subject w | tail -1)"
+jq --arg b "$N_BOB" 'del(.memberNpubs)' "$(tdir r9i)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r9i)/team.json"
+jq --arg b "$N_BOB" '.[0].state="awarded" | .[0].assigneeNpub=$b' "$(tdir r9i)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r9i)/tasks.json"
+printf '%s' "[{\"skey\":\"$(tcf _tc_sender_token "$ID_BOB"):b-res\",\"from\":\"$N_BOB\",\"fp\":\"$ID_BOB\",\"ts\":$(date -u +%s),\"env\":$(RES9 b-res | jq -c '.team="r9i"')}]" > "$(tdir r9i)/held.json"
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9i",id:"kb-9i",lamport:7,payload:{fact:"f"}}')" >/dev/null
+chk "r9i: an assignee-only member's held result replays (same predicate as the hold check)" '[ "$(tc tasks r9i | jq -r ".[0].state")" = submitted ]'
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

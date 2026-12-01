@@ -723,7 +723,17 @@ team_emit() {
         # Union of the key-derived member set and the legacy roster (a JOINED member's .members is [] but it knows the team via
         # .memberNpubs): claims and knowledge reach every peer. Never ourselves.
         local _me; _me="$(team_self_npub)"
-        while IFS= read -r n; do [ -n "$n" ] && [ "$n" != "$_me" ] && recips+=("$n"); done < <(_tc_member_list "$id" | jq -r '.[]');;
+        # EGRESS: the roster can contain keys a remote coordinator announced. Only peers AUTHORIZED in OUR registry receive a broadcast,
+        # so a remote coordinator cannot direct our knowledge/claims/results to arbitrary third parties. An unavailable registry =
+        # nothing sent (non-zero, retry-able), never an unfiltered broadcast.
+        local _st _skipped=0
+        while IFS= read -r n; do
+          [ -n "$n" ] && [ "$n" != "$_me" ] || continue
+          _st="$(bash "$TC_REGISTRY" status "$n" 2>/dev/null)" || _st=""
+          if [ -z "$_st" ]; then echo "ERROR(team_emit): registry unavailable — '$kind' broadcast NOT sent (retry)" >&2; return 3; fi
+          if [ "$_st" = authorized ]; then recips+=("$n"); else _skipped=$((_skipped+1)); fi
+        done < <(_tc_member_list "$id" | jq -r '.[]')
+        [ "$_skipped" -gt 0 ] && echo "team_emit: $_skipped roster member(s) not authorized in this registry — skipped for $kind" >&2;;
     esac
   fi
   if [ "${#recips[@]}" -eq 0 ]; then echo "WARN: no recipients for $kind on team $id" >&2; fi
@@ -829,36 +839,83 @@ _tc_task_reporter_ok() {  # <team> <task> <npub>
 }
 
 # Hold the event being ingested (a verb whose sender is not YET a member: a later coordinator announcement may add it) instead of
-# marking it seen forever. Persisted in <team>/held.json (bounded), re-evaluated by _tc_reeval_held once the sender is a member.
+# marking it seen forever. Persisted in <team>/held.json, re-evaluated by _tc_reeval_held once the sender is a member.
+# Bounds: at most TC_HELD_MAX (50) entries, at most TC_HELD_PER_SENDER (5) per sender (a sender can only push out ITS OWN older
+# entries), and entries older than TC_HELD_MAX_AGE_DAYS (7) are dropped; drops are logged as counts only. A DISSOLVED team holds
+# nothing. Each entry stores the sender's transport key (fp): replay re-checks the registry for it (_tc_held_authz).
 # Returns 0 and sets _tc_hold=1 (read by _team_ingest_locked: no seen-mark) when held; non-zero => the caller treats it as final.
+_tc_team_dissolved() { [ "$(team_get "$1" 2>/dev/null | jq -r '.status // ""' 2>/dev/null)" = "dissolved" ]; }
 _tc_hold_event() {
   [ "${TC_IN_REEVAL:-0}" = 1 ] && return 1
   [ -n "${skey:-}" ] && [ -n "${from_npub:-}" ] || return 1
+  _tc_team_dissolved "$team" && return 1
   [ "$(printf '%s' "$env" | wc -c | tr -d ' ')" -le "${TC_HELD_MAX_BYTES:-20000}" ] || return 1
-  _tc_write_i '[]' "$(team_dir "$team")/held.json" '(map(select(.skey != $k)) + [{skey:$k, from:$f, env:$e, at:$now}]) | .[-($max):]' \
-    --arg k "$skey" --arg f "$from_npub" --argjson e "$env" --arg now "$(now_iso)" --argjson max "${TC_HELD_MAX:-50}" || return 1
+  local hf; hf="$(team_dir "$team")/held.json"
+  local nowS; nowS="$(date -u +%s)"
+  local before=0; [ -s "$hf" ] && before="$(jq 'length' "$hf" 2>/dev/null || echo 0)"
+  _tc_write_i '[]' "$hf" '
+    (map(select(.skey != $k and ((.ts // $nowS) >= ($nowS - $age))))) as $o
+    | ($o + [{skey:$k, from:$f, fp:$fp, env:$e, at:$now, ts:$nowS}]) as $a
+    | ([ $a | to_entries[] | select(.value.from == $f) | .key ]) as $ix
+    | (if ($ix | length) > $cap then $ix[-$cap] else 0 end) as $min
+    | [ $a | to_entries[] | select(.value.from != $f or .key >= $min) | .value ] | .[-($max):]' \
+    --arg k "$skey" --arg f "$from_npub" --arg fp "${fp:-}" --argjson e "$env" --arg now "$(now_iso)" --argjson nowS "$nowS" \
+    --argjson max "${TC_HELD_MAX:-50}" --argjson cap "${TC_HELD_PER_SENDER:-5}" \
+    --argjson age "$(( ${TC_HELD_MAX_AGE_DAYS:-7} * 86400 ))" || return 1
+  local after; after="$(jq 'length' "$hf" 2>/dev/null || echo 0)"
+  [ "$((before + 1 - after))" -gt 0 ] && echo "held: $((before + 1 - after)) held event(s) dropped on team $team (replaced/aged/per-sender or total cap)" >&2
   _tc_hold=1
+}
+# Is the sender of a held entry STILL authorized with the capability its verb needs?  0 yes · 1 no (drop) · 2 registry unavailable (keep).
+_tc_held_authz() {  # <key-or-npub> <capability>
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+  local st; st="$(bash "$TC_REGISTRY" status "$1" 2>/dev/null)" || return 2
+  [ -n "$st" ] || return 2
+  [ "$st" = authorized ] || return 1
+  bash "$TC_REGISTRY" has-cap "$1" "$2" >/dev/null 2>&1
 }
 _tc_reeval_held() {  # runs inside the team lock, after a successful ingest: replay held events whose sender became a member
   [ "${TC_IN_REEVAL:-0}" = 1 ] && return 0
   local f; f="$(team_dir "$team")/held.json"; [ -s "$f" ] || return 0
-  local ml; ml="$(_tc_member_list "$team")"
-  local ready; ready="$(jq -c --argjson m "$ml" '[.[] | select(.from as $x | $m | index($x) != null)]' "$f" 2>/dev/null)" || return 0
-  [ -n "$ready" ] && [ "$ready" != "[]" ] || return 0
-  local e k
+  if _tc_team_dissolved "$team"; then rm -f "$f"; echo "held: dissolved team $team — held events discarded" >&2; return 0; fi
+  local nowS aged=0; nowS="$(date -u +%s)"
+  aged="$(jq --argjson n "$nowS" --argjson age "$(( ${TC_HELD_MAX_AGE_DAYS:-7} * 86400 ))" '[.[] | select((.ts // $n) < ($n - $age))] | length' "$f" 2>/dev/null || echo 0)"
+  if [ "${aged:-0}" -gt 0 ]; then
+    _tc_write_i '[]' "$f" 'map(select((.ts // $n) >= ($n - $age)))' --argjson n "$nowS" --argjson age "$(( ${TC_HELD_MAX_AGE_DAYS:-7} * 86400 ))" >/dev/null 2>&1 \
+      && echo "held: $aged aged held event(s) dropped on team $team" >&2
+  fi
+  local e k fr fk ek cap zrc dropped=0
   while IFS= read -r e; do
     [ -n "$e" ] || continue
-    k="$(jq -r '.skey' <<<"$e")"
+    k="$(jq -r '.skey' <<<"$e")"; fr="$(jq -r '.from' <<<"$e")"
+    # SAME membership predicate as the hold check (coordinator, memberNpubs, legacy roster, assignees, ourselves).
+    _tc_is_member "$team" "$fr" || continue
+    # RE-AUTHORIZE: the registry may have denied/revoked the sender since it was held. A peer entry carries its transport key; an
+    # entry without one (older record) is checked by its derived npub; a local/bare envelope (skey "local:...") has no peer to check.
+    case "$k" in
+      local:*) ;;
+      *)
+        fk="$(jq -r '.fp // ""' <<<"$e")"; [ -n "$fk" ] && [ "$fk" != null ] || fk="$fr"
+        ek="$(team_canon_verb "$(jq -r '.env.kind // ""' <<<"$e")")"; cap="$(team_verb_cap "$ek")"
+        _tc_held_authz "$fk" "$cap"; zrc=$?
+        if [ "$zrc" = 2 ]; then continue; fi
+        if [ "$zrc" != 0 ]; then
+          _tc_write_i '[]' "$f" 'map(select(.skey != $k))' --arg k "$k" >/dev/null 2>&1 && dropped=$((dropped+1))
+          continue
+        fi;;
+    esac
     (
       TC_IN_REEVAL=1
-      env="$(jq -c '.env' <<<"$e")"; from_npub="$(jq -r '.from' <<<"$e")"; skey="$k"
+      env="$(jq -c '.env' <<<"$e")"; from_npub="$fr"; skey="$k"
+      fp="$(jq -r '.fp // ""' <<<"$e")"; [ "$fp" = null ] && fp=""
       kind="$(team_canon_verb "$(jq -r '.kind // ""' <<<"$env")")"; task="$(jq -r '.task // ""' <<<"$env")"
       epoch="$(jq -r '.epoch // 0' <<<"$env")"; _tc_uint "$epoch" || epoch=0
       mid="$(jq -r '.id // ""' <<<"$env")"; lam="$(jq -r '.lamport // 0' <<<"$env")"; _tc_uint "$lam" || lam=0
       payload="$(jq -c '.payload // {}' <<<"$env")"
       _team_ingest_locked
     ) >/dev/null 2>&1 && _tc_write_i '[]' "$f" 'map(select(.skey != $k))' --arg k "$k" >/dev/null 2>&1
-  done < <(jq -c '.[]' <<<"$ready")
+  done < <(jq -c '.[]' "$f" 2>/dev/null)
+  [ "$dropped" -gt 0 ] && echo "held: $dropped held event(s) dropped on team $team (sender no longer authorized)" >&2
   return 0
 }
 # Adopt the member list a coordinator announced in a lease/award envelope — only from the CURRENT coordinator while its lease is
@@ -1087,7 +1144,9 @@ team_ingest_award() {  # worker side: accept an award for us (epoch-fenced; coor
   # A coordinator-signed award is the coordinator's own act: its winner is a member, and its announced roster is adopted (current
   # unexpired coordinator only).
   _tc_adopt_announced "$team" "$env" "$from" || return 1
-  _tc_member_add "$team" "$assignee" || return 1
+  # ...but only while that coordinator's lease is CURRENTLY valid: a lapsed coordinator's award still records the task mirror, it can
+  # no longer enrol third parties as members.
+  if [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ]; then _tc_member_add "$team" "$assignee" || return 1; fi
   ep="$(jq -r '.payload.lease.epoch // .epoch // 1' <<<"$env")"; _tc_uint "$ep" || ep=1
   if [ "$assignee" != "$me" ]; then
     _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded-other" | .assigneeNpub=$assignee) else . end' \

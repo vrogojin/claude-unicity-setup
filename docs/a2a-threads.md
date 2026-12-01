@@ -674,7 +674,7 @@ applies that value to everyone, so older configs keep their meaning).
 | worker `maxPerPeerPerMin` (woken turns; DEFERS, never drops) | n/a: unauthorized senders never wake the worker | 60 | wake floods / model cost |
 
 "Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
-per TTL, not per author): a revocation or a new authorization takes effect within that TTL. An operator who sets only a plain key
+per TTL, not per author): a revocation or a new authorization takes effect within that TTL after a successful refresh. If the registry cannot be read (error, timeout or oversize output) the last good snapshot keeps being served and a revoked peer may keep authorized limits for up to 10 minutes (the stale cap); after that, or if there never was a good snapshot, all peers are treated as unauthorized (fail closed). A counts-only warning is logged once per failure streak and `registryRefreshFailures` / `registrySnapshotAgeMs` appear in `stats()`. An operator who sets only a plain key
 gets that value for everyone.
 
 Unchanged: `maxInvalidPerPeerPerMin: 10` (invalid headers only), `strikesToIgnore: 3` / `ignoreSec: 3600` (strikes come only from invalid entries

@@ -309,6 +309,19 @@ chk "after authorize the sender is no longer listed as held" '[ "$(bash "$HK/age
 chk "requeue-held refuses a non-hex argument" '! bash "$HK/agent-registry.sh" requeue-held nothex >/dev/null 2>&1'
 unset AR_MAX_PENDING
 
+# ───────────── 9. terminal run (no CLAUDE_PROJECT_DIR): held/authorize derive project + config + inbox from the registry location ─────────────
+echo; echo "── 9. pending cap: doctor's printed command works from a bare terminal (CLAUDE_PROJECT_DIR unset, cwd elsewhere) ──"
+CFG9="$P/.claude/agent/config.json"
+if [ -f "$CFG9" ]; then jq --arg h "$REPO/lib/sphere-helper.mjs" '.transport.helper_path = $h' "$CFG9" > "$CFG9.n" && mv "$CFG9.n" "$CFG9"
+else jq -n --arg h "$REPO/lib/sphere-helper.mjs" '{transport:{helper_path:$h}}' > "$CFG9"; fi
+H9="$(hex 805)"
+term9() { ( cd "$TMP" && env -u CLAUDE_PROJECT_DIR -u AGENT_REGISTRY_FILE -u TEAM_SPHERE_HELPER -u A2A_INBOX_CLI bash "$HK/agent-registry.sh" "$@" ); }
+chk "9: before: the record of sender 805 is held (review)" '[ "$(inbox state "$(hex 7005)")" = review ]'
+chk "9: terminal 'held' lists the sender (not [])" 'term9 held | jq -e --arg k "$H9" "any(.[]; .pubkey == \$k)" >/dev/null'
+term9 authorize "$H9" chat --owner >/dev/null 2>"$TMP/auth9.err"
+chk "9: terminal authorize re-queued the held record (received) and said so" '[ "$(inbox state "$(hex 7005)")" = received ] && grep -q "re-queued 1 held" "$TMP/auth9.err"'
+chk "9: doctor fix text carries a CLAUDE_PROJECT_DIR prefix / --project so it works from any shell" 'printf "%s" "$DOC" | jq -e "[.degraded[] | select(.code == \"pending_cap_held\")][0].fix | contains(\"CLAUDE_PROJECT_DIR=\")" >/dev/null'
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi
 exit "$FAIL"
