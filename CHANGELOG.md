@@ -35,15 +35,23 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   so a stray file in a clone can never overwrite a project's peer grants (#82).
 * The classifier handles large backlogs: stamps go through a file (no 128 KB argument limit), messages are processed newest first
   within a time budget, and a spent budget is not an error (#83).
-* **Security: a peer can no longer get authorized under someone else's npub.** The registry used to match the *peer-claimed* npub stored
-  on a pending entry before decoding the npub the owner typed, so `/authorize-agent <teammate-npub>` could grant a stranger's key. An npub
-  now resolves by its decoded key only, and a stored npub is kept only if it decodes to the entry's own pubkey (present since the first
-  registry release; fixed here). Names and intros stored for unknown senders are length-capped.
+* **Security: a peer can no longer get authorized under someone else's identity.** Strings a peer chooses (the npub, name or `from` it
+  claims) used to take part in resolving owner commands and outbound targets (present since the first registry release). Now an npub or a
+  64-hex key resolves by key only, a hex prefix is matched against keys before any name, a pending entry whose normalised name equals a
+  verified entry's label is flagged `impersonationSuspect` and cannot be authorized by name, outbound `--to <name>` resolves only to
+  authorized entries, and every npub shown or used is derived from the entry's key (old registries keep stale claimed text, which is
+  now ignored). Names and intros stored for unknown senders are length-capped.
+* **Security: the content guard (SIF) can no longer be bypassed by padding.** The request was passed to `curl` as one argument, so ~11 KB of
+  control characters made it fail open; it is now sent from a file.
 * **Intake no longer has message-size cliffs.** No message- or list-sized value goes through `jq`/bash command-line arguments any more
   (a single 25 KB message of control characters used to fail intake permanently; ~230 unknown senders silently froze the owner's pending
   list; ~7 large DMs broke the polling fallback). The unclassified backlog the legacy state file carries is capped (500, oldest overflow
   is stamped `overflow` and stays in the durable spool). The stamp pass is linear. Measured: 3000 messages x 20 KB (61 MB) runs in ~30 s
-  per hook, under the daemon's 60 s timeout.
+  per hook, under the daemon's 60 s timeout. The backlog cap never overflows owner/priority messages or messages from authorized senders;
+  an overflowed message is staged `review` (reason `state_backlog_overflow`) in the ledger so `a2a-doctor` shows it, and a re-delivered
+  one is re-evaluated. (The polling fallback has no spool, so overflowed stranger messages there are logged and not recoverable.)
+* `setup.sh` restores the agent state files and removes its secret-bearing snapshot on **any** exit, including a failed copy.
+* `a2a-wake.sh disable` fails closed (exit 3, `enabled` restored) when it cannot verify that the pid it would stop is the worker.
 
 ### Behaviour changes to know about
 
@@ -55,8 +63,8 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * `a2a-wake.sh disable` waits up to 30 s for the worker and exits 3 (restoring `enabled`) if it does not stop.
 * A crashed turn with no process proof is `ambiguous` (operator decision) unless the build proved it never spawned.
 * With threads enabled, `a2a-send` refuses plain messages unless `--legacy`.
-* **A wake worker's workspace may not be `/`, your home directory, the project, an ancestor of the project, or a directory that is or
-  sits inside another project** (a dedicated directory such as `~/a2a-workspaces/<name>` is what the docs always asked for). A worker
+* **A wake worker's workspace may not be `/`, your home directory, the project, an ancestor of the project, a directory that is or
+  sits inside another project, or one that CONTAINS another project (bounded scan, depth 4)** (a dedicated directory such as `~/a2a-workspaces/<name>` is what the docs always asked for). A worker
   whose existing config violates this reports `wake_config_invalid` and does not start until you point it at a dedicated directory.
 * `setup.sh`'s state guard also protects `a2a-wake.json`; the settings merge still re-adds template permissions you had removed (risk R17).
 * The daemon pidfile now carries a process identity (line 1 is still the pid); the daemon's `stop` verifies it.
@@ -73,6 +81,9 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 
 * Interactive Codex sessions, Codex Desktop and the Dots agent cannot be woken (headless Codex works).
   Plan and acceptance criteria: [`docs/a2a-codex-handoff.md`](docs/a2a-codex-handoff.md).
+* Names are compared after ASCII lowercasing only: a Unicode look-alike of a teammate's name is a different (pending) name and is not
+  flagged; always authorize by public key. `deny <name>` with an impersonator sharing the name denies the verified entry (safe
+  direction): deny by key.
 * Residual risks (reused pid on the same boot, wall-clock bridge lease renewal, macOS-only paths covered by forced-fallback tests only):
   see the audit document.
 
