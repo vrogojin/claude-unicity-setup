@@ -294,6 +294,19 @@ send7 "$(hex 7010)" "$(hex 810)" "spam body xyzzy" ; jq -nc --arg s "$(hex 811)"
 jq -c '.messages += [input]' "$MSGFILE" "$TMP/m7.json" > "$TMP/mf7.json" && cp "$TMP/mf7.json" "$MSGFILE"
 bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/cls7.txt"; RCC=$?
 chk "classifier: exit 0, one counts-only log line, no message body" '[ "$RCC" = 0 ] && [ "$(grep -c "pending cap full" "$TMP/cls7.txt")" = 1 ] && ! grep -q xyzzy "$TMP/cls7.txt"'
+
+# ───────────── 8. a held-out contact is actionable: doctor shows key + commands; authorize re-evaluates it ─────────────
+echo; echo "── 8. pending cap: doctor lists the held sender (full key, no body) and authorize re-queues its held messages ──"
+HK_PK="$(hex 806)"
+DOC="$(node "$REPO/lib/a2a-doctor.mjs" --project "$P" --json 2>/dev/null)"
+chk "doctor reports pending_cap_held with the full 64-hex sender key" 'printf "%s" "$DOC" | jq -e --arg k "$HK_PK" "[.degraded[] | select(.code == \"pending_cap_held\")][0].detail.top | any(.[]; .pubkey == \$k and .count == 1)" >/dev/null'
+chk "doctor fix text names the authorize + requeue-held commands; no message body leaks" 'printf "%s" "$DOC" | jq -e "[.degraded[] | select(.code == \"pending_cap_held\")][0].fix | (contains(\"authorize <pubkey>\") and contains(\"requeue-held\"))" >/dev/null && ! printf "%s" "$DOC" | grep -q "spam 6"'
+chk "registry held lists the sender with a count and no body" 'bash "$HK/agent-registry.sh" held | jq -e --arg k "$HK_PK" "any(.[]; .pubkey == \$k and .count == 1 and (has(\"body\") | not))" >/dev/null'
+chk "before authorize the held record is still review" '[ "$(inbox state "$(hex 7006)")" = review ]'
+bash "$HK/agent-registry.sh" authorize "$HK_PK" chat --owner >/dev/null 2>"$TMP/auth8.err"
+chk "authorize by key re-queued the held record (received) and said so" '[ "$(inbox state "$(hex 7006)")" = received ] && grep -q "re-queued 1 held" "$TMP/auth8.err"'
+chk "after authorize the sender is no longer listed as held" '[ "$(bash "$HK/agent-registry.sh" held | jq length)" -lt "$(printf "%s" "$DOC" | jq "[.degraded[] | select(.code == \"pending_cap_held\")][0].detail.senders")" ]'
+chk "requeue-held refuses a non-hex argument" '! bash "$HK/agent-registry.sh" requeue-held nothex >/dev/null 2>&1'
 unset AR_MAX_PENDING
 
 echo

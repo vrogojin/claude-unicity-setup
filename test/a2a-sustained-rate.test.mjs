@@ -2,7 +2,8 @@
 // Sustained legitimate-rate gate for the thread layer (owner requirement: free real-time conversation between AUTHORIZED agents at
 // up to 10 msg/min per direction with >= 3x headroom, nothing throttled/skipped/flagged/struck by a limiter; abuse by unauthorized peers
 // and floods stays bounded). Hermetic: real ThreadService/ThreadStore/Inbox, injected virtual clock, fake registry.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { makeRegistry } from '../lib/a2a-thread-runtime.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -222,6 +223,63 @@ t('5. abuse stays bounded: unauthorized/invalid floods still trip their limits; 
     const r = C.svc.admit(C.inbox.get(recv(C, V.hex, g))); if (r.action !== 'skip') adm++;
   }
   assert.equal(adm, 200, `unauthorized lifetime cap admitted ${adm}`);
+});
+
+t('7. round 8: the unauthorized-aggregate budget pass costs O(1) registry calls and no event-loop stall with 5000 authors', () => {
+  const clk = { t: T0 };
+  const mk = (withKeys) => {
+    const A = mkAgent('A', clk); const calls = { status: 0, keys: 0 };
+    const authd = new Set([sha256hex('auth-0'), sha256hex('auth-1')]);
+    const reg = { status(h) { calls.status++; return { authorized: authd.has(h), caps: ['chat'] }; } };
+    if (withKeys) reg.authorizedKeys = () => { calls.keys++; return new Map([...authd].map((h) => [h, ['chat']])); };
+    A.svc.registry = reg;
+    const perAuthor = {}; for (let i = 0; i < 5000; i++) perAuthor[sha256hex(`author-${i}`)] = 1000;
+    for (const h of authd) perAuthor[h] = 5000;
+    A.store.usage = () => ({ totalBytes: 5000 * 1000, perThread: {}, perAuthor });
+    return { A, calls };
+  };
+  for (const withKeys of [true, false]) {
+    const { A, calls } = mk(withKeys); const t0 = process.hrtime.bigint();
+    const r = A.svc._budget(100, sha256hex('author-7'));
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.equal(r.ok, true);
+    assert.ok(calls.status + calls.keys <= 260, `registry calls per pass: ${calls.status + calls.keys} (withKeys=${withKeys})`);
+    if (withKeys) assert.ok(calls.status <= 1, 'the snapshot answers everything');
+    assert.ok(ms < 250, `budget pass took ${ms} ms`);
+  }
+});
+
+t('8. round 8: a back-dated genesis ts does not escape the authorized per-peer thread cap (local first-seen time counts)', () => {
+  const clk = { t: T0 }; const X = mkPeer('X');
+  const A = mkAgent('A', clk, [X.hex], { maxThreadsPerPeerAuthorized: 3, maxThreadsPerPeer: 3 });
+  const old = T0 - 400 * 86400000;
+  const send = (i) => { clk.t += 61000; const g = buildMessage({ privHex: X.priv, ts: old + i, kind: 'a2a.message', tid: null, topic: `bd${i}`, participants: [A.hex, X.hex].sort(), to: [A.hex], text: 'g' }); const n = A.results.length; deliver(A, X, g); return A.results.slice(n).map((x) => x.r); };
+  for (let i = 0; i < 3; i++) assert.equal(send(i)[0].action, 'deliver', `thread ${i} admitted`);
+  const r = send(3)[0];
+  assert.equal(r.action, 'skip', 'the 4th back-dated thread is over the cap'); assert.ok((r.flags || []).includes('thread_limit:threads_per_peer'), JSON.stringify(r.flags));
+  // the window still expires by LOCAL time: 31 days later the old ones no longer count
+  clk.t += 31 * 86400000;
+  assert.equal(send(4)[0].action, 'deliver', 'window expiry by local first-seen time');
+});
+
+t('9. round 8: authorization is evaluated against the CURRENT registry (TTL snapshot): revoke tightens, late authorize loosens, self exempt', () => {
+  const clk = { t: T0 };
+  const project = mkdtempSync(join(tmpdir(), 'a2a-rate-reg-')); roots.push(project); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const regFile = join(project, '.claude', 'agent', 'agent-registry.json');
+  const X = mkPeer('X'); const Y = mkPeer('Y');
+  const write = (ent) => writeFileSync(regFile, JSON.stringify({ agents: Object.fromEntries(Object.entries(ent).map(([h, st]) => [h, { status: st, capabilities: ['chat'], pubkey: h }])) }));
+  write({ [X.hex]: 'authorized' });
+  const reg = makeRegistry({ project, hooksDir: join(process.cwd(), 'claude_conf', 'hooks'), now: () => clk.t, ttlMs: 10000 });
+  const A = mkAgent('A', clk, [], { maxThreadsPerPeer: 2, maxThreadsPerPeerAuthorized: 50, storeAuthorMaxBytes: 1000, storeAuthorMaxBytesAuthorized: 10 * 1048576 }); A.svc.registry = reg;
+  assert.equal(A.svc._lim('maxThreadsPerPeer', X.hex), 50); assert.equal(A.svc._lim('maxThreadsPerPeer', Y.hex), 2);
+  write({ [X.hex]: 'denied', [Y.hex]: 'authorized' });
+  assert.equal(A.svc._lim('maxThreadsPerPeer', X.hex), 50, 'inside the TTL the snapshot is reused');
+  clk.t += 10001;
+  assert.equal(A.svc._lim('maxThreadsPerPeer', X.hex), 2, 'revoked peer is tight after the TTL');
+  assert.equal(A.svc._lim('maxThreadsPerPeer', Y.hex), 50, 'peer authorized after the fact is generous for new messages');
+  assert.equal(A.svc._budget(2000, A.hex).ok, true, 'own messages use the generous author cap');
+  assert.equal(A.svc._budget(2000, X.hex).ok, false, 'revoked author is capped at the tight byte budget');
+  assert.equal(A.svc._budget(2000, Y.hex).ok, true);
 });
 
 t('6. effective limit table', () => {

@@ -658,22 +658,27 @@ throttled, flagged, struck or dropped. Every limiter an authorized conversation 
 value for **unauthorized** senders, a `<key>Authorized` key is the generous one for authorized peers (setting only the original key
 applies that value to everyone, so older configs keep their meaning).
 
-| Limiter | Unauthorized sender | Authorized peer | What it protects against |
+| Limiter | Unauthorized sender (plain key) | Authorized peer (`<key>Authorized`) | What it protects against |
 |---|---|---|---|
-| `maxThreadsPerPeer` (threads counted) | 200, lifetime | 5000 in the last 30 days (`threadsWindowDays`) | thread-table flooding |
-| `maxNewThreadsPerPeerPerHour` | 20 | 600 | thread-start floods |
+| threads counted per peer (`maxThreadsPerPeer`) | 200, lifetime | 5000 first seen locally in the last 30 days (`threadsWindowDays`; our receipt time, never the sender's signed `ts`) | thread-table flooding |
+| `maxNewThreadsPerPeerPerHour` (rolling hour, local clock) | 20 | 600 | thread-start floods |
 | `maxUnresolvedGenesisPerPeer` | 32 | 256 | fabricated thread ids |
 | `maxUnverifiedPerThread` | 32 | 256 | unverifiable-thread floods |
 | `maxUnresolvedPerAuthor` | 8 | 64 | fabricated parents (gap stalls) |
 | `maxPlaceholdersPerThread` | 64 | 256 | gap-table growth |
 | `serveMaxPerMin` (recovery serving) | 20 | 240 | recovery amplification |
-| `verifyPerPeerPerMin` (signature checks on recovered batches) | 256 | 1200 | CPU exhaustion |
+| `verifyPerPeerPerMin` | 256 | 1200 | CPU exhaustion |
 | `contMaxPerWindow` per `contWindowSec` 600 (gap-recovery follow-ups only) | 20 | 120 | recovery storms |
-| store per-author / total byte caps | 8 MB / 64 MB | 512 MB / 2 GB | disk exhaustion |
-| worker `maxPerPeerPerMin` (woken turns; DEFERS, never drops) | 60 | 60 | wake floods / model cost |
+| store per-author bytes (`storeAuthorMaxBytes`) | 8 MB (64 MB total across all unauthorized authors) | 512 MB (2 GB global cap) | disk exhaustion |
+| `serveMaxPerReqPerTidSec` | 5 | 5 | per-requester spacing |
+| worker `maxPerPeerPerMin` (woken turns; DEFERS, never drops) | n/a: unauthorized senders never wake the worker | 60 | wake floods / model cost |
+
+"Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
+per TTL, not per author): a revocation or a new authorization takes effect within that TTL. An operator who sets only a plain key
+gets that value for everyone.
 
 Unchanged: `maxInvalidPerPeerPerMin: 10` (invalid headers only), `strikesToIgnore: 3` / `ignoreSec: 3600` (strikes come only from invalid entries
-inside a recovery batch; duplicates, reordering and recovered messages never strike), `serveMaxPerReqPerTidSec`, `maxGraphCache: 64` (an evicted
+inside a recovery batch; duplicates, reordering and recovered messages never strike), `maxGraphCache: 64` (an evicted
 graph is rebuilt from disk: slower, still correct). Measure it yourself: `node test/a2a-sustained-rate.test.mjs` (prints the effective table).
 The real throughput ceiling is the model: a headless turn takes seconds, so a worker answers about 6-8 messages a minute; for threads only the
 newest addressed head wakes the model, so a fast conversation stays real time and earlier messages arrive as context.

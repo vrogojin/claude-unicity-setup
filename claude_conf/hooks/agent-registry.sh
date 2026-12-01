@@ -404,6 +404,55 @@ _ar_replay_deferred_for() {  # <hex>
   [ "${n:-0}" != "0" ] && echo "replayed ${n} deferred envelope(s) for ${hex}" >&2 || true
 }
 
+# --- Held-out contacts (pending cap full) -----------------------------------------
+# A message from a NEW sender that the pending cap held out is ledger state `review`, reason `pending_cap_full`
+# (see classify-inbound.sh). `held` lists those senders (full pubkey + count, NEVER a body); `requeue-held <pubkey>`
+# rewinds that sender's held records to `received` so the intake hook re-evaluates them (after an authorize they
+# are then processed normally). `authorize` calls it automatically for the key it just granted. Best-effort: no
+# ledger / no inbox CLI => silent no-op.
+_ar_inbox_cli() {
+  local c="${A2A_INBOX_CLI:-}" h=""
+  [ -n "$c" ] && [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+  h="${TEAM_SPHERE_HELPER:-}"
+  if [ -z "$h" ] || [ ! -f "$h" ]; then
+    local cfg="${CLAUDE_PROJECT_DIR:-}/.claude/agent/config.json"
+    [ -f "$cfg" ] && h="$(jq -r '.transport.helper_path // ""' "$cfg" 2>/dev/null || echo "")"
+  fi
+  [ -n "$h" ] && [ -f "$(dirname "$h")/a2a-inbox.mjs" ] && { printf '%s' "$(dirname "$h")/a2a-inbox.mjs"; return 0; }
+  return 1
+}
+_ar_held_run() {  # <list|requeue> [pubkey]  → JSON on stdout
+  local cli; cli="$(_ar_inbox_cli)" || { echo '[]'; return 0; }
+  command -v node >/dev/null 2>&1 || { echo '[]'; return 0; }
+  AR_INBOX_MOD="$cli" AR_INBOX_PROJECT="${CLAUDE_PROJECT_DIR:-$PWD}" AR_HELD_MODE="$1" AR_HELD_KEY="${2:-}" node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const m = await import(pathToFileURL(process.env.AR_INBOX_MOD).href);
+    const ib = new m.Inbox(m.inboxRootFor(process.env.AR_INBOX_PROJECT));
+    const mode = process.env.AR_HELD_MODE, only = process.env.AR_HELD_KEY;
+    const by = new Map(); const ids = [];
+    ib.scan((r) => {
+      if (r.state !== "review" || r.pruned || r.skeleton) return;
+      const reason = r.verdict?.reason || [...(r.events || [])].reverse().find((e) => e.reason)?.reason;
+      if (reason !== "pending_cap_full") return;
+      const f = String(r.from || ""); if (!/^[0-9a-f]{64}$/.test(f) || (only && f !== only)) return;
+      const e = by.get(f) || { pubkey: f, count: 0, oldest: r.receivedAt, newest: r.receivedAt };
+      e.count++; if (String(r.receivedAt) < String(e.oldest)) e.oldest = r.receivedAt; if (String(r.receivedAt) > String(e.newest)) e.newest = r.receivedAt;
+      by.set(f, e); ids.push(r.id);
+    });
+    if (mode === "requeue") {
+      let n = 0; for (const id of ids) { try { ib.rewind(id, "received", "held_sender_authorized"); n++; } catch {} }
+      console.log(JSON.stringify({ requeued: n }));
+    } else console.log(JSON.stringify([...by.values()].sort((a, b) => String(a.oldest).localeCompare(String(b.oldest)))));
+  ' 2>/dev/null || echo '[]'
+}
+_ar_requeue_held_for() {  # <hex>
+  local hex="$1" out n
+  [[ "$hex" =~ ^[0-9a-f]{64}$ ]] || return 0
+  out="$(_ar_held_run requeue "$hex")"
+  n="$(printf '%s' "$out" | jq -r '.requeued // 0' 2>/dev/null || echo 0)"
+  [ "${n:-0}" != "0" ] && echo "re-queued ${n} held (pending_cap_full) message(s) from ${hex} for re-evaluation" >&2 || true
+}
+
 # --- Deny-stickiness surface (owner-in-the-loop) ----------------------------------
 # When an AUTOMATIC / ticket-driven authorize is REFUSED because the peer is currently
 # `denied`, record the blocked attempt so the Stop gate (check-diagnostics.sh) prompts the
@@ -537,6 +586,12 @@ _ar_cli() {
               note: (.value.note // "") } ]' | _ar_derive_npubs
       ;;
 
+    held)  # held → JSON [{pubkey,count,oldest,newest}] of senders held out by the pending cap (no bodies)
+      _ar_held_run list ;;
+    requeue-held)  # requeue-held <pubkey-hex> → {"requeued":N}: re-evaluate that sender's held messages
+      [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "ERR: requeue-held needs a full 64-hex pubkey" >&2; return 1; }
+      _ar_held_run requeue "$(printf '%s' "$1" | tr 'A-F' 'a-f')" ;;
+
     # find-name <name> → JSON array of {pubkey,status,npub} whose canonical label matches
     # (normalised: lowercase, control chars stripped, whitespace collapsed). The label is the
     # unicityName, else the note-derived label — the same one list/resolution use. npub is
@@ -580,6 +635,12 @@ _ar_cli() {
       [ "$cap" -ge 1 ] || cap=500
       local minage="${AR_PENDING_MIN_AGE:-86400}"
       case "$minage" in ''|*[!0-9]*) minage=86400;; esac
+      # Reserved slice: a flood of fresh throwaway keys must not hold out EVERY new contact. The R newest pending entries
+      # (default 10% of the cap, >= 1) form a reserve that newcomers may evict from once an entry is older than
+      # AR_PENDING_RESERVE_MIN_AGE (default 1h), oldest first. Entries outside that slice stay protected until $minage.
+      local reserve="${AR_PENDING_RESERVE:-}" resmin="${AR_PENDING_RESERVE_MIN_AGE:-3600}"
+      case "$reserve" in ''|*[!0-9]*) reserve=$((cap / 10)); [ "$reserve" -ge 1 ] || reserve=1;; esac
+      case "$resmin" in ''|*[!0-9]*) resmin=3600;; esac
       pre_n="$(_ar_read --arg k "$pubkey" '[.agents[] | select((.status // "pending") == "pending")] | length' 2>/dev/null || echo 0)"
       pre_new="$(_ar_read -r --arg k "$pubkey" 'if .agents[$k] == null then 1 else 0 end' 2>/dev/null || echo 0)"
       _ar_write "$_AR_JQ_DEFS"'
@@ -614,17 +675,20 @@ _ar_cli() {
                 # spammer cannot refresh an age); among those, impersonation-flagged first, then oldest.
                 # No evictable entry => the NEW entry is refused (rc 6), the cap holds.
                 ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending" and .key != $k)
-                    | select( (try (($now | fromdateiso8601) - ((.value.firstSeen // "") | fromdateiso8601)) catch 999999999) >= $minage )
-                    | { key: .key, o: [ (if (.value.impersonationSuspect // false) then 0 else 1 end), (.value.firstSeen // "") ] } ]
-                  | sort_by(.o) ) as $cand
+                    | { key: .key, fs: (.value.firstSeen // ""), flag: (.value.impersonationSuspect // false),
+                        age: (try (($now | fromdateiso8601) - ((.value.firstSeen // "") | fromdateiso8601)) catch 999999999) } ] ) as $pend
+                | ( [ $pend[] | select(.age >= $minage) | { key: .key, o: [ (if .flag then 0 else 1 end), .fs ] } ] | sort_by(.o) | map(.key) ) as $cand
+                | ( ( $pend | sort_by(.fs) | reverse | .[0:$reserve] ) | map(select(.age >= $resmin)) | sort_by(.fs) | map(.key)
+                    | map(select(. as $x | ($cand | index($x)) == null)) ) as $cand2
+                | ( $cand + $cand2 ) as $cand
                 | ($np - $cap) as $need
                 | if ($cand | length) < $need then error("PENDING_CAP_FULL")
-                  else ( $cand | .[0:$need] | map(.key) ) as $ev
+                  else ( $cand | .[0:$need] ) as $ev
                     | reduce $ev[] as $x (.; del(.agents[$x]))
                   end
               else . end
           else . end
-      ' --argjson cap "$cap" --argjson minage "$minage" --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
+      ' --argjson cap "$cap" --argjson minage "$minage" --argjson reserve "$reserve" --argjson resmin "$resmin" --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
         --arg intro "$intro" --arg mtype "$mtype" --arg suspect "$suspect" --arg skill "$skill" \
         --arg now "$(_ar_now)" \
         && { [ "$pre_new" = 1 ] && [ "${pre_n:-0}" -ge "$cap" ] 2>/dev/null \
@@ -720,7 +784,7 @@ _ar_cli() {
       fi
       [ "$arc" = 0 ] || return "$arc"
       _ar_clear_denied_reauth "$key" || true
-      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; _ar_replay_deferred_for "$key"
+      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; _ar_replay_deferred_for "$key"; _ar_requeue_held_for "$key"
       ;;
 
     deny)  # deny <query> [--note <text>]
@@ -808,6 +872,9 @@ Usage: agent-registry.sh <command> [args]
                                          un-denies a denied peer; auto paths omit it)
   deny <query> [--note <text>]
   set-name <query> <name>
+  held                                   Senders held out by the pending cap (ledger review/pending_cap_full):
+                                         JSON [{pubkey,count,oldest,newest}], never message bodies
+  requeue-held <pubkey-hex>              Re-evaluate that sender's held messages (authorize does this itself)
 
 Capabilities: $AGENT_CAPABILITIES
 EOF

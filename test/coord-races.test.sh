@@ -577,5 +577,90 @@ for H in '../../x' 'a/b' '"' 'x") | .y=1' '$(touch '"$TMP"'/pwn6)' "$(printf 'z%
 done
 chk "r6 fuzz: hostile ids create files only directly inside the queue dir, execute nothing, add no member" '[ ! -e "$TMP/pwn6" ] && [ -z "$(find "$STATE_DIR/agent-team-events" -mindepth 2 2>/dev/null)" ] && ! tc get r6i | jq -e ".memberNpubs | map(select(test(\"[^A-Za-z0-9._:-]\"))) | length > 0" >/dev/null'
 
+# ── ROUND 8: member takeover from a dead coordinator, legacy-team upgrade, bid-driven membership ──
+echo "── r8 failover / legacy upgrade / bid membership ──"
+ID_CAROL="$(printf '2%.0s' $(seq 1 64))"; N_CAROL="$(b32 "$ID_CAROL")"
+bash "$RGS" authorize "$ID_CAROL" team-coordinate,task-bid,knowledge-share --owner >/dev/null
+EXPR8="$(tcf _tc_iso_plus_hours 2)"
+LS() { jq -nc --arg x "$EXPR8" --arg h "$2" --arg id "$3" --argjson ep "$4" --argjson lam "$5" --arg t "$1" '{a2a:"1",kind:"coord.lease",team:$t,epoch:$ep,id:$id,lamport:$lam,payload:{holderNpub:$h,epoch:$ep,expiresAt:$x}}'; }
+# A. member-side failover WITHOUT a manual snapshot: heartbeat + award announce the roster
+tc join --team r8a --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+HB="$(jq -c --arg c "$N_CAROL" '.payload.members=["'"$N_ALICE"'",$c,"'"$N_BOB"'"]' <<<"$(LS r8a "$N_ALICE" a-beat 1 1)")"
+I "$ID_ALICE" "$HB" >/dev/null
+chk "r8a: a heartbeat from the current unexpired coordinator announces members to a joined member" '[ "$(tc get r8a | jq --arg c "$N_CAROL" --arg b "$N_BOB" "(.memberNpubs|index(\$c)!=null) and (.memberNpubs|index(\$b)!=null)")" = true ]'
+# the roster of a NON-current / expired sender is never adopted
+tc join --team r8n --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_BOB" "$(jq -c '.payload.members=["'"$N_CAROL"'"]' <<<"$(LS r8n "$N_BOB" b-beat 1 1)")" >/dev/null
+chk "r8a: members announced by a non-coordinator are not adopted" '[ "$(tc get r8n | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)")" = null ]'
+jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir r8n)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8n)/team.json"
+I "$ID_ALICE" "$(jq -c '.payload.members=["'"$N_CAROL"'"]' <<<"$(LS r8n "$N_ALICE" a-late 1 2)")" >/dev/null
+chk "r8a: ...nor from the coordinator once ITS lease has expired" '[ "$(tc get r8n | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)")" = null ]'
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r8a",task:"t1",epoch:1,id:"a-cfp",lamport:2,payload:{subject:"s"}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc --arg c "$N_CAROL" '{a2a:"1",kind:"task.award",team:"r8a",task:"t1",epoch:1,id:"a-aw",lamport:3,payload:{assigneeNpub:$c,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"},members:["'"$N_BOB"'"]}}')" >/dev/null
+chk "r8a: an award records its winner as a member (no snapshot needed)" '[ "$(tc get r8a | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)!=null")" = true ]'
+jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir r8a)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8a)/team.json"   # Alice died
+I "$ID_CAROL" "$(LS r8a "$N_CAROL" c-claim 2 4)" >/dev/null
+chk "r8a: member Carol takes over the dead coordinator's lease (epoch 2)" '[ "$(tc get r8a | jq -r .coordinatorNpub)" = "$N_CAROL" ] && [ "$(tc get r8a | jq -r .epoch)" = 2 ]'
+# (c) a claim from a not-yet-member is HELD, not burned: it applies once a snapshot adds the claimant
+tc join --team r8c --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir r8c)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8c)/team.json"
+I "$ID_CAROL" "$(LS r8c "$N_CAROL" c-claim 2 4)" >/dev/null
+chk "r8c: a claim from a non-member does not take the team and is NOT marked seen" '[ "$(tc get r8c | jq -r .coordinatorNpub)" = "$N_ALICE" ] && ! jq -e ".ids|map(select(endswith(\"c-claim\")))|length>0" "$(tdir r8c)/seen.json" >/dev/null'
+# the coordinator's lease is valid again; its snapshot announces Carol; the held claim is re-evaluated (and, Alice being valid, correctly refused)
+SNAP="$(jq -nc --arg c "$N_CAROL" '{a2a:"1",kind:"team.snapshot",team:"r8c",epoch:1,id:"s-1",lamport:5,payload:{tasks:[],members:[$c]}}')"
+jq --arg x "$EXPR8" '.lease.expiresAt=$x' "$(tdir r8c)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8c)/team.json"
+I "$ID_ALICE" "$SNAP" >/dev/null
+chk "r8c: after the snapshot adds Carol the held claim was re-evaluated (consumed, held list empty)" '[ "$(jq -r ".|length" "$(tdir r8c)/held.json")" = 0 ]'
+# and the positive case: lease expires AFTER Carol became a member, the re-delivered/held claim takes effect
+tc join --team r8d --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir r8d)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8d)/team.json"
+I "$ID_CAROL" "$(LS r8d "$N_CAROL" c-claim 2 4)" >/dev/null
+tc get r8d >/dev/null; _tc_member_hack() { jq --arg c "$N_CAROL" '.memberNpubs += [$c]' "$(tdir r8d)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8d)/team.json"; }; _tc_member_hack
+I "$ID_BOB" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r8d",id:"kb-x",lamport:6,payload:{fact:"f"}}')" >/dev/null   # any later ingest triggers re-evaluation
+chk "r8c: a held claim is applied once its sender is a member (coordinator -> Carol)" '[ "$(tc get r8d | jq -r .coordinatorNpub)" = "$N_CAROL" ]'
+# (b) recipients: a JOINED member (members[] = []) sends to peers
+OUTB="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r8a '{"kind":"kb.publish","team":"r8a","payload":{}}' 2>&1)"
+chk "r8b: team_emit from a joined member reaches the known peers (union of memberNpubs/roster), never itself" 'grep -q "DRY-RUN send → $N_CAROL" <<<"$OUTB" && ! grep -q "send → $N_BOB" <<<"$OUTB"'
+# (d) the NEW coordinator accepts a result from a member it knows for an award made by the old coordinator
+tc join --team r8e --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -c '.payload.members=["'"$N_BOB"'","'"$ME"'"]' <<<"$(LS r8e "$N_ALICE" a-beat 1 1)")" >/dev/null
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r8e",task:"t1",epoch:1,id:"a-cfp",lamport:2,payload:{subject:"s"}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc --arg b "$N_BOB" '{a2a:"1",kind:"task.award",team:"r8e",task:"t1",epoch:1,id:"a-aw",lamport:3,payload:{assigneeNpub:$b,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
+jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir r8e)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8e)/team.json"
+tc claim-coord r8e >/dev/null 2>&1
+I "$ID_BOB" "$(jq -nc '{a2a:"1",kind:"task.result",team:"r8e",task:"t1",epoch:2,id:"b-res",lamport:9,payload:{summary:"done"}}')" >/dev/null
+chk "r8d: the new coordinator accepts Bob's result for the old coordinator's award" '[ "$(tc tasks r8e | jq -r ".[0].state")" = submitted ]'
+# 2. legacy team (no memberNpubs): members[] roster + assignees still count
+tc create r8l g >/dev/null; tc add-member --team r8l --npub "$N_BOB" >/dev/null
+TL="$(tc task-add --team r8l --subject work | tail -1)"; tc open-cfp r8l "$TL" >/dev/null; tc award r8l "$TL" --winner-npub "$N_BOB" >/dev/null
+jq 'del(.memberNpubs)' "$(tdir r8l)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8l)/team.json"
+chk "r8l: _tc_is_member accepts the legacy members[] roster" 'tcf _tc_is_member r8l "$N_BOB"'
+chk "r8l: ...and not a stranger" '! tcf _tc_is_member r8l "$N_CAROL"'
+I "$ID_BOB" "$(jq -nc --arg t "$TL" '{a2a:"1",kind:"task.result",team:"r8l",task:$t,epoch:1,id:"b-res",lamport:9,payload:{summary:"done"}}')" >/dev/null
+chk "r8l: a result for a task awarded before the upgrade is applied, and marked seen" '[ "$(tc tasks r8l | jq -r ".[0].state")" = submitted ] && jq -e ".ids|map(select(endswith(\"b-res\")))|length==1" "$(tdir r8l)/seen.json" >/dev/null'
+tc create r8m g >/dev/null; TM="$(tc task-add --team r8m --subject w | tail -1)"
+jq --arg t "$TM" --arg b "$N_BOB" 'del(.memberNpubs)' "$(tdir r8m)/team.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8m)/team.json"
+jq --arg b "$N_BOB" '.[0].assigneeNpub=$b | .[0].state="awarded"' "$(tdir r8m)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r8m)/tasks.json"
+chk "r8l: a task assignee counts as a member" 'tcf _tc_is_member r8m "$N_BOB"'
+# 3. bid-driven membership
+tc create r8b g >/dev/null; tc add-member --team r8b --npub "$N_ALICE" >/dev/null
+TB="$(tc task-add --team r8b --subject work | tail -1)"; tc open-cfp r8b "$TB" >/dev/null
+BIDJ() { jq -nc --arg t "$TB" --arg id "$1" --argjson s "$2" '{a2a:"1",kind:"task.bid",team:"r8b",task:$t,epoch:1,id:$id,lamport:1,payload:{score:$s}}'; }
+I "$ID_ALICE" "$(BIDJ al-bid 0.9)" >/dev/null
+I "$ID_CAROL" "$(BIDJ ca-bid 999999999)" >/dev/null
+chk "r8b: an absurd score is rejected (not recorded)" '[ "$(tc tasks r8b | jq "[.[0].bids[]|select(.fromNpub==\"$N_CAROL\")]|length")" = 0 ]'
+I "$ID_CAROL" "$(BIDJ ca-bid2 5)" >/dev/null
+I "$ID_CAROL" "$(BIDJ ca-bid3 -4)" >/dev/null
+I "$ID_CAROL" "$(jq -nc --arg t "$TB" '{a2a:"1",kind:"task.bid",team:"r8b",task:$t,epoch:1,id:"ca-bid4",lamport:1,payload:{score:"abc"}}')" >/dev/null
+chk "r8b: a negative / non-numeric score is rejected too; an in-range non-member bid is recorded" '[ "$(tc tasks r8b | jq "[.[0].bids[]|select(.fromNpub==\"$N_CAROL\")]|length")" = 1 ] && [ "$(tc tasks r8b | jq -r "[.[0].bids[]|select(.fromNpub==\"$N_CAROL\")][0].score")" = 5 ]'
+tc award r8b "$TB" >/dev/null 2>&1
+chk "r8b: auto-award picks the best MEMBER bid, Carol (non-member, score 5 > 0.9) does not win" '[ "$(tc tasks r8b | jq -r ".[0].assigneeNpub")" = "$N_ALICE" ] && [ "$(tc get r8b | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)")" = null ]'
+tc create r8o g >/dev/null; TO="$(tc task-add --team r8o --subject w | tail -1)"; tc open-cfp r8o "$TO" >/dev/null
+I "$ID_CAROL" "$(jq -nc --arg t "$TO" '{a2a:"1",kind:"task.bid",team:"r8o",task:$t,epoch:1,id:"ca-b",lamport:1,payload:{score:5}}')" >/dev/null
+tc award r8o "$TO" >/dev/null 2>&1; rco=$?
+chk "r8b: with only non-member bids auto-award refuses (and adds nobody)" '[ "$rco" != 0 ] && [ "$(tc get r8o | jq --arg c "$N_CAROL" ".memberNpubs|index(\$c)")" = null ]'
+tc award r8o "$TO" --winner-npub "$N_CAROL" >/dev/null 2>&1
+chk "r8b: an EXPLICIT --winner-npub award of a non-member is still possible (coordinator action)" '[ "$(tc tasks r8o | jq -r ".[0].assigneeNpub")" = "$N_CAROL" ]'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

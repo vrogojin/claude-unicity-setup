@@ -148,9 +148,32 @@ Coordinator legitimacy is a **lease**, not a title:
   it cannot confirm.
 - **Epoch fencing** makes the old coordinator's late messages inert (a lower-epoch
   `task.award` / `coord.lease` / `task.cfp` / `team.snapshot` is ignored on ingest).
-- **Idempotency**: every message is deduplicated by its `id` (`seen.json`); `team.snapshot`
+- **Idempotency**: every message is deduplicated by `(sender transport key 16-hex, envelope id)` (`seen.json`), so a peer-chosen
+  id can never consume another sender's id; `team.snapshot`
   + Lamport clock provide anti-entropy for members that were offline. Per-stage deadlines
   convert loss into timeout, never a hang.
+
+
+### 5.1 Membership and failover (what is automatic, what is manual)
+
+- **Membership** is a set of key-derived npubs (`team.json` `.memberNpubs`), never envelope claims. Seeds: the creator / the
+  inviting coordinator. It grows only from the coordinator's own acts and announcements: `add-member`, `award` (the winner),
+  and the member list carried by `coord.lease` (heartbeat/claim), `task.award` and `team.snapshot`. A roster is adopted only
+  from the **current coordinator while its lease is unexpired**; a claimant or an expired holder cannot grow it (cap 200).
+  We ourselves are always a member.
+- **Legacy teams** (created before `memberNpubs`): `.members[].npub` (the old roster) and anyone a task is assigned to also
+  count as members, so results for tasks awarded before the upgrade are applied, not discarded. Nothing needs migrating.
+- **Bids**: a score must be a plain number in 0..1000000 (else the bid is rejected). `award` without `--winner-npub` picks the
+  best bid **among members only**; if only non-members bid it refuses. Awarding a non-member requires the explicit
+  `award --winner-npub <npub>` and then makes that peer a member (a coordinator decision, not a bid effect).
+- **Failover requirements.** A member can take over a dead coordinator without any manual snapshot **if** it received at least
+  one heartbeat/award/snapshot from the live coordinator (they now carry the roster) and the lease then expired; it must run
+  `claim-coord` -- taking over is a deliberate member action, not automatic. A claim from a
+  peer that is not yet a member is **held** (`held.json`, max 50) and re-evaluated when the roster grows, not marked seen. The
+  new coordinator accepts results for awards of the old coordinator from the assignee if it knows it as a member. Still manual:
+  re-CFP of tasks whose award it cannot confirm, and re-inviting peers it never heard of.
+- **Recipients**: broadcast verbs (`claim`, `kb.publish`, ...) go to the union of the key-derived member set and the legacy roster,
+  never to ourselves; member-to-coordinator verbs go to the coordinator.
 
 ---
 

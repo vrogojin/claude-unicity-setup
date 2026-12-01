@@ -430,6 +430,23 @@ bash "$RG" upsert-pending --pubkey "$(printf '%064x' 962)" --name n3 >/dev/null 
 chk "L3: now only fresh entries (n1,n2) are pending: n3 refused rc 6, authorized/denied still untouched" '[ "$RC3" = 6 ] && [ "$(bash "$RG" status "$AUTH")" = authorized ] && [ "$(bash "$RG" status "$DEN")" = denied ] && [ "$(bash "$RG" list pending | jq length)" = 2 ]'
 unset AR_MAX_PENDING CLAUDE_PROJECT_DIR AGENT_REGISTRY_FILE
 
+echo "── L4. reserved slice: a flood of fresh keys cannot hold out ALL new contacts; entries outside the slice stay protected ──"
+mk_project l4
+RG="$HK/agent-registry.sh"; export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/l4.json"
+jq -n '(now) as $n | def at($s): ($n - $s | todate); {version:1,updated_at:"",agents:(
+  [ ["a",7200],["b",7100],["c",7000],["d",5000],["e",60] ] | map({key:(.[0]*64), value:{pubkey:(.[0]*64),status:"pending",unicityName:("n"+.[0]),capabilities:[],firstSeen:at(.[1]),lastSeen:at(.[1]),intro:"",note:""}}) | from_entries)}' > "$AGENT_REGISTRY_FILE"
+export AR_MAX_PENDING=5 AR_PENDING_RESERVE=2
+NEW1="$(printf '%064x' 971)"; NEW2="$(printf '%064x' 972)"
+bash "$RG" upsert-pending --pubkey "$NEW1" --name new1 >/dev/null 2>&1; RN1=$?
+chk "L4: with the main pending set full of entries < 24h old, a newcomer is admitted by evicting the oldest >1h entry of the reserve slice" '[ "$RN1" = 0 ] && [ "$(bash "$RG" status "$NEW1")" = pending ] && [ "$(bash "$RG" status "$(printf "d%.0s" $(seq 1 64))")" = unknown ] && [ "$(bash "$RG" list pending | jq length)" = 5 ]'
+chk "L4: entries outside the reserve slice (a,b,c) and the fresh slice entry (e) were NOT evicted" '[ "$(bash "$RG" status "$(printf "a%.0s" $(seq 1 64))")" = pending ] && [ "$(bash "$RG" status "$(printf "b%.0s" $(seq 1 64))")" = pending ] && [ "$(bash "$RG" status "$(printf "c%.0s" $(seq 1 64))")" = pending ] && [ "$(bash "$RG" status "$(printf "e%.0s" $(seq 1 64))")" = pending ]'
+bash "$RG" upsert-pending --pubkey "$NEW2" --name new2 >/dev/null 2>&1; RN2=$?
+chk "L4: a second newcomer within the hour is refused (rc 6): the slice holds only fresh entries, a,b,c still protected" '[ "$RN2" = 6 ] && [ "$(bash "$RG" status "$NEW2")" = unknown ] && [ "$(bash "$RG" status "$(printf "a%.0s" $(seq 1 64))")" = pending ]'
+export AR_PENDING_RESERVE=0
+bash "$RG" upsert-pending --pubkey "$NEW2" --name new2 >/dev/null 2>&1; RN3=$?
+chk "L4: AR_PENDING_RESERVE=0 restores the old behaviour (refused)" '[ "$RN3" = 6 ]'
+unset AR_MAX_PENDING AR_PENDING_RESERVE CLAUDE_PROJECT_DIR AGENT_REGISTRY_FILE
+
 echo "── M. a2a-wake enable fails closed when lib/a2a-worker.mjs is older than the hooks ──"
 mk_project m
 mkdir -p "$P/.claude/agent/a2a" "$TMP/m/ws"
