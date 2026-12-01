@@ -1,0 +1,64 @@
+// a2a-inbox-lock.test.mjs — Inbox.withLock mutual exclusion across REAL processes, including the stale-steal path.
+// Run: node test/a2a-inbox-lock.test.mjs
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir, hostname } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { Inbox } from '../lib/a2a-inbox.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url)); const INBOX = join(HERE, '..', 'lib', 'a2a-inbox.mjs');
+const TMP = mkdtempSync(join(tmpdir(), 'a2a-inbox-lock-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+let failed = 0;
+const t = async (name, fn) => { try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 4).join('\n        ')}`); } };
+
+// child: take the lock, do a deliberately non-atomic read-modify-write of a counter file, plus an overlap probe (mkdir marker)
+const CHILD = `
+import { Inbox } from ${JSON.stringify(INBOX)};
+import { readFileSync, writeFileSync, mkdirSync, rmdirSync, appendFileSync } from 'node:fs';
+const [root, name, counter, probe, overlaps] = process.argv.slice(1);
+const ib = new Inbox(root);
+ib.withLock(name, () => {
+  let inside = true; try { mkdirSync(probe); } catch { inside = false; appendFileSync(overlaps, 'x'); }
+  const n = Number(readFileSync(counter, 'utf-8')) + 1; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); writeFileSync(counter, String(n));
+  if (inside) rmdirSync(probe);
+}, { timeoutMs: 30000 });
+`;
+const run = (root, name, counter, probe, overlaps) => new Promise((res) => { const c = spawn(process.execPath, ['--input-type=module', '-e', CHILD, root, name, counter, probe, overlaps], { stdio: 'ignore' }); c.on('exit', (code) => res(code)); });
+
+async function round(tag, seed, n = 8) {
+  const root = join(TMP, tag); const ib = new Inbox(root); const locks = ib.dirs.locks;
+  const counter = join(TMP, `${tag}.cnt`); const probe = join(TMP, `${tag}.probe`); const overlaps = join(TMP, `${tag}.ov`);
+  writeFileSync(counter, '0'); writeFileSync(overlaps, '');
+  seed && seed(join(locks, 'rec-x.lock'));
+  const codes = await Promise.all(Array.from({ length: n }, () => run(root, 'rec-x', counter, probe, overlaps)));
+  return { codes, count: Number(readFileSync(counter, 'utf-8')), overlaps: readFileSync(overlaps, 'utf-8').length };
+}
+
+await t('plain contention: 8 processes, exact count, no overlap', async () => {
+  const r = await round('plain', null); assert.deepEqual(r.codes, Array(8).fill(0)); assert.equal(r.count, 8); assert.equal(r.overlaps, 0);
+});
+await t('crashed holder (dead pid, this host) + 8 contenders x 12 rounds: exactly one at a time, nothing lost', async () => {
+  for (let i = 0; i < 12; i++) {
+    const r = await round(`dead${i}`, (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: Date.now(), token: 'deadbeef' })); });
+    assert.deepEqual(r.codes, Array(8).fill(0), `round ${i}`); assert.equal(r.overlaps, 0, `overlap in round ${i}`); assert.equal(r.count, 8, `lost update in round ${i}`);
+  }
+});
+await t('expired holder (live pid but older than staleMs) is stolen exactly once under contention', async () => {
+  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 120000, token: 'old' })); });
+  assert.deepEqual(r.codes, Array(8).fill(0)); assert.equal(r.overlaps, 0); assert.equal(r.count, 8);
+});
+await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer) is recovered', async () => {
+  const r = await round('ownerless', (dir) => { mkdirSync(dir, { recursive: true }); const old = new Date(Date.now() - 120000); utimesSync(dir, old, old); }, 4);
+  assert.deepEqual(r.codes, Array(4).fill(0)); assert.equal(r.count, 4); assert.equal(r.overlaps, 0);
+  const g = await round('guard', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: Date.now(), token: 't' })); mkdirSync(`${dir}.steal`); const old = new Date(Date.now() - 60000); utimesSync(`${dir}.steal`, old, old); }, 4);
+  assert.deepEqual(g.codes, Array(4).fill(0)); assert.equal(g.count, 4); assert.equal(g.overlaps, 0);
+});
+await t('a lock is released only by its own token (a stolen lock is never deleted by the slow ex-holder)', () => {
+  const ib = new Inbox(join(TMP, 'tok')); const dir = join(ib.dirs.locks, 'k.lock');
+  ib.withLock('k', () => { writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'someone-else' })); });
+  assert.ok(existsSync(dir), 'new holder\'s lock survives the old holder\'s release');
+});
+
+console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);
