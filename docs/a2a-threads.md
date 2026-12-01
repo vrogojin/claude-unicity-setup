@@ -79,7 +79,7 @@ agent's next message to that peer.
 
 ### 2.1 For an agent
 
-Prerequisite: the A2A wake worker is running (see `a2a-upgrade.md` step 3a) and every thread participant is an authorized peer
+Prerequisite: the A2A wake worker is running (see `a2a-upgrade.md` step 7a) and every thread participant is an authorized peer
 with the `chat` capability.
 
 1. **Enable** in `.claude/agent/a2a-wake.json` (the file is read by the worker at start):

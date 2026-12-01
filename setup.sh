@@ -23,7 +23,8 @@
 #        explicit SETUP_* env override  >  existing value  >  safe default
 #    ("set but empty" env override clears a value; an UNSET var never does.)
 #
-#    PRESERVED (never silently overwritten):
+#    PRESERVED (never silently overwritten — enforced even if claude_conf/agent/
+#    holds stray copies: the four agent state files are restored after the copy):
 #      .claude/agent/identity.json        keypair + mnemonic + nametag.
 #                                         Regenerated ONLY via FORCE_NEW_IDENTITY=1
 #                                         or an explicit interactive "yes".
@@ -578,9 +579,11 @@ if [ ! -d "$TARGET_DIR/.git" ]; then
 fi
 
 # Copy claude_conf/ → <target>/.claude/. This refreshes FRAMEWORK-OWNED files
-# only (hooks, skills, settings.json, CLAUDE.md — see header): claude_conf/
-# contains no identity.json/config.json/daemon.json/agent-registry.json, so
-# agent state under .claude/agent/ is never touched by this copy.
+# only (hooks, skills, settings.json, CLAUDE.md — see header). claude_conf/ is NOT
+# supposed to contain identity.json/config.json/daemon.json/agent-registry.json;
+# if a stray (git-ignored) copy exists there the copy would overwrite the project's
+# live state, so those four files are snapshotted before it and restored after it
+# (see AGENT_STATE_FILES below). docs/a2a-upgrade.md has the full procedure.
 if [ -d "$CLAUDE_DIR" ]; then
   if [ "$NONINTERACTIVE" = "true" ]; then
     info "Existing .claude/ found — refreshing framework files (agent identity/config preserved)"
