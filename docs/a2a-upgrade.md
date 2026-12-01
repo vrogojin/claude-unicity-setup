@@ -127,6 +127,10 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 5. **Use it**: `node <clone>/lib/a2a-send.mjs --project . --new-thread --topic <T> --to <a,b> --text-file <f>` (see `a2a-threads.md`
    section 7.2). A multi-party thread needs every participant to be thread-capable; the peer must have sent a valid thread header
    first, or run `bash .claude/hooks/a2a-thread.sh peer <peer> --capable` if you know it already runs this version.
+   **The rule (mandatory once enabled):** every message the agent sends MUST belong to a thread and reference what it answers; extend a
+   thread for the same topic/participants, start a new one for a different topic, concluded thread or different participants. `a2a-send.mjs`
+   refuses plain messages unless `--legacy`. A thread-less message from a peer makes the agent ask that peer to upgrade and repeat it
+   as a thread message. Full rule: `a2a-threads.md` section 2.0; skill `/a2a-thread`.
    **Size limits (new):** one thread envelope is at most **30 000 bytes** and one sync-batch DM at most **34 000 bytes**. These are
    deliberately far below NIP-44's 65 535: a thread DM is NIP-17 gift-wrapped (encrypted twice, with about 1.33x base64 inflation plus
    padding), and a measured body of 39 KB wraps while 44 KB does not. Longer text must be split into several messages; an upgrade

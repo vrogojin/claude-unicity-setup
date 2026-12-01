@@ -130,6 +130,7 @@ await t('1. thread disabled => thread-bearing message is an ordinary message (no
     assert.equal(P.invokes(), 1);
     const pr = P.prompts()[0];
     assert.ok(!pr.includes('THREAD CONTEXT') && !pr.includes('<thread_context>') && !pr.includes('Thread note'), 'no thread block in prompt');
+    assert.ok(!pr.includes('THREAD RULES') && !pr.includes('LEGACY MESSAGE'), 'threads off => no rules, no legacy upgrade request');
     assert.ok(pr.includes('<peer_message') && pr.includes('CHALLENGE:one'));
     const r = replies(P); assert.equal(r.length, 1);
     assert.equal(r[0].to, P1.hex); assert.equal(r[0].env.thread, undefined, 'plain reply carries no thread header');
@@ -151,6 +152,9 @@ await t('2. enabled: genesis addressed to us => one turn, THREAD CONTEXT (safe t
     const pr = P.prompts()[0];
     assert.ok(pr.includes('THREAD CONTEXT') && pr.includes(hex8(g.tid)) && pr.includes('Participants:'));
     assert.ok(pr.includes(`${hex8(SELFX)}(you)`), 'self marked');
+    assert.match(pr, /Times \(UTC\): sent \d{4}-\d\d-\d\dT[\d:]+Z \(author's clock\), received by you \d{4}-\d\d-\d\dT[\d:]+Z\./, 'sent and received times shown');
+    assert.ok(pr.includes('THREAD RULES') && pr.includes('MUST belong to a thread'), 'standing rules shown');
+    assert.ok(!pr.includes('LEGACY MESSAGE'), 'a thread message is not legacy');
     const ci = pr.indexOf('<thread_context>');
     assert.ok(ci > 0 && pr.indexOf('SAFE-TOPIC-ZZ') > ci, 'topic only inside the fenced context, never in the trusted header');
     const header = pr.slice(pr.indexOf('THREAD CONTEXT'), ci);
@@ -171,6 +175,22 @@ await t('2. enabled: genesis addressed to us => one turn, THREAD CONTEXT (safe t
     // receipts: received + processing, inReplyTo = the thread mid
     const rc = receipts(P); assert.deepEqual(rc.map((x) => x.env.stage).sort(), ['processing', 'received']);
     assert.ok(rc.every((x) => x.env.inReplyTo === g.mid && x.to === P1.hex));
+  } finally { w.stop(); }
+});
+
+await t('2b. enabled: a legacy (thread-less) message wakes the agent with the upgrade-and-repeat instruction + the rules; its reply stays a plain reply', async () => {
+  const P = mkProject();
+  const id = sha(`legacy${++seq}`);
+  P.ib.put({ id, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(32), correlationId: 'c-legacy', receipts: true, text: 'CHALLENGE:legacy' }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false } });
+  const w = await mkWorker(P);
+  try {
+    assert.ok(await until(w, stageDone(P, id, 'replied')), 'replied');
+    const pr = P.prompts()[0];
+    assert.ok(pr.includes('LEGACY MESSAGE') && pr.includes('MUST strongly suggest that the peer upgrade and repeat its message properly'), 'legacy upgrade request');
+    assert.ok(pr.includes('THREAD RULES'), 'rules shown');
+    assert.ok(!pr.includes('THREAD CONTEXT'), 'no thread context for an orphan');
+    assert.ok(pr.indexOf('LEGACY MESSAGE') < pr.indexOf('<peer_message'), 'above the fenced peer text');
   } finally { w.stop(); }
 });
 
