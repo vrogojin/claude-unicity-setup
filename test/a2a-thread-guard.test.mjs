@@ -10,6 +10,7 @@ import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
 import { holdContentGuard, holdUnauthorized, claimOutbox } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
+import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 
 const SECRET = 'SECRET-PAYLOAD';
@@ -100,6 +101,36 @@ t('G3 release: guard still blocks -> nothing changes; guard passes -> pending + 
   assert.ok(errs.some((e) => /AUDIT/.test(e)) && !errs.concat(outs).join('\n').includes(SECRET));
   // a non-quarantined record is refused
   assert.equal(await run(['release', o.id, '--reviewed', '--project', project], () => ({ allow: true })), 2);
+});
+
+// ---- round 13: a hanging guard cannot freeze the serve path ----
+const DL = 700;
+function hangingGuardProject() {
+  const d = mkdtempSync(join(tmpdir(), 'a2a-hang-')); mkdirSync(join(d, '.claude', 'hooks'), { recursive: true }); mkdirSync(join(d, '.claude', 'agent'), { recursive: true });
+  writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\nsleep 60\n', { mode: 0o755 });
+  writeFileSync(join(d, '.claude', 'agent', 'config.json'), JSON.stringify({ sif: { enabled: true, required: true } }));
+  return d;
+}
+function mkMany(n) {
+  const d = hangingGuardProject(); resetGuardBreaker();
+  const X = mk(({ to, text }) => outboundGuardCheck({ project: d, to, text, timeoutMs: DL }));
+  const mids = [X.made.mid];
+  for (let i = 1; i < n; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
+  for (const m of mids) { X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted'); X.A.store.markRecipient(X.made.tid, m, X.C.hex, 'relay_accepted'); }
+  return X;
+}
+t('H1 hanging guard + 50 serve requests finish in < 3 deadlines in total (breaker); requester sees nothing leaked', () => {
+  delete process.env.A2A_GUARD_BREAKER_SEC; const X = mkMany(4); const t0 = Date.now();
+  for (let i = 0; i < 50; i++) assert.equal(served(sync(X, X.B)), 0);
+  const el = Date.now() - t0; assert.ok(el < 3 * DL, `50 serves took ${el} ms (limit ${3 * DL})`);
+});
+t('H2 breaker disabled: one serve call is bounded by the per-call budget (2 expirations), rest omitted', () => {
+  process.env.A2A_GUARD_BREAKER_SEC = '0';
+  try {
+    const X = mkMany(8); const t0 = Date.now(); const r = sync(X, X.B); const el = Date.now() - t0;
+    assert.equal(served(r), 0); assert.ok(el < 3 * DL, `serve call took ${el} ms with 8 entries (limit ${3 * DL})`);
+    assert.ok(X.A.logs.some((l) => /omitted \(gap\)/.test(l)), X.A.logs.join('\n')); assert.ok(!X.A.logs.join('\n').includes(SECRET));
+  } finally { delete process.env.A2A_GUARD_BREAKER_SEC; }
 });
 
 let failed = 0;

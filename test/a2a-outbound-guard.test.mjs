@@ -131,7 +131,7 @@ function hangProject(sif, script = hang()) {
   const d = mkProject('pass', sif); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), script, { mode: 0o755 }); return d;
 }
 const heartbeat = () => { let last = Date.now(); let max = 0; const iv = setInterval(() => { const n = Date.now(); max = Math.max(max, n - last); last = n; }, 25); return { stop: () => { clearInterval(iv); return max; } }; };
-const { outboundGuardCheckAsync, guardDeadlineMs, guardTimeoutMs } = await import('../lib/a2a-outbound-guard.mjs');
+const { outboundGuardCheckAsync, guardDeadlineMs, guardTimeoutMs, resetGuardBreaker } = await import('../lib/a2a-outbound-guard.mjs');
 await t('deadline is max(sif.timeout_ms, 4000) + 2000 (config, env, default)', () => {
   const d = mkProject('pass'); assert.equal(guardDeadlineMs(d), 6000);
   const d2 = mkProject('pass', { timeout_ms: 20000 }); assert.equal(guardDeadlineMs(d2), 22000);
@@ -151,7 +151,7 @@ await t('hanging guard, required=false: ALLOWED (fail-open, warned) after the de
 });
 await t('hanging guard, required=true: HELD (blocked); sync variant honours the same rule', async () => {
   const d = hangProject({ enabled: true, required: true });
-  const r = await outboundGuardCheckAsync({ project: d, to: PEER, text: BODY, timeoutMs: 800 }); assert.equal(r.allow, false); assert.equal(r.reason, 'guard_timeout');
+  const r = await outboundGuardCheckAsync({ project: d, to: PEER, text: BODY, timeoutMs: 800 }); assert.equal(r.allow, false); assert.equal(r.reason, 'guard_timeout'); resetGuardBreaker();
   const r2 = outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 800 }); assert.equal(r2.allow, false); assert.equal(r2.reason, 'guard_timeout');
   const d2 = hangProject({ enabled: true, required: false }); const r3 = outboundGuardCheck({ project: d2, to: PEER, text: BODY, timeoutMs: 800, warn: () => {} }); assert.equal(r3.allow, true);
 });
@@ -168,6 +168,71 @@ await t('async guard: pass / quarantine / garbage / non-zero behave exactly like
   const exp = { pass: true, quarantine: false, crash: false, empty: false, twoLines: false, passThenFail: false, garbage: false };
   for (const [k, allow] of Object.entries(exp)) { const d = mkProject(k); assert.equal((await outboundGuardCheckAsync({ project: d, to: PEER, text: BODY })).allow, allow, k); }
   assert.equal((await outboundGuardCheckAsync({ project: mkProject(null, { enabled: true, required: true }), to: PEER, text: BODY })).allow, false);
+});
+
+// ---- round 13: circuit breaker, process-group kill ----
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const spawnCountStub = (d) => `#!/bin/bash\necho x >> "${join(d, 'spawns.log')}"\ncat >/dev/null\nsleep 60\n`;
+const spawns = (d) => (existsSync(join(d, 'spawns.log')) ? readFileSync(join(d, 'spawns.log'), 'utf-8').split('\n').filter(Boolean).length : 0);
+const lock = (sif) => { const d = hangProject(sif); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), spawnCountStub(d), { mode: 0o755 }); return d; };
+await t('breaker: a deadline expiry opens it; required => immediate guard_unavailable without spawning (sync + async)', async () => {
+  resetGuardBreaker(); delete process.env.A2A_GUARD_BREAKER_SEC;
+  const d = lock({ enabled: true, required: true });
+  const r1 = outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 500 }); assert.equal(r1.reason, 'guard_timeout'); assert.equal(spawns(d), 1);
+  const t0 = Date.now();
+  for (let i = 0; i < 20; i++) { const r = outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 500 }); assert.equal(r.allow, false); assert.equal(r.reason, 'guard_unavailable'); assert.equal(r.unavailable, true); }
+  const ra = await outboundGuardCheckAsync({ project: d, to: PEER, text: BODY, timeoutMs: 500 }); assert.equal(ra.reason, 'guard_unavailable');
+  assert.ok(Date.now() - t0 < 200, 'open breaker returns immediately'); assert.equal(spawns(d), 1, 'no further spawn');
+});
+await t('breaker: not required => allow, ONE warning per window, no spawn', () => {
+  resetGuardBreaker(); const d = lock({ enabled: true, required: false }); const warns = [];
+  outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 500, warn: (m) => warns.push(m) }); assert.equal(warns.length, 1);
+  for (let i = 0; i < 5; i++) { const r = outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 500, warn: (m) => warns.push(m) }); assert.equal(r.allow, true); }
+  assert.equal(warns.length, 2, 'one more warning for the whole open window'); assert.equal(spawns(d), 1);
+});
+await t('breaker: half-open probe after the window; success closes, a failed probe re-opens', () => {
+  resetGuardBreaker(); process.env.A2A_GUARD_BREAKER_SEC = '30';
+  try {
+    const d = lock({ enabled: true, required: true }); let now = 1000000; const nowf = () => now;
+    outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf });
+    assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf }).reason, 'guard_unavailable');
+    now += 31000;
+    assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf }).reason, 'guard_timeout'); assert.equal(spawns(d), 2, 'probe spawned');
+    assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf }).reason, 'guard_unavailable', 'failed probe re-opened it'); assert.equal(spawns(d), 2);
+    now += 31000; writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\necho \'{"decision":"pass"}\'\n', { mode: 0o755 });
+    assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf }).allow, true);
+    assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 400, now: nowf }).reason, 'pass', 'closed: normal checks');
+  } finally { delete process.env.A2A_GUARD_BREAKER_SEC; }
+});
+await t('breaker: quarantine / non-zero crash never open it; A2A_GUARD_BREAKER_SEC=0 disables it', () => {
+  resetGuardBreaker(); const d = mkProject('quarantine', { enabled: true, required: true });
+  for (let i = 0; i < 3; i++) assert.equal(outboundGuardCheck({ project: d, to: PEER, text: BODY }).reason, 'quarantine');
+  const d2 = mkProject('crash', { enabled: true, required: true });
+  for (let i = 0; i < 3; i++) assert.equal(outboundGuardCheck({ project: d2, to: PEER, text: BODY }).reason, 'guard_failed');
+  assert.equal(readFileSync(argvLog(d), 'utf-8').split('\n').filter(Boolean).length, 3, 'every check really ran the guard');
+  process.env.A2A_GUARD_BREAKER_SEC = '0';
+  try { const d3 = lock({ enabled: true, required: true }); outboundGuardCheck({ project: d3, to: PEER, text: BODY, timeoutMs: 400 }); outboundGuardCheck({ project: d3, to: PEER, text: BODY, timeoutMs: 400 }); assert.equal(spawns(d3), 2, 'disabled: both ran'); }
+  finally { delete process.env.A2A_GUARD_BREAKER_SEC; }
+});
+await t('sync deadline kills the whole process group: a grandchild of a hanging guard is gone', async () => {
+  resetGuardBreaker(); const d = mkProject('pass', { enabled: true, required: true }); const pf = join(d, 'gc.pid');
+  writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), `#!/bin/bash\ncat >/dev/null\nsleep 300 &\necho $! > "${pf}"\nwait\n`, { mode: 0o755 });
+  const r = outboundGuardCheck({ project: d, to: PEER, text: BODY, timeoutMs: 700 }); assert.equal(r.reason, 'guard_timeout');
+  const pid = Number(readFileSync(pf, 'utf-8').trim()); await new Promise((res) => setTimeout(res, 300));
+  const a = alive(pid); if (a) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  assert.equal(a, false, 'grandchild survived the sync deadline');
+});
+await t('thread send: guard timeout under sif.required holds as guard_unavailable (re-armable); resend re-screens and sends', async () => {
+  resetGuardBreaker(); const d = lock({ enabled: true, required: true }); const id = 'a3'.repeat(16); putThreadMsg(d, id);
+  const { inbox, store } = openStores(d); const send = fakeSend();
+  const rt = { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') };
+  const guard = (o) => outboundGuardCheck({ project: d, hooksDir: rt.hooksDir, to: o.to, text: BODY, timeoutMs: 400 });
+  const [r] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true, guard });
+  assert.equal(r.error, 'guard_unavailable'); assert.equal(send.calls.length, 0);
+  const rec = inbox.outboxGet(id); assert.equal(rec.state, 'held'); assert.equal(rec.lastError, 'guard_unavailable');
+  writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\necho \'{"decision":"pass"}\'\n', { mode: 0o755 }); resetGuardBreaker();
+  const [r2] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true, states: ['pending', 'failed', 'held'] });
+  assert.equal(r2.relayAccepted, true, JSON.stringify(r2)); assert.equal(inbox.outboxGet(id).state, 'sent');
 });
 
 process.exit(fail);

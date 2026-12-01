@@ -866,6 +866,8 @@ CI (`.github/workflows/ci.yml`, step "A2A threads") runs these plus `test/a2a-th
    item) and to the `loop_suppressed` filter in `Worker.threadControl`.
 4. Send it only to capable peers; extend the doctor/stats if it can fail visibly; add vectors and service tests.
 
+Serving and the outbound guard: `_serve` screens every served entry per requester through the guard. A hanging guard cannot freeze the worker: the guard's circuit breaker (`A2A_GUARD_BREAKER_SEC`, default 30 s) short-circuits further checks after one deadline expiry, and a single serve call tolerates at most 2 deadline expirations before omitting the remaining entries (logged as counts only; the requester re-syncs). A thread outbox record held because the guard could not answer while sif is required carries `lastError: guard_unavailable` (re-armable by `resend`; its manifest entry stays `pending`).
+
 ### 9.4 Invariants a change must keep
 
 * **The ledger is the single delivery truth.** "Delivered" and "opaque" are derived from the spool ledger; the thread store
