@@ -229,6 +229,19 @@ await t('claim: a running worker pump is not double-sent (state sending is skipp
   assert.ok(claimOutbox(P.ib, id));                                            // crashed sender: reclaimable
 });
 
+await t('a record owned by another LIVE sender is reported queued (exit 0), not failed; a stuck/other state is still an error', async () => {
+  const { sendOutboxIds, claimOutbox } = await import('../lib/a2a-thread-runtime.mjs');
+  const P = mkProject(); const id = 'd'.repeat(32);
+  P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
+  assert.ok(claimOutbox(P.ib, id));                                            // the worker pump got there first and is sending
+  const rt = { inbox: P.ib, store: { markRecipient() {} }, project: null, noAuthCheck: true };
+  const r = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: () => true, send: async () => { throw new Error('must not send'); } });
+  assert.equal(r.length, 1); assert.equal(r[0].relayAccepted, false); assert.equal(r[0].queued, true); assert.ok(!r[0].error, 'not an error');
+  P.ib.outboxUpdate(id, (x) => { x.state = 'failed'; return x; });
+  const r2 = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: () => true, send: async () => { throw new Error('must not send'); } });
+  assert.match(r2[0].error || '', /not_claimable:failed/);
+});
+
 await t('send-time authorization: CLI resend never transmits to a recipient revoked since queueing; re-authorizing re-arms it', async () => {
   const P = mkProject({ authorize: [P1] });
   P.store.setPeer(P1, { capable: true });

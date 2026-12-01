@@ -182,16 +182,18 @@ t('2. loss + recovery from the AUTHOR: B holds m2, asks A, gets m1 via the class
     assert.equal(dropped(W.B.hex).length, 1, 'the relay silently dropped exactly m1 for B');
     const m2 = post(W.A, tid, [W.B], txt('second', t2));
     assert.equal(m2.status, 0, JSON.stringify(m2));
+    // Supersession policy: m1 is recovered (m2 was held until then) and handed over as CONTEXT; the newest addressed head m2 wakes B ONCE.
     await until('B delivered m2', () => turnsWith(W.B, t2).length >= 1, 90000);
-    await until('B delivered m1', () => turnsWith(W.B, t1).length >= 1, 30000);
+    await until('m1 resolved as context', () => stateOf(W.B, W.A, m1.j.mid) === 'context_only', 30000);
     const tr = turns(W.B).filter((x) => x.msg.includes(t1) || x.msg.includes(t2));
-    assert.deepEqual(tr.map((x) => (x.msg.includes(t1) ? 'm1' : 'm2')), ['m1', 'm2'], 'harness order');
+    assert.deepEqual(tr.map((x) => (x.msg.includes(t1) ? 'm1' : 'm2')), ['m2'], 'the harness ran once, for the newest head');
     assert.ok(tr.every((x) => !/GAP:/.test(x.prompt)), 'nothing delivered with a GAP flag');
-    assert.equal(turnsWith(W.B, t1).length, 1); assert.equal(turnsWith(W.B, t2).length, 1);
+    assert.ok(tr[0].prompt.includes(t1), 'm2 prompt carries the recovered m1 as thread context');
+    assert.equal(turnsWith(W.B, t2).length, 1);
     const rec = ibOf(W.B).list((r) => r.route === 'thread-recovery');
     assert.ok(rec.some((r) => r.id === m1.j.mid), 'm1 entered B through the thread-recovery classifier route');
     assert.ok(hasMsg(W.B, tid, m1.j.mid));
-    await until('B answered both', () => [m1.j.mid, m2.j.mid].every((m) => stateOf(W.B, W.A, m) === 'replied'));
+    await until('B answered m2', () => stateOf(W.B, W.A, m2.j.mid) === 'replied');
   } finally { await W.stop(); }
 });
 
@@ -207,10 +209,12 @@ t('3. recovery from a THIRD participant while the author is offline (C serves A\
     await stopAgent(W.A, 'SIGKILL');                                     // the author is gone
     const m2 = post(W.C, tid, [W.B], txt('second', t2));
     assert.equal(m2.status, 0, JSON.stringify(m2));
-    await until('B delivered m1 then m2', () => turnsWith(W.B, t1).length >= 1 && turnsWith(W.B, t2).length >= 1, 90000);
+    // m1 (A's, served by C and verified by A's signature) arrives as context; m2 (the newest addressed head) wakes B once.
+    await until('B delivered m2 with m1 as context', () => turnsWith(W.B, t2).length >= 1 && stateOf(W.B, W.A, m1.j.mid) === 'context_only', 90000);
     const tr = turns(W.B).filter((x) => x.msg.includes(t1) || x.msg.includes(t2));
-    assert.deepEqual(tr.map((x) => (x.msg.includes(t1) ? 'm1' : 'm2')), ['m1', 'm2'], 'harness order');
+    assert.deepEqual(tr.map((x) => (x.msg.includes(t1) ? 'm1' : 'm2')), ['m2'], 'the harness ran once, for the newest head');
     assert.ok(tr.every((x) => !/GAP:/.test(x.prompt)), 'no GAP flag');
+    assert.ok(tr[0].prompt.includes(t1), 'm2 prompt carries the recovered m1 as thread context');
     const mm = msgsOf(W.B, tid).find((m) => m.mid === m1.j.mid); assert.equal(mm.author, W.A.hex, 'm1 keeps A\'s authorship (verified by A\'s signature)');
     assert.ok(ibOf(W.B).list((r) => r.route === 'thread-recovery').some((r) => r.id === m1.j.mid && r.from === W.A.hex));
   } finally { await W.stop(); }
