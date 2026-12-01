@@ -796,5 +796,19 @@ chk "r10f: a failing recipient is logged but a delivered one makes the broadcast
 OUT10="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE,$N_CAROL" tcf team_emit r10f '{"kind":"kb.publish","team":"r10f","payload":{}}' 2>&1)"; RC10=$?
 chk "r10f: every recipient failing => rc 1" '[ "$RC10" = 1 ]'
 
+echo "── DF-4 egress content guard fails closed under pipefail ──"
+mkdir -p "$TMP/guards"
+printf '#!/bin/bash\ncat >/dev/null; echo "{\\"status\\":\\"flagged\\",\\"decision\\":\\"quarantine\\"}"; exit 10\n' > "$TMP/guards/quar.sh"
+printf '#!/bin/bash\ncat >/dev/null; exit 1\n' > "$TMP/guards/crash.sh"
+printf '#!/bin/bash\ncat >/dev/null; echo "{\\"status\\":\\"clean\\",\\"decision\\":\\"pass\\"}"; exit 0\n' > "$TMP/guards/pass.sh"
+tc create df4 g >/dev/null; tc add-member --team df4 --npub "$N_CAROL" >/dev/null
+EMIT4() { bash -c '. "$1" >/dev/null 2>&1; TC_SIF="$2"; team_emit df4 "{\"kind\":\"kb.publish\",\"team\":\"df4\",\"payload\":{}}"' _ "$TC" "$1" 2>&1; }
+O4="$(EMIT4 "$TMP/guards/quar.sh")"
+chk "df4: a quarantine verdict (exit 10, pipefail) blocks the team send" 'grep -q "BLOCKED(sif)" <<<"$O4" && ! grep -q "DRY-RUN send" <<<"$O4"'
+O4="$(EMIT4 "$TMP/guards/crash.sh")"
+chk "df4: a guard that crashes silently (no verdict) fails closed" 'grep -q "BLOCKED(sif)" <<<"$O4" && ! grep -q "DRY-RUN send" <<<"$O4"'
+O4="$(EMIT4 "$TMP/guards/pass.sh")"
+chk "df4: a clean pass verdict still sends" 'grep -q "DRY-RUN send → $N_CAROL" <<<"$O4" && ! grep -q "BLOCKED" <<<"$O4"'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

@@ -95,14 +95,18 @@ command -v curl >/dev/null 2>&1 || _failmode "curl not available"
 # the kernel's 128 KB per-argument limit: curl failed with E2BIG and the guard fell into its fail-open/fail-closed error path, letting a
 # flagged message through.)
 SIF_TMP="$(mktemp "${TMPDIR:-/tmp}/sif-guard.XXXXXX" 2>/dev/null)" || _failmode "cannot create a temp file"
-trap 'rm -f "$SIF_TMP" "$SIF_TMP.req" 2>/dev/null' EXIT
+trap 'rm -f "$SIF_TMP" "$SIF_TMP.req" "$SIF_TMP.hdr" 2>/dev/null' EXIT
 printf '%s' "$BODY" > "$SIF_TMP" || _failmode "cannot write the request body"
 jq -nc --rawfile c "$SIF_TMP" --arg src "$SOURCE" --arg dir "$DIRECTION" --arg p "${PRINCIPAL:0:256}" \
   '{content:$c, text:$c, source:$src, direction:$dir, principal:$p}' > "$SIF_TMP.req" 2>/dev/null || _failmode "cannot build the guard request"
 TIMEOUT_S=$(( (SIF_TIMEOUT_MS + 999) / 1000 )); [ "$TIMEOUT_S" -ge 1 ] || TIMEOUT_S=1
 
 HDR=(-H "Content-Type: application/json")
-[ -n "$SIF_TOKEN" ] && HDR+=(-H "Authorization: Bearer $SIF_TOKEN")
+# The bearer token goes in a 0600 header file (curl -H @file), never on argv (ps / /proc cmdline).
+if [ -n "$SIF_TOKEN" ]; then
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$SIF_TOKEN" > "$SIF_TMP.hdr" ) || _failmode "cannot write the auth header file"
+  HDR+=(-H "@$SIF_TMP.hdr")
+fi
 [ -n "$SIF_HOST" ]  && HDR+=(-H "Host: $SIF_HOST")
 
 RESP="$(curl -sS --max-time "$TIMEOUT_S" -X POST "${HDR[@]}" --data-binary @"$SIF_TMP.req" "$SIF_URL" 2>/dev/null)" \

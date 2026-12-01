@@ -116,6 +116,18 @@ EOF2
 OUT="$(TEAM_SPHERE_HELPER="$SBX/fake-helper2.mjs" bash "$A2A" dm "$PEER" "hi" --no-intro 2>&1)"
 if printf '%s' "$OUT" | grep -q 'event abababababababab' && printf '%s' "$OUT" | grep -q 'relay-confirmed'; then ok "confirmation includes event id + relay confirmation"; else bad "confirmation lacks event id/relay status: $OUT"; fi
 
+# 12. DF-4: the egress content guard fails CLOSED. sif-guard exits 10 on a quarantine verdict; under `set -o pipefail` the old
+# `guard | jq ... || echo pass` made dec "quarantine\npass" (!= "quarantine") and the flagged message was SENT.
+HK="$SBX/hooks12"; cp -r "$REPO/claude_conf/hooks" "$HK"
+guard() { printf '%s\n' '#!/bin/bash' 'cat >/dev/null' "$1" > "$HK/sif-guard.sh"; }
+sent12() { rm -f "$SBX/cap12"; CAPTURE_FILE="$SBX/cap12" bash "$HK/a2a.sh" dm "$PEER" "guard test body" --no-intro >/dev/null 2>&1; [ -f "$SBX/cap12" ]; }
+guard 'echo "{\"status\":\"flagged\",\"decision\":\"quarantine\"}"; exit 10'
+if ! sent12; then ok "DF-4: quarantine verdict (exit 10) blocks the send"; else bad "DF-4: a quarantined message was SENT"; fi
+guard 'exit 1'
+if ! sent12; then ok "DF-4: a guard that dies silently fails closed (no send)"; else bad "DF-4: guard crash let the message through"; fi
+guard 'echo "{\"status\":\"clean\",\"decision\":\"pass\"}"; exit 0'
+if sent12; then ok "DF-4: a clean pass verdict still sends"; else bad "DF-4: clean pass was blocked"; fi
+
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

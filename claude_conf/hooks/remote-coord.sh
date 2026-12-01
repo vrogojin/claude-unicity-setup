@@ -766,10 +766,12 @@ rc_envelope() {
   local me name lam mid
   me="$(rc_self_npub)"; name="$(rc_self_name)"; lam="$(rc_lamport_next)" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }; mid="$(_rc_uuid)"
   echo "$payload" | jq -e . >/dev/null 2>&1 || payload='{}'
-  jq -nc --arg a2a "1" --arg kind "$kind" --arg id "$mid" --argjson lamport "${lam:-1}" \
+  # The payload can carry a ticket SECRET (ticket.redeem): hand it to jq via the environment,
+  # never --argjson (argv is world-readable via ps / /proc/<pid>/cmdline).
+  RC_ENV_PAYLOAD="$payload" jq -nc --arg a2a "1" --arg kind "$kind" --arg id "$mid" --argjson lamport "${lam:-1}" \
      --arg cid "$cid" --arg area "$area" --arg from "$name" --arg fromNpub "$me" \
-     --argjson payload "$payload" --arg now "$(rc_now)" \
-     '{a2a:$a2a, kind:$kind, id:$id, lamport:$lamport, from:$from, fromNpub:$fromNpub, sentAt:$now}
+     --arg now "$(rc_now)" \
+     '(env.RC_ENV_PAYLOAD | fromjson) as $payload | {a2a:$a2a, kind:$kind, id:$id, lamport:$lamport, from:$from, fromNpub:$fromNpub, sentAt:$now}
       + (if $cid!="" then {consult:$cid} else {} end)
       + (if $area!="" then {area:$area} else {} end)
       + {payload:$payload}'
@@ -868,8 +870,8 @@ rc_emit() {
       # under `set -o pipefail` would otherwise let `|| echo pass` mislabel it as a pass
       # and send a flagged message. This egress guard must fail CLOSED on a real flag.
       local sifout; sifout="$(printf '%s' "$env" | bash "$RC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null)"
-      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-      [ "$dec" = "quarantine" ] && { echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; }
+      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"
+      [ "$dec" = "pass" ] || { echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; }   # egress: only a clean pass sends
     fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"

@@ -238,6 +238,32 @@ else
   bad "secret leaked onto child node argv"
 fi
 
+echo "== 15b. ticket secrets NEVER on ANY child argv (jq, sha256sum, curl, node) — issue + redeem, v1 + v2 =="
+# Shim every external command that could receive the value and log its FULL argv. The v1 payload build, the v2/v1
+# redeem payload, the redeem envelope and the self-test must pass the secret through the environment or stdin only.
+SBIN="$SBX/shimbin"; mkdir -p "$SBIN"; : > "$SBX/argv-all.log"
+for c in jq node sha256sum curl awk tr; do
+  rc="$(command -v $c 2>/dev/null)" || continue
+  { printf '#!/bin/bash\n'; printf 'printf "%%s\\0" "$0" "$@" >> "%s"\n' "$SBX/argv-all.log"; printf 'exec "%s" "$@"\n' "$rc"; } > "$SBIN/$c"; chmod +x "$SBIN/$c"
+done
+T15V2="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --caps consult --name shimv2 2>/dev/null)"
+T15V1="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --v1 --caps consult --name shimv1 2>/dev/null)"
+printf '%s' "$T15V2" > "$SBX/t15v2"; printf '%s' "$T15V1" > "$SBX/t15v1"
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v2" --yes --timeout 0 >/dev/null 2>&1
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v1" --yes --timeout 0 >/dev/null 2>&1
+PATH="$SBIN:$PATH" bash "$TICKET" self-test >/dev/null 2>&1
+S15V2="$(secret_of "$T15V2")"; S15V1="$(v1_secret_of "$T15V1")"
+if [ -s "$SBX/argv-all.log" ]; then
+  if [ "${#S15V2}" -eq 43 ] && [ "${#S15V1}" -ge 20 ] \
+     && ! grep -aqF "$S15V2" "$SBX/argv-all.log" && ! grep -aqF "$S15V1" "$SBX/argv-all.log"; then
+    ok "v1 + v2 ticket secrets absent from every logged jq/node/sha256sum/curl argv (issue + redeem + self-test)"
+  else
+    bad "a ticket secret leaked onto a child argv (or the secrets could not be recovered)"
+  fi
+else
+  bad "argv shim recorded nothing (test harness broken)"
+fi
+
 echo "== 16. least-privilege + short-lived defaults (#25 a/e) =="
 TDEF=$(issue --name defaults)                 # NO --caps / --ttl → defaults apply
 DPL=$(v2_payload_of "$TDEF")

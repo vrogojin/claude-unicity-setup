@@ -183,10 +183,11 @@ tk_issue() {
   if [ "$fmt" = "1" ]; then
     # ── v1 (legacy, self-contained): payload embeds the secret; nothing touches the relay.
     local payload
-    payload="$(jq -nc --argjson v 1 --arg tid "$tid" --arg iss "$iss" --arg issName "$issName" \
-        --argjson relays "$relaysJson" --arg secret "$secret" --argjson caps "$capsJson" \
+    # secret via the environment (env.TKSEC), never --arg: argv is world-readable.
+    payload="$(TKSEC="$secret" jq -nc --argjson v 1 --arg tid "$tid" --arg iss "$iss" --arg issName "$issName" \
+        --argjson relays "$relaysJson" --argjson caps "$capsJson" \
         --argjson grantBack "$grantJson" --argjson exp "$exp" --arg bind "$bindHex" --arg label "$label" \
-        '{v:$v, tid:$tid, iss:$iss, issName:$issName, relays:$relays, secret:$secret, caps:$caps, grantBack:$grantBack, exp:$exp, bind:$bind, label:$label}')"
+        '{v:$v, tid:$tid, iss:$iss, issName:$issName, relays:$relays, secret:env.TKSEC, caps:$caps, grantBack:$grantBack, exp:$exp, bind:$bind, label:$label}')"
     event="$(_tk_run_helper_stdin "$payload" ticket-sign --identity "$(_tk_identity)")" || { _tk_err "ticket-sign failed"; return 1; }
   else
     # ── v2 (default, short): the SECRET stays out of the payload — the helper derives the
@@ -353,7 +354,7 @@ tk_redeem() {
     --arg exp "$expIso" --arg now "$(_tk_now_iso)" || { _tk_err "could not record redemption"; return 1; }
 
   # Send the signed redeem DM.
-  local redeemPayload; redeemPayload="$(jq -nc --arg tid "$tid" --arg secret "$secret" --arg npub "$(rc_self_npub)" --arg name "$(rc_self_name 2>/dev/null || echo agent)" '{tid:$tid, secret:$secret, npub:$npub, name:$name}')"
+  local redeemPayload; redeemPayload="$(TKSEC="$secret" jq -nc --arg tid "$tid" --arg npub "$(rc_self_npub)" --arg name "$(rc_self_name 2>/dev/null || echo agent)" '{tid:$tid, secret:env.TKSEC, npub:$npub, name:$name}')"
   _tk_emit "ticket.redeem" "$redeemPayload" "$issHex" || { _tk_err "could not send redeem (transport). Re-run after the daemon is up."; return 1; }
   echo "redeem sent to $issName — waiting for grant (up to ${timeout}s)…" >&2
 
@@ -566,7 +567,7 @@ tk_self_test() {
   ev2="$(_tk_run_helper_stdin "$p2" ticket2-sign --identity "$id")"
   TICKET_RELAY_STUB="$tmp/relay" _tk_run_helper_stdin "$ev2" relay-publish >/dev/null 2>&1
   evs2="$(TICKET_RELAY_STUB="$tmp/relay" _tk_run_helper relay-fetch --dtag "$(_tk_sha256 "$sec2")" 2>/dev/null)"
-  ok2="$(_tk_run_helper_stdin "$(printf '%s' "$evs2" | jq -c --arg s "$sec2" '{secret:$s,events:.events}')" ticket2-verify 2>/dev/null | jq -r .valid)"
+  ok2="$(_tk_run_helper_stdin "$(printf '%s' "$evs2" | TKSEC="$sec2" jq -c '{secret:env.TKSEC,events:.events}')" ticket2-verify 2>/dev/null | jq -r .valid)"
   rm -rf "$tmp"
   [ "$ok" = "true" ] && [ "$ok2" = "true" ] \
     && echo "self-test OK (v1 sign→verify + v2 sign→publish→fetch→verify round-trips)" \

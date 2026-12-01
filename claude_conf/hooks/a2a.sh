@@ -322,8 +322,11 @@ a2a_dm() {
   fi
   # Egress content-guard (fail-closed on quarantine).
   if [ -f "$A2A_SIF" ]; then
-    local dec; dec="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-    [ "$dec" = "quarantine" ] && { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
+    # Capture then parse: sif-guard exits 10 on a quarantine verdict; piped into `jq ... || echo pass`
+    # under `set -o pipefail` that appended a second line ("quarantine\npass") and let it through.
+    local sifout; sifout="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null)"
+    local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"   # fail CLOSED: only a clean "pass" sends (sif-guard always emits a verdict JSON; a crash/garbage is not a pass)
+    [ "$dec" = "pass" ] || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
   fi
   local id; id="$(_a2a_identity)"
   local sres sev sconf

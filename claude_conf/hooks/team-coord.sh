@@ -777,8 +777,11 @@ team_emit() {
   for n in "${recips[@]}"; do
     # Egress content-guard (same posture as /dm-agent). Envelope JSON is the body.
     if [ -f "$TC_SIF" ]; then
-      local dec; dec="$(printf '%s' "$env" | bash "$TC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-      [ "$dec" = "quarantine" ] && { echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); continue; }
+      # Capture then parse: sif-guard exits 10 on a quarantine verdict; piped into `jq ... || echo pass`
+      # under `set -o pipefail` that appended a second line ("quarantine\npass") and let it through.
+      local sifout; sifout="$(printf '%s' "$env" | bash "$TC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null)"
+      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"   # fail CLOSED: only a clean "pass" sends (sif-guard always emits a verdict JSON; a crash/garbage is not a pass)
+      [ "$dec" = "pass" ] || { echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); continue; }
     fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
