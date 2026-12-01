@@ -19,22 +19,29 @@ reproduced with a stress script; *argued* ones come from reading the code.
 | F8 | issue #80: `a2a dm <peer> -` sent a literal `-` (only `--body-file -` read stdin); the confirmation also hid what the transport reported | bare `-` reads stdin (rejected when combined with words/`--body-file`, empty stdin rejected); the confirmation prints the helper's event id and whether the relay confirmed storing it, and says it cannot confirm recipient ingestion | `test/a2a-dm-body-file.test.sh` 7–11 (now in CI) |
 | F7 | legacy-reply detection never matched thread outbound records (keyed `sha256(mid\|to)`); an invalid thread header was less restricted than a legacy message | `origOutbound()`; the Thread note carries the same "no state changes until resent" sentence | worker tests 2c |
 
-## Open (not fixed in this PR)
+## Fixed in the follow-up PR (`fix/a2a-concurrency-audit`)
 
-Ranked by estimated impact. None is a regression from PR #79; several were present before the threads work.
+Every finding that was open after PR #79 was fixed with a regression test (new suites: `a2a-core-races`, `a2a-thread-races`, `a2a-bridge-races`, `a2a-daemon-races`, `shell-registry-races`, `coord-races`; all run in CI). Two Opus reviews of those fixes found 15 more defects, also fixed.
 
-1. **Lease expiry does not fence the old worker** (`a2a-inbox.mjs` claim/lease, `a2a-worker.mjs` dispatch/settle) — *argued*. A stalled worker (or a forward clock step) resumes after another worker took the lease and dispatches or settles anyway. Fix: a generation token on claims, checked before dispatch and on every completion write.
-2. **Recovery rewinds another live session's records** (`a2a-worker.mjs` `recover()`): enforce one worker per project, or persist claim ownership and recover only abandoned claims — *argued*.
-3. **Automatic authorization can undo an owner's denial** (`agent-registry.sh`, the auto-authorize path reads then writes) — *argued*. Evaluate deny-stickiness inside the same locked mutation.
-4. **Registry / team / remote-coord initializers run outside the lock** and can erase a concurrent first write; **most `_pflock … || true` callers still proceed unlocked after a timeout** (`agent-registry.sh`, `team-coord.sh`, `remote-coord.sh`) — *argued*. Propagate lock failure instead of continuing.
-5. **Shell "create-once" queues** (`classify-inbound.sh`, `team-coord.sh`, `remote-coord.sh`) publish with an unconditional `mv`, so a racing producer can reset a processed record to `queued` — *argued*.
-6. **Worker/daemon shutdown orphans in-flight children** (`claude -p`, daemon hooks): the restarted process may run a second turn or a second hook alongside the orphan — *argued*. Kill the child process group on shutdown or wait for the chain.
-7. **Envelope alias check-then-link is not atomic** between the daemon and the worker's batch recovery: two records for one message (duplicate wake; the reply stays single thanks to the pin) — *argued*.
-8. **Heal can resurrect an aborted own message**, and a partially created outbox can be claimed before creation fails (`a2a-thread-service.mjs` heal vs `_abortOwn`) — *argued*. Re-read `aborted` under the manifest lock; keep outboxes unclaimable until creation commits.
-9. **Recovery ignores an already-queued reply**: a crash after `outboxPut` but before the `reply_queued` stamp can mark the record `ambiguous`; a crash between outbox `sent` and the `replied` stamp leaves `reply_queued` forever — *argued*.
-10. **A tombstoned session answer makes requeue permanently dead** until the 7-day prune — *argued*. Requeue should clear the tombstone and reset the delivery.
-11. **Receipt resend can overwrite a live outbox claim** (`a2a-thread-service.mjs` receipt timer vs CLI resend) — *argued*.
-12. Smaller: daemon pid-file check-then-write and unconditional cleanup; poll cursor and seen-set written non-atomically under `/tmp`; backfill marker consumed before the poll succeeds; wall-clock expiries (30 s lock, 120 s outbox claim, 30 s bridge lease) misfire on suspend or clock steps; `team_beat` / `team_claim_coord` read the epoch outside the lock; the macOS `date -d` lease parse in `team-coord.sh` fails closed in the wrong direction; bridge pruning vs a worker retry; liveness checks across PID namespaces; power-loss durability of the duplicate-success paths.
+| Area | Findings fixed |
+|---|---|
+| Spool / worker | claim and lease **fencing** (per-claim token + lease generation; every completion write fenced; a stalled worker cannot dispatch or settle); recovery adopts only **abandoned** claims; stopping the worker kills the child **process group**; a quiet transcript is `ambiguous` unless the old process is proven gone, a crash before spawn re-dispatches (`procTracked`); a queued/sent reply is reconciled at recovery (never ambiguous, never retransmitted); envelope alias + record published atomically; durable duplicate paths; admit errors **hold** (capped at 10 -> `review`, doctor `thread_admit_errors`) instead of dispatching ungated; locks are not stolen from a live holder on age alone; reboot-surviving lock/lease/claim files carry a **boot id** so a reused pid never blocks them |
+| Threads | `creating` outbox state: creation, abort and heal are serialized under the manifest lock, an aborted message is never resurrected or sent, no abort once any record committed; resend never overwrites a live claim; placeholder read-modify-write locked (and resolved on the `stored` path); outbound ledger written before an outbox is claimable; `sent` outboxes reconciled into manifests; claim expiry judged by pid/host/boot; fsync of duplicate/creation paths |
+| Bridge | requeue after a closed answer window; prune re-checks under the delivery lock and ages from last activity; `unregister` waits for the worker before rolling back; lease/status ownership; uncertain liveness fails safe |
+| Daemon | create-once identity pidfile (pid + start token + generation), verified `stop`, locale/TZ-invariant start token; per-record hook lock, orphan handling and drain on shutdown; atomic cursor/seen with a previous generation; recoverable backfill `.taken` job with backoff; hard-link fallback |
+| Registry / message state | deny-stickiness decided inside the locked mutation; initializers under the lock; every `agent-messages.json` writer takes the shared lock; `publish_once`; stamp failures propagate; a lock timeout is not counted against the classify budget |
+| Coordination | fail-closed locks; initializers under the lock; no-replace queues; dedup + apply + seen-mark in one locked transaction (an event is seen only after its writes succeeded; poison events park after 5 attempts via `event-fail`); epoch fencing under the team lock, only the holder renews a lease; bash-only lease date arithmetic (no `date -d`) |
+| Operations | `a2a-wake.sh disable` waits for the worker and restores `enabled` on failure; `daemon-session.sh` never starts unlocked and no longer leaks its lock fd to the daemon |
+
+## Residual risks (documented, not fixed)
+
+* A dead holder whose pid was reused by an unrelated live process on the SAME boot keeps a lock/lease for up to an hour (the boot id covers reboots).
+* The old and a new bridge can both run for up to 8 s after a lease steal (until the old one's next renewal); bridge lease renewal is still wall-clock based.
+* Codex and the session adapter have no process proof at reconcile (they rely on `thread/read` and the delivery record).
+* A thread send already on the wire cannot be recalled by an abort; the manifest stamp is refused instead.
+* The macOS boot-id and `ps` start-token paths are covered by code reading and forced-fallback tests only (no real macOS run).
+* Coordination handlers are idempotent but a crash between apply and seen can re-apply non-terminal fields (bids, progress).
+* Hung-but-alive same-host lock/lease holders block their session until killed or the one-hour bound.
 
 ## Checked and found sound (with the invariant)
 
