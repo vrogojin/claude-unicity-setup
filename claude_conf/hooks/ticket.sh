@@ -46,7 +46,26 @@ _tk_now_iso()   { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 _tk_tickets_file()     { printf '%s/tickets.json'          "$(coord_root)"; }
 _tk_redemptions_file() { printf '%s/redemptions.json'      "$(coord_root)"; }
 _tk_attempts_file()    { printf '%s/ticket-attempts.json'  "$(coord_root)"; }
-_tk_sha256() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+# Portable sha256 hex of a string: GNU sha256sum, else shasum (stock macOS), else openssl, else node. All print the same lowercase hex.
+_tk_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else printf '%s' "$1" | node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(0)).digest("hex")+"\n")'
+  fi
+}
+# Portable base64url (padded, single line) encode/decode of stdin. GNU basenc when present (stock macOS has none), else node (always
+# required by this project). Byte-identical output; decode stays strict (rejects non-base64url input) on both paths.
+_tk_b64url_enc() {
+  if command -v basenc >/dev/null 2>&1; then basenc --base64url -w0
+  else node -e 'process.stdout.write(require("fs").readFileSync(0).toString("base64").replace(/\+/g,"-").replace(/\//g,"_"))'
+  fi
+}
+_tk_b64url_dec() {
+  if command -v basenc >/dev/null 2>&1; then basenc --decode --base64url 2>/dev/null
+  else node -e 'const s=require("fs").readFileSync(0).toString("latin1"); if(!/^[A-Za-z0-9_-]*={0,2}$/.test(s)||s.length%4!==0) process.exit(1); process.stdout.write(Buffer.from(s.replace(/-/g,"+").replace(/_/g,"/"),"base64"))' 2>/dev/null
+  fi
+}
 _tk_warn()   { echo "WARN(ticket): $*" >&2; }
 _tk_err()    { echo "ERROR(ticket): $*" >&2; }
 
@@ -224,7 +243,7 @@ tk_issue() {
   if [ "$fmt" = "1" ]; then
     # Emit the self-contained v1 string. Keep base64url padding (basenc --decode needs it)
     # and -w0 for a single unwrapped line.
-    local eventB64; eventB64="$(printf '%s' "$event" | jq -c . | basenc --base64url -w0)"
+    local eventB64; eventB64="$(printf '%s' "$event" | jq -c . | _tk_b64url_enc)"
     printf 'unicity-ticket:v1.%s\n' "$eventB64"
   else
     printf 'ut2_%s\n' "$secret"
@@ -240,7 +259,7 @@ _tk_decode() {  # <ticket-string>
   local t="$1"
   case "$t" in unicity-ticket:v1.*) ;; *) _tk_err "not a v1 unicity ticket"; return 1;; esac
   local b64="${t#unicity-ticket:v1.}"
-  local ev; ev="$(printf '%s' "$b64" | basenc --decode --base64url 2>/dev/null)" || { _tk_err "ticket is not valid base64url"; return 1; }
+  local ev; ev="$(printf '%s' "$b64" | _tk_b64url_dec)" || { _tk_err "ticket is not valid base64url"; return 1; }
   printf '%s' "$ev" | jq -e . >/dev/null 2>&1 || { _tk_err "ticket does not decode to JSON"; return 1; }
   printf '%s' "$ev"
 }

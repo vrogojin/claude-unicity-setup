@@ -128,6 +128,19 @@ if ! sent12; then ok "DF-4: a guard that dies silently fails closed (no send)"; 
 guard 'echo "{\"status\":\"clean\",\"decision\":\"pass\"}"; exit 0'
 if sent12; then ok "DF-4: a clean pass verdict still sends"; else bad "DF-4: clean pass was blocked"; fi
 
+guard 'echo "{\"decision\":\"pass\"}"; echo "garbage {"; exit 0'
+if ! sent12; then ok "contract: pass line + extra malformed line => blocked"; else bad "contract: multi-line guard output was accepted"; fi
+guard 'echo "{\"decision\":\"pass\"}"; echo "{\"decision\":\"pass\"}"; exit 0'
+if ! sent12; then ok "contract: two pass lines => blocked"; else bad "contract: two-line output accepted"; fi
+guard 'echo "{\"decision\":\"pass\"}"; exit 10'
+if ! sent12; then ok "contract: pass JSON but exit 10 => blocked"; else bad "contract: exit 10 with pass JSON was sent"; fi
+guard 'echo "{\"decision\":\"pass\"}"; exit 0'
+if sent12; then ok "contract: single-line pass, exit 0 => sent"; else bad "contract: clean one-line pass blocked"; fi
+rm -f "$HK/sif-guard.sh"
+if SIF_ENABLED=1 SIF_REQUIRED=1 sent12; then bad "contract: missing guard + enabled+required was SENT"; else ok "contract: missing guard + enabled+required => blocked"; fi
+if SIF_ENABLED=1 sent12; then ok "contract: missing guard + enabled, not required => sent"; else bad "contract: missing guard + not required blocked"; fi
+if env -u SIF_ENABLED -u SIF_REQUIRED bash -c '. /dev/null'; sent12; then ok "contract: missing guard + not configured => sent"; else bad "contract: missing guard + unconfigured blocked"; fi
+
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

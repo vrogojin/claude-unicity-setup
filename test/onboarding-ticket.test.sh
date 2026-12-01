@@ -241,28 +241,79 @@ fi
 echo "== 15b. ticket secrets NEVER on ANY child argv (jq, sha256sum, curl, node) — issue + redeem, v1 + v2 =="
 # Shim every external command that could receive the value and log its FULL argv. The v1 payload build, the v2/v1
 # redeem payload, the redeem envelope and the self-test must pass the secret through the environment or stdin only.
-SBIN="$SBX/shimbin"; mkdir -p "$SBIN"; : > "$SBX/argv-all.log"
+# a --timeout 0 redeem must have verified + SENT; the only tolerated error is the (expected) missing grant.
+redeem_ok() { grep -q 'redeem sent to' "$1" && ! grep 'ERROR(ticket)' "$1" | grep -qv 'no grant within'; }
+SBIN="$SBX/shimbin"; mkdir -p "$SBIN"; : > "$SBX/argv-all.log"; : > "$SBX/gen-secrets.log"
 for c in jq node sha256sum curl awk tr; do
   rc="$(command -v $c 2>/dev/null)" || continue
   { printf '#!/bin/bash\n'; printf 'printf "%%s\\0" "$0" "$@" >> "%s"\n' "$SBX/argv-all.log"; printf 'exec "%s" "$@"\n' "$rc"; } > "$SBIN/$c"; chmod +x "$SBIN/$c"
 done
+# `head` generates the 43-char secrets (issue AND self-test): tee its output so the self-test's own secret can be searched too.
+{ printf '#!/bin/bash\n'; printf 'printf "%%s\\0" "$0" "$@" >> "%s"\n' "$SBX/argv-all.log"
+  printf '"%s" "$@" > "%s/head.out"; r=$?; cat "%s/head.out"; printf "%%s\\n" "$(cat "%s/head.out")" >> "%s"; exit $r\n' "$(command -v head)" "$SBX" "$SBX" "$SBX" "$SBX/gen-secrets.log"; } > "$SBIN/head"; chmod +x "$SBIN/head"
 T15V2="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --caps consult --name shimv2 2>/dev/null)"
 T15V1="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --v1 --caps consult --name shimv1 2>/dev/null)"
 printf '%s' "$T15V2" > "$SBX/t15v2"; printf '%s' "$T15V1" > "$SBX/t15v1"
-PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v2" --yes --timeout 0 >/dev/null 2>&1
-PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v1" --yes --timeout 0 >/dev/null 2>&1
-PATH="$SBIN:$PATH" bash "$TICKET" self-test >/dev/null 2>&1
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v2" --yes --timeout 0 >"$SBX/r15a.out" 2>&1; R15A=$?
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v1" --yes --timeout 0 >"$SBX/r15b.out" 2>&1; R15B=$?
+PATH="$SBIN:$PATH" bash "$TICKET" self-test >"$SBX/r15c.out" 2>&1; R15C=$?
 S15V2="$(secret_of "$T15V2")"; S15V1="$(v1_secret_of "$T15V1")"
+# every generated 43-char secret (issue v2, issue v1, self-test v2)
+S15GEN="$(grep -E '^[A-Za-z0-9]{43}$' "$SBX/gen-secrets.log" | sort -u)"
+[ "$R15C" -eq 0 ] && grep -q 'self-test OK' "$SBX/r15c.out" && ok "self-test succeeded under the argv shims" || bad "self-test did not succeed (rc=$R15C): $(head -c 200 "$SBX/r15c.out")"
+redeem_ok "$SBX/r15a.out" && ok "v2 redeem reached the send step (rc=$R15A; only 'no grant within 0s' allowed)" || bad "v2 redeem failed: $(head -c 300 "$SBX/r15a.out")"
+redeem_ok "$SBX/r15b.out" && ok "v1 redeem reached the send step (rc=$R15B; only 'no grant within 0s' allowed)" || bad "v1 redeem failed: $(head -c 300 "$SBX/r15b.out")"
 if [ -s "$SBX/argv-all.log" ]; then
-  if [ "${#S15V2}" -eq 43 ] && [ "${#S15V1}" -ge 20 ] \
-     && ! grep -aqF "$S15V2" "$SBX/argv-all.log" && ! grep -aqF "$S15V1" "$SBX/argv-all.log"; then
-    ok "v1 + v2 ticket secrets absent from every logged jq/node/sha256sum/curl argv (issue + redeem + self-test)"
+  LEAKED=0; NSEC=0
+  for sec in "$S15V2" "$S15V1" $S15GEN; do
+    [ "${#sec}" -ge 20 ] || { LEAKED=1; continue; }
+    NSEC=$((NSEC+1)); grep -aqF -- "$sec" "$SBX/argv-all.log" && { LEAKED=1; echo "    leaked secret ${sec:0:6}…"; }
+  done
+  if [ "$NSEC" -ge 3 ] && [ "$(printf '%s\n' "$S15GEN" | wc -l)" -ge 3 ] && [ "$LEAKED" -eq 0 ]; then
+    ok "all $NSEC generated secrets (issue v1/v2 + self-test) absent from every logged jq/node/sha256sum/curl/awk/tr/head argv"
   else
-    bad "a ticket secret leaked onto a child argv (or the secrets could not be recovered)"
+    bad "a ticket secret leaked onto a child argv, or secrets could not be recovered (searched $NSEC, generated $(printf '%s\n' "$S15GEN" | wc -l))"
   fi
 else
   bad "argv shim recorded nothing (test harness broken)"
 fi
+
+echo "== 15c. portability: issue/redeem with NO sha256sum / basenc (stock macOS userland) is byte-identical =="
+mk_path() {  # <dir> <excluded cmds…> : a PATH dir symlinking every tool except the excluded ones
+  local d="$1"; shift; mkdir -p "$d"; local dir f n x
+  local IFS=':'; for dir in $PATH; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*; do n="${f##*/}"; [ -x "$f" ] && [ -f "$f" ] || continue
+      for x in "$@"; do [ "$n" = "$x" ] && continue 2; done
+      [ -e "$d/$n" ] || ln -s "$f" "$d/$n"
+    done
+  done
+}
+mk_path "$SBX/nogn" sha256sum basenc            # shasum (if present) + node fallbacks
+mk_path "$SBX/nogn2" sha256sum basenc shasum    # openssl / node only
+for NG in nogn nogn2; do
+  [ "$NG" = nogn2 ] || command -v shasum >/dev/null 2>&1 || continue
+  PATH="$SBX/$NG" command -v sha256sum >/dev/null 2>&1 && { bad "$NG still has sha256sum (harness)"; continue; }
+  PATH="$SBX/$NG" command -v basenc >/dev/null 2>&1 && { bad "$NG still has basenc (harness)"; continue; }
+  TP2="$(PATH="$SBX/$NG" bash "$TICKET" issue --caps consult --name "ng2$NG" 2>"$SBX/ng2.err")"
+  TP1="$(PATH="$SBX/$NG" bash "$TICKET" issue --v1 --caps consult --name "ng1$NG" 2>>"$SBX/ng2.err")"
+  # v2: recorded secretHash/tid must equal the GNU sha256 of the secret
+  SEC="$(secret_of "$TP2")"; WANT="$(printf '%s' "$SEC" | sha256sum | awk '{print $1}')"
+  GOT="$(jq -r --arg n "ng2$NG" '.tickets[] | select(.label==$n) | .secretHash' "$SBX/coord/tickets.json" 2>/dev/null)"
+  [ "${#SEC}" -eq 43 ] && [ "$GOT" = "$WANT" ] && ok "[$NG] v2 secretHash identical to GNU sha256sum ($(printf %s "$WANT" | cut -c1-8)…)" || bad "[$NG] v2 secretHash differs (got '$GOT' want '$WANT')"
+  # the v2 relay event is addressed by that hash: verify it with GNU tools end to end
+  [ -n "$(v2_payload_of "$TP2")" ] && ok "[$NG] v2 ticket verifies via GNU-hash relay lookup" || bad "[$NG] v2 ticket not verifiable via GNU hash"
+  # v1: the string must be byte-identical to a GNU basenc encoding of its own decoded event, and decode under GNU tools
+  case "$TP1" in unicity-ticket:v1.*) ;; *) bad "[$NG] v1 ticket malformed: ${TP1:0:40}";; esac
+  EVN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"
+  RE="unicity-ticket:v1.$(printf '%s' "$EVN" | jq -c . | basenc --base64url -w0)"
+  [ -n "$EVN" ] && [ "$RE" = "$TP1" ] && ok "[$NG] v1 string byte-identical to GNU basenc encoding" || bad "[$NG] v1 encoding differs from GNU basenc"
+  GN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"; NGD="$(PATH="$SBX/$NG" bash "$TICKET" decode "$TP1" 2>/dev/null)"
+  [ -n "$NGD" ] && [ "$GN" = "$NGD" ] && ok "[$NG] v1 decode identical with and without basenc" || bad "[$NG] v1 decode differs without basenc"
+  [ -z "$(PATH="$SBX/$NG" bash "$TICKET" decode "unicity-ticket:v1.@@@@" 2>/dev/null)" ] && ok "[$NG] malformed base64url still rejected" || bad "[$NG] malformed base64url accepted"
+  printf '%s' "$TP2" > "$SBX/ng-t"; PATH="$SBX/$NG" bash "$TICKET" redeem --ticket-file "$SBX/ng-t" --yes --timeout 0 >"$SBX/ng-r.out" 2>&1
+  ! grep -qi 'command not found' "$SBX/ng-r.out" && redeem_ok "$SBX/ng-r.out" && ok "[$NG] v2 redeem runs without GNU sha256sum/basenc" || bad "[$NG] redeem error: $(head -c 300 "$SBX/ng-r.out")"
+done
 
 echo "== 16. least-privilege + short-lived defaults (#25 a/e) =="
 TDEF=$(issue --name defaults)                 # NO --caps / --ttl → defaults apply

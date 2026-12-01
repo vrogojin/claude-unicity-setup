@@ -284,6 +284,26 @@ a2a_ingest() {  # ingest-redeem|ingest-grant|ingest-deny  --from H --body J
 # dm — send a plain human DM (SIF egress-guarded, optional first-contact intro). Body via
 # STDIN to the helper (never argv — mirrors rc_emit's secret-safe send).
 # ══════════════════════════════════════════════════════════════════════════════════════
+# Shared-contract verdict parser: 0 only if the guard exited 0 and stdout is exactly one JSON line with .decision=="pass".
+_a2a_sif_pass() {  # <exit-code> <stdout>
+  [ "$1" = 0 ] || return 1
+  local out="$2"
+  [ -n "$out" ] || return 1
+  case "$out" in *$'\n'*) return 1;; esac
+  [ "$(printf '%s' "$out" | jq -r 'if type=="object" then (.decision // "" | tostring) else "" end' 2>/dev/null)" = "pass" ]
+}
+# Is the sif guard configured enabled AND required? Same sources as sif-guard.sh (env > config.json). Used only when the guard script is missing.
+_a2a_sif_enabled_required() {
+  local cf="${CLAUDE_PROJECT_DIR:-}" en="${SIF_ENABLED:-}" rq="${SIF_REQUIRED:-}"
+  if [ -n "$cf" ] && [ -f "$cf/.claude/agent/config.json" ]; then cf="$cf/.claude/agent/config.json"; else cf="$A2A_HOOK_DIR/../agent/config.json"; fi
+  if [ -f "$cf" ]; then
+    [ -n "$en" ] || en="$(jq -r '.sif.enabled // empty' "$cf" 2>/dev/null)"
+    [ -n "$rq" ] || rq="$(jq -r '.sif.required // empty' "$cf" 2>/dev/null)"
+  fi
+  case "$en" in true|1|yes) ;; *) return 1;; esac
+  case "$rq" in true|1|yes) return 0;; *) return 1;; esac
+}
+
 a2a_dm() {
   local intro=1 ; local to="" ; local body_file="" ; local dash=0 ; local -a words=()
   while [ $# -gt 0 ]; do case "$1" in
@@ -320,13 +340,15 @@ a2a_dm() {
   if [ "$intro" = "1" ] && [ -z "$known" ]; then
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
-  # Egress content-guard (fail-closed on quarantine).
+  # Egress content-guard. SHARED CONTRACT: send ONLY IF the guard exits 0 AND its whole stdout is exactly ONE line of JSON with
+  # .decision == "pass". Anything else (non-zero exit, empty/multi-line/unparseable output, other decision, crash) blocks.
+  # Guard script missing: allowed only when sif is not enabled+required.
   if [ -f "$A2A_SIF" ]; then
-    # Capture then parse: sif-guard exits 10 on a quarantine verdict; piped into `jq ... || echo pass`
-    # under `set -o pipefail` that appended a second line ("quarantine\npass") and let it through.
-    local sifout; sifout="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null)"
-    local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"   # fail CLOSED: only a clean "pass" sends (sif-guard always emits a verdict JSON; a crash/garbage is not a pass)
-    [ "$dec" = "pass" ] || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
+    local sifout sifrc
+    sifout="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null)"; sifrc=$?
+    _a2a_sif_pass "$sifrc" "$sifout" || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
+  elif _a2a_sif_enabled_required; then
+    _a2a_err "outbound blocked: content-guard is enabled+required but $A2A_SIF is missing — NOT sent"; return 1
   fi
   local id; id="$(_a2a_identity)"
   local sres sev sconf

@@ -18,9 +18,17 @@ Fold it into install — a single command past `git clone`:
 
 ## After an existing setup
 
+Prefer the `--ticket-file` form: a ticket is a bearer secret, and `ticket.sh redeem 'ut2_…'` would put it on the
+command line (visible in `ps` / `/proc/<pid>/cmdline` and shell history). `--ticket-file` takes a **path**, so write the
+ticket to a private (0600) temp file read from stdin, redeem, then delete it:
+
 ```bash
-bash .claude/hooks/ticket.sh redeem 'ut2_…'    # [--relay <url>] if issued on a non-default relay
+( umask 077; f="$(mktemp "${TMPDIR:-/tmp}/ticket.XXXXXX")" && cat > "$f" )   # paste the ticket, then Ctrl-D
+bash .claude/hooks/ticket.sh redeem --ticket-file "$f"    # [--relay <url>] if issued on a non-default relay
+rm -f "$f"
 ```
+
+(The positional form `bash .claude/hooks/ticket.sh redeem 'ut2_…'` still works but exposes the secret on argv; avoid it on shared hosts.)
 
 (Long `unicity-ticket:v1.…` strings from older issuers redeem with the same commands.)
 

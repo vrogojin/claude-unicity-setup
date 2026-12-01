@@ -60,6 +60,9 @@ and its actual role, so the remote knows who is reaching out and why.
      check --direction outbound --principal "<recipient-npub>" --source agent-comms)
    echo "$SIF" | jq -r '.decision'   # "pass" → send · "quarantine" → refuse
    ```
+   Send ONLY IF the guard exited 0 AND its whole stdout is exactly one line of JSON with
+   `.decision == "pass"`; a non-zero exit, empty/multi-line/unparseable output or any other
+   decision blocks. If `sif-guard.sh` is missing and sif is enabled+required, do not send.
    On `quarantine`, tell the caller: "Outbound message blocked by the content-guard
    (reasons: …). Not sent." and stop. (With SIF disabled/keyless this returns `pass`, so
    it is a no-op on dev.)
