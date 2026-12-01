@@ -27,7 +27,8 @@ Nothing wakes until you opt in. After the upgrade alone, behaviour is: same as b
 6. If any step fails: stop, run `a2a-doctor`, read the reason, and report it. Do not retry in a loop.
 7. **Take the snapshot (step 1) before any change, and run the verification (step 5) after it.** An upgrade is only finished when the verification passes.
 8. **Upgrade one project at a time, and never signal a process you did not start.** Stop daemons only with `sphere-daemon.mjs stop` (it verifies the process identity). Never use `pkill -f` / `killall`.
-9. **The clone you run `setup.sh` from must be clean**: no untracked or ignored files under `claude_conf/` (step 0 checks this). Never put a project's `identity.json`, `config.json`, `daemon.json` or `agent-registry.json` into the clone.
+9. **Do not run the upgrade from inside a Claude session of the project you are upgrading** (see "Where to run it"), and make sure no `FORCE_NEW_IDENTITY` / `SETUP_*` variable is set (step 0).
+10. **The clone you run `setup.sh` from must be clean**: no untracked or ignored files under `claude_conf/` (step 0 checks this). Never put a project's `identity.json`, `config.json`, `daemon.json` or `agent-registry.json` into the clone.
 
 ## Risk register (read this before you start)
 
@@ -37,19 +38,19 @@ what the procedure below does about it, and what to do if it happens anyway.
 | # | Risk | Likelihood / impact | What prevents or limits it | If it happens |
 |---|---|---|---|---|
 | R1 | **`setup.sh` overwrites agent state** (`identity.json`, `agent-registry.json`, `config.json`, `daemon.json`) because the clone's `claude_conf/agent/` contains a stray copy. Happened once: a project's registry (its peer authorizations) was replaced by an empty one. | low / **high** (lost grants or identity) | `setup.sh` from PR #82 on snapshots those four files before its copy step and restores them (it prints `restored …`); step 0 refuses a dirty clone; steps 1 and 5 snapshot and compare checksums | [Recovery](#recovery-if-something-was-changed-or-lost): restore from the snapshot; without one, grants can only be reconstructed from indirect evidence and only with the operator's approval |
-| R2 | **Local edits to framework files are lost.** `setup.sh` refreshes `.claude/hooks/`, `.claude/skills/`, `.claude/CLAUDE.md`, `.claude/docker/`, `.claude/templates/` from the clone (they are framework-owned). `settings.json` env keys and `settings.local.json` approvals are merged back, the rest is overwritten. | medium if you customised hooks / **medium** | the step-1 snapshot copies all of them | copy the file back from the snapshot, then re-apply the edit on top of the new version (do not restore an old hook wholesale: it may not match the new daemon) |
-| R3 | **Project-root `.mcp.json` changed.** The Serena server entry is merged into an existing file; other servers are kept, but the Serena entry and its Docker image tag are rewritten, and a missing `unicity/serena:<version>` image is **built with Docker** (minutes, needs network). | medium / low | the step-1 snapshot copies `.mcp.json`; `--dry-run` shows the Docker action; no Docker -> the step is skipped with a note | restore `.mcp.json` from the snapshot |
+| R2 | **Local edits to framework files are lost.** `setup.sh` refreshes `.claude/hooks/`, `.claude/skills/`, `.claude/CLAUDE.md`, `.claude/docker/`, `.claude/templates/` from the clone (they are framework-owned). `settings.json` env keys and `settings.local.json` approvals are merged back (on a conflict the **template's value wins**, and `CLAUDE_NOTIFY_URL` / `TEAM_SPHERE_HELPER` are rewritten), the rest is overwritten. | medium if you customised hooks / **medium** | the step-1 snapshot copies all of them | copy the file back from the snapshot, then re-apply the edit on top of the new version (do not restore an old hook wholesale: it may not match the new daemon) |
+| R3 | **Project-root `.mcp.json` changed.** The Serena server entry is merged into an existing file; other servers are kept, but the Serena entry and its Docker image tag are rewritten, a missing `unicity/serena:<version>` image is **built with Docker** (minutes, needs network), and a custom `SERENA_WORKSPACE_ROOT` reverts to the project's parent directory unless it is set again in the environment. | medium / low | the step-1 snapshot copies `.mcp.json`; `--dry-run` shows the Docker action; no Docker -> the step is skipped with a note | restore `.mcp.json` from the snapshot |
 | R4 | **The setup self-test sends a real DM.** After deploying, `setup.sh` sends one probe DM from the agent **to itself** over the live relay and waits (≤40 s) for it to come back. It also needs network. | certain / very low (one self-addressed message appears in the log) | `SETUP_SKIP_VERIFY=1` skips it (offline hosts, CI) | nothing to undo; if it reports FAIL the transport is unusable, which is information, not damage |
 | R5 | **Writes outside the project**: a per-project memory record is seeded in `~/.claude/projects/<slug>/memory/` (plus one index line), `docs/ROADMAP.md` is created if absent, `.gitignore` entries are appended if missing. | certain / very low | all are "only if absent" | delete the seeded file / lines if unwanted |
-| R6 | **Stale code mixed with new code.** Hooks are per project, but `lib/*.mjs` (daemon, helper, worker) is shared by **every project that uses the same clone**. `git pull` changes those files immediately; a daemon that is already running keeps its old code in memory while the helper processes it spawns load the new files. | high on a multi-project host / medium | stop each daemon **before** the pull and start it after verification (steps 2–6); restart **every** daemon that uses the clone | restart the daemon (step 6); messages are not lost (relay backfill) |
-| R7 | **Brief intake gap while the daemon is stopped.** No live subscription; hooks that were mid-flight when the daemon stops get ≤5 s to finish, then are terminated and re-run by the new daemon (records stay `received`). | certain / low | relay backfill re-fetches everything since the saved cursor on start; nothing is acknowledged before it is saved to the spool; the poll cursor and seen-set keep a `.prev` generation | none needed; check `a2a-doctor` for `intake_hook_*` codes |
-| R8 | **Daemon pidfile format changed** to `<pid>` + a JSON identity line (pid, process start token, generation). Old tools read line 1 and still work; the new `stop` refuses to signal a pid whose identity it cannot verify and treats a legacy bare-pid file by checking the command line. After a **downgrade**, an old daemon does not understand the identity line. | low / low | `stop`/`status` accept legacy files; the identity is only checked, never trusted blindly | on a downgrade: stop the daemon first, delete the stale pidfile only after confirming (with `ps`) that no daemon runs, then start the old one |
-| R9 | **On-disk additions that an older build ignores or mishandles**: outbox state `creating`, record fields `claim`, `procTracked`, `claimBoot`, lock/lease `boot` ids, shell locks are now `*.lk` **files** (old builds used `*.d` directories, which are simply left behind). Running old and new hooks **at the same time** on the same state gives no mutual exclusion between the two lock types. | low / medium | stop the daemon and finish any in-progress Claude session hook before `setup.sh` (step 2); do not run two versions concurrently | after a downgrade make sure no outbox record is `creating` (`a2a-doctor` reports `outbox_creating_stuck`; the new worker commits or aborts them) before running the old worker |
+| R6 | **Stale code mixed with new code.** Hooks are per project, but `lib/*.mjs` (daemon, helper, worker) is shared by **every project that uses the same clone**. `git pull` changes those files immediately; a daemon that is already running keeps its old code in memory while the helper processes it spawns load the new files. | high on a multi-project host / medium | stop every supervisor, the worker and the daemon **before** the pull and start them after verification (steps 2–6); restart **every** daemon, worker and bridge that uses the clone. A running **worker** also keeps old code in memory while it lazily loads new modules and calls the new hooks, so it must be stopped too | restart the daemon (step 6); messages are not lost (relay backfill) |
+| R7 | **Brief intake gap while the daemon is stopped.** No live subscription; hooks that were mid-flight when the daemon stops get ≤5 s to finish, then are terminated and re-run by the new daemon (records stay `received`). | certain / low | the pre-pull `stop` is the OLD code (no identity check, no wait, no hook drain), so step 2 verifies the pid and waits for the process and for running hooks itself; relay backfill re-fetches everything since the saved cursor on start; nothing is acknowledged before it is saved to the spool; the poll cursor and seen-set keep a `.prev` generation | none needed; check `a2a-doctor` for `intake_hook_*` codes |
+| R8 | **Daemon pidfile format changed** to `<pid>` + a JSON identity line (pid, process start token, generation). Old tools read line 1 and still work; the new `stop` refuses to signal a pid whose identity it cannot verify and treats a legacy bare-pid file by checking the command line. Old readers parse line 1 fine; the downgrade risk is that the **old `stop` does not verify identity** (it signals whatever pid the file names). | low / low | `stop`/`status` accept legacy files; the identity is only checked, never trusted blindly | on a downgrade: stop the daemon first, delete the stale pidfile only after confirming (with `ps`) that no daemon runs, then start the old one |
+| R9 | **On-disk additions that an older build ignores or mishandles**: outbox state `creating`, record fields `claim`, `procTracked`, `claimBoot`, lock/lease `boot` ids, shell locks are now `*.lk` **files** (old builds used `*.d` directories, which are simply left behind). Where there is no `flock(1)` (macOS), running old and new hooks **at the same time** on the same state gives no mutual exclusion between the two lock types (on Linux both use `flock`). A downgrade to before the threads work also meets ledger records in the new terminal state `context_only`, which the old build does not know. | low / medium | stop the supervisors, worker and daemon, and let any hook finish, before `setup.sh` (step 2); do not run two versions concurrently; hooks are overwritten **in place**, so a script that is running while it is replaced can execute garbage | after a downgrade make sure no outbox record is `creating` (`a2a-doctor` reports `outbox_creating_stuck`; the new worker commits or aborts them) before running the old worker |
 | R10 | **Behaviour changes** that can surprise an automation: registry writes that cannot get the lock now **fail with exit 75** instead of silently proceeding unlocked; a `denied` peer is never re-authorized by an automatic path (only `authorize --owner`); a classifier stamp failure is retried (message stays unclassified) rather than marked classified; a team lease is renewed only by its holder and a claim over a still-valid lease is refused; an event is marked seen only after its writes succeeded and a poison event is parked after 5 attempts (`event-fail`); `a2a-wake.sh disable` waits ≤30 s for the worker and exits 3 (restoring `enabled`) if it does not stop; a crashed turn is `ambiguous` (operator decision) unless the build proved it never spawned; with threads enabled `a2a-send` refuses plain messages unless `--legacy`. | certain / low | all documented in `a2a-threads.md`, `a2a-concurrency-audit.md` and the troubleshooting table below | see the troubleshooting table; none of these deletes data |
 | R11 | **Doctor warnings that are expected**: `wake_not_configured` (you did not opt in), `worker : NOT RUNNING` in manual mode, `restored agent-registry.json` printed by `setup.sh` (it undid an overwrite; investigate the clone). | certain / none | step 5 lists them | no action unless the code is not on the expected list |
-| R12 | **Opting in changes behaviour and costs money**: the wake worker starts real model turns for authorized peers (token cost, writes inside its dedicated workspace); the bridge sends a pointer through a helper turn that runs in bypass mode with a single `SendMessage` tool; threads change what an agent must send. | only if you opt in / medium | all three are opt-in, one mode per agent, narrow by design (steps 7+) and fully reversible without deleting the queue | the rollback table |
+| R12 | **Opting in changes behaviour and costs money**: the wake worker starts real model turns for authorized peers (token cost, writes inside its dedicated workspace); the bridge sends a pointer through a helper turn limited to a single `SendMessage` tool (it runs in the receiver's permission class; with `auto` it goes out through both a prompting and a bypass helper until the class is learned); threads change what an agent must send. | only if you opt in / medium | all three are opt-in, one mode per agent, narrow by design (steps 7+) and fully reversible without deleting the queue | the rollback table |
 | R13 | **Threads wire compatibility**: peers that do not know threads keep working with plain messages, but a legacy peer's messages make a thread-enabled agent ask it to upgrade and refuse state-changing work until it repeats the message in a thread; thread envelopes are limited to 30 000 bytes. | only if you enable threads / low | opt-in; `a2a-thread.sh peer <x> --legacy` records a legacy peer | set `thread.enabled=false` and restart the worker |
-| R14 | **A dead lock holder's reused pid** (same boot) can keep a lock or lease for up to an hour; the bridge lease renewal is still wall-clock based; macOS-only paths (`ps` start token, boot id) are covered by tests but not by a real macOS CI run. | very low / low | documented in `a2a-concurrency-audit.md` ("Residual risks") | `rm` the stale lock only after confirming no process of that identity runs; otherwise wait |
+| R14 | **A dead lock holder's reused pid** (same boot) can keep a lock or lease for up to an hour; a hung-but-alive lock holder blocks until killed or the one-hour bound; the bridge lease renewal is still wall-clock based; macOS-only paths (`ps` start token, boot id) are covered by tests but not by a real macOS CI run. | very low / low | documented in `a2a-concurrency-audit.md` ("Residual risks") | `rm` the stale lock only after confirming no process of that identity runs; otherwise wait |
 | R15 | **Coreutils differences**: on uutils coreutils (Ubuntu 25.10+) `mkdir` is not exclusive; the shell locks no longer use it. A host whose project directory sits on a filesystem **without hard links** (some FUSE/vboxsf mounts) uses a slower exclusive-create fallback. | low / low | built in; `A2A_FORCE_NO_LINK=1` exercises the fallback | none |
 | R16 | **Disk and permissions**: the spool, `.prev` generations and thread stores grow (retention redacts old bodies hourly); state files are 0600 and dirs 0700 — a backup copied elsewhere keeps the modes only if you use `cp -p`/`cp -a`. | low / low | retention is built in; the snapshot uses `cp -a` | prune old snapshots yourself |
 
@@ -57,20 +58,24 @@ what the procedure below does about it, and what to do if it happens anyway.
 
 1. **Stop making changes.** Do not re-run `setup.sh` hoping it fixes things.
 2. Compare against the snapshot (step 5 shows how). Identify exactly which file differs.
-3. **Restore the file from the snapshot** (`cp -p "$SNAP/agent-agent-registry.json" "$PROJ/.claude/agent/agent-registry.json"` for the registry, `cp -a "$SNAP/hooks" ...` for hooks). A restored registry takes effect immediately for new messages; the daemon does not need a restart.
-4. **No snapshot of the registry?** The old file is gone and **cannot be reproduced exactly**. Default-deny keeps you safe in the meantime (peers are simply unauthorized and their messages wait for the owner). Indirect evidence of the old grants exists in `agent-messages.json` (authorization stamps per message, under `/tmp/claude/<key>/`) and in `agent-workitems/*.json` (capabilities recorded at queue time). **Show that evidence to the operator and re-authorize only what the operator approves**, with `bash .claude/hooks/agent-registry.sh upsert-peer …` and `authorize <peer> <caps> --owner --note "restored …"`. Never restore grants on your own judgement.
+3. **Restore the file from the snapshot, with the daemon stopped (step 2) so nothing writes it meanwhile, and atomically:** `cp -p "$SNAP/agent-agent-registry.json" "$PROJ/.claude/agent/agent-registry.json.tmp" && mv "$PROJ/.claude/agent/agent-registry.json.tmp" "$PROJ/.claude/agent/agent-registry.json"` (the same pattern for `config.json`, `daemon.json`). For a file **under `.claude/hooks`/`skills`** restore **only the file you need** and re-apply on top of the new version (R2); do not put the whole old hooks directory back next to a new daemon. A restored registry takes effect immediately for new messages.
+4. **No snapshot of the registry?** The old file is gone and **cannot be reproduced exactly**. Default-deny keeps you safe in the meantime (peers are simply unauthorized and their messages wait for the owner). Indirect evidence of the old grants exists in `agent-messages.json` (authorization stamps per message) and in `agent-workitems/*.json` (capabilities recorded at queue time), both under `/tmp/claude/<key>/` — **which a reboot wipes**; step 1 copies them into `$SNAP/state/`. **Show that evidence to the operator and re-authorize only what the operator approves**, with `bash .claude/hooks/agent-registry.sh upsert-peer …` and `authorize <peer> <caps> --owner --note "restored …"`. Never restore grants on your own judgement.
 5. **`identity.json` lost or replaced**: only the operator's own backup or the mnemonic restores it. Do not mint a new identity: that would orphan every peer relationship. Report immediately.
 6. Record what happened in the project's notes and report it to the operator.
 
 ## The procedure (do the steps in order; each says what it changes and how to undo it)
 
-Set these once in the shell you use for the whole upgrade (use absolute paths):
+**Where to run it.** Run steps 0–6 from a **plain shell** (or from a Claude session whose project is *not* `$PROJ`). If you are an agent running inside a Claude Code session of `$PROJ`: the deploy step overwrites the hook scripts that session fires around every tool call, and the session keeps the hook configuration it loaded at start. Ask the operator to run the steps from a terminal, or close every Claude session in `$PROJ` first and run them from elsewhere; **restart the sessions after step 6**.
+
+Set these once in that shell (absolute paths):
 
 ```bash
 CLONE=$HOME/claude-unicity-setup            # your clone of this repository
 PROJ=/abs/path/to/<your project>            # the project that holds .claude/agent/identity.json
 SNAP=$HOME/.a2a-upgrade-backup-$(date +%Y%m%d-%H%M%S)     # created in step 1
-sha() { sha256sum "$@" 2>/dev/null || shasum -a 256 "$@"; }   # Linux / macOS
+KEY=$(printf '%s' "$PROJ" | { sha1sum 2>/dev/null || shasum; } | cut -c1-12)    # the id the units and the state dir use
+STATE_DIR=/tmp/claude/$KEY                  # this project's daemon log, pidfile, message state (confirm: ls "$STATE_DIR")
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }   # Linux / macOS
 ```
 
 ### 0. Pre-flight (read-only; nothing is changed)
@@ -82,17 +87,23 @@ claude --version; codex --version                # whichever you use; tested: cl
 test -d "$PROJ/.git" || echo "STOP: $PROJ is not a git repository (setup.sh refuses)"
 ls "$PROJ/.claude/agent/"                        # expect identity.json, config.json, agent-registry.json (and daemon.json)
 cat "$PROJ/.claude/agent/a2a-wake.json" 2>/dev/null || echo "wake not configured (fine)"
+ls "$STATE_DIR" | head                           # must exist if the daemon ever ran for this project
+
+# Environment variables that make setup.sh DESTRUCTIVE must not be set (FORCE_NEW_IDENTITY=1 mints a new identity even with --yes;
+# a SETUP_* variable that is set but empty clears that value):
+env | grep -E '^(SETUP_|FORCE_NEW_IDENTITY|NONINTERACTIVE)' ; echo "(nothing above = good)"
 
 # The clone must be clean. Untracked or IGNORED files under claude_conf/ are copied into your project (R1).
-git -C "$CLONE" status --short --ignored claude_conf    # MUST print nothing. If it lists a file (e.g. claude_conf/agent/agent-registry.json),
-                                                        # STOP: move that file out of the clone (do not delete it), then re-check.
+git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf    # MUST print nothing. If it lists a file (e.g. claude_conf/agent/agent-registry.json),
+                                                                              # STOP: move that file out of the clone (do not delete it), then re-check.
 
-# Which daemons use this clone? Every one of them must be restarted (R6). Read-only listing:
-ps -eo pid,args | grep '[s]phere-daemon.mjs start'
+# Everything that runs A2A code for this project or this clone (read-only listing). Note every line: step 2 stops them all.
+ps -eo pid,args | grep -E '[s]phere-daemon.mjs|[a]2a-worker.mjs|[a]2a-bridge.mjs|[a]2a-wake.sh supervise'
+systemctl --user list-units 'unicity-a2a-*' 2>/dev/null          # systemd units (daemon / worker / bridge), if any
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"
-node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ" | head -20      # note the current state (DEGRADED is normal before the upgrade)
+node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ" | head -20    # current state (DEGRADED is normal before the upgrade). A clone older than the durable-intake work has no doctor: skip it.
 ```
-Write down: whether the daemon runs, whether `a2a-wake.json` exists (and its `harness`), and the list of other projects whose daemons use this clone.
+Write down: which supervisors exist (systemd units, a `supervise` loop, the host bridge, Claude sessions in `$PROJ`), whether the daemon and worker run, whether `a2a-wake.json` exists (and its `harness`), and the other projects whose daemons use this clone.
 On a host where the clone serves **several projects**, upgrade them one after another with steps 1–6, never in parallel.
 
 ### 1. Snapshot (the only way to undo a mistake exactly)
@@ -104,77 +115,109 @@ for f in hooks skills templates docker settings.json settings.local.json CLAUDE.
 for f in agent-registry.json config.json daemon.json a2a-wake.json; do [ -f "$PROJ/.claude/agent/$f" ] && cp -p "$PROJ/.claude/agent/$f" "$SNAP/agent-$f"; done
 ( cd "$PROJ/.claude/agent" && sha identity.json agent-registry.json config.json daemon.json ) > "$SNAP/agent-state.sha256"
 # the grants themselves, in a form that can be compared after live traffic changed unrelated registry metadata:
-jq -S '.agents | map_values({status, capabilities})' "$PROJ/.claude/agent/agent-registry.json" > "$SNAP/registry-grants.json"
+if [ -f "$PROJ/.claude/agent/agent-registry.json" ]; then jq -S '.agents | map_values({status, capabilities})' "$PROJ/.claude/agent/agent-registry.json" > "$SNAP/registry-grants.json"; else echo '{}' > "$SNAP/registry-grants.json"; fi
+# recovery evidence that lives in /tmp and does not survive a reboot (authorization stamps per message, queued work items):
+mkdir -m 700 -p "$SNAP/state"; for f in agent-messages.json agent-authz-pending.json agent-workitems; do [ -e "$STATE_DIR/$f" ] && cp -a "$STATE_DIR/$f" "$SNAP/state/"; done
 echo "snapshot: $SNAP"; ls "$SNAP"
 ```
 `identity.json` is deliberately **not copied** (it holds the mnemonic: do not duplicate secrets into a snapshot directory). Make sure **you already have your own offline backup of the identity** (or its mnemonic) before you proceed: a lost identity cannot be recreated by any step here.
 Undo: nothing to undo (read-only on the project). Delete the snapshot when you no longer need it.
 
-### 2. Stop the daemon (recommended; avoids running old and new hooks/locks concurrently — R6, R9)
+### 2. Quiesce: stop every supervisor, the worker and the daemon (R6, R7, R9)
+
+Anything that supervises these processes restarts them **within seconds, on the old code**, so stop the supervisors first. Do only the lines that apply to what step 0 found:
 
 ```bash
-node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"     # verifies the process identity before signalling; waits up to 15 s
-node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"   # must say it is not running
+# a. the host bridge supervises the daemon AND worker of every registered project:
+bash "$PROJ/.claude/hooks/a2a-bridge.sh" stop            # or: systemctl --user stop unicity-a2a-bridge.service
+# b. systemd units of THIS project (Restart=always):
+systemctl --user stop "unicity-a2a-worker-$KEY.service" "unicity-a2a-daemon-$KEY.service"
+# c. a portable supervise loop: stop it with a plain TERM to ITS pid (from the step-0 listing), never pkill -f:
+#    kill <pid of 'a2a-wake.sh supervise'>
+# d. close every Claude session in $PROJ (their SessionStart/Stop hooks start and stop the daemon).
 ```
-`stop` lets in-flight hooks finish for up to 5 s, then terminates them; their records stay `received` and are re-run after the restart.
-While it is stopped no live DM arrives, but nothing is lost: on start the daemon fetches everything since its saved cursor from the relay. Keep this window short (minutes).
-If `stop` refuses ("cannot verify process"), **do not kill by hand**; report it. If you skip this step, do steps 3–6 quickly and expect R6/R9 to apply.
+Then stop the daemon itself, **checking first that the pid in the pidfile really is a sphere-daemon**. At this point `$CLONE` still holds the **old** code, whose `stop` does not verify identity, does not wait for the process, and does not let hooks drain; a reused pid would get an unrelated process killed:
+
+```bash
+PID=$(head -1 "$STATE_DIR/sphere-daemon.pid" 2>/dev/null)
+if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+  ps -p "$PID" -o args= | grep -q 'sphere-daemon.mjs' || { echo "STOP: pid $PID is not a sphere-daemon — do NOT run stop; report it"; }
+  node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"
+  n=0; while kill -0 "$PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done      # an old build returns before the process has exited
+  kill -0 "$PID" 2>/dev/null && echo "STOP: daemon $PID still running after 30 s — report it (do not kill it by hand)"
+fi
+ps -eo pid,args | grep -E '[o]n-dm.sh|[o]n-group-message.sh|[c]lassify-inbound.sh' ; echo "(nothing above = no hook is mid-flight)"
+node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"        # must say it is not running
+```
+While everything is stopped no live DM is received, but **nothing is lost**: on start the daemon fetches everything since its saved cursor from the relay. Keep this window short (minutes). If a hook is still running, wait for it to finish before step 4 (the deploy overwrites hook scripts in place; a running script can then execute garbage).
+Undo: start the same things again (step 6) — nothing was changed.
 
 ### 3. Pull the new code
 
 ```bash
-git -C "$CLONE" pull --ff-only
-git -C "$CLONE" status --short --ignored claude_conf      # still MUST print nothing
-git -C "$CLONE" log --oneline -1                          # record the revision (for the rollback and for your report)
+git -C "$CLONE" rev-parse --short HEAD                    # the revision you are leaving (for the rollback and your report)
+git -C "$CLONE" checkout main && git -C "$CLONE" pull --ff-only
+git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf      # still MUST print nothing
+git -C "$CLONE" log --oneline -1
+# dependencies: setup.sh installs the SDK only when it is missing, not when versions change
+git -C "$CLONE" diff --quiet <previous-revision> HEAD -- package.json package-lock.json || (cd "$CLONE" && npm install)
 ```
-Undo: `git -C "$CLONE" checkout <previous revision>`.
+Undo: `git -C "$CLONE" checkout <previous revision>` (this leaves HEAD detached; run `git checkout main` before the next upgrade or `pull --ff-only` fails).
 
 ### 4. Redeploy the framework files (idempotent; preserves identity, grants, relays)
 
 ```bash
 cd "$CLONE"
-./setup.sh "$PROJ" --dry-run --yes      # preview: it must say it KEEPS the identity, config and registry, and show no 'mint'/'clear'
+./setup.sh "$PROJ" --dry-run --yes      # preview (see below)
 ./setup.sh "$PROJ" --yes                # deploy hooks, skills, templates; merge settings; refresh .mcp.json; run the transport self-test
 #   offline host or CI:  SETUP_SKIP_VERIFY=1 ./setup.sh "$PROJ" --yes
 ```
-Expected: no prompts; `Keeping existing identity`; `Setup Complete`; the self-test ends in `RESULT: PASS`.
-**A line starting `[warn] restored …` means the copy step tried to replace an agent state file and `setup.sh` put it back** — the upgrade is safe, but find and remove the stray file in the clone (step 0). If the dry run proposes to *mint* an identity or *clear* anything, **stop** (rule 1). Needs `jq`.
-Undo: restore from the snapshot (see Recovery), or `git -C "$CLONE" checkout <previous>` and re-run this step (hooks are framework-owned).
+**What the dry run shows** (it cannot show a stray-file overwrite: only step 0's clean check prevents that): `Keeping existing identity (non-interactive …)`, `[dry-run] Deep-merge … config.json`, `[dry-run] Union-merge … daemon.json`, `[dry-run] cp -r … claude_conf/. …/.claude/`. **STOP** if it mentions `FORCE_NEW_IDENTITY` or regenerating the identity, or says it will write `config.json` / `daemon.json` as new files for a project that has them.
+**Real run:** no prompts; `Keeping existing identity`; `Setup Complete`; the self-test ends in `RESULT: PASS`. A line starting `[warn] restored …` means the copy step tried to replace an agent state file and `setup.sh` put it back — the project is safe, but find and remove the stray file in the clone (step 0). Needs `jq`.
+Undo: restore from the snapshot (Recovery), or check out the previous revision and re-run this step (hooks are framework-owned). A `setup.sh` older than the agent-state guard (PR #82) has **no** protection against R1: re-run the step-0 clean check after any checkout of an old revision.
 
 ### 5. Verify that nothing was broken (all of these must pass before you continue)
 
 ```bash
-# 5a. identity / config / daemon.json must be byte-identical (agent-registry.json may legitimately change by live traffic: see 5b)
-( cd "$PROJ/.claude/agent" && sha -c "$SNAP/agent-state.sha256" 2>&1 | grep -v agent-registry.json )     # expect OK for identity.json, config.json, daemon.json
-# NOTE: daemon.json is rewritten by setup.sh only to UNION in missing entries; if it reports FAILED, diff it against "$SNAP/agent-daemon.json" and confirm only additions.
+cd "$PROJ"
+# 5a. identity.json must be byte-identical (any mismatch = STOP, no exceptions); config/daemon/registry get a semantic check below
+( cd .claude/agent && sha -c "$SNAP/agent-state.sha256" ) ; echo "(identity.json must say OK; the others may differ only as explained below)"
+# config.json: only transport.helper_path (re-pointed at this clone) and a placeholder group id may differ; daemon.json: additions only
+diff <(jq -S . "$SNAP/agent-config.json") <(jq -S . .claude/agent/config.json)
+diff <(jq -S . "$SNAP/agent-daemon.json") <(jq -S . .claude/agent/daemon.json)
 
-# 5b. every grant that existed before must still exist, with the same status and capabilities (new pending entries are fine)
-jq -e --slurpfile old "$SNAP/registry-grants.json" \
-  '(.agents | map_values({status, capabilities})) as $now | ($old[0] | to_entries | all(.[]; $now[.key] == .value))' \
-  "$PROJ/.claude/agent/agent-registry.json" >/dev/null && echo "registry grants intact" || echo "STOP: registry grants differ -> Recovery"
+# 5b. the grants must be EXACTLY what they were: no grant lost, none added or widened (the daemon is stopped, so nothing else writes the registry)
+jq -e --slurpfile old "$SNAP/registry-grants.json" '
+    (.agents | map_values({status, capabilities: (.capabilities // [] | sort)})) as $n
+    | ($old[0] | map_values({status, capabilities: (.capabilities // [] | sort)})) as $o
+    | ($o | to_entries | all(.[]; $n[.key] == .value))
+      and ($n | to_entries | all(.[]; .value.status != "authorized" or $o[.key] == .value))' \
+  .claude/agent/agent-registry.json >/dev/null && echo "registry grants intact" || echo "STOP: registry grants differ -> Recovery"
 
 # 5c. the deployed hooks equal the clone's, and all parse
-diff -rq "$CLONE/claude_conf/hooks" "$PROJ/.claude/hooks" | grep -v '^Only in '"$PROJ" ; echo "(nothing above = hooks identical)"
-for f in "$PROJ"/.claude/hooks/*.sh; do bash -n "$f" || echo "SYNTAX ERROR $f"; done
+diff -rq "$CLONE/claude_conf/hooks" .claude/hooks | grep -v '^Only in '"$PWD" ; echo "(nothing above = hooks identical)"
+for f in .claude/hooks/*.sh; do bash -n "$f" || echo "SYNTAX ERROR $f"; done
 
-# 5d. your own settings survived
-jq -r '.env | keys | join(",")' "$PROJ/.claude/settings.json"; jq -r '.env | keys | join(",")' "$SNAP/settings.json"   # the second list must be a subset of the first
+# 5d. your own settings survived (the template's values win on a conflict; setup also rewrites CLAUDE_NOTIFY_URL and TEAM_SPHERE_HELPER)
+diff <(jq -S .env "$SNAP/settings.json") <(jq -S .env .claude/settings.json)                       # only template-owned keys may differ
+diff <(jq -S .permissions "$SNAP/settings.local.json" 2>/dev/null) <(jq -S .permissions .claude/settings.local.json 2>/dev/null)   # additions only
+[ -f "$SNAP/.mcp.json" ] && diff <(jq -S . "$SNAP/.mcp.json") <(jq -S . .mcp.json)                 # only the serena entry may change
 ```
-If any check fails: **stop, do not start the daemon**, go to Recovery.
+If any check fails: **stop, do not start anything**, go to Recovery.
 
-### 6. Start the daemon on the new code and verify health
+### 6. Start everything again on the new code and verify health
 
-Pick **one** way to start it:
+Start it **the same way it ran before** (what step 0 found), so it stays supervised:
 
-* **A. Long-lived intake (recommended for an agent that must receive DMs while no Claude session is open).** Start it detached yourself, from a plain shell, with a clean environment (never inherit a stale Claude session environment: `CLAUDE_CODE_MESSAGING_*`, session ids):
+* **A supervised host (recommended for an agent that must keep receiving while no Claude session is open):** `systemctl --user start "unicity-a2a-daemon-$KEY.service" "unicity-a2a-worker-$KEY.service"` (units), or `bash "$PROJ/.claude/hooks/a2a-bridge.sh" start` (the bridge then starts the daemon and worker of its registered sessions), or `bash "$PROJ/.claude/hooks/a2a-wake.sh" supervise` under nohup/tmux. These also write `.claude/agent/a2a/managed-by-service`, which keeps the daemon alive when a Claude session ends.
+* **Intake only, no supervisor.** Either let Claude sessions manage it — `CLAUDE_PROJECT_DIR="$PROJ" bash "$PROJ/.claude/hooks/a2a.sh" daemon start` (or just open a Claude session in the project) — or start it yourself detached, from a plain shell with a clean environment (never inherit a stale Claude session environment: `CLAUDE_CODE_MESSAGING_*`, session ids):
   ```bash
-  STATE_DIR=$(CLAUDE_PROJECT_DIR="$PROJ" bash -c '. "$CLAUDE_PROJECT_DIR/.claude/hooks/state-dir.sh"; echo "$STATE_DIR"')   # where this project's daemon log lives
   cd "$PROJ"
   # setsid exists on Linux; on macOS drop `setsid -f` and use: nohup env -i ... node ... &
   setsid -f env -i HOME="$HOME" PATH="$PATH" ${NODE_PATH:+NODE_PATH="$NODE_PATH"} ${TEAM_SPHERE_HELPER:+TEAM_SPHERE_HELPER="$TEAM_SPHERE_HELPER"} \
     CLAUDE_PROJECT_DIR="$PROJ" node "$CLONE/lib/sphere-daemon.mjs" start --project "$PROJ" --live >> "$STATE_DIR/sphere-daemon.log" 2>&1 < /dev/null
   ```
-* **B. Managed by Claude sessions.** `bash "$PROJ/.claude/hooks/a2a.sh" daemon start` (or just open a Claude session in the project: its SessionStart hook starts it). The daemon then **stops when the last session ends**, so use A if the agent must keep receiving.
+  **A hand-started daemon is not long-lived:** when the last Claude session of the project ends, the session manager stops any daemon that is not marked `managed-by-service`. Use a supervisor if the agent must keep receiving.
 
 Then verify:
 ```bash
@@ -184,10 +227,10 @@ node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok /
 tail -n 15 "$STATE_DIR/sphere-daemon.log"                          # "Daemon running", "Poll cursor", "subscribed on wss://…"; no new errors after the restart
 ```
 Expected: `live watcher true`, last poll `ok=true`. `DEGRADED` with only `wake_not_configured` is fine (R11). Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice, then re-run the doctor. Old errors above the restart line in the log are history (the log is appended to).
-Undo: stop it (`sphere-daemon.mjs stop --project "$PROJ"`); to go back to the old code see the Roll back table.
-Restart **every other project's daemon that uses this clone** the same way (steps 1–6 for each), one at a time.
+Then **restart the Claude sessions** you closed in step 2, and restart the **other projects' daemons that use this clone** the same way (steps 1–6 for each), one at a time.
+Undo: stop it again (step 2); to go back to the old code see the Roll back table.
 
-**You are now upgraded.** Nothing wakes yet: behaviour is the same as before plus durable intake. Everything below is optional and opt-in.
+**You are now upgraded.** Nothing wakes yet: behaviour is the same as before plus durable intake. Everything below is optional and opt-in; run its commands from `cd "$PROJ"` (with `CLAUDE_PROJECT_DIR="$PROJ"` if you are in a session of another project).
 
 ## 7. Choose ONE mode per agent (optional, opt-in)
 
@@ -220,7 +263,7 @@ bash .claude/hooks/a2a-bridge.sh status          # bridge running, your session 
 Notes:
 * One session per identity. `--takeover` moves it; re-run `register` whenever the session restarts (new session id).
 * The receiver class (bypass vs prompting permission mode) is learned automatically. The first message may leave one *held* pointer (and possibly one approval dialog) in the session; `--receiver-class bypass|prompting` pins it and avoids that.
-* The bridge's helper turn runs in bypass mode with a single tool (`SendMessage`) and never sees message text — see `a2a-bridge.md` "Security model". Anything else stays at your normal permissions.
+* The bridge's helper turn has a single tool (`SendMessage`), runs in the receiver's permission class (both classes at once until it is learned) and never sees message text — see `a2a-bridge.md` "Security model". Anything else stays at your normal permissions.
 * Start at boot: `bash .claude/hooks/a2a-bridge.sh install-unit`.
 * When woken you get a pointer ("A2A message from authorized peer xxxxxxxx… is waiting for you (id …)"). Follow it exactly: `read`, then `reply` through a **quoted heredoc** (never put peer text inside a shell string), or `ack` for a peer reply. Stay within the sender's capabilities shown by `read`.
 
@@ -246,7 +289,7 @@ Threads are off by default; until you do the steps below nothing changes (behavi
    "thread": { "enabled": true }
    ```
    Defaults for everything else are in `claude_conf/templates/a2a-wake.example.json` and the table in `a2a-threads.md`.
-3. **Restart the worker** so it reads the flag: `systemctl --user restart unicity-a2a-*`, or restart your `a2a-wake.sh supervise`
+3. **Restart the worker** so it reads the flag: `systemctl --user restart "unicity-a2a-worker-$KEY.service"` (this project's unit only — a `unicity-a2a-*` wildcard would also restart every other project's daemon and worker and the bridge), or restart your `a2a-wake.sh supervise`
    process. The worker log says `threads: enabled`; if it says `signing key unavailable`, it can receive but not send thread
    messages (`sphere-helper signing-key` must work for your identity).
 4. **Verify**:
@@ -285,7 +328,7 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 | bridge → manual | `bash .claude/hooks/a2a-bridge.sh unregister`; whole host: `bash .claude/hooks/a2a-bridge.sh stop` and `uninstall-unit` |
 | threads → ordinary messages | set `"thread": {"enabled": false}` in `a2a-wake.json`, restart the worker (thread files stay) |
 | remove units | `bash .claude/hooks/a2a-wake.sh uninstall-units` |
-| code | stop the daemon (step 2), `git checkout <previous revision>` in your clone, re-run `./setup.sh <project> --yes`, then restore any customised file from the snapshot and start the daemon (step 6). Before running an OLDER worker make sure no outbox record is `creating` (R9) |
+| code | stop the daemon (step 2), `git checkout <previous revision>` in your clone, re-run `./setup.sh <project> --yes`, then restore any customised file from the snapshot and start the daemon (step 6). Before running an OLDER worker make sure no outbox record is `creating` (R9). Re-run the step-0 clean check after the checkout (a `setup.sh` older than PR #82 has no state guard), and `git checkout main` before the next upgrade |
 | a file you did not mean to change | restore it from the snapshot (Recovery section); `setup.sh` never needs to be re-run for that |
 
 The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; it is safe to keep.

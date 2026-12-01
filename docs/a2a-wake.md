@@ -134,7 +134,7 @@ ChatGPT Dot waking from A2A is a separate platform integration and is out of sco
 * Operator actions: `node lib/a2a-worker.mjs requeue <id> --project .` (re-arm `ambiguous`/`failed`), `node lib/a2a-inbox.mjs get <id>`.
 * **Rollback to manual**: `a2a-wake.sh disable` — sets `enabled:false`, stops the worker, converts still-queued items into ordinary work items for
   `/process-agent-requests` (ledger records become `review`), deletes nothing. A disabled worker exits 3 so supervisors do not restart-loop it.
-* **Upgrade**: pull, restart both units (`systemctl --user restart unicity-a2a-*`). The queue is durable; the worker reconciles in-flight items on start.
+* **Upgrade**: follow [`a2a-upgrade.md`](a2a-upgrade.md) — snapshot, stop the supervisors/worker/daemon of the project, pull, `setup.sh`, verify, restart (a bare `systemctl --user restart unicity-a2a-*` also restarts every other project's units and does not protect your state). The queue is durable; the worker reconciles in-flight items on start.
   Spool schema `v:1`; unknown fields are ignored. After upgrading a harness CLI, re-run the live gate.
 
 ## Tests

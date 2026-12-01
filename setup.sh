@@ -60,6 +60,8 @@
 #      values are filled with safe defaults; a fresh identity is minted ONLY
 #      when none exists. This is the documented safe upgrade path:
 #          git pull && ./setup.sh <target-project-dir> --yes
+#      (on a LIVE host follow docs/a2a-upgrade.md instead: snapshot, stop the
+#      supervisors/worker/daemon first, verify after — a bare pull + setup is not enough)
 #      (--interactive forces prompts even without a TTY, reading stdin.)
 #    --dry-run: prints what a real run WOULD do, faithfully — with an existing
 #      identity/nametag/config it previews KEEPING them — and writes nothing.
@@ -87,7 +89,7 @@
 #
 #  USAGE
 #    First install (human):    ./setup.sh /abs/path/to/project
-#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes
+#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes   (live host: docs/a2a-upgrade.md)
 #    Preview any run:          ./setup.sh /abs/path/to/project --dry-run
 #    Serena config only:       ./setup.sh /abs/path/to/project --serena-only
 #    One-command onboarding:   ./setup.sh /abs/path/to/project --ticket 'ut2_…'
