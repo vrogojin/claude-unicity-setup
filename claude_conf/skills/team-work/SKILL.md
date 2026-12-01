@@ -32,8 +32,10 @@ STATE_DIR="$( . "$CLAUDE_PROJECT_DIR/.claude/hooks/state-dir.sh" 2>/dev/null && 
 for f in "$STATE_DIR/agent-team-events"/*.json; do
   [ -e "$f" ] || continue
   [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] || continue
-  bash "$TC" ingest "$f"                       # applies bid/award/progress/result/lease/kb/snapshot
-  id="$(jq -r '.id' "$f")"; bash "$TC" event-done "$id"
+  id="$(jq -r '.id' "$f")"
+  # applies bid/award/progress/result/lease/kb/snapshot. Mark done ONLY after a successful ingest; a failed one stays queued and is
+  # retried on the next drain (event-fail counts the attempt and parks a poison event as `failed` after 5, kept for operator review).
+  if bash "$TC" ingest "$f"; then bash "$TC" event-done "$id"; else bash "$TC" event-fail "$id" "$?"; fi
 done
 ```
 Each event is SIF-clean (guarded at classify time), deduplicated by message id, and

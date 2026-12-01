@@ -91,4 +91,47 @@ if ( _pflock "$lk6" 15 || exit 1; true ) 9>"$lk6"; then t1=$(date +%s); echo "PA
 lk7="$tmp/lock7"; echo 999999 > "$lk7.lk"; : > "$lk7.lk.steal"
 if ( _pflock "$lk7" 15 || exit 1; true ) 9>"$lk7"; then echo "PASS: stuck steal guard recovered"; else echo "FAIL: stuck steal guard blocked the lock"; exit 1; fi
 
+# 8. daemon-session.sh: the detached daemon must not inherit (and so hold for its whole life) the daemon-session.lock flock, and a busy lock
+#    must not stop a daemon from being started when none is running. Needs a real flock(1) (that is where the fd-9 inheritance bites).
+if command -v flock >/dev/null 2>&1; then
+  unset PFLOCK_FORCE_MKDIR
+  ds="$tmp/ds"; mkdir -p "$ds/proj/.claude/agent" "$ds/bin" "$ds/lib" "$ds/fake"
+  cp -r "$HERE/../claude_conf/hooks" "$ds/proj/.claude/hooks"
+  echo '{}' > "$ds/proj/.claude/agent/daemon.json"
+  : > "$ds/lib/sphere-helper.mjs"
+  cat > "$ds/bin/node" <<NODEEOF
+#!/bin/bash
+FAKE="$ds/fake"
+case "\$2" in
+  start) echo \$\$ > "\$FAKE/pid"; exec sleep 40;;
+  status) if [ -f "\$FAKE/pid" ] && kill -0 "\$(cat "\$FAKE/pid")" 2>/dev/null; then echo "daemon is running"; else echo "daemon not running"; fi;;
+  stop) [ -f "\$FAKE/pid" ] && kill "\$(cat "\$FAKE/pid")" 2>/dev/null; rm -f "\$FAKE/pid";;
+esac
+NODEEOF
+  chmod +x "$ds/bin/node"
+  dsrun() { PATH="$ds/bin:$PATH" CLAUDE_PROJECT_DIR="$ds/proj" TEAM_SPHERE_HELPER="$ds/lib/sphere-helper.mjs" A2A_SESSION_ID=s1 bash "$ds/proj/.claude/hooks/daemon-session.sh" "$@" </dev/null >"$ds/out" 2>&1; }
+  dsstate="$(CLAUDE_PROJECT_DIR="$ds/proj" bash -c '. "$1/state-dir.sh" 2>/dev/null; printf %s "$STATE_DIR"' _ "$ds/proj/.claude/hooks")"
+  [ -n "$dsstate" ] || { echo "FAIL: could not resolve the state dir"; exit 1; }
+  mkdir -p "$dsstate"
+  dsrun start
+  if [ -f "$ds/fake/pid" ] && kill -0 "$(cat "$ds/fake/pid")" 2>/dev/null; then
+    if flock -n "$dsstate/daemon-session.lock" true; then echo "PASS: the detached daemon does not hold the daemon-session.lock"
+    else echo "FAIL: the long-lived daemon inherited fd 9 and holds the daemon-session.lock"; kill "$(cat "$ds/fake/pid")" 2>/dev/null; exit 1; fi
+    # restart-on-start must now actually run (the lock is free): a NEW daemon pid replaces the old one
+    old="$(cat "$ds/fake/pid")"
+    A2A_DAEMON_RESTART_ON_START=1 dsrun start
+    new="$(cat "$ds/fake/pid" 2>/dev/null)"
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then echo "PASS: A2A_DAEMON_RESTART_ON_START restarted the daemon"; else echo "FAIL: restart-on-start did not run (old=$old new=$new)"; cat "$ds/out"; exit 1; fi
+    # busy lock + no daemon running -> still starts one
+    kill "$(cat "$ds/fake/pid")" 2>/dev/null; rm -f "$ds/fake/pid"; sleep 0.3
+    ( flock "$dsstate/daemon-session.lock" sleep 12 ) & holdp=$!
+    sleep 0.5
+    dsrun start
+    if [ -f "$ds/fake/pid" ] && kill -0 "$(cat "$ds/fake/pid")" 2>/dev/null; then echo "PASS: a busy lock does not leave the agent without a daemon"; else echo "FAIL: lock busy and no daemon was started"; cat "$ds/out"; kill "$holdp" 2>/dev/null; exit 1; fi
+    kill "$holdp" 2>/dev/null; wait "$holdp" 2>/dev/null
+    kill "$(cat "$ds/fake/pid")" 2>/dev/null
+  else echo "FAIL: fake daemon did not start"; cat "$ds/out"; exit 1; fi
+  rm -rf "$dsstate"
+else echo "SKIP: daemon-session lock inheritance (no flock(1) on this host)"; fi
+
 echo "ALL PASS: portable-lock"

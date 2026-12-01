@@ -137,40 +137,65 @@ AGENT_REGISTRY_FILE="$(_ar_registry_path)"
 # --- Atomic, locked read-modify-write --------------------------------------------
 _ar_now() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 
-_ar_ensure() {
-  local f="$AGENT_REGISTRY_FILE" dir
-  dir="$(dirname "$f")"
-  mkdir -p "$dir" 2>/dev/null || true
-  if [ ! -f "$f" ]; then
-    printf '%s\n' "{\"version\":1,\"updated_at\":\"$(_ar_now)\",\"agents\":{}}" > "$f" 2>/dev/null || true
-    chmod 600 "$f" 2>/dev/null || true
+# Init-if-missing, WITHOUT ever overwriting: callers that mutate run it INSIDE the write lock (so a concurrent first write can never be erased);
+# publication is a complete temp file + atomic no-replace link/rename. Readers never call it (a missing registry reads as empty).
+_AR_EMPTY='{"version":1,"updated_at":"","agents":{}}'
+_ar_init_locked() {
+  local f="$AGENT_REGISTRY_FILE" t
+  [ -f "$f" ] && return 0
+  t="$f.init.$$"
+  printf '%s\n' "{\"version\":1,\"updated_at\":\"$(_ar_now)\",\"agents\":{}}" > "$t" 2>/dev/null || { rm -f "$t" 2>/dev/null; return 1; }
+  chmod 600 "$t" 2>/dev/null || true
+  if [ "${A2A_FORCE_NO_LINK:-}" = 1 ] || ! ln "$t" "$f" 2>/dev/null; then
+    # no hard links (vboxsf/FUSE) or A2A_FORCE_NO_LINK=1: exclusive create of the final name (noclobber); never replaces an existing file
+    [ -f "$f" ] || ( set -C; cat "$t" > "$f" ) 2>/dev/null
   fi
+  rm -f "$t" 2>/dev/null || true
+  [ -f "$f" ]
 }
 
-# _ar_write <jq-filter> [jq-args...] : apply filter to the registry atomically.
+# Explicit initializer (the `ensure` command): takes the write lock, then creates the file if (and only if) it is still missing.
+_ar_ensure() {
+  local f="$AGENT_REGISTRY_FILE" lock
+  mkdir -p "$(dirname "$f")" 2>/dev/null || true
+  [ -f "$f" ] && return 0
+  lock="$f.lock"
+  ( _pflock "$lock" 5 2>/dev/null || { echo "agent-registry: lock timeout initializing $f" >&2; exit 75; }
+    _ar_init_locked ) 9>"$lock"
+}
+
+# _ar_write <jq-filter> [jq-args...] : apply filter to the registry atomically UNDER the write lock.
+# Returns 75 on lock timeout (never runs the critical section unlocked), 3 when the filter raised DENIED_STICKY, 1 otherwise.
 _ar_write() {
-  _ar_ensure
+  mkdir -p "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null || true
   local f="$AGENT_REGISTRY_FILE" filter="$1"; shift
   local lock="$f.lock" tmp="$f.tmp.$$"
   (
-    _pflock "$lock" 5 2>/dev/null || true
-    if jq "$@" "$filter" "$f" > "$tmp" 2>/dev/null; then
-      mv "$tmp" "$f"
+    _pflock "$lock" "${AR_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-registry: lock timeout on $f — NOT written" >&2; exit 75; }
+    _ar_init_locked || { echo "agent-registry: cannot initialize $f" >&2; exit 74; }
+    if jq "$@" "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+      rm -f "$tmp.err" 2>/dev/null || true
+      mv "$tmp" "$f" || { rm -f "$tmp" 2>/dev/null || true; exit 74; }
     else
-      rm -f "$tmp" 2>/dev/null || true
-      return 1
+      local rc=1
+      grep -q 'DENIED_STICKY' "$tmp.err" 2>/dev/null && rc=3
+      rm -f "$tmp" "$tmp.err" 2>/dev/null || true
+      exit "$rc"
     fi
   ) 9>"$lock"
 }
 
-_ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argument
-  _ar_ensure
+_ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argument; a missing registry reads as empty (no unlocked init)
   local args=( "$@" ) n
   n=${#args[@]}
   [ "$n" -ge 1 ] || return 1
   local filter="${args[$((n-1))]}"
   unset 'args[$((n-1))]'
-  jq "${args[@]}" "$filter" "$AGENT_REGISTRY_FILE" 2>/dev/null
+  if [ -f "$AGENT_REGISTRY_FILE" ]; then
+    jq ${args[@]+"${args[@]}"} "$filter" "$AGENT_REGISTRY_FILE" 2>/dev/null
+  else
+    printf '%s' "$_AR_EMPTY" | jq ${args[@]+"${args[@]}"} "$filter" 2>/dev/null
+  fi
 }
 
 # --- Lookup: resolve a free-form query → the pubkey KEY of the matching entry ----
@@ -183,8 +208,7 @@ _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argume
 _ar_resolve_key() {
   local q="$1"
   [ -n "$q" ] || return 1
-  _ar_ensure
-  jq -r --arg q "$q" '
+  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" '
     .agents as $a
     | ($q | ascii_downcase) as $ql
     | ( [ $a | keys[] | select(. == $q) ]
@@ -204,7 +228,7 @@ _ar_resolve_key() {
               else empty end
           end
       end
-  ' "$AGENT_REGISTRY_FILE" 2>/dev/null | head -1
+  ' 2>/dev/null | head -1
 }
 
 # --- Public helpers (for sourcing hooks) -----------------------------------------
@@ -324,12 +348,14 @@ _ar_surface_denied_reauth() {  # <hex> [context-note]
   # NB: declare $sf on its own line — a single `local a=$X b=$a` expands $a from the OUTER
   # scope (unset here) BEFORE the assignment, tripping `set -u`.
   local sf="$STATE_DIR/agent-denied-reauth.json"
-  local lock="$sf.lock" tmp="$sf.tmp.$$" now name
+  local lock="$sf.lock" tmp="$sf.tmp.$$" now name srf=0
   now="$(_ar_now)"
   name="$(_ar_read -r --arg k "$hex" '.agents[$k].unicityName // ""' 2>/dev/null || echo "")"
   (
-    _pflock "$lock" 5 2>/dev/null || true
-    [ -f "$sf" ] || printf '%s\n' '{"count":0,"items":[],"updated_at":""}' > "$sf" 2>/dev/null || true
+    _pflock "$lock" 5 2>/dev/null || { echo "agent-registry: lock timeout on $sf — denied-reauth NOT surfaced" >&2; exit 75; }
+    if [ ! -f "$sf" ]; then
+      printf '%s\n' '{"count":0,"items":[],"updated_at":""}' > "$sf.init.$$" 2>/dev/null && mv "$sf.init.$$" "$sf" 2>/dev/null || { rm -f "$sf.init.$$" 2>/dev/null; exit 74; }
+    fi
     if jq --arg k "$hex" --arg name "$name" --arg ctx "$ctx" --arg now "$now" '
         ( (.items // [] | map(select(.pubkey == $k)) | first)
           // {pubkey:$k, attempts:0, firstAt:$now} ) as $prev
@@ -338,9 +364,9 @@ _ar_surface_denied_reauth() {  # <hex> [context-note]
                       | .attempts=((.attempts // 0)+1) ]
         | .count = (.items | length) | .updated_at = $now
       ' "$sf" > "$tmp" 2>/dev/null; then
-      mv "$tmp" "$sf" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-    else rm -f "$tmp" 2>/dev/null || true; fi
-  ) 9>"$lock"
+      mv "$tmp" "$sf" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 74; }
+    else rm -f "$tmp" 2>/dev/null || true; exit 70; fi
+  ) 9>"$lock" || srf=$?
   # Best-effort desktop / push notification (never fatal).
   local nf; nf="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)/notify.sh"
   if [ -f "$nf" ]; then
@@ -348,6 +374,7 @@ _ar_surface_denied_reauth() {  # <hex> [context-note]
         "Denied ${hex:0:12}… attempted re-authorization via an automatic path. Explicitly re-authorize to allow." \
         "critical" ) 2>/dev/null || true
   fi
+  return "$srf"
 }
 
 _ar_clear_denied_reauth() {  # <hex> — drop a resolved deny-reauth surface entry
@@ -357,12 +384,12 @@ _ar_clear_denied_reauth() {  # <hex> — drop a resolved deny-reauth surface ent
   local lock="$sf.lock" tmp="$sf.tmp.$$"
   [ -f "$sf" ] || return 0
   (
-    _pflock "$lock" 5 2>/dev/null || true
+    _pflock "$lock" 5 2>/dev/null || { echo "agent-registry: lock timeout on $sf — deny-reauth entry NOT cleared" >&2; exit 75; }
     if jq --arg k "$hex" '
         .items = ((.items // []) | map(select(.pubkey != $k))) | .count = (.items | length)
       ' "$sf" > "$tmp" 2>/dev/null; then
-      mv "$tmp" "$sf" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-    else rm -f "$tmp" 2>/dev/null || true; fi
+      mv "$tmp" "$sf" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; exit 74; }
+    else rm -f "$tmp" 2>/dev/null || true; exit 70; fi
   ) 9>"$lock"
 }
 
@@ -373,7 +400,7 @@ _ar_cli() {
   local cmd="${1:-}"; shift || true
   case "$cmd" in
     path) printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
-    ensure) _ar_ensure; printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
+    ensure) _ar_ensure && printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
     caps) printf '%s\n' "$AGENT_CAPABILITIES" ;;
     caps-destructive) printf '%s\n' "$AGENT_CAPS_DESTRUCTIVE" ;;
 
@@ -513,8 +540,12 @@ _ar_cli() {
       local vcaps; vcaps="$(_ar_validate_caps "$caps")" || return 1
       # shellcheck disable=SC2206
       local capsjson; capsjson="$(printf '%s\n' $vcaps | jq -R . | jq -sc .)"
+      local arc=0
+      # The deny-stickiness check is repeated INSIDE the locked mutation (the filter raises DENIED_STICKY): the pre-check above read the status
+      # outside the lock, so an owner `deny` completing in between must not be undone by an automatic authorize.
       _ar_write '
-        .updated_at=$now
+        (if ($owner != 1) and ((.agents[$k].status // "") == "denied") then error("DENIED_STICKY") else . end)
+        | .updated_at=$now
         | .agents[$k].status="authorized"
         | .agents[$k].capabilities=$caps
         | .agents[$k].pubkey=$k
@@ -522,8 +553,15 @@ _ar_cli() {
         | (if (.agents[$k].firstSeen // "") == "" then .agents[$k].firstSeen=$now else . end)
         | .agents[$k].decidedAt=$now
         | (if $note != "" then .agents[$k].note=$note else . end)
-      ' --arg k "$key" --argjson caps "$capsjson" --arg note "$note" --arg pnpub "$preauth_npub" --arg now "$(_ar_now)" \
-        && { _ar_clear_denied_reauth "$key"; _ar_read --arg k "$key" '.agents[$k]'; _ar_replay_deferred_for "$key"; }
+      ' --arg k "$key" --argjson caps "$capsjson" --arg note "$note" --arg pnpub "$preauth_npub" --argjson owner "$owner" --arg now "$(_ar_now)" || arc=$?
+      if [ "$arc" = 3 ]; then
+        _ar_surface_denied_reauth "$key" "$note" || true
+        echo "REFUSED: ${key:0:12}… is DENIED — automatic re-authorization blocked; the owner must explicitly re-authorize (denied agent attempted re-authorization, e.g. via ticket re-redeem)." >&2
+        return 3
+      fi
+      [ "$arc" = 0 ] || return "$arc"
+      _ar_clear_denied_reauth "$key" || true
+      _ar_read --arg k "$key" '.agents[$k]'; _ar_replay_deferred_for "$key"
       ;;
 
     deny)  # deny <query> [--note <text>]

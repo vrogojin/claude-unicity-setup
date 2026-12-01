@@ -45,8 +45,8 @@ await t('crashed holder (dead pid, this host) + 8 contenders x 12 rounds: exactl
     assert.deepEqual(r.codes, Array(8).fill(0), `round ${i}`); assert.equal(r.overlaps, 0, `overlap in round ${i}`); assert.equal(r.count, 8, `lost update in round ${i}`);
   }
 });
-await t('expired holder (live pid but older than staleMs) is stolen exactly once under contention', async () => {
-  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 120000, token: 'old' })); });
+await t('wedged holder (live pid, lock older than the absolute bound of 1 h) is stolen exactly once under contention', async () => {
+  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 2 * 3600000, token: 'old' })); });
   assert.deepEqual(r.codes, Array(8).fill(0)); assert.equal(r.overlaps, 0); assert.equal(r.count, 8);
 });
 await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer) is recovered', async () => {
@@ -54,6 +54,13 @@ await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer)
   assert.deepEqual(r.codes, Array(4).fill(0)); assert.equal(r.count, 4); assert.equal(r.overlaps, 0);
   const g = await round('guard', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: Date.now(), token: 't' })); mkdirSync(`${dir}.steal`); const old = new Date(Date.now() - 60000); utimesSync(`${dir}.steal`, old, old); }, 4);
   assert.deepEqual(g.codes, Array(4).fill(0)); assert.equal(g.count, 4); assert.equal(g.overlaps, 0);
+});
+await t('ownerless lock dir (holder killed between mkdir and the owner write) is reclaimed after ~2 s, not 30 s; a FRESH ownerless dir is not stolen', async () => {
+  const ib = new Inbox(join(TMP, 'own2')); const dir = join(ib.dirs.locks, 'k2.lock'); mkdirSync(dir, { recursive: true });
+  const t0 = Date.now(); let ran = false; ib.withLock('k2', () => { ran = true; }, { timeoutMs: 8000 });
+  const dt = Date.now() - t0; assert.ok(ran && dt >= 1500 && dt < 6000, `reclaimed after ${dt} ms`);
+  const dir3 = join(ib.dirs.locks, 'k3.lock'); mkdirSync(dir3, { recursive: true });
+  assert.throws(() => ib.withLock('k3', () => {}, { timeoutMs: 300 }), /lock timeout/, 'a fresh ownerless dir (live holder mid-acquire) is respected');
 });
 await t('a lock is released only by its own token (a stolen lock is never deleted by the slow ex-holder)', () => {
   const ib = new Inbox(join(TMP, 'tok')); const dir = join(ib.dirs.locks, 'k.lock');

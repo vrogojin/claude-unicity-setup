@@ -113,16 +113,43 @@ _rc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 # through to an unlocked read-modify-write. `_pflock` guarantees mutual exclusion even
 # where flock(1) is absent (macOS) via an atomic mkdir lock — so this path no longer
 # hard-refuses on a missing flock binary (which used to block coordinated writes on Mac).
-_rc_write() {
+# A missing file is initialized UNDER the lock (tmp + rename, existence re-checked), never by an
+# unlocked reader/writer: a slow initializer can no longer erase an entry another writer committed.
+_rc_write_i() {  # _rc_write_i <init-json> <file> <filter> [jq-args...]
+  local init="$1"; shift
   local f="$1"; shift
   local filter="$1"; shift
   local dir; dir="$(dirname "$f")"; _rc_ensure_dir "$dir"
-  [ -f "$f" ] || printf '{}' > "$f"
   local lock="$f.lock" tmp="$f.tmp.$$"
   (
-    _pflock "$lock" 5 || { echo "ERR: lock timeout on $f" >&2; exit 3; }
+    _pflock "$lock" "${TC_LOCK_TIMEOUT:-5}" || { echo "ERR: lock timeout on $f" >&2; exit 3; }
+    if [ ! -f "$f" ]; then
+      printf '%s' "$init" > "$tmp.init" 2>/dev/null && mv "$tmp.init" "$f" 2>/dev/null || { rm -f "$tmp.init"; exit 1; }
+    fi
     if jq "$@" "$filter" "$f" > "$tmp" 2>/dev/null; then mv "$tmp" "$f"; else rm -f "$tmp"; exit 1; fi
   ) 9>"$lock"
+}
+_rc_write() { _rc_write_i '{}' "$@"; }
+
+# Coordination-level mutex (coord.lock): one ingest/consumer at a time per coord store, so the
+# dedup check, the state application and the seen-mark are a single transaction. Lock order is
+# always coord.lock -> <file>.lock; nothing under a file lock takes coord.lock.
+_rc_coord_locked() {  # _rc_coord_locked <command...>
+  local d; d="$(coord_root)"; _rc_ensure_dir "$d"
+  local lock="$d/coord.lock"
+  (
+    _pflock "$lock" "${RC_COORD_LOCK_TIMEOUT:-20}" 2>/dev/null || { echo "ERR: coord lock timeout" >&2; exit 75; }
+    "$@"
+  ) 9>"$lock"
+}
+
+# Portable timestamp arithmetic (no GNU `date -d`): reuse team-coord.sh's integer helpers when
+# sourced, else GNU/BSD date. A failure is returned to the caller (never silently "now").
+_rc_plus_seconds() {  # <seconds, may be negative> -> ISO UTC
+  [[ "${1:-}" =~ ^-?[0-9]+$ ]] || return 1
+  if type _tc_iso_plus_seconds >/dev/null 2>&1; then _tc_iso_plus_seconds "$1"; return; fi
+  local t=$(( $(date -u +%s) + $1 ))
+  date -u -d "@$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -r "$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null
 }
 
 _rc_areas_file()       { printf '%s/areas.json'       "$(coord_root)"; }
@@ -147,9 +174,9 @@ rc_lamport_next() {
   local d; d="$(coord_root)"; _rc_ensure_dir "$d"
   local f="$d/lamport" cur next
   (
-    _pflock "$f.lock" 5 2>/dev/null || true
-    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [ -n "$cur" ] || cur=0
-    next=$((cur+1)); printf '%s' "$next" > "$f"; printf '%s' "$next"
+    _pflock "$f.lock" "${TC_LOCK_TIMEOUT:-5}" 2>/dev/null || exit 3   # fail closed: never advance the clock unlocked
+    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+    next=$((cur+1)); printf '%s' "$next" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$next"
   ) 9>"$f.lock"
 }
 rc_seen_check() {
@@ -158,8 +185,7 @@ rc_seen_check() {
 }
 rc_seen_mark() {
   local f; f="$(_rc_seen_file)"; _rc_ensure_dir "$(dirname "$f")"
-  [ -f "$f" ] || printf '{"ids":[]}' > "$f"
-  _rc_write "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$1"
+  _rc_write_i '{"ids":[]}' "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$1"
 }
 
 # ============================================================================
@@ -232,7 +258,11 @@ rc_enqueue_event() {
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
        kind:$kind, consult:$cid, area:$area, envelope:$env,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
-    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
+    || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
+  # Create-once: complete temp file + no-replace link (no hard links: noclobber exclusive create); a racing producer can never reset a processed ("done") record to "queued".
+  if { [ "${A2A_FORCE_NO_LINK:-}" != 1 ] && ln "$ef.tmp.$$" "$ef" 2>/dev/null; } \
+     || { [ ! -f "$ef" ] && ( set -C; cat "$ef.tmp.$$" > "$ef" ) 2>/dev/null; }; then rm -f "$ef.tmp.$$" 2>/dev/null
+  else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
   printf '%s' "$eid"
 }
 
@@ -353,7 +383,7 @@ rc_area_upsert() {  # --area ID --scope csv --holder npub [--name N --side remot
   [ -n "$id" ] && [ -n "$holder" ] || { echo "ERR: --area and --holder required" >&2; return 1; }
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=72
   local scopejson; scopejson="$(printf '%s' "$scope" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
+  local exp; exp="$(_rc_plus_seconds $((ttl*3600)))" || { echo "ERR: cannot compute lease expiry" >&2; return 1; }
   _rc_write "$(_rc_areas_file)" '
     .areas = ((.areas // []) | map(select(.areaId != $id)))
     | .areas += [{areaId:$id, scope:$scope, holderNpub:$holder, holderName:$name, side:$side,
@@ -400,7 +430,7 @@ rc_area_heartbeat() {  # <areaId> [--ttl-hours H] — renew our claim's lease; r
   local ttl="${RC_AREA_TTL_HOURS:-72}"
   while [ $# -gt 0 ]; do case "$1" in --ttl-hours) ttl="$2"; shift 2;; *) shift;; esac; done
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=72
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
+  local exp; exp="$(_rc_plus_seconds $((ttl*3600)))" || { echo "ERR: cannot compute lease expiry" >&2; return 1; }
   _rc_area_patch "$id" ".status=\"active\" | .lease={expiresAt:\"$exp\"} | .heartbeatAt=\"$(rc_now)\"" || return 1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.heartbeat --area "$id" --payload "$(jq -nc --arg e "$exp" '{lease:{expiresAt:$e}}')"
@@ -419,7 +449,7 @@ rc_reap() {  # stale-claim reaping + durable-store COMPACTION (item 10).
   now="$(rc_now)"
   reap_days="${RC_REAP_DAYS:-7}"; [[ "$reap_days" =~ ^[0-9]+$ ]] || reap_days=7
   edges_max="${RC_EDGES_MAX:-5000}"; [[ "$edges_max" =~ ^[0-9]+$ ]] || edges_max=5000
-  cutoff="$(date -u -d "-${reap_days} days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "1970-01-01T00:00:00Z")"
+  cutoff="$(_rc_plus_seconds $((-reap_days*86400)) 2>/dev/null)" || cutoff="1970-01-01T00:00:00Z"   # on failure nothing is reaped (safe)
 
   # (1)+(2a) areas: expire past-lease actives, then drop long-dead expired/released.
   _rc_write "$(_rc_areas_file)" '
@@ -487,7 +517,7 @@ rc_intent_open() {  # --subject S --area csv [--approach A] [--deadline ISO | --
     --window-mins) window="$2"; shift 2;; *) shift;; esac; done
   [ -n "$subject" ] || { echo "ERR: --subject required" >&2; return 1; }
   [[ "$window" =~ ^[0-9]+$ ]] || window=30
-  [ -n "$deadline" ] || deadline="$(date -u -d "+${window} minutes" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
+  [ -n "$deadline" ] || deadline="$(_rc_plus_seconds $((window*60)))" || { echo "ERR: cannot compute deadline" >&2; return 1; }
   local iid; iid="i$(printf '%s%s' "$subject" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local scopejson; scopejson="$(printf '%s' "$scope" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   _rc_write "$(_rc_intents_file)" '
@@ -723,7 +753,7 @@ rc_envelope() {
   while [ $# -gt 0 ]; do case "$1" in
     --consult) cid="$2"; shift 2;; --area) area="$2"; shift 2;; --payload) payload="$2"; shift 2;; *) shift;; esac; done
   local me name lam mid
-  me="$(rc_self_npub)"; name="$(rc_self_name)"; lam="$(rc_lamport_next)"; mid="$(_rc_uuid)"
+  me="$(rc_self_npub)"; name="$(rc_self_name)"; lam="$(rc_lamport_next)" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }; mid="$(_rc_uuid)"
   echo "$payload" | jq -e . >/dev/null 2>&1 || payload='{}'
   jq -nc --arg a2a "1" --arg kind "$kind" --arg id "$mid" --argjson lamport "${lam:-1}" \
      --arg cid "$cid" --arg area "$area" --arg from "$name" --arg fromNpub "$me" \
@@ -864,6 +894,13 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   fi
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
+  # ONE transaction under the coord lock: dedup check + state application + seen-mark. Two
+  # consumers of the same event are serialized (the loser sees DUP), so a replay can no longer
+  # restore state an operator closed in between. (Locals above are read via dynamic scope.)
+  _rc_coord_locked _rc_ingest_locked
+}
+
+_rc_ingest_locked() {  # runs inside _rc_coord_locked; reads rc_ingest's locals
   if [ -n "$mid" ] && rc_seen_check "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
   # SECURITY (item 15): track durable-write failures across the handler. A non-zero
   # value at the end means a lock timeout / jq error lost the write → we must NOT mark
@@ -966,11 +1003,12 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       # our local) intent.
       local iid; iid="$(jq -r '.iid // ""' <<<"$payload")"; [ -n "$iid" ] && [ "$iid" != "null" ] || iid="i-$mid"
       _rc_write "$(_rc_intents_file)" '
-        .intents = ((.intents // []) | map(select((.iid==$iid and .side=="remote" and .peerNpub==$from) | not)))
-        | .intents += [{iid:$iid, side:"remote", peerNpub:$from, peerName:$name,
+        ((.intents // []) | map(select(.iid==$iid and .side=="remote" and .peerNpub==$from)) | first // {}) as $old
+        | .intents = ((.intents // []) | map(select((.iid==$iid and .side=="remote" and .peerNpub==$from) | not)))
+        | .intents += [($old + {iid:$iid, side:"remote", peerNpub:$from, peerName:$name,
             subject:($p.subject // $p.intent // ""), approach:($p.approach // ""),
             scope:($p.scope // []), windowUntil:($p.windowUntil // $p.deadline // ""),
-            status:"awaiting-reply", receivedAt:$now}]' \
+            status:($old.status // "awaiting-reply"), receivedAt:($old.receivedAt // $now)})]' \
         --arg iid "$iid" --arg from "$from_npub" --arg name "$from_name" \
         --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
@@ -1059,11 +1097,12 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
         fi
       fi
       _rc_write "$(_rc_splits_file)" '
-        .splits = ((.splits // []) | map(select(.sid != $sid)))
-        | .splits += [{sid:$sid, side:"remote", peerNpub:$from, peerName:$name,
+        ((.splits // []) | map(select(.sid==$sid)) | first // {}) as $old
+        | .splits = ((.splits // []) | map(select(.sid != $sid)))
+        | .splits += [($old + {sid:$sid, side:"remote", peerNpub:$from, peerName:$name,
             subject:($p.subject // ""), about:($p.about // ""), partition:($p.partition // []),
             parallelVersions:($p.parallelVersions // false), note:($p.note // ""),
-            status:"proposed", receivedAt:$now}]' \
+            status:($old.status // "proposed"), receivedAt:($old.receivedAt // $now)})]' \
         --arg sid "$sid" --arg from "$from_npub" --arg name "$from_name" \
         --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
@@ -1098,10 +1137,11 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
         kid="k$(printf '%s|%s' "$from_npub" "$kid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
       fi
       _rc_write "$(_rc_conflicts_file)" '
-        .conflicts = ((.conflicts // []) | map(select(.kid != $kid)))
-        | .conflicts += [{kid:$kid, side:"remote", peerNpub:$from, paths:($p.paths // []),
-            parties:($p.parties // []), note:($p.note // ""), stage:"clean",
-            status:"open", receivedAt:$now}]' \
+        ((.conflicts // []) | map(select(.kid==$kid)) | first // {}) as $old
+        | .conflicts = ((.conflicts // []) | map(select(.kid != $kid)))
+        | .conflicts += [($old + {kid:$kid, side:"remote", peerNpub:$from, paths:($p.paths // []),
+            parties:($p.parties // []), note:($p.note // ""), stage:($old.stage // "clean"),
+            status:($old.status // "open"), receivedAt:($old.receivedAt // $now)})]' \
         --arg kid "$kid" --arg from "$from_npub" --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
       echo "CONFLICT opened: $kid on $(jq -r '(.paths // []) | join(", ")' <<<"$payload") — reconcile via /coordinator-advise (ladder: clean → auto-merge → ai-resolve → re-plan)";;
@@ -1131,7 +1171,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
     echo "WRITE-FAILED(rc=$wrc): $kind not durably recorded — NOT marking seen (will retry)" >&2
     return 1
   fi
-  [ -n "$mid" ] && rc_seen_mark "$mid" >/dev/null 2>&1
+  if [ -n "$mid" ]; then rc_seen_mark "$mid" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
   return 0
 }
 
@@ -1293,9 +1333,23 @@ _rc_cli() {
       _rc_ensure_dir "$CONSULT_EVENTS_DIR"
       local out='[]' f
       for f in "$CONSULT_EVENTS_DIR"/*.json; do [ -e "$f" ] || continue
-        [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
+        [ "$(jq -r '.status // "queued"' "$f")" = "${1:-queued}" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
       printf '%s\n' "$out";;
-    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t" && mv "$f.t" "$f"; echo done; };;
+    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f"; echo done; };;
+    event-fail)  # event-fail <id> [ingest-rc]: ingest failed -> count the attempt; a poison event goes terminal `failed` (kept, never deleted)
+      local f="$CONSULT_EVENTS_DIR/${1:-}.json" frc="${2:-1}"
+      [ -f "$f" ] || { echo "ERR: no such event ${1:-}" >&2; return 1; }
+      case "$frc" in ''|*[!0-9]*) frc=1;; esac
+      # rc 75 = lock timeout: transient contention, NOT an attempt (separate, much larger budget so it cannot loop forever either).
+      jq --argjson rc "$frc" '
+        if $rc == 75 then
+          .transientFailures = ((.transientFailures // 0) + 1)
+          | if .transientFailures >= 50 then .status = "failed" | .failedAt = (now|todate) | .failReason = "lock timeout x50" else . end
+        else
+          .attempts = ((.attempts // 0) + 1) | .lastFailRc = $rc
+          | if .attempts >= 5 then .status = "failed" | .failedAt = (now|todate) | .failReason = "ingest failed x5" else . end
+        end' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f" || { rm -f "$f.t.$$"; return 1; }
+      jq -r 'if .status == "failed" then "failed" else "retry" end' "$f";;
     enqueue-event) rc_enqueue_event "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"; echo;;
     render) rc_render; echo "rendered $(coord_root)/coord.md";;
     *)
@@ -1322,7 +1376,7 @@ Commands:
   edge-add <from> duplicates|supersedes|blocks|conflicts-with <to> [note] | edges [filter]
   peers | envelope <kind> [--consult C --area A --payload JSON]
   emit <env-json> --to <npub|nametag> | --to-all-peers   (nametag → npub via sphere-helper, cached in registry)
-  ingest <event-json|file|-> | events | event-done <id>
+  ingest <event-json|file|-> | events [status] | event-done <id> | event-fail <id> [rc]
   enqueue-event <from_pubkey> <ts> <envelope-json> [npub] [name]
   render
 Env: COORD_ROOT, RC_AREA_TTL_HOURS, TEAM_SELF_NPUB, TEAM_SELF_NAME, TEAM_IDENTITY_FILE, TEAM_DRY_RUN=1

@@ -8,7 +8,7 @@
 // Run:  node test/a2a-worker.test.mjs
 import { realpathSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -202,8 +202,9 @@ console.log('\n── crash between dispatch and completion: reconcile, never bl
     return { P, id }; };
   const transcript = (P, lines) => { const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '11111111-1111-4111-8111-111111111111.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n')); };
   const quietTranscript = (P, lines, ageMs = 60000) => { transcript(P, lines); const f = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-'), '11111111-1111-4111-8111-111111111111.jsonl'); const t = new Date(Date.now() - ageMs); utimesSync(f, t, t); };
-  const A = mk(1); quietTranscript(A.P, [{ type: 'user', message: { content: 'an unrelated earlier prompt' } }]); await run(A.P);
-  await t('worker died after dispatch, harness history verifiably lacks the message → safely re-dispatched once', () => { assert.equal(A.P.invokes(), 1); assert.equal(state(A.P, 1), 'replied'); });
+  const deadPid = Number(execFileSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf-8' }).trim());   // a process that has certainly exited
+  const A = mk(1); A.P.ib.update(A.id, (r) => { r.harnessProc = { pid: deadPid, host: hostname(), at: new Date().toISOString() }; return r; }); quietTranscript(A.P, [{ type: 'user', message: { content: 'an unrelated earlier prompt' } }]); await run(A.P);
+  await t('worker died after dispatch, the recorded harness process is gone and history lacks the message → safely re-dispatched once', () => { assert.equal(A.P.invokes(), 1); assert.equal(state(A.P, 1), 'replied'); });
   const B = mk(2); transcript(B.P, [{ type: 'user', message: { content: `${'[a2a-msg:' + hex(2).slice(0, 16) + ']'} hi` } }, { type: 'assistant', uuid: 'turn-1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'RECOVERED' }] } }]);
   await run(B.P);
   await t('harness history shows the turn FINISHED → answer recovered from history, NOT re-run', () => {

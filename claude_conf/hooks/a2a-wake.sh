@@ -63,7 +63,16 @@ cmd_uninstall_units() {
 stop_worker() {
   if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
-  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null   # by PID, never pkill -f
+  # by PID, never pkill -f; and only a pid whose command line really is the A2A worker (a stale status file can carry a reused pid)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+      *a2a-worker*) kill -TERM "$pid" 2>/dev/null
+        # WAIT for it to exit (bounded): a rollback while the worker still owns records would hand the same message to a manual work item AND the worker
+        local n=0; while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "${A2A_WAKE_STOP_WAIT_S:-30}" ]; do sleep 1; n=$((n + 1)); done
+        if kill -0 "$pid" 2>/dev/null; then echo "a2a-wake: worker pid $pid did not exit within 30s — NOT rolling back (queued work stays with the worker); retry 'a2a-wake.sh disable' once it is gone" >&2; return 1; fi ;;
+      *) : ;;   # not the worker (stale pid): nothing to stop
+    esac
+  fi
   return 0
 }
 
@@ -84,7 +93,15 @@ case "${1:-}" in
     sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;
   disable)
     [ -f "$CFG" ] && { tmp="$CFG.tmp.$$"; jq '.enabled=false' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG"; }
-    stop_worker
+    if ! stop_worker; then
+      # the rollback did not happen: leave a CONSISTENT state (still enabled) so the retry message below is true
+      if [ -f "$CFG" ]; then
+        tmp="$CFG.tmp.$$"
+        if jq '.enabled=true' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG"; then echo "a2a-wake: restored enabled=true in $CFG (disable did not complete; nothing was rolled back)" >&2
+        else rm -f "$tmp"; echo "a2a-wake: WARNING could not restore enabled=true in $CFG — set it manually" >&2; fi
+      fi
+      exit 3
+    fi
     # new DMs now take the legacy path (classifier reads enabled:false); move what is still waiting
     "$NODE" "$LIB/a2a-worker.mjs" rollback --project "$PROJECT"
     echo "wake DISABLED. Queued items were converted to ordinary work items for /process-agent-requests; nothing was deleted."
