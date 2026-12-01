@@ -93,11 +93,13 @@ jobs:
                    test/a2a-thread-service.test.mjs test/a2a-thread-cli.test.mjs test/a2a-thread-worker.test.mjs \
                    test/a2a-thread-prompt.test.mjs test/a2a-inbox-lock.test.mjs \
                    test/a2a-thread-races.test.mjs test/a2a-core-races.test.mjs test/a2a-daemon-races.test.mjs \
-                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-conversation-soak.test.mjs test/a2a-thread-snapshot.test.mjs; do
+                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs; do
             echo "== $t =="
             if [ ! -f "$t" ]; then echo "  MISSING $t"; rc=1; continue; fi
             if node "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
+          # end-to-end 10 msg/min conversation through the real hooks (CPU heavy: a reduced size in CI, 120 locally)
+          echo "== soak =="; if node test/a2a-conversation-soak.test.mjs --n 60; then echo "  PASS soak"; else echo "  FAIL soak"; rc=1; fi
           exit $rc
 
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
