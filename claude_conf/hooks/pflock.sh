@@ -40,8 +40,8 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
         hp2=""; [ -f "$d/pid" ] && hp2="$(cat "$d/pid" 2>/dev/null || true)"
         ino2="$(ls -di "$d" 2>/dev/null | awk '{print $1}')"
         if [ "$hp2" = "$hp" ]; then
-          if [ -n "$hp" ]; then kill -0 "$hp" 2>/dev/null || rm -rf "$d" 2>/dev/null || true          # still the same dead holder
-          elif [ -n "$ino2" ] && [ "$ino2" = "$own_ino" ]; then rm -rf "$d" 2>/dev/null || true; fi    # still the same ownerless dir
+          if [ -n "$hp" ]; then kill -0 "$hp" 2>/dev/null || { [ -n "${PFLOCK_TRACE:-}" ] && echo "rm-dead hp=$hp by=${BASHPID:-?} t=$now" >> "$PFLOCK_TRACE"; rm -rf "$d" 2>/dev/null || true; }          # still the same dead holder
+          elif [ -n "$ino2" ] && [ "$ino2" = "$own_ino" ]; then [ -n "${PFLOCK_TRACE:-}" ] && echo "rm-ownerless ino=$ino2 by=${BASHPID:-?} t=$now" >> "$PFLOCK_TRACE"; rm -rf "$d" 2>/dev/null || true; fi    # still the same ownerless dir
         fi
         own0=""; own_ino=""
         rmdir "$g" 2>/dev/null || rm -rf "$g" 2>/dev/null || true
@@ -49,13 +49,14 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
       fi
       # the guard exists: its owner is stealing right now, or died doing so (stuck guard recovered after 3 s of continuous sight)
       [ -n "$gd0" ] || gd0=$now
-      if [ $(( now - gd0 )) -ge 3 ]; then rm -rf "$g" 2>/dev/null || true; gd0=""; fi
+      if [ $(( now - gd0 )) -ge 3 ]; then [ -n "${PFLOCK_TRACE:-}" ] && echo "guard-recover gd0=$gd0 now=$now by=${BASHPID:-?}" >> "$PFLOCK_TRACE"; rm -rf "$g" 2>/dev/null || true; gd0=""; fi
     fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
     sleep "$nap"
   done
   # record the REAL holder: inside a ( … ) subshell $$ is the PARENT shell's pid (still alive if only the subshell dies), which would make the lock
   # un-stealable; `sh -c 'echo $PPID'` yields the subshell's own pid on bash 3.2 (no $BASHPID) and BSD alike.
+  [ -n "${PFLOCK_TRACE:-}" ] && echo "acquired by=${BASHPID:-?}" >> "$PFLOCK_TRACE"
   sh -c 'echo $PPID' > "$d/pid" 2>/dev/null || true
   trap 'rm -rf "'"$d"'" 2>/dev/null || true' EXIT   # auto-release on subshell exit
   return 0

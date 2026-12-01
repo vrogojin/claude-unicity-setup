@@ -67,7 +67,7 @@ fi
 #    contenders race for it; at most one may be inside the critical section at any time (probe = mkdir of a marker dir).
 overlaps=0; rounds=25
 r=0; while [ "$r" -lt "$rounds" ]; do
-  r=$((r + 1)); lk5="$tmp/lock5.$r"; probe="$tmp/probe5.$r"; mkdir "$lk5.d"; echo 999999 > "$lk5.d/pid"; : > "$tmp/ov5.$r"
+  r=$((r + 1)); lk5="$tmp/lock5.$r"; probe="$tmp/probe5.$r"; mkdir "$lk5.d"; echo 999999 > "$lk5.d/pid"; : > "$tmp/ov5.$r"; : > "$tmp/tr5.$r"; export PFLOCK_TRACE="$tmp/tr5.$r"
   j=0; while [ "$j" -lt 12 ]; do
     ( ( _pflock "$lk5" 20 || exit 9
         if mkdir "$probe" 2>/dev/null; then sleep 0.02; rmdir "$probe"; else echo overlap >> "$tmp/ov5.$r"; fi
@@ -75,8 +75,9 @@ r=0; while [ "$r" -lt "$rounds" ]; do
     j=$((j + 1))
   done
   wait
-  [ -s "$tmp/ov5.$r" ] && overlaps=$((overlaps + 1))
+  if [ -s "$tmp/ov5.$r" ]; then overlaps=$((overlaps + 1)); echo "--- round $r trace (overlap) ---"; cat "$tmp/tr5.$r"; echo "pid999999 alive? $(kill -0 999999 2>/dev/null && echo YES || echo no); bash=$BASH_VERSION"; fi
 done
+unset PFLOCK_TRACE
 if [ "$overlaps" -eq 0 ]; then echo "PASS: crashed-holder steal with 12 contenders x $rounds rounds: no overlapping critical sections"; else echo "FAIL: $overlaps/$rounds rounds had overlapping critical sections after stealing a crashed lock"; exit 1; fi
 
 # 6. Ownerless lock dir (holder died between mkdir and the pid write) is reclaimed, within the timeout, but not instantly.
