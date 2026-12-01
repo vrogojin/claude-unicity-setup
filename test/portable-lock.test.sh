@@ -26,16 +26,19 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 lk="$tmp/lock1"; cnt="$tmp/counter"; printf '0' > "$cnt"
 N=8
 inc() {
-  ( _pflock "$lk" 5 || exit 9
+  ( _pflock "$lk" 5 || { echo "TIMEOUT after $(( $(date +%s) - t_start ))s" >> "$tmp/diag"; exit 9; }
+    # overlap probe: at most one holder may be inside at a time
+    if ! mkdir "$tmp/inside" 2>/dev/null; then echo "OVERLAP holder=$(cat "$lk.d/pid" 2>/dev/null || echo none) lockdir=$([ -d "$lk.d" ] && echo present || echo absent)" >> "$tmp/diag"; fi
     n="$(cat "$cnt" 2>/dev/null || echo 0)"; n=$((n + 1))
-    # widen the race window so an unlocked version would reliably corrupt
     printf '%s' "$n" > "$cnt"
+    rmdir "$tmp/inside" 2>/dev/null
   ) 9>"$lk"
 }
+t_start=$(date +%s)
 i=0; while [ "$i" -lt "$N" ]; do inc & i=$((i + 1)); done
 wait
 got="$(cat "$cnt")"
-if [ "$got" = "$N" ]; then echo "PASS: $N concurrent locked writes -> $got"; else echo "FAIL: count=$got (want $N)"; exit 1; fi
+if [ "$got" = "$N" ]; then echo "PASS: $N concurrent locked writes -> $got"; else echo "FAIL: count=$got (want $N)"; echo "--- diagnostics ---"; cat "$tmp/diag" 2>/dev/null || echo "(none: neither a timeout nor an overlap was observed)"; echo "bash=$BASH_VERSION sh=$(readlink -f /bin/sh 2>/dev/null) cpus=$(nproc 2>/dev/null || echo ?)"; exit 1; fi
 
 # 2. Auto-release: the lock directory must be gone once the subshell exits.
 if [ -d "$lk.d" ]; then echo "FAIL: lockdir $lk.d not released after subshell exit"; exit 1; else echo "PASS: lock auto-released"; fi
