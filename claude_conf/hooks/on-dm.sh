@@ -102,7 +102,7 @@ DEFAULT_STATE='{"unread": false, "unread_count": 0, "priority_count": 0, "messag
 LOCK="$STATE_FILE.lock"
 
 # The critical section runs in a subshell holding the lock on fd 9; its exit status is the
-# hook's persistence verdict. _pflock is flock(1) where available and an atomic mkdir spinlock
+# hook's persistence verdict. _pflock is flock(1) where available and an exclusive-create lock file (bash noclobber, not mkdir)
 # otherwise (macOS) — the old `command -v flock` guard made the lock a no-op there.
 append_message() {
   _pflock "$LOCK" "${A2A_LOCK_TIMEOUT:-5}" || { echo "on-dm.sh: lock timeout on $STATE_FILE — NOT persisted, exiting non-zero so the daemon retries" >&2; return 75; }

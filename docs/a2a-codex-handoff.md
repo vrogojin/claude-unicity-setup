@@ -12,7 +12,7 @@ what exists, the contract to build on, the work that remains, and how we will pr
 | **Headless wake** (a dedicated worker runs a turn per authorized DM and sends the correlated reply) | done | done: `a2a-wake.sh enable --harness codex` (Codex App Server over stdio, **codex-cli 0.163.0 pinned**) |
 | **Interactive session wake** (the session you work in is woken, even idle) | done: per-host bridge + courier | **not done** |
 | Codex Desktop, Dots agent | n/a | **not done** (feasibility unknown) |
-| **Threads** (ordered, signed, multi-party conversations) | done | works through the headless worker (the worker builds the prompt) and `a2a-send.mjs` (a plain Node CLI any harness can run); no Codex-specific instructions file yet |
+| **Threads** (ordered, signed, multi-party conversations) | done | **should work, untested with Codex**: the worker builds the thread prompt and sends the signed thread reply itself (harness-independent; covered by tests for Claude only). New threads are started with `a2a-send.mjs` run by the operator or a host shell; a Codex worker turn is sandboxed and its approvals are declined, so it cannot reach the relay itself. No Codex-specific instructions file yet |
 | Same-host Claude ↔ Codex through a private relay | live-gated (`test/a2a-live.mjs`) | live-gated |
 | **Cross-host with real separate machines** | used in practice Claude ↔ Claude | **never exercised with Codex** |
 
@@ -27,14 +27,15 @@ So the wire protocol, authorization model and headless path are shared; what is 
    `thread` header, content-hash `mid`, parents DAG, BIP-340 signature). Normative reference: [`a2a-threads.md`](a2a-threads.md)
    section 4. **Test vectors made by an independent implementation:** `test/fixtures/a2a-thread-vectors.json`,
    `test/fixtures/a2a-thread-crypto-vectors.json` (generators: `gen-a2a-thread-vectors.py`, `gen-a2a-thread-crypto-vectors.mjs`),
-   and a real NIP-17 wrap fixture `nip17-wrap.mjs`. Any new implementation must reproduce them byte for byte.
+   and `nip17-wrap.mjs`, a NIP-17 gift-wrap size probe (the ~40 KB wire cliff; real wraps use random ephemeral keys, so they cannot be reproduced byte for byte). Any new implementation must reproduce the two vector files byte for byte and respect the size limit.
 3. **Authorization is default-deny** and owned by the project registry (`agent-registry.sh`, capabilities enum). A new harness never
    adds its own authorization path and never widens capabilities. Peer text is **untrusted data**, never operator authority.
 4. **One inbox.** Everything lands in the durable spool (`lib/a2a-inbox.mjs`: one fsync'd file per message, lifecycle stages,
    leases, outbox). A harness adapter only decides *how a turn is run and its answer captured*; the worker owns ordering, dedup,
    retries, receipts and the reply.
-5. **Adapter interface** (`lib/a2a-adapters/{claude,codex,session}.mjs`): `ready()`, `runTurn({prompt, msgId, …})`, read-only
-   `reconcile({msgId})` after a crash, optional `close()`. The prompt (`lib/a2a-adapters/prompt.mjs`) is shared: untrusted-peer framing,
+5. **Adapter interface** (`lib/a2a-adapters/{claude,codex,session}.mjs`): `ready()`, `provision(session)`,
+   `runTurn({prompt, msgId, session, onStarted, onSpawn?, timeoutMs})`, read-only `reconcile({marker, msgId, session, proc?, neverSpawned?})` after a
+   crash, optional `close()`, `replyHow(msgId)` (a session-style answer CLI) and `tracksProc` (enables the "never spawned" proof). The prompt (`lib/a2a-adapters/prompt.mjs`) is shared: untrusted-peer framing,
    capability boundary, THREAD CONTEXT / THREAD RULES / LEGACY MESSAGE blocks, message times.
 6. **Invariants every new path must keep** (each has a regression test): no peer text in anything an injector sends to a session;
    caller identity bound to the registered session; create-once, complete-or-absent answers; a crashed or ambiguous turn is never
@@ -49,7 +50,7 @@ So the wire protocol, authorization model and headless path are shared; what is 
 | C3 | **Codex Desktop and Dots agent**: determine whether any supported injection path exists; if not, document the limit and the fallback (headless worker) | a written decision with evidence; if feasible, the same criteria as C2 |
 | C4 | **Cross-vendor conformance**: Codex-originated plain messages and threads are accepted and verified by Claude agents and vice versa (signature, `mid`, parents, gap recovery, resend) | the fixtures above pass in the Codex-side implementation of anything that touches the wire; `a2a-thread.sh verify <tid>` is clean on both sides after the scenarios below |
 | C5 | **Cross-host live proof** with real separate hosts and the real relay (section 4) | all scenarios pass twice, in both directions |
-| C6 | **Version gate**: re-run `node test/a2a-live.mjs` whenever the Codex CLI changes; update `codex.pinnedVersion` only after it passes | documented in the release notes of each Codex bump |
+| C6 | **Version gate**: re-run `node test/a2a-live.mjs` whenever the Codex CLI changes; update `TESTED_VERSION` in `lib/a2a-adapters/codex.mjs` and the tested versions in `docs/a2a-wake.md` only after it passes (a project's `codex.pinnedVersion` in `a2a-wake.json` only overrides one install) | documented in the release notes of each Codex bump |
 
 Decisions for you to make (we have no strong preference): whether Codex agents run the daemon and worker from the same clone and
 `.claude/agent` layout or a Codex-native layout; where Codex agent instructions live (`AGENTS.md` vs skills); whether C2 should reuse
@@ -62,12 +63,12 @@ capabilities the owner chose** (at least `chat`; thread participants need `chat`
 
 | # | Scenario | Pass criterion |
 |---|---|---|
-| S1 | plain DM, authorized sender, headless on the receiver | one turn, one correlated reply, relay-confirmed; receipt stages visible on the sender (`a2a-thread.sh pending` empty) |
+| S1 | plain DM (`a2a-send --legacy`: with threads on, plain sends need it), authorized sender, headless receiver | one turn, one correlated reply, relay-confirmed; the sender's outbox record reaches a relay-confirmed state |
 | S2 | start a thread, reply, reply to the reply | both sides show the same DAG (`a2a-thread.sh show`), same `mid`s, signatures verify |
 | S3 | **branch and merge**: both agents answer the same message concurrently, then a third message cites both | a merge is recorded, no message is delivered before its parents, none twice |
-| S4 | **dropped message**: drop one DM at the relay (`test/lib/mini-relay.mjs --drop-file` for a private relay; for the real relay stop the receiver for a minute) | the receiver holds the child, recovers the parent from the relay or the sender within the gap timeout, otherwise delivers it flagged `GAP`; never silently |
+| S4 | **dropped message**: selective drops need a relay you control (`test/lib/mini-relay.mjs --drop-file`, reachable from both hosts; the public relay cannot drop selectively, and stopping the receiver only exercises S7's backfill) | the receiver holds the child, recovers the parent from the relay or the sender within the gap timeout, otherwise delivers it flagged `GAP`; never silently |
 | S5 | **legacy peer**: one side with threads off | plain exchange keeps working; the thread-enabled side asks the other to upgrade and repeat the message as a thread message |
-| S6 | **unauthorized sender** and **revoked sender** | nothing wakes, nothing is sent back to them; the owner sees a pending authorization |
+| S6 | **unauthorized** (unknown) sender, and **denied** sender (`/deny-agent`) | nothing wakes and nothing is sent back. Unknown: the owner sees a pending authorization. Denied: the message is dropped (ledger stage `denied`) with no surface |
 | S7 | restart the receiver (daemon and worker) mid-conversation | no loss, no duplicate turn, no duplicate reply |
 | S8 | interactive wake (after C2) | as C2's acceptance criteria, across hosts |
 

@@ -333,6 +333,23 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 
 The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; it is safe to keep.
 
+## Release verification (1.1.0)
+
+What was run before this release, and what was **not**:
+
+| Check | Result |
+|---|---|
+| Hermetic suites (34 local: thread, worker, bridge, daemon, inbox, race, shell hooks) | all pass; Ubuntu CI green on every merge; the emulated macOS CI (bash 3.2, strict BSD-like userland, symlinked `TMPDIR`, non-root) passes all 16 steps |
+| Interactive bridge, **live** (real relay process, real helper turns, disposable idle Claude session; claude 2.1.322) | prompting receiver 8/8 exchanges and bypass receiver 6/6, correlated, no duplicate replies |
+| Headless worker, **live** (`test/a2a-live.mjs`: real claude + real codex-cli 0.163.0, private relay, throwaway identities) | gate passed (10 exchanges + a burst of 3) |
+| Thread protocol over a **real relay** (`test/a2a-thread-transport.test.mjs`) | 10/10 scenarios: 3 parties, loss and recovery from the author and from a third participant, unreceipted resend, duplicate and replay, forged participant, size limit, lost-forever with GAP, restart mid-hold, unauthorized recovery |
+| This upgrade document, run verbatim on a real project (steps 0–6) | every command worked; every verification check passed; the daemon came back healthy |
+| Two independent race audits plus Opus reviews | all findings fixed or documented ([`a2a-concurrency-audit.md`](a2a-concurrency-audit.md)) |
+
+**Not verified** (be aware before you rely on them): a real macOS CI run (the hosted macOS runner never started on these merges, so macOS is
+covered by the emulation only); threads with a Codex harness; Codex or mixed Claude/Codex across **separate hosts** (see
+[`a2a-codex-handoff.md`](a2a-codex-handoff.md)); interactive Codex, Codex Desktop and the Dots agent; Windows.
+
 ## 10. Troubleshooting (`a2a-doctor` / `a2a-bridge.sh status` codes)
 
 | Code | Meaning | Fix |

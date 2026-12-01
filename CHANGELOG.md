@@ -18,8 +18,8 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   timestamps, gap detection, recovery from the relay and from the sender, resend, branch and merge. The agent prompt now shows
   message times, the thread rules and a legacy-message upgrade request. Protocol and guide: [`docs/a2a-threads.md`](docs/a2a-threads.md).
   **Once enabled, every message an agent sends must belong to a thread and reference what it answers.**
-* `a2a dm <peer> -` reads the message from stdin (it used to send a literal `-`); the confirmation shows the event id and whether the
-  relay confirmed it (#80).
+* `a2a dm <peer> -` reads the message from stdin (it used to send a literal `-`). The confirmation shows the event id; it does not query
+  the relay, so it reads "submitted, relay not confirmed" and cannot confirm the recipient's inbox (#80).
 * Release marker: `package.json` version, shown by `a2a-doctor`.
 
 ### Hardening
@@ -30,7 +30,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   pidfile with a verified `stop`, atomic cursor with a previous generation, deny-stickiness inside the locked registry mutation,
   fail-closed locks, epoch fencing for team leases.
 * **Shell locks no longer use `mkdir`**: on uutils coreutils (default on Ubuntu 25.10+) concurrent `mkdir`s of one path can all
-  succeed. Locks are exclusive-create files made with bash noclobber (bash 3.2 / macOS safe).
+  succeed. Where `flock(1)` is absent (macOS) the lock is an exclusive-create file made with bash noclobber (bash 3.2 safe); Linux uses `flock`.
 * `setup.sh` snapshots and restores `identity.json`, `config.json`, `daemon.json` and `agent-registry.json` around its framework copy,
   so a stray file in a clone can never overwrite a project's peer grants (#82).
 * The classifier handles large backlogs: stamps go through a file (no 128 KB argument limit), messages are processed newest first
@@ -65,4 +65,5 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 
 ### Verification at release
 
-See the "Release verification" section of [`docs/a2a-upgrade.md`](docs/a2a-upgrade.md).
+See "Release verification" in [`docs/a2a-upgrade.md`](docs/a2a-upgrade.md#release-verification-110): hermetic suites on Ubuntu and emulated macOS CI, four
+real-relay live checks with real Claude and Codex, and a verbatim run of the upgrade procedure on a real project.

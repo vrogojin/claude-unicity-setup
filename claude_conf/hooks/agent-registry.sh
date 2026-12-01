@@ -27,8 +27,9 @@ set -uo pipefail
 
 # --- Portable advisory file lock (bug: macOS/BSD ships no flock(1)) ---------------
 # Prefer the real flock(1) when present → byte-identical behavior on Linux. When it
-# is absent (notably macOS), fall back to an atomic mkdir spinlock: mkdir is atomic
-# on every POSIX filesystem and needs no external binary. The mkdir lock auto-releases
+# is absent (notably macOS), fall back to an exclusive-create lock FILE made with bash's
+# own noclobber redirection (open O_EXCL: no external binary; NOT mkdir, which uutils
+# coreutils does not make exclusive). The lock file auto-releases
 # when the calling (sub)shell exits, mirroring flock's fd-close semantics — so callers
 # keep the existing `( _pflock "$lock" [timeout]; … ) 9>"$lock"` subshell form
 # unchanged. `PFLOCK_FORCE_MKDIR=1` forces the fallback path (used by tests on Linux).

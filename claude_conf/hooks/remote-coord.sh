@@ -111,7 +111,7 @@ _rc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 # write with a non-zero return — callers MUST honor it and NOT mark the driving event as
 # seen, so a write lost to contention is retried, never silently dropped. We never fall
 # through to an unlocked read-modify-write. `_pflock` guarantees mutual exclusion even
-# where flock(1) is absent (macOS) via an atomic mkdir lock — so this path no longer
+# where flock(1) is absent (macOS) via an exclusive-create lock file (bash noclobber) — so this path no longer
 # hard-refuses on a missing flock binary (which used to block coordinated writes on Mac).
 # A missing file is initialized UNDER the lock (tmp + rename, existence re-checked), never by an
 # unlocked reader/writer: a slow initializer can no longer erase an entry another writer committed.
