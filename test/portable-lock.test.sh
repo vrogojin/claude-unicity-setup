@@ -59,4 +59,29 @@ else
   echo "FAIL: second acquire got the lock while it was held (got: $(cat "$res3" 2>/dev/null))"; exit 1
 fi
 
+
+# 5. Crashed holder + MANY contenders (the steal path must itself be mutually exclusive): seed a lock dir whose pid is dead, then N
+#    contenders race for it; at most one may be inside the critical section at any time (probe = mkdir of a marker dir).
+overlaps=0; rounds=25
+r=0; while [ "$r" -lt "$rounds" ]; do
+  r=$((r + 1)); lk5="$tmp/lock5.$r"; probe="$tmp/probe5.$r"; mkdir "$lk5.d"; echo 999999 > "$lk5.d/pid"; : > "$tmp/ov5.$r"
+  j=0; while [ "$j" -lt 12 ]; do
+    ( ( _pflock "$lk5" 20 || exit 9
+        if mkdir "$probe" 2>/dev/null; then sleep 0.02; rmdir "$probe"; else echo overlap >> "$tmp/ov5.$r"; fi
+      ) 9>"$lk5" ) &
+    j=$((j + 1))
+  done
+  wait
+  [ -s "$tmp/ov5.$r" ] && overlaps=$((overlaps + 1))
+done
+if [ "$overlaps" -eq 0 ]; then echo "PASS: crashed-holder steal with 12 contenders x $rounds rounds: no overlapping critical sections"; else echo "FAIL: $overlaps/$rounds rounds had overlapping critical sections after stealing a crashed lock"; exit 1; fi
+
+# 6. Ownerless lock dir (holder died between mkdir and the pid write) is reclaimed, within the timeout, but not instantly.
+lk6="$tmp/lock6"; mkdir "$lk6.d"
+t0=$(date +%s)
+if ( _pflock "$lk6" 15 || exit 1; true ) 9>"$lk6"; then t1=$(date +%s); echo "PASS: ownerless lock dir reclaimed after $((t1 - t0))s"; else echo "FAIL: ownerless lock dir was never reclaimed (permanent stall)"; exit 1; fi
+
+# 7. A stuck steal guard (stealer died mid-steal) does not block stealing forever.
+lk7="$tmp/lock7"; mkdir "$lk7.d"; echo 999999 > "$lk7.d/pid"; mkdir "$lk7.d.steal"
+if ( _pflock "$lk7" 15 || exit 1; true ) 9>"$lk7"; then echo "PASS: stuck steal guard recovered"; else echo "FAIL: stuck steal guard blocked the lock"; exit 1; fi
 echo "ALL PASS: portable-lock"

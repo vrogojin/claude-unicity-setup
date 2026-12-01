@@ -13,7 +13,7 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
     flock -w "$to" 9            # real flock on the inherited fd 9
     return
   fi
-  local d="${lf}.d" hp hp2 deadline nap=0.05
+  local d="${lf}.d" g="${lf}.d.steal" hp hp2 ino ino2 deadline now own0="" own_ino="" gd0="" stale nap=0.05
   # Use a sub-second nap where the platform's sleep supports it (BSD/GNU do — and the
   # mkdir path only runs where flock is absent, i.e. macOS/BSD); fall back to 1s on a
   # strict POSIX sleep. Coarse 1s naps would throttle throughput to ~1 acquire/sec and
@@ -21,18 +21,35 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
   sleep 0.05 2>/dev/null || nap=1
   deadline=$(( $(date +%s) + to ))
   while ! mkdir "$d" 2>/dev/null; do
-    # Steal a stale lock whose recorded holder PID is gone (crash-safe).
-    if [ -f "$d/pid" ]; then
-      hp="$(cat "$d/pid" 2>/dev/null || true)"
-      if [ -n "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then
-        # Confirm after a pause that it is STILL the same dead holder's lock. A holder that is exiting removes its dir (trap) before its pid
-        # disappears, so a contender can see "dead pid" for a lock that a third process has just re-acquired; removing it then would break
-        # mutual exclusion. A fresh holder either has no pid file yet or a different pid by the time we look again.
-        sleep "$nap"
-        hp2="$(cat "$d/pid" 2>/dev/null || true)"
-        if [ "$hp2" = "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then rm -rf "$d" 2>/dev/null || true; fi
+    now=$(date +%s); stale=0; hp=""; ino=""
+    [ -f "$d/pid" ] && hp="$(cat "$d/pid" 2>/dev/null || true)"
+    if [ -n "$hp" ]; then
+      own0=""; own_ino=""
+      kill -0 "$hp" 2>/dev/null || stale=1                       # recorded holder is gone (crashed)
+    elif [ -d "$d" ]; then
+      # No pid yet. A live holder writes it within milliseconds; a holder that died between mkdir and the pid write leaves an ownerless
+      # dir. Treat it as stale only after the SAME dir (inode) has been seen ownerless for 3 s, so a quick succession of fresh holders is not mistaken for it.
+      ino="$(ls -di "$d" 2>/dev/null | awk '{print $1}')"
+      if [ -n "$ino" ] && [ "$ino" = "$own_ino" ]; then [ $(( now - own0 )) -ge 3 ] && stale=1; else own0=$now; own_ino=$ino; fi
+    fi
+    if [ "$stale" = 1 ]; then
+      # Only ONE contender at a time may remove a lock (steal guard), and it re-verifies under the guard that the dir is still the very same
+      # stale one. A holder removes its own dir (EXIT trap) before its pid disappears, and a third process may re-acquire in between; without
+      # the guard + re-check, a contender holding an old verdict would delete that live lock (two holders at once).
+      if mkdir "$g" 2>/dev/null; then
+        hp2=""; [ -f "$d/pid" ] && hp2="$(cat "$d/pid" 2>/dev/null || true)"
+        ino2="$(ls -di "$d" 2>/dev/null | awk '{print $1}')"
+        if [ "$hp2" = "$hp" ]; then
+          if [ -n "$hp" ]; then kill -0 "$hp" 2>/dev/null || rm -rf "$d" 2>/dev/null || true          # still the same dead holder
+          elif [ -n "$ino2" ] && [ "$ino2" = "$own_ino" ]; then rm -rf "$d" 2>/dev/null || true; fi    # still the same ownerless dir
+        fi
+        own0=""; own_ino=""
+        rmdir "$g" 2>/dev/null || rm -rf "$g" 2>/dev/null || true
         continue
       fi
+      # the guard exists: its owner is stealing right now, or died doing so (stuck guard recovered after 3 s of continuous sight)
+      [ -n "$gd0" ] || gd0=$now
+      if [ $(( now - gd0 )) -ge 3 ]; then rm -rf "$g" 2>/dev/null || true; gd0=""; fi
     fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
     sleep "$nap"
