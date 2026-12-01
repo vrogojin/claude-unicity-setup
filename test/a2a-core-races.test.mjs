@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+import { Inbox, inboxRootFor, bootId, lockWatchSize } from '../lib/a2a-inbox.mjs';
+import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ClaudeAdapter, groupAlive } from '../lib/a2a-adapters/claude.mjs';
 import { FenceError } from '../lib/a2a-inbox.mjs';
@@ -171,15 +172,23 @@ await t('Worker.stop() during a hanging turn ends the real child process (no orp
   w.stop(); await d; assert.ok(await waitFor(() => !groupAlive(pid)), 'child gone after stop()');
   assert.ok(['dispatched', 'started'].includes(P.ib.get(id).state));
 });
-const mkOrphan = (n, proc) => { const P = mkProject(); P.ctl({}); const id = queue(P, n, env(`q${n}`, 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
-  if (proc) P.ib.update(id, (r) => { r.harnessProc = proc; return r; });
+const mkOrphan = (n, proc, { tracked = false } = {}) => { const P = mkProject(); P.ctl({}); const id = queue(P, n, env(`q${n}`, 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+  if (proc || tracked) P.ib.update(id, (r) => { if (proc) r.harnessProc = proc; if (tracked) r.procTracked = true; return r; });
   P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '11111111-1111-4111-8111-111111111111', created: true });
   mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', '11111111-1111-4111-8111-111111111111'), '1');
   const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true }); const f = join(dir, '11111111-1111-4111-8111-111111111111.jsonl');
   writeFileSync(f, JSON.stringify({ type: 'user', message: { content: 'unrelated' } })); const old = new Date(Date.now() - 120000); utimesSync(f, old, old);   // QUIET transcript, message absent
   return { P, id }; };
-await t('quiet transcript WITHOUT proof the old execution ended (no recorded pid) → ambiguous, never requeued', async () => {
+await t('LEGACY record (no pid-tracking marker, no recorded pid): quiet transcript is no proof → ambiguous, never requeued', async () => {
   const { P, id } = mkOrphan(1, null); await run(P); assert.equal(P.ib.get(id).state, 'ambiguous'); assert.equal(P.invokes(), 0);
+});
+await t('dispatched + pid-tracking marker but NO pid (worker died before the spawn record): the model never saw it → safe re-dispatch (was: permanently ambiguous)', async () => {
+  const { P, id } = mkOrphan(4, null, { tracked: true }); await run(P); assert.equal(P.ib.get(id).state, 'replied'); assert.equal(P.invokes(), 1);
+});
+await t('a real dispatch stamps procTracked together with the pid record; a rewind to queued clears both', async () => {
+  const P = mkProject(); P.ctl({ mode: 'hang' }); const id = queue(P, 5, env('pt5', 'x')); const w = mkWorker(P, { timeoutMs: 60000 }); await w.start(); const d = w.drain();
+  assert.ok(await waitFor(() => P.ib.get(id).harnessProc?.pid && P.ib.get(id).state === 'started')); assert.equal(P.ib.get(id).procTracked, true);
+  w.stop(); await d; P.ib.rewind(id, 'queued', 'test'); const r = P.ib.get(id); assert.equal(r.procTracked, undefined); assert.equal(r.harnessProc, undefined);
 });
 await t('quiet transcript while the recorded harness process is STILL ALIVE → ambiguous, never requeued', async () => {
   const sleeper = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' }); sleeper.unref();
@@ -215,15 +224,19 @@ console.log('\n── 5. envelope alias: claim + record publication are atomic �
 const PUTTER = `
 import { Inbox } from ${JSON.stringify(INBOX_LIB)};
 const [root, outer, go] = process.argv.slice(1);
-const t0 = Number(go); while (Date.now() < t0) {}
-const ib = new Inbox(root);
+import { existsSync, writeFileSync } from 'node:fs';
+const ib = new Inbox(root);            // fully loaded + constructed BEFORE the barrier
+writeFileSync(go + '.ready.' + outer, '1'); while (!existsSync(go)) {}   // spin on the barrier file: all children are released within microseconds of each other
 const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'same-envelope-id', text: 'hello' });
 try { const r = ib.put({ id: outer, type: 'dm', from: ${JSON.stringify(PEER)}, to: ${JSON.stringify(SELF)}, body }, { route: 'live' }); console.log(JSON.stringify(r)); } catch (e) { console.log(JSON.stringify({ error: e.message })); }
 `;
 await t('8 real processes put the SAME signed envelope under 8 different outer event ids: exactly one new record', async () => {
   for (let round = 0; round < 6; round++) {
-    const root = join(TMP, `alias${round}`); new Inbox(root); const go = Date.now() + 600;
-    const outs = await Promise.all(Array.from({ length: 8 }, (_, i) => new Promise((res) => { let o = ''; const c = spawn(process.execPath, ['--input-type=module', '-e', PUTTER, root, hex(1000 + round * 10 + i), String(go)], { stdio: ['ignore', 'pipe', 'inherit'] }); c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(JSON.parse(o.trim().split('\n').pop()))); })));
+    const root = join(TMP, `alias${round}`); new Inbox(root); const go = join(TMP, `alias-go${round}`);
+    // spawn ALL children first; release them together only once every one reported ready (a fixed start time is often missed on a loaded runner, which would serialize the puts)
+    const kidsP = Array.from({ length: 8 }, (_, i) => new Promise((res) => { let o = ''; const c = spawn(process.execPath, ['--input-type=module', '-e', PUTTER, root, hex(1000 + round * 10 + i), go], { stdio: ['ignore', 'pipe', 'inherit'] }); c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(JSON.parse(o.trim().split('\n').pop()))); }));
+    assert.ok(await waitFor(() => readdirSync(TMP).filter((f) => f.startsWith(`alias-go${round}.ready.`)).length === 8, 30000), 'all 8 children ready'); writeFileSync(go, '1');
+    const outs = await Promise.all(kidsP);
     assert.ok(outs.every((x) => !x.error), JSON.stringify(outs));
     assert.equal(outs.filter((x) => x.status === 'new').length, 1, `round ${round}: ${JSON.stringify(outs.map((x) => x.status))}`);
     assert.equal(readdirSync(join(root, 'inbox')).filter((f) => f.endsWith('.json')).length, 1, `round ${round}: one record on disk`);
@@ -286,6 +299,63 @@ await t('a thread-msg outbox sent by the worker pump has publish_attempted + rel
   assert.equal(P.ib.outboxList((o) => o.id === oid)[0].state, 'sent', 'sent');
   const led = P.ib.outboundGet(oid); assert.ok(led && led.stages.publish_attempted && led.stages.relay_accepted, JSON.stringify(led)); assert.equal(led.to, PEER); assert.equal(led.convId, tid);
   w.stop();
+});
+
+
+console.log('\n── 9. a persistent thread-admit fault ends in `review` (bounded), is pruned, and the doctor reports it ──');
+await t('10 admit errors → review/thread_admit_error (never dispatched, never dropped); admitErrs does not leak; doctor flags it', async () => {
+  const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ae1', 'hello')); const id2 = queue(P, 2, env('ae2', 'other'));
+  const w = mkWorker(P); await w.start(); w.tcchain = Promise.resolve();
+  w.threads = { isThreadRecord: () => true, admit: () => { throw new Error('corrupt store file'); }, release: () => false, hasReplyPin: () => false, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
+  const doctor = () => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: process.env }); return JSON.parse(r.stdout); };
+  await w.drain(); assert.equal(P.ib.get(id).state, 'queued'); assert.ok(w.admitErrs.size >= 1);
+  assert.ok(doctor().degraded.some((d) => d.code === 'thread_admit_errors'), 'doctor reports a record held by an admit error (even with a future nextAttemptAt)');
+  P.ib.update(id2, (x) => { x.state = 'skipped'; return x; });   // leaves the queue by another path
+  for (let i = 0; i < 12 && P.ib.get(id).state === 'queued'; i++) { P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; }); await w.drain(); }
+  const r = P.ib.get(id); assert.equal(r.state, 'review'); assert.equal(r.events.filter((e) => e.stage === 'review').pop().reason, 'thread_admit_error'); assert.equal(P.invokes(), 0);
+  assert.equal(w.admitErrs.size, 0, 'no entry left for a record that left the queue');
+  const dd = doctor().degraded.find((d) => d.code === 'thread_admit_errors'); assert.ok(dd && dd.detail.some((x) => x.endsWith(':review')), JSON.stringify(dd)); w.stop();
+});
+
+console.log('\n── 10. reboot: lock / lease / outbox-claim owners from a previous boot are dead, whatever their pid is now ──');
+const withBoot = async (v, fn) => { const o = process.env.A2A_BOOT_ID_OVERRIDE; process.env.A2A_BOOT_ID_OVERRIDE = v; try { return await fn(); } finally { if (o === undefined) delete process.env.A2A_BOOT_ID_OVERRIDE; else process.env.A2A_BOOT_ID_OVERRIDE = o; } };
+await t('bootId(): override wins, empty override = unknown, and the real value is stable', async () => {
+  await withBoot('abc', () => assert.equal(bootId(), 'abc')); await withBoot('', () => assert.equal(bootId(), null));
+  const a = bootId(); assert.equal(a, bootId()); if (process.platform === 'linux') assert.match(a, /^[0-9a-f-]{36}$/);
+});
+await t('Inbox.withLock: owner records the boot id; a lock whose LIVE pid is from ANOTHER boot is taken at once; same boot / no boot id still waits', async () => {
+  const ib = new Inbox(join(TMP, 'boot-lock'));
+  const plant = (name, boot) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), t: Date.now(), token: 'ghost' })); };
+  await withBoot('boot-B', () => {
+    plant('rb', 'boot-A'); const t0 = Date.now(); let ran = false; ib.withLock('rb', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran && Date.now() - t0 < 1500, 'taken immediately');
+    plant('rs', 'boot-B'); assert.throws(() => ib.withLock('rs', () => {}, { timeoutMs: 300 }), /lock timeout/);
+    plant('rn', null); assert.throws(() => ib.withLock('rn', () => {}, { timeoutMs: 300 }), /lock timeout/);
+    let rec = null; ib.withLock('ro', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'ro.lock', 'owner'), 'utf-8')); }); assert.equal(rec.boot, 'boot-B');
+  });
+  await withBoot('', () => { plant('ru', 'boot-A'); assert.throws(() => ib.withLock('ru', () => {}, { timeoutMs: 300 }), /lock timeout/); });   // our own boot id unknown: pid check only (as before)
+});
+await t('lease: a holder from another boot is stolen (acquire) and reported dead (leaseState); the lease records the boot id', async () => {
+  const ib = new Inbox(join(TMP, 'boot-lease')); const lf = join(ib.dirs.leases, 'k.lease');
+  const plant = (boot) => { rmSync(lf, { force: true }); writeFileSync(lf, JSON.stringify({ token: 'old', gen: 3, pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), holder: 'x', expires: Date.now() + 100000 })); };
+  await withBoot('boot-B', () => {
+    plant('boot-A'); assert.equal(ib.leaseState('k'), 'dead'); const l = ib.acquireLease('k', 'new'); assert.ok(l && l.gen === 4); assert.equal(JSON.parse(readFileSync(lf, 'utf-8')).boot, 'boot-B'); assert.equal(ib.leaseState('k'), 'live');
+    plant('boot-B'); assert.equal(ib.acquireLease('k', 'n2'), null); plant(null); assert.equal(ib.leaseState('k'), 'live'); assert.equal(ib.acquireLease('k', 'n3'), null);
+  });
+});
+await t('claimOutbox: a `sending` claim from another boot is reclaimed at once (no 5-min / 1-h wait); same boot / legacy claim stays owned', async () => {
+  const ib = new Inbox(join(TMP, 'boot-claim'));
+  const mk = (id, claimBoot) => { ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now(); o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (claimBoot) o.claimBoot = claimBoot; return o; }); };
+  await withBoot('boot-B', () => {
+    mk('c1'.padEnd(32, '0'), 'boot-A'); const c = claimOutbox(ib, 'c1'.padEnd(32, '0')); assert.ok(c && c.claimToken !== 'old' && c.claimBoot === 'boot-B');
+    mk('c2'.padEnd(32, '0'), 'boot-B'); assert.equal(claimOutbox(ib, 'c2'.padEnd(32, '0')), null); mk('c3'.padEnd(32, '0'), null); assert.equal(claimOutbox(ib, 'c3'.padEnd(32, '0')), null);
+  });
+});
+await t('lockWatch does not grow: entries are dropped when the lock is acquired/released', () => {
+  const ib = new Inbox(join(TMP, 'lw')); const base = lockWatchSize();
+  for (let i = 0; i < 6; i++) { const dir = join(ib.dirs.locks, `w${i}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: `g${i}` })); assert.throws(() => ib.withLock(`w${i}`, () => {}, { timeoutMs: 100 }), /lock timeout/); }
+  assert.equal(lockWatchSize(), base + 6, 'one watch entry per stuck lock while it is being watched');
+  for (let i = 0; i < 6; i++) { rmSync(join(ib.dirs.locks, `w${i}.lock`), { recursive: true, force: true }); ib.withLock(`w${i}`, () => {}); }
+  assert.equal(lockWatchSize(), base, 'all entries dropped once the locks were acquired');
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

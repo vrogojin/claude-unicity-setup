@@ -102,7 +102,7 @@ _ds_spawn_detached() {
   local _setsid=""
   command -v setsid >/dev/null 2>&1 && _setsid="setsid"
   ( $_setsid nohup env NODE_PATH="$np" node "$daemon" start --project "$proj" --live \
-      </dev/null >>"$logf" 2>&1 & ) >/dev/null 2>&1
+      </dev/null >>"$logf" 2>&1 9>&- & ) >/dev/null 2>&1   # 9>&-: the long-lived daemon must NOT inherit the daemon-session.lock fd (flock(1) would stay held for its whole life)
   # Verify it actually came up rather than blindly claiming success (the old code printed
   # "started" even when the spawn died instantly). Poll the daemon's own pidfile/status.
   local _i
@@ -128,7 +128,11 @@ ds_start() {
   local lock; lock="$(_ds_state_dir)/daemon-session.lock"
   (
     # never run the check-then-start unlocked: on timeout another session is already starting the daemon (its pidfile is create-once, so a double start is harmless but pointless)
-    _pflock "$lock" 5 2>/dev/null || { _ds_log "daemon start lock busy — another session is starting it"; exit 0; }
+    _pflock "$lock" 5 2>/dev/null || {
+      # busy: another session is (probably) starting it. Do not just give up — if no daemon is up, start one (its pidfile is create-once,
+      # so a concurrent double start is harmless).
+      if _ds_daemon_running; then _ds_log "daemon start lock busy — daemon already running"; else _ds_log "daemon start lock busy and no daemon running — starting it"; _ds_spawn_detached; fi
+      exit 0; }
     if _ds_daemon_running; then
       if [ "$A2A_DAEMON_RESTART_ON_START" = "1" ]; then
         _ds_log "daemon already running — restarting to pick up fresh config (A2A_DAEMON_RESTART_ON_START=1)"

@@ -2,7 +2,8 @@
 // Hermetic regression tests for the thread service/store race audit (docs/a2a-concurrency-audit.md, Astra #10/#13/#14/#15/#16/#25, Fable #8).
 // Each interleaving is forced deterministically by a hook that runs "the other process" between the two racing steps.
 // Real core + store + Inbox + crypto, injected clock, fake registry (same style as a2a-thread-service.test.mjs).
-import { mkdtempSync, readFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, readlinkSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -72,13 +73,16 @@ t('R2b a crash mid-creation leaves records unclaimable; heal completes the set a
   assert.equal(h.outbox, 1); assert.equal(outboxBy(A).length, 2); assert.ok(outboxBy(A).every((o) => o.state === 'pending'));
 });
 
-t('R3 (Astra #10) abort cancels a live claim and is refused once an outbox reached a relay', () => {
+t('R3 (Astra #10) abort holds an unclaimed record, is refused while a record is being SENT (review #4: was: cancelled the live claim) and once it reached a relay', () => {
   const { A, X } = pair();
   const m = A.svc.createMessage({ to: [X.hex], text: 'hi' }); const id = m.outboxIds[0];
-  const c = claimOutbox(A.inbox, id); assert.ok(c);
   assert.equal(A.svc._abortOwn(m.tid, m.mid, new Error('x')), true);
   const o = outboxBy(A)[0]; assert.equal(o.state, 'held'); assert.equal(o.claimToken, undefined);
-  assert.equal(finalizeOutbox(A.inbox, id, c.claimToken, (x) => { x.state = 'sent'; return x; }), false, 'the cancelled claim cannot finalize');
+  assert.equal(claimOutbox(A.inbox, id), null, 'a held record is not claimable');
+  const m1 = A.svc.createMessage({ to: [X.hex], text: 'live' }); const c = claimOutbox(A.inbox, m1.outboxIds[0]); assert.ok(c);
+  assert.equal(A.svc._abortOwn(m1.tid, m1.mid, new Error('x')), false, 'the pump may already have put it on the wire: not aborted');
+  assert.equal(A.inbox.outboxList((x) => x.id === m1.outboxIds[0])[0].claimToken, c.claimToken);
+  assert.equal(finalizeOutbox(A.inbox, m1.outboxIds[0], c.claimToken, (x) => { x.state = 'sent'; return x; }), true, 'the live claim still finalizes');
   const m2 = A.svc.createMessage({ to: [X.hex], text: 'two' }); const id2 = m2.outboxIds[0];
   const c2 = claimOutbox(A.inbox, id2); finalizeOutbox(A.inbox, id2, c2.claimToken, (x) => { x.state = 'sent'; return x; });
   assert.equal(A.svc._abortOwn(m2.tid, m2.mid, new Error('x')), false, 'already on a relay: the message is real');
@@ -151,8 +155,60 @@ t('R9 (Astra #25) store duplicate-success paths fsync the existing record and th
   let n = 0; const orig = s._fsyncFile.bind(s); s._fsyncFile = (p) => { n++; return orig(p); };
   assert.equal(s.putMessage(msg, g.json, { route: 'x', receivedAt: 1 }).status !== 'new', true);
   assert.ok(n >= 1, 'the duplicate path fsynced the existing file');
-  const dirs = []; const o2 = s._mkdir.bind(s); s._mkdir = (d) => { dirs.push(d); return o2(d); };
-  s._createOnce(join(root, 'threads', 'deep', 'a', 'b', 'f.json'), '{}'); assert.equal(readFileSync(join(root, 'threads', 'deep', 'a', 'b', 'f.json'), 'utf-8'), '{}');
+  // directory durability: spy on fsync of every directory (fd -> path via /proc; Linux only, the claim is checked where it can be observed)
+  if (existsSync('/proc/self/fd')) {
+    const synced = new Set(); const realFsync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => { try { synced.add(readlinkSync(`/proc/self/fd/${fd}`)); } catch {} return realFsync(fd); }; syncBuiltinESMExports();
+    try {
+      const target = join(root, 'threads', 'deep', 'a', 'b', 'f.json');
+      s._createOnce(target, '{}'); assert.equal(readFileSync(target, 'utf-8'), '{}');
+      for (const d of [join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a'), join(root, 'threads', 'deep', 'a', 'b')]) assert.ok(synced.has(d), `new directory ${d} was fsynced`);
+      for (const d of [join(root, 'threads'), join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a')]) assert.ok(synced.has(d), `parent ${d} (which gained an entry) was fsynced`);
+    } finally { fs.fsyncSync = realFsync; syncBuiltinESMExports(); }
+  }
+});
+
+t('R10 (review #4) a commit that fails PARTWAY never aborts: the sent record is not turned into held, the rest is healed to pending', () => {
+  const { A, X } = pair(); const Y = mkPeer('Y'); A.reg.set.add(Y.hex); for (const p of [X, Y]) A.store.setPeer(p.hex, { capable: true });
+  const orig = A.inbox.outboxUpdate.bind(A.inbox); let calls = 0; let claimed = null; let inClaim = false;
+  A.inbox.outboxUpdate = (id, fn, o) => {
+    if (!A._armed || inClaim) return orig(id, fn, o);
+    if (++calls === 1) { const r = orig(id, fn, o); inClaim = true; try { claimed = claimOutbox(A.inbox, id); } finally { inClaim = false; } return r; }   // the 1st record becomes pending and the pump claims it at once
+    throw new Error('lock timeout: ob-x');                                                             // committing the 2nd fails
+  };
+  A._armed = true; let res;
+  try { res = A.svc.createMessage({ to: [X.hex], participants: [Y.hex], text: 'c' }); } finally { A._armed = false; A.inbox.outboxUpdate = orig; }
+  assert.ok(res && res.mid, 'the user is told the message was created (it is on its way)');
+  assert.ok(claimed, 'the first record was claimed'); const cur = A.inbox.outboxList((o) => o.id === claimed.id)[0];
+  assert.equal(cur.state, 'sending', 'a record being sent is never flipped to held'); assert.equal(cur.claimToken, claimed.claimToken);
+  const man = A.store.listOutManifests()[0]; assert.ok(!man.aborted, 'manifest not aborted'); assert.equal(A.store.hasMessage(man.tid, man.mid), true);
+  const states = outboxBy(A).map((o) => o.state).sort(); assert.deepEqual(states, ['creating', 'sending']);
+  const h = other(A, X).svc.heal(); assert.ok(h.outbox >= 0);
+  assert.deepEqual(outboxBy(A).map((o) => o.state).sort(), ['pending', 'sending'], 'heal committed the leftover record');
+});
+
+t('R10b _abortOwn refuses while a recipient record is being sent', () => {
+  const { A, X } = pair();
+  const r = A.svc.createMessage({ to: [X.hex], text: 'x' }); const o = outboxBy(A)[0]; assert.ok(claimOutbox(A.inbox, o.id));
+  assert.equal(A.svc._abortOwn(r.tid, r.mid, new Error('late')), false); assert.equal(A.inbox.outboxList((x) => x.id === o.id)[0].state, 'sending');
+});
+
+t('R11 (review #5) a placeholder is resolved on the `stored` retry path after its first update failed', () => {
+  const { A, X } = pair(); const Y = mkPeer('Y'); A.reg.set.add(Y.hex); for (const p of [X, Y]) A.store.setPeer(p.hex, { capable: true });
+  const gen = bm(X, { kind: 'a2a.message', tid: null, topic: 't', participants: [X.hex, A.hex].sort(), to: [A.hex], text: 'g' });
+  const v = validateEnvelope(gen.json, { transportSender: X.hex }); assert.ok(v.ok);
+  const mk = (json) => ({ id: sha256hex(json).slice(0, 64), type: 'dm', from: X.hex, to: A.hex, body: json, route: 'live' });
+  assert.ok(A.svc.admit(mk(gen.json)));
+  const child = bm(X, { kind: 'a2a.message', tid: v.msg.tid, to: [A.hex], parents: [v.msg.mid], text: 'c', topic: undefined });
+  const cv = validateEnvelope(child.json, { transportSender: X.hex }); assert.ok(cv.ok);
+  A.store.updatePlaceholders(v.msg.tid, (ph) => { ph[cv.msg.mid] = { since: 1 }; return true; });
+  const orig = A.store.updatePlaceholders.bind(A.store); let first = true;
+  A.store.updatePlaceholders = (...a) => { if (first) { first = false; throw new Error('lock timeout: ph'); } return orig(...a); };
+  const c = A.svc._graph(v.msg.tid);
+  assert.throws(() => A.svc._ingest(mk(child.json), cv.msg, child.json, false), /lock timeout/);
+  assert.ok(A.store.hasMessage(v.msg.tid, cv.msg.mid), 'message stored'); assert.ok(A.store.loadPlaceholders(v.msg.tid)[cv.msg.mid], 'placeholder still there');
+  A.svc._ingest(mk(child.json), cv.msg, child.json, false);   // the retry
+  A.store.updatePlaceholders = orig; assert.equal(A.store.loadPlaceholders(v.msg.tid)[cv.msg.mid], undefined, 'resolved by the retry');
 });
 
 let failed = 0;

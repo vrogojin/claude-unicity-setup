@@ -134,7 +134,10 @@ rebuild_pending_surface() {
 # have since advanced) the record, so a processed item is never reset to `queued`. An unconditional `mv` after an existence check could.
 publish_once() {  # <tmpfile> <final>
   local t="$1" f="$2" rc=0
-  ln "$t" "$f" 2>/dev/null || rc=1
+  if [ "${A2A_FORCE_NO_LINK:-}" = 1 ] || ! ln "$t" "$f" 2>/dev/null; then
+    # no hard links on this filesystem (or A2A_FORCE_NO_LINK=1): exclusive create of the final name (noclobber)
+    if [ -f "$f" ]; then rc=1; else ( set -C; cat "$t" > "$f" ) 2>/dev/null || rc=1; fi
+  fi
   rm -f "$t" 2>/dev/null || true
   [ "$rc" = 0 ] && return 0
   [ -f "$f" ]   # lost the race to another producer: the record exists, which is the desired end state
@@ -294,6 +297,7 @@ while IFS= read -r MSG <&3; do
   TYPE="$(echo "$MSG" | jq -r '.type // ""')"
   GROUP="$(echo "$MSG" | jq -r '.group.name // ""')"
   PRI="$(echo "$MSG" | jq -r '.priority // false')"
+  CLS_FAIL_T=0   # a TRANSIENT failure (registry lock timeout, rc 75): retried like CLS_FAIL but never counted against CLASSIFY_MAX_FAILS
   CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
 
   # --- Optional A2A-over-Nostr envelope --------------------------------------
@@ -542,7 +546,8 @@ while IFS= read -r MSG <&3; do
         [ -n "$ENV_NPUB" ] && EXTRA+=(--npub "$ENV_NPUB")
         bash "$REGISTRY" upsert-pending --pubkey "$FROM" --name "$CLAIMED_NAME" \
           --intro "$DISPLAY_BODY" --type "$TYPE" --group "$GROUP" \
-          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 || CLS_FAIL=1   # registry write failed (e.g. lock timeout): leave unclassified, the daemon retries
+          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 \
+          || { URC=$?; if [ "$URC" = 75 ]; then CLS_FAIL_T=1; else CLS_FAIL=1; fi; }   # registry write failed: leave unclassified, the daemon retries (a lock timeout is transient and not budgeted)
         # First-contact chicken-and-egg (issue #14): a pending sender's opening COORDINATION
         # envelope would otherwise be dropped. Stash it (keyed by hex) so `authorize <sender>`
         # replays it — no manual re-send needed. Only coordination verbs have a replay path.
@@ -559,6 +564,11 @@ while IFS= read -r MSG <&3; do
     esac
   fi
 
+  if [ "$CLS_FAIL" != "1" ] && [ "$CLS_FAIL_T" = "1" ]; then
+    echo "classify-inbound: registry lock timeout for message ${MSGID:0:12} — left unclassified for retry (not counted against the retry budget)" >&2
+    RC=1
+    continue
+  fi
   if [ "$CLS_FAIL" = "1" ]; then
     # A durable write for this message failed: do NOT stamp it. It stays `.authz == null`, so the
     # next classifier run (daemon hook retry / poll) retries it; all ids are deterministic, so the

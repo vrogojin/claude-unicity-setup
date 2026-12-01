@@ -146,7 +146,10 @@ _ar_init_locked() {
   t="$f.init.$$"
   printf '%s\n' "{\"version\":1,\"updated_at\":\"$(_ar_now)\",\"agents\":{}}" > "$t" 2>/dev/null || { rm -f "$t" 2>/dev/null; return 1; }
   chmod 600 "$t" 2>/dev/null || true
-  ln "$t" "$f" 2>/dev/null || true
+  if [ "${A2A_FORCE_NO_LINK:-}" = 1 ] || ! ln "$t" "$f" 2>/dev/null; then
+    # no hard links (vboxsf/FUSE) or A2A_FORCE_NO_LINK=1: exclusive create of the final name (noclobber); never replaces an existing file
+    [ -f "$f" ] || ( set -C; cat "$t" > "$f" ) 2>/dev/null
+  fi
   rm -f "$t" 2>/dev/null || true
   [ -f "$f" ]
 }
@@ -168,7 +171,7 @@ _ar_write() {
   local f="$AGENT_REGISTRY_FILE" filter="$1"; shift
   local lock="$f.lock" tmp="$f.tmp.$$"
   (
-    _pflock "$lock" 5 2>/dev/null || { echo "agent-registry: lock timeout on $f — NOT written" >&2; exit 75; }
+    _pflock "$lock" "${AR_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-registry: lock timeout on $f — NOT written" >&2; exit 75; }
     _ar_init_locked || { echo "agent-registry: cannot initialize $f" >&2; exit 74; }
     if jq "$@" "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
       rm -f "$tmp.err" 2>/dev/null || true

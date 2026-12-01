@@ -135,13 +135,27 @@ await t('an old bridge never writes status over the new one after losing the lea
   b.writeStatus(); assert.equal(JSON.parse(readFileSync(f, 'utf-8')).token, 'stolen'); b.stop(); assert.equal(JSON.parse(readFileSync(f, 'utf-8')).token, 'stolen');
   rmSync(f, { force: true }); rmSync(lf, { force: true });
 });
-await t('wall-clock step: a lease that merely LOOKS expired does not let a second bridge run next to a live one (heartbeat counter)', async () => {
+const bridgeChild = () => { const code = `import { Bridge } from ${JSON.stringify(join(REPO, 'lib/a2a-bridge.mjs'))}; import { BridgeStore } from ${JSON.stringify(join(REPO, 'lib/a2a-bridge-lib.mjs'))};
+const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); try { await b.start(); console.log('STARTED'); } catch (e) { console.log('FAILED:' + (e.code || e.message)); process.exit(0); }`;
+  const c = spawn('node', ['--input-type=module', '-e', code], { env: process.env, stdio: ['ignore', 'pipe', 'inherit'] }); kids.push(c); let out = ''; c.stdout.on('data', (d) => { out += d; }); return { c, out: () => out, exited: new Promise((r) => c.on('exit', r)) }; };
+await t('a second bridge next to a LIVE one (real process) is refused while the first keeps its lease', async () => {
   rmSync(join(BR, 'bridge-status.json'), { force: true });
-  const sl = spawn('sleep', ['120']); kids.push(sl); let n = 1; const f = join(BR, 'bridge-status.json');
-  const put = () => writeFileSync(f, JSON.stringify({ pid: sl.pid, token: 'live', hb: n++, ts: Math.floor(Date.now() / 1000), sessions: {} })); put(); const iv = setInterval(put, 300);
+  const k = bridgeChild(); await waitFor(() => k.out().includes('STARTED'), 10000);
   try { const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); await assert.rejects(() => b.start(), (e) => e.code === 'ALREADY'); assert.equal(b.lease, null); b.stop(); }
-  finally { clearInterval(iv); sl.kill('SIGKILL'); rmSync(f, { force: true }); }
-  const b2 = await startBridge(); b2.stop();   // lease was released: a later bridge can start
+  finally { k.c.kill('SIGTERM'); await k.exited; }
+  await sleep(100); rmSync(join(BR, 'bridge-status.json'), { force: true }); rmSync(join(BR, 'a2a', 'leases', 'bridge.lease'), { force: true });
+});
+await t('wall-clock step: a REAL live bridge whose lease looks long expired is superseded, and it STOPS ITSELF (never two bridges for long, never writes over the new status)', async () => {
+  rmSync(join(BR, 'bridge-status.json'), { force: true });
+  const k = bridgeChild(); await waitFor(() => k.out().includes('STARTED'), 10000);
+  const st = new BridgeStore(); const lf = join(st.ib.dirs.leases, 'bridge.lease'); const cur = JSON.parse(readFileSync(lf, 'utf-8')); assert.equal(cur.pid, k.c.pid);
+  writeFileSync(lf, JSON.stringify({ ...cur, expires: Date.now() - 3600000 }));   // a forward clock step: the live holder's lease is far past due
+  const b2 = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); await b2.start();
+  try {
+    assert.ok(b2.lease, 'the lease was taken over'); b2.writeStatus(); const f = join(BR, 'bridge-status.json');
+    const code = await Promise.race([k.exited, sleep(15000).then(() => 'timeout')]); assert.notEqual(code, 'timeout', 'the superseded bridge stopped itself at its next renewal');
+    assert.equal(JSON.parse(readFileSync(f, 'utf-8')).pid, process.pid, 'status file belongs to the NEW bridge'); assert.equal(JSON.parse(readFileSync(f, 'utf-8')).token, b2.lease.token);
+  } finally { b2.stop(); }
 });
 
 console.log('\n── unregister vs a running worker (Astra #9, bridge part) ──');

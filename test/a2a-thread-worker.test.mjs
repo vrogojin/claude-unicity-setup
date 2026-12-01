@@ -18,7 +18,7 @@ import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
-import { openThreadRuntime, sendOutboxIds, outboxIdFor, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS } from '../lib/a2a-thread-runtime.mjs';
+import { openThreadRuntime, sendOutboxIds, outboxIdFor, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS, CLAIM_HARD_MS } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-thread-worker-'));
@@ -758,7 +758,9 @@ await t('21a. claim heartbeat: touchClaim refreshes ONLY our live claim, so a sl
   assert.equal(touchClaim(P.ib, id, mine.claimToken), true);
   const later = () => Date.now() + 30000;                                                                      // 30 s later: 145 s after the claim, 30 s after the heartbeat
   assert.equal(claimOutbox(P.ib, id, { now: later }), null, 'heartbeat kept the claim fresh: a second sender cannot take it');
-  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - (CLAIM_STALE_MS + 10000); return x; });           // control: a genuinely crashed sender's claim is still reclaimable
+  // control: a genuinely crashed sender's claim is still reclaimable (its pid is gone: a LIVE same-host sender keeps its claim until CLAIM_HARD_MS)
+  const dead = Number(execFileSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf-8' }).trim());
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - (CLAIM_STALE_MS + 10000); x.claimPid = dead; return x; });
   assert.ok(claimOutbox(P.ib, id), 'a truly stale claim is still reclaimed');
 });
 await t('21b. relaySend heartbeats before EVERY relay attempt (3 slow relays) and the worker send() does too', async () => {
@@ -780,7 +782,7 @@ await t('21c. a stale finaliser cannot revert a delivered record: the losing sen
   let releaseA; const gate = new Promise((r) => { releaseA = r; });
   const pA = sendOutboxRecord({ inbox: P.ib, store: P.store, o: A, helper: 'h', identityFile: 'x', relays: ['r'], send: async () => { await gate; return { ok: false, error: 'slow_relay_timeout' }; } });
   await sleep(20);
-  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - CLAIM_STALE_MS - 1000; return x; });               // A's claim expired ...
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - CLAIM_HARD_MS - 1000; return x; });               // A's claim expired (a live sender silent past the hard bound) ...
   const B = claimOutbox(P.ib, id); assert.ok(B && B.claimToken !== A.claimToken, '... and B took it over');
   const rB = await sendOutboxRecord({ inbox: P.ib, store: P.store, o: B, helper: 'h', identityFile: 'x', relays: ['r'], send: async () => ({ ok: true, eventId: 'e'.repeat(64) }) });
   assert.equal(rB.relayAccepted, true); assert.equal(obOf(P, id).state, 'sent');

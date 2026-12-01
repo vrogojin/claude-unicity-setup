@@ -259,8 +259,9 @@ rc_enqueue_event() {
        kind:$kind, consult:$cid, area:$area, envelope:$env,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
     || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
-  # Create-once: complete temp file + no-replace link; a racing producer can never reset a processed ("done") record to "queued".
-  if ln "$ef.tmp.$$" "$ef" 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
+  # Create-once: complete temp file + no-replace link (no hard links: noclobber exclusive create); a racing producer can never reset a processed ("done") record to "queued".
+  if { [ "${A2A_FORCE_NO_LINK:-}" != 1 ] && ln "$ef.tmp.$$" "$ef" 2>/dev/null; } \
+     || { [ ! -f "$ef" ] && ( set -C; cat "$ef.tmp.$$" > "$ef" ) 2>/dev/null; }; then rm -f "$ef.tmp.$$" 2>/dev/null
   else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
   printf '%s' "$eid"
 }
@@ -1332,9 +1333,23 @@ _rc_cli() {
       _rc_ensure_dir "$CONSULT_EVENTS_DIR"
       local out='[]' f
       for f in "$CONSULT_EVENTS_DIR"/*.json; do [ -e "$f" ] || continue
-        [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
+        [ "$(jq -r '.status // "queued"' "$f")" = "${1:-queued}" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
       printf '%s\n' "$out";;
-    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t" && mv "$f.t" "$f"; echo done; };;
+    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f"; echo done; };;
+    event-fail)  # event-fail <id> [ingest-rc]: ingest failed -> count the attempt; a poison event goes terminal `failed` (kept, never deleted)
+      local f="$CONSULT_EVENTS_DIR/${1:-}.json" frc="${2:-1}"
+      [ -f "$f" ] || { echo "ERR: no such event ${1:-}" >&2; return 1; }
+      case "$frc" in ''|*[!0-9]*) frc=1;; esac
+      # rc 75 = lock timeout: transient contention, NOT an attempt (separate, much larger budget so it cannot loop forever either).
+      jq --argjson rc "$frc" '
+        if $rc == 75 then
+          .transientFailures = ((.transientFailures // 0) + 1)
+          | if .transientFailures >= 50 then .status = "failed" | .failedAt = (now|todate) | .failReason = "lock timeout x50" else . end
+        else
+          .attempts = ((.attempts // 0) + 1) | .lastFailRc = $rc
+          | if .attempts >= 5 then .status = "failed" | .failedAt = (now|todate) | .failReason = "ingest failed x5" else . end
+        end' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f" || { rm -f "$f.t.$$"; return 1; }
+      jq -r 'if .status == "failed" then "failed" else "retry" end' "$f";;
     enqueue-event) rc_enqueue_event "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"; echo;;
     render) rc_render; echo "rendered $(coord_root)/coord.md";;
     *)
@@ -1361,7 +1376,7 @@ Commands:
   edge-add <from> duplicates|supersedes|blocks|conflicts-with <to> [note] | edges [filter]
   peers | envelope <kind> [--consult C --area A --payload JSON]
   emit <env-json> --to <npub|nametag> | --to-all-peers   (nametag → npub via sphere-helper, cached in registry)
-  ingest <event-json|file|-> | events | event-done <id>
+  ingest <event-json|file|-> | events [status] | event-done <id> | event-fail <id> [rc]
   enqueue-event <from_pubkey> <ts> <envelope-json> [npub] [name]
   render
 Env: COORD_ROOT, RC_AREA_TTL_HOURS, TEAM_SELF_NPUB, TEAM_SELF_NAME, TEAM_IDENTITY_FILE, TEAM_DRY_RUN=1

@@ -188,13 +188,76 @@ exp20="$(tc get t20 | jq -r .lease.expiresAt)"
 chk "without date -d, a 5h lease is created in the FUTURE (not 'now')" '[ "$(PATH="$SHIM:$PATH" bash -c ". \"$TC\" >/dev/null 2>&1; _tc_iso_to_epoch \"$exp20\"")" -gt "$(date -u +%s)" ]'
 chk "without date -d, lease-status reports valid" '[ "$(PATH="$SHIM:$PATH" tc lease-status t20 | awk "{print \$1}")" = valid ]'
 jq '.lease.expiresAt="garbage"' "$(tdir t20)/team.json" > "$TMP/g.json" && cp "$TMP/g.json" "$(tdir t20)/team.json"
-chk "unparseable expiry fails closed (valid, never expired)" '[ "$(tc lease-status t20 | awk "{print \$1}")" = valid ]'
+# (reversed by the review: a STORED garbage expiry is genuine garbage — inbound garbage is rejected at ingest — and must read as expired so the team can be claimed again)
+chk "stored unparseable expiry reads as EXPIRED (team can be claimed again)" '[ "$(tc lease-status t20 | awk "{print \$1}")" = expired ]'
 jq '.lease.expiresAt="2001-01-01T00:00:00Z"' "$(tdir t20)/team.json" > "$TMP/g.json" && cp "$TMP/g.json" "$(tdir t20)/team.json"
 chk "a past expiry is expired" '[ "$(tc lease-status t20 | awk "{print \$1}")" = expired ]'
 tc join --team t20b --goal g --coord npub1other --epoch 2 --ttl-hours 5 >/dev/null 2>&1
 PATH="$SHIM:$PATH" tc claim-coord t20b >/dev/null 2>&1; rc20=$?
 chk "live foreign coordinator not displaced when date -d is unavailable" '[ "$rc20" -ne 0 ] && [ "$(tc get t20b | jq -r .epoch)" = 2 ]'
 chk "a lease with an unparseable expiresAt is rejected on ingest" '[ -n "$(tc ingest "$(jq -nc "{a2a:\"1\",kind:\"coord.lease\",team:\"t20b\",epoch:2,id:\"bad-l\",lamport:1,fromNpub:\"npub1other\",payload:{holderNpub:\"npub1other\",epoch:2,expiresAt:\"garbage\"}}")" | grep "unparseable")" ]'
+
+echo "── review fixes: handler write failures, event retry budget, lease renewal, no-link fallback ──"
+mkteam() { tc join --team "$1" --goal g --coord npub1other --epoch 1 --ttl-hours 5 >/dev/null 2>&1; }
+ev() { jq -nc --arg k "$1" --arg t "$2" --arg id "$3" --argjson p "$4" '{a2a:"1",kind:$k,team:$t,epoch:1,id:$id,lamport:0,fromNpub:"npub1other",task:"tk1",payload:$p}'; }
+mkteam rv1
+echo 'garbage{' > "$(tdir rv1)/tasks.json"
+tc ingest "$(ev task.cfp rv1 cfp-1 '{"subject":"s"}')" >/dev/null 2>&1; rcc=$?
+chk "task.cfp with a failing write: ingest non-zero and NOT marked seen" '[ "$rcc" -ne 0 ] && ! tc seen-check rv1 cfp-1 >/dev/null 2>&1'
+tc ingest "$(ev team.snapshot rv1 snap-1 '{"tasks":[{"taskId":"a"}]}')" >/dev/null 2>&1; rcs=$?
+chk "team.snapshot with a failing write: ingest non-zero and NOT marked seen" '[ "$rcs" -ne 0 ] && ! tc seen-check rv1 snap-1 >/dev/null 2>&1'
+rm -rf "$(tdir rv1)/knowledge"; : > "$(tdir rv1)/knowledge"
+tc ingest "$(ev kb.publish rv1 kb-1 '{"fact":"f"}')" >/dev/null 2>&1; rck=$?
+chk "kb.publish with a failing write: ingest non-zero and NOT marked seen" '[ "$rck" -ne 0 ] && ! tc seen-check rv1 kb-1 >/dev/null 2>&1'
+echo '[]' > "$(tdir rv1)/tasks.json"; rm -f "$(tdir rv1)/knowledge"
+tc ingest "$(ev task.cfp rv1 cfp-1 '{"subject":"s"}')" >/dev/null 2>&1; rcc2=$?
+chk "after the fault is cleared the same cfp applies and is marked seen" '[ "$rcc2" -eq 0 ] && tc seen-check rv1 cfp-1 >/dev/null 2>&1'
+
+# event-fail: poison event parked after 5 real attempts; lock timeouts (75) are not attempts
+mkevent() { tc enqueue-event pkhex 2026-01-01T00:00:00Z "$1" npub1x nm >/dev/null 2>&1; }
+mkevent "$(ev task.cfp rv1 poison-1 '"notanobject"' | jq -c '.task="tkpoison"')"
+for i in 1 2 3 4; do
+  tc ingest "$STATE_DIR/agent-team-events/poison-1.json" >/dev/null 2>&1 && break
+  out="$(tc event-fail poison-1 1)"
+done
+chk "poison event (payload not an object): ingest fails every time" '! tc ingest "$STATE_DIR/agent-team-events/poison-1.json" >/dev/null 2>&1'
+chk "after 4 failures the event is still queued with attempts=4" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/poison-1.json")" = queued ] && [ "$(jq -r .attempts "$STATE_DIR/agent-team-events/poison-1.json")" = 4 ]'
+out5="$(tc event-fail poison-1 1)"
+chk "5th failure parks it as failed (file kept, not listed as queued)" '[ "$out5" = failed ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/poison-1.json")" = failed ] && ! tc events | grep -q poison-1 && tc events failed | grep -q poison-1'
+mkevent "$(ev task.cfp rv1 lockev-1 '{}')"
+for i in 1 2 3 4 5 6 7 8; do tc event-fail lockev-1 75 >/dev/null; done
+chk "8 lock-timeout failures (rc 75) burn no attempts and keep it queued" '[ "$(jq -r ".attempts // 0" "$STATE_DIR/agent-team-events/lockev-1.json")" = 0 ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/lockev-1.json")" = queued ]'
+# the skill drain loop only marks done after a successful ingest
+mkevent "$(ev task.cfp rv1 good-1 '{"subject":"ok"}')"
+f="$STATE_DIR/agent-team-events/good-1.json"; if tc ingest "$f" >/dev/null 2>&1; then tc event-done good-1 >/dev/null; else tc event-fail good-1 $? >/dev/null; fi
+chk "successful ingest then event-done" '[ "$(jq -r .status "$f")" = done ]'
+RQD="$(ls -d "$STATE_DIR"/agent-*events 2>/dev/null | grep -v team | head -1)"
+if [ -n "$RQD" ]; then
+  rc enqueue-event pkhex 2026-01-01T00:00:00Z '{"a2a":"1","kind":"peer.announce","id":"rpoison","payload":{}}' npub1x nm >/dev/null 2>&1
+  for i in 1 2 3 4 5; do rc event-fail rpoison 1 >/dev/null; done
+  chk "remote-coord: event-fail parks a poison event after 5 attempts" '[ "$(jq -r .status "$RQD/rpoison.json")" = failed ] && [ "$(jq -r .attempts "$RQD/rpoison.json")" = 5 ]'
+fi
+
+# lease renewal only by the current holder
+tc join --team rv2 --goal g --coord npub1holderH --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+exp_before="$(tc get rv2 | jq -r .lease.expiresAt)"
+LR() { jq -nc --arg id "$1" --arg h "$2" '{a2a:"1",kind:"coord.lease",team:"rv2",epoch:1,id:$id,lamport:0,fromNpub:$h,payload:{holderNpub:$h,epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}'; }
+tc ingest "$(LR lr-1 npub1zzzNonHolder)" >/dev/null 2>&1
+chk "a non-holder with a higher npub cannot extend a valid lease" '[ "$(tc get rv2 | jq -r .lease.expiresAt)" = "$exp_before" ]'
+tc ingest "$(LR lr-2 npub1holderH)" >/dev/null 2>&1
+chk "the current holder can renew its lease" '[ "$(tc get rv2 | jq -r .lease.expiresAt)" = 2099-01-01T00:00:00Z ]'
+
+# no hard links: create-once files fall back to a noclobber exclusive create
+export A2A_FORCE_NO_LINK=1
+tc create rv3 "nolink goal" >/dev/null 2>&1; rcn=$?
+chk "A2A_FORCE_NO_LINK: team creation initializes tasks/seen/lamport (rc 0)" '[ "$rcn" -eq 0 ] && [ -f "$(tdir rv3)/tasks.json" ] && [ -f "$(tdir rv3)/seen.json" ] && [ -f "$(tdir rv3)/lamport" ]'
+echo 'keep' > "$(tdir rv3)/lamport"; tc create rv3 "again" >/dev/null 2>&1
+chk "A2A_FORCE_NO_LINK: re-init never replaces an existing file" '[ "$(cat "$(tdir rv3)/lamport")" = keep ]'
+tc enqueue-event pkhex 2026-01-01T00:00:00Z '{"a2a":"1","kind":"task.bid","team":"rv3","id":"nl-1","payload":{}}' npub1x nm >/dev/null 2>&1
+tc event-done nl-1 >/dev/null
+tc enqueue-event pkhex 2026-01-01T00:00:01Z '{"a2a":"1","kind":"task.bid","team":"rv3","id":"nl-1","payload":{}}' npub1x nm >/dev/null 2>&1
+chk "A2A_FORCE_NO_LINK: queue record is create-once (done stays done)" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/nl-1.json")" = done ]'
+unset A2A_FORCE_NO_LINK
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

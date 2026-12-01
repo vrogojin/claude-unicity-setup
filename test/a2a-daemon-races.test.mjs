@@ -26,11 +26,28 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function project(name) { const p = join(TMP, name); mkdirSync(p, { recursive: true }); const sd = D.stateDirFor(p); mkdirSync(sd, { recursive: true }); stateDirs.push(sd); return { p, sd }; }
 function spawnSleeper(detached = false) { const c = spawn('sleep', ['60'], { stdio: 'ignore', detached }); kids.push(c.pid); return c; }
 
+// Race harness: every child reports WON/LOST; a winner stays ALIVE until the parent has heard from EVERY child (stdin close), so a
+// slow-booting loser can never see a dead owner and legitimately take over (that made the old fixed-hold tests flaky on loaded runners).
+async function raceAll(code, n, env = {}) {
+  const full = `${code}\nif(globalThis.__won)await new Promise(x=>{process.stdin.on('end',x);process.stdin.on('error',x);process.stdin.resume();});`;
+  const kidsLocal = []; const outs = new Array(n).fill('');
+  const reported = Array.from({ length: n }, (_, i) => new Promise((res) => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e', full], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, ...env } });
+    kids.push(c.pid); kidsLocal.push(c);
+    c.stdout.on('data', (d) => { outs[i] += d; if (/\n/.test(outs[i])) res(); });
+    c.on('close', () => res());
+  }));
+  await Promise.all(reported);
+  const closed = kidsLocal.map((c) => new Promise((res) => { if (c.exitCode !== null) res(); else c.on('close', () => res()); }));
+  for (const c of kidsLocal) { try { c.stdin.end(); } catch {} }
+  await Promise.all(closed);
+  return outs.map((o) => o.trim());
+}
+
 await t('pidfile: N concurrent starters, exactly one wins (create-once, no check-then-write)', async () => {
   const { sd } = project('pid1'); const pf = join(sd, 'sphere-daemon.pid');
-  const code = `const D=await import(${JSON.stringify(DAEMON)});const r=await D.acquirePidfile(${JSON.stringify(pf)},D.makePidIdentity());console.log(r.ok?'WON':'LOST');if(r.ok)await new Promise(x=>setTimeout(x,2500));`;
-  const run = () => new Promise((res) => { const c = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });
-  const outs = await Promise.all(Array.from({ length: 8 }, run));
+  const code = `const D=await import(${JSON.stringify(DAEMON)});const r=await D.acquirePidfile(${JSON.stringify(pf)},D.makePidIdentity());globalThis.__won=r.ok;console.log(r.ok?'WON':'LOST');`;
+  const outs = await raceAll(code, 8);
   assert.equal(outs.filter((o) => o === 'WON').length, 1, JSON.stringify(outs));
   assert.equal(outs.filter((o) => o === 'LOST').length, 7, JSON.stringify(outs));
 });
@@ -66,6 +83,7 @@ await t('pidfile: a starter waits for a holder that announced it is draining (st
   const r = await D.acquirePidfile(pf, D.makePidIdentity()); assert.ok(r.ok, 'starter must outwait a draining holder');
 });
 
+const stopAsync = (p) => new Promise((res) => { const c = spawn(process.execPath, [DAEMON, 'stop', '--project', p], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, A2A_STOP_WAIT_MS: '4000' } }); let stdout = ''; let stderr = ''; c.stdout.on('data', (d) => { stdout += d; }); c.stderr.on('data', (d) => { stderr += d; }); c.on('close', () => res({ stdout, stderr })); });
 const stop = (p) => spawnSync(process.execPath, [DAEMON, 'stop', '--project', p], { encoding: 'utf-8', env: { ...process.env, A2A_STOP_WAIT_MS: '4000' } });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -87,8 +105,8 @@ await t('stop: verified identity is signalled and the (non-daemon) holder is wai
   const sl = spawnSleeper(); const real = D.makePidIdentity(sl.pid);
   if (!real.start) return;                                                    // no portable start token here: stop correctly refuses (covered by design)
   writeFileSync(pf, D.pidfileContent(real));
-  const r = stop(p); assert.match(r.stdout, /Stopped daemon/, r.stdout + r.stderr);
-  await sleep(200); assert.ok(!alive(sl.pid) || readFileSync(`/proc/${sl.pid}/stat`, "utf-8").includes(") Z"), "verified daemon pid got SIGTERM");
+  const r = await stopAsync(p);                                               // async: the parent must reap the SIGTERM'd sleeper (a zombie looks alive without /proc) assert.match(r.stdout, /Stopped daemon/, r.stdout + r.stderr);
+  await sleep(200); assert.ok(!alive(sl.pid) || (existsSync(`/proc/${sl.pid}/stat`) && readFileSync(`/proc/${sl.pid}/stat`, "utf-8").includes(") Z")), "verified daemon pid got SIGTERM");
 });
 
 await t('hook lock: a live daemon running the hook blocks a replay; once that daemon is dead the orphan hook group is killed and the record re-run', async () => {
@@ -110,10 +128,10 @@ await t('hook lock: a live daemon running the hook blocks a replay; once that da
 
 await t('hook lock: N concurrent acquirers of one record, exactly one wins', async () => {
   const { sd } = project('lock2'); const dir = join(sd, 'locks'); mkdirSync(dir, { recursive: true });
-  const code = `const D=await import(${JSON.stringify(DAEMON)});const l=D.acquireHookLock(${JSON.stringify(dir)},'same',{selfInflight:()=>true});console.log(l?'WON':'LOST');if(l)await new Promise(x=>setTimeout(x,1500));`;
-  const run = () => new Promise((res) => { const c = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });
-  const outs = await Promise.all(Array.from({ length: 6 }, run));
+  const code = `const D=await import(${JSON.stringify(DAEMON)});const l=D.acquireHookLock(${JSON.stringify(dir)},'same',{selfInflight:()=>true});globalThis.__won=!!l;console.log(l?'WON':'LOST');`;
+  const outs = await raceAll(code, 6);
   assert.equal(outs.filter((o) => o === 'WON').length, 1, JSON.stringify(outs));
+  assert.equal(outs.filter((o) => o === 'LOST').length, 5, JSON.stringify(outs));
 });
 
 function hookProject(name, body) {
@@ -174,6 +192,49 @@ await t('backfill: a taken marker is a recoverable job; consumption never overwr
   assert.equal(rest.files.length, 1, 'a job that arrived after recovery is not acked'); assert.equal(rest.since, nowS - 60);
   D.ackBackfillRequests(rest.files); assert.equal(D.recoverBackfillRequests({ a2aRoot: root, now }), null);
   writeFileSync(`${marker}.taken`, '{bad'); assert.equal(D.recoverBackfillRequests({ a2aRoot: root, now }), null); assert.ok(!existsSync(`${marker}.taken`), 'unusable job dropped');
+});
+
+await t('pidfile: a locale/TZ-dependent `ps:` token mismatch on a live sphere-daemon is NOT stale (command-line fallback); a lx: mismatch still is', async () => {
+  const c = spawn('bash', ['-c', 'sleep 60; :', 'sphere-daemon'], { stdio: 'ignore' }); kids.push(c.pid); await sleep(150);
+  const real = D.makePidIdentity(c.pid);
+  const st = D.pidfileState(D.pidfileContent({ ...real, start: 'ps:Thu Jan  1 00:00:00 1970' }));
+  assert.equal(st.state, 'alive'); assert.equal(st.verified, true);
+  if (real.start && real.start.startsWith('lx:')) assert.equal(D.pidfileState(D.pidfileContent({ ...real, start: 'lx:1' })).state, 'stale', 'the /proc token is reliable');
+  // an unrelated process with a ps: mismatch is still stale
+  const sl = spawnSleeper(); await sleep(100);
+  assert.equal(D.pidfileState(D.pidfileContent({ pid: sl.pid, gen: 'g', host: 'h', start: 'ps:Thu Jan  1 00:00:00 1970' })).state, 'stale');
+});
+
+await t('pgid guard: never signal group 0/1/our own/garbage', () => {
+  for (const bad of [0, 1, -1, NaN, null, undefined, '5', process.pid]) assert.equal(D.safeGroup(bad), false, String(bad));
+  assert.equal(D.safeGroup(process.pid + 12345), true);
+});
+
+await t('no-hardlink filesystem: createExclusive falls back to O_EXCL (still exactly one winner), and a fresh partial file is not stolen', async () => {
+  const { sd } = project('nolink'); const f = join(sd, 'x.once');
+  process.env.A2A_FORCE_NO_LINK = '1';
+  try {
+    assert.equal(D.createExclusive(f, 'one'), true); assert.equal(D.createExclusive(f, 'two'), false);
+    assert.equal(readFileSync(f, 'utf-8'), 'one'); assert.ok(!readdirSync(sd).some((n) => n.includes('.tmp.')));
+    const pf = join(sd, 'sphere-daemon.pid'); const a = D.makePidIdentity();
+    assert.ok((await D.acquirePidfile(pf, a)).ok);
+    const r = await D.acquirePidfile(pf, D.makePidIdentity()); assert.equal(r.ok, false); assert.equal(r.pid, process.pid);
+    D.releasePidfile(pf, a);
+    // an empty FRESH pidfile (creator mid-write) is "not yet published": the starter waits and then sees the live holder
+    writeFileSync(pf, '');
+    setTimeout(() => writeFileSync(pf, D.pidfileContent(a)), 300);
+    const r2 = await D.acquirePidfile(pf, D.makePidIdentity()); assert.equal(r2.ok, false, 'must not steal a file that is still being written'); assert.equal(r2.pid, process.pid);
+    // the hook lock works too
+    const dir = join(sd, 'locks'); mkdirSync(dir, { recursive: true });
+    const l = D.acquireHookLock(dir, 'r1', { selfInflight: () => true }); assert.ok(l); assert.equal(D.acquireHookLock(dir, 'r1', { selfInflight: () => true }), null); D.releaseHookLock(l);
+    const outs = await raceAll(`const D=await import(${JSON.stringify(DAEMON)});const r=D.createExclusive(${JSON.stringify(join(sd, 'race.once'))},'v');globalThis.__won=r;console.log(r?'WON':'LOST');`, 6, { A2A_FORCE_NO_LINK: '1' });
+    assert.equal(outs.filter((o) => o === 'WON').length, 1, JSON.stringify(outs));
+  } finally { delete process.env.A2A_FORCE_NO_LINK; }
+});
+
+await t('backfill: failing job backs off exponentially 30 s -> 1 h cap', () => {
+  assert.equal(D.backfillBackoffMs(1), 30000); assert.equal(D.backfillBackoffMs(2), 60000); assert.equal(D.backfillBackoffMs(3), 120000);
+  assert.equal(D.backfillBackoffMs(7), 1920000); assert.equal(D.backfillBackoffMs(8), 3600000); assert.equal(D.backfillBackoffMs(500), 3600000);
 });
 
 console.log(failed ? `FAIL a2a-daemon-races (${failed})` : 'PASS a2a-daemon-races');
