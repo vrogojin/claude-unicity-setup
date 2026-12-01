@@ -1,0 +1,107 @@
+#!/usr/bin/env node
+// Round 12 regression tests: (1) recovery batches are screened per requester, (2) holds are compare-and-set, (3) `release --reviewed`.
+// Hermetic: real service + store + Inbox + runtime hold helpers, fake guard function, fake registry.
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+import { ThreadStore } from '../lib/a2a-thread-store.mjs';
+import { ThreadService } from '../lib/a2a-thread-service.mjs';
+import { holdContentGuard, holdUnauthorized, claimOutbox } from '../lib/a2a-thread-runtime.mjs';
+import { runCli } from '../lib/a2a-thread-cli.mjs';
+import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
+
+const SECRET = 'SECRET-PAYLOAD';
+const mkPeer = (n) => { const priv = sha256hex(`priv-${n}`); return { priv, hex: pubkeyXOnly(priv) }; };
+let seq = 0;
+function mk(guard) {
+  const clk = { t: Date.now() }; const B = mkPeer('B'); const C = mkPeer('C');
+  const root = mkdtempSync(join(tmpdir(), 'a2a-tguard-'));
+  const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
+  const inbox = new Inbox(root); const store = new ThreadStore(root, { now: () => clk.t });
+  const reg = { status: (h) => ({ authorized: [B.hex, C.hex].includes(h), caps: ['chat'] }) };
+  const logs = [];
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: reg, now: () => clk.t, log: (m) => logs.push(m), outboundGuard: guard });
+  for (const p of [B, C]) store.setPeer(p.hex, { capable: true });
+  const made = svc.createMessage({ topic: 't', to: [B.hex, C.hex], text: SECRET });
+  return { clk, A: { hex, inbox, store, svc, logs, root }, B, C, made };
+}
+const outboxFor = (X, to) => X.A.inbox.outboxList((o) => o.to === to.hex && o.kind === 'thread-msg')[0];
+const sync = (X, who) => { X.clk.t += 11000; return X.A.svc.processControl({ id: sha256hex(`c${++seq}`), from: who.hex, body: JSON.stringify({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid${String(++seq).padStart(8, '0')}`, tid: X.made.tid, heads: [], want: [] }) }); };
+const served = (o) => o.out.flatMap((d) => JSON.parse(d.body).messages).length;
+const tests = []; const t = (n, f) => tests.push([n, f]);
+
+t('G1 batch: allow for B, quarantine for C -> C gets no entry, B unaffected, id-only log', () => {
+  const X = mk(({ to }) => (to === X_C ? { allow: false, reason: 'quarantine' } : { allow: true, reason: 'pass' }));
+  X_C = X.C.hex;
+  // A message that already reached B (relay_accepted) and is quarantined for C only (no manifest hold: the guard alone must stop it)
+  X.A.store.markRecipient(X.made.tid, X.made.mid, X.B.hex, 'relay_accepted');
+  const rc = sync(X, X.C); assert.equal(served(rc), 0, 'C must not receive the screened message via sync');
+  assert.ok(!X.A.logs.join('\n').includes(SECRET), 'text never logged');
+  const rb = sync(X, X.B); assert.equal(served(rb), 1, "B's copy unaffected");
+});
+let X_C = null;
+
+t('G1b batch: manifest-held copy is never served to that recipient', () => {
+  const X = mk(null);
+  X.A.store.markRecipient(X.made.tid, X.made.mid, X.B.hex, 'relay_accepted');
+  X.A.store.markRecipient(X.made.tid, X.made.mid, X.C.hex, 'held');
+  assert.equal(served(sync(X, X.C)), 0, 'held for C: not served to C');
+  assert.equal(served(sync(X, X.B)), 1);
+});
+
+t('G2 holdUnauthorized cannot overwrite a content_guard_quarantine (worker paused, CLI quarantines, worker resumes)', () => {
+  const X = mk(null);
+  const stale = outboxFor(X, X.C);                 // the worker's snapshot (pending), taken before the CLI acts
+  holdContentGuard({ inbox: X.A.inbox, store: X.A.store, o: stale });   // CLI quarantines
+  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: stale });   // worker resumes with the stale snapshot
+  const cur = X.A.inbox.outboxGet(stale.id);
+  assert.equal(cur.state, 'held'); assert.equal(cur.lastError, 'content_guard_quarantine');
+  assert.equal(claimOutbox(X.A.inbox, stale.id, { states: ['pending', 'held'] }), null, 'quarantine is never re-armed by a claim');
+});
+
+t('G2b a stale hold does not touch a record another sender already claimed/sent', () => {
+  const X = mk(null);
+  const stale = outboxFor(X, X.C);
+  const mine = claimOutbox(X.A.inbox, stale.id); assert.ok(mine);
+  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: stale });   // stale snapshot has no claimToken of the owner
+  assert.equal(X.A.inbox.outboxGet(stale.id).state, 'sending');
+  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: mine });    // the owner itself may hold
+  assert.equal(X.A.inbox.outboxGet(stale.id).state, 'held');
+});
+
+function cliProject(X) {
+  const project = mkdtempSync(join(tmpdir(), 'a2a-tguard-proj-'));
+  mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  return project;
+}
+t('G3 release: guard still blocks -> nothing changes; guard passes -> pending + audit; needs --reviewed', async () => {
+  const X = mk(null);
+  const project = cliProject(X);
+  // point the CLI at the SAME a2a root as X by using the same project dir
+  const root = inboxRootFor(project);
+  const inbox = new Inbox(root); const store = new ThreadStore(root);
+  const clk = { t: Date.now() }; const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: { status: () => ({ authorized: true, caps: ['chat'] }) }, now: () => Date.now() });
+  store.setPeer(X.C.hex, { capable: true });
+  const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
+  const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
+  holdContentGuard({ inbox, store, o });
+  const errs = []; const outs = [];
+  const run = (argv, guard) => runCli(argv, { out: (s) => outs.push(s), err: (s) => errs.push(s), guard });
+  assert.equal(await run(['release', o.id, '--project', project], () => ({ allow: true })), 2, 'needs --reviewed');
+  assert.equal(inbox.outboxGet(o.id).state, 'held');
+  assert.equal(await run(['release', o.id, '--reviewed', '--project', project], () => ({ allow: false, reason: 'quarantine' })), 2);
+  assert.equal(inbox.outboxGet(o.id).state, 'held', 'guard still blocks: unchanged');
+  assert.equal(await run(['release', o.id, '--reviewed', '--project', project], () => ({ allow: true, reason: 'pass' })), 0);
+  const cur = inbox.outboxGet(o.id); assert.equal(cur.state, 'pending'); assert.equal(cur.lastError, undefined);
+  assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'pending');
+  assert.ok(errs.some((e) => /AUDIT/.test(e)) && !errs.concat(outs).join('\n').includes(SECRET));
+  // a non-quarantined record is refused
+  assert.equal(await run(['release', o.id, '--reviewed', '--project', project], () => ({ allow: true })), 2);
+});
+
+let failed = 0;
+for (const [name, fn] of tests) { try { await fn(); console.log(`PASS ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n  ${(e && e.stack) || e}`); } }
+console.log(failed ? `${failed} FAILED` : 'ALL PASSED'); process.exit(failed ? 1 : 0);

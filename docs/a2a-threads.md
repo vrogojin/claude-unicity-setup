@@ -112,7 +112,7 @@ mechanism; the worker turns that answer into a signed, pinned thread reply autom
 
 * Turn it on or off with `thread.enabled` in `a2a-wake.json` and restart the worker. Off = today's behaviour.
 * Health: `node <clone>/lib/a2a-doctor.mjs --project .` gains a `threads` section and four codes (section 7.3).
-* Day-to-day: `a2a-thread.sh list|show|gaps|pending|resend|verify`. `a2a-thread.sh peer <peer> --capable|--legacy` overrides
+* Day-to-day: `a2a-thread.sh list|show|gaps|pending|resend|release|verify`. `a2a-thread.sh peer <peer> --capable|--legacy` overrides
   what we believe about a peer (section 7.1).
 * Nothing is ever widened: authorization is still the default-deny registry, and threads add only restrictions
   (restricted threads, never sending to unauthorized participants).
@@ -555,6 +555,7 @@ any unique hex prefix of 4 or more characters.
 | `show <tid> [--text]` | topological view: mid8, author8, ISO ts, kind, ledger state (`own`, or the ledger state, or `not_delivered`), flags (`genesis`, `own`, `gap:N`, `re:<mid8>`, `head`), missing parents as `MISSING`; `--text` adds a 200-character excerpt with control characters removed |
 | `gaps [tid]` | placeholders: thread, mid8, `citedBy`, `firstReferencedAt`, `lost` |
 | `pending` | undelivered (mid, recipient) pairs: state (`pending`, `relay_accepted`, non-final `failed`), age, attempts (a `held` recipient is done for the store and is not listed; `resend` still finds it through its outbox record) |
+| `release <outboxId> --reviewed` | operator release of a `content_guard_quarantine` record: re-screens the text, re-arms it only if the guard passes |
 | `resend [--tid T] [--all]` | re-arm and send pending/failed pairs (identical bytes, never a new outbox record) and `held` ones whose recipient is an authorized `chat` peer again; `--all` also re-sends pairs awaiting a receipt |
 | `list --with <peer>` | only the threads a peer (hex, npub or registry name) takes part in; use it to decide extend vs start |
 | `peer <hex\|npub\|name> --capable\|--legacy` | record whether a peer speaks threads (exactly one flag required) |
@@ -771,7 +772,16 @@ converted like any queued item.
   multi-line or unparseable output) blocks. If `sif-guard.sh` is missing the send is allowed only when sif is not both enabled and required
   (a fresh install without sif config still sends). A blocked message is recorded as an outbox record `held` with
   `lastError: content_guard_quarantine` (visible in `a2a-doctor` as `outbox_held`), the thread recipient is marked `held`, the CLI prints a
-  "NOT SENT" message and exits 2. Control traffic (`a2a.thread.sync|batch`, receipts) carries ids and stage names only and is not screened.
+  "NOT SENT" message and exits 2. Receipts and `a2a.thread.sync` requests carry ids only. `a2a.thread.batch` recovery
+  responses carry COMPLETE message envelopes (text and topic), so they are screened **per requester**: before a message is placed in a batch
+  for requester R, its text is screened through the same guard with principal R, and a message the guard blocks is omitted (R sees a gap,
+  as for any message we cannot serve; the log names the message id only). A message whose copy for R is `held` in our manifest is never
+  served to R either. A message held for C stays out of C's recovery even if B already received it.
+  **A held message must not be "corrected" by a follow-up that cites it:** a reply cites every head you know (`_frontier` parents), so
+  receivers would wait for the held parent and deliver with a GAP. Start a NEW thread with the corrected text instead, or, after you have
+  reviewed the text yourself, run `a2a-thread.sh release <outboxId> --reviewed`: it re-screens the text through the guard NOW, re-arms
+  the record (`pending`) only if the guard passes (otherwise it says so and changes nothing, never bypassing the guard), and logs an
+  audit line (id and action, no text). A hold is compare-and-set: a late authorization hold never overwrites a content-guard quarantine.
   Legacy kinds (plain reply, receipt) are unaffected.
 * **One outbox claim protocol.** The worker pump and the CLI both claim a record by moving `pending` to `sending` with `sendingAt` and a
   `claimToken` inside the per-record lock, then verify their token won. A `sending` claim older than 120 s belongs to a crashed
