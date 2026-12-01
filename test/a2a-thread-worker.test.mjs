@@ -130,6 +130,7 @@ await t('1. thread disabled => thread-bearing message is an ordinary message (no
     assert.equal(P.invokes(), 1);
     const pr = P.prompts()[0];
     assert.ok(!pr.includes('THREAD CONTEXT') && !pr.includes('<thread_context>') && !pr.includes('Thread note'), 'no thread block in prompt');
+    assert.ok(!pr.includes('THREAD RULES') && !pr.includes('LEGACY MESSAGE'), 'threads off => no rules, no legacy upgrade request');
     assert.ok(pr.includes('<peer_message') && pr.includes('CHALLENGE:one'));
     const r = replies(P); assert.equal(r.length, 1);
     assert.equal(r[0].to, P1.hex); assert.equal(r[0].env.thread, undefined, 'plain reply carries no thread header');
@@ -151,6 +152,9 @@ await t('2. enabled: genesis addressed to us => one turn, THREAD CONTEXT (safe t
     const pr = P.prompts()[0];
     assert.ok(pr.includes('THREAD CONTEXT') && pr.includes(hex8(g.tid)) && pr.includes('Participants:'));
     assert.ok(pr.includes(`${hex8(SELFX)}(you)`), 'self marked');
+    assert.match(pr, /Times \(UTC\): sent \d{4}-\d\d-\d\dT[\d:]+Z \(author's clock\), received by you \d{4}-\d\d-\d\dT[\d:]+Z\./, 'sent and received times shown');
+    assert.ok(pr.includes('THREAD RULES') && pr.includes('MUST belong to a thread'), 'standing rules shown');
+    assert.ok(!pr.includes('LEGACY MESSAGE'), 'a thread message is not legacy');
     const ci = pr.indexOf('<thread_context>');
     assert.ok(ci > 0 && pr.indexOf('SAFE-TOPIC-ZZ') > ci, 'topic only inside the fenced context, never in the trusted header');
     const header = pr.slice(pr.indexOf('THREAD CONTEXT'), ci);
@@ -171,6 +175,52 @@ await t('2. enabled: genesis addressed to us => one turn, THREAD CONTEXT (safe t
     // receipts: received + processing, inReplyTo = the thread mid
     const rc = receipts(P); assert.deepEqual(rc.map((x) => x.env.stage).sort(), ['processing', 'received']);
     assert.ok(rc.every((x) => x.env.inReplyTo === g.mid && x.to === P1.hex));
+  } finally { w.stop(); }
+});
+
+await t('2b. enabled: a legacy (thread-less) message wakes the agent with the upgrade-and-repeat instruction + the rules; its reply stays a plain reply', async () => {
+  const P = mkProject();
+  const id = sha(`legacy${++seq}`);
+  P.ib.put({ id, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(32), correlationId: 'c-legacy', receipts: true, text: 'CHALLENGE:legacy' }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false } });
+  const w = await mkWorker(P);
+  try {
+    assert.ok(await until(w, stageDone(P, id, 'replied')), 'replied');
+    const pr = P.prompts()[0];
+    assert.ok(pr.includes('LEGACY MESSAGE') && pr.includes('MUST strongly suggest that the peer upgrade and repeat its message properly'), 'legacy upgrade request');
+    assert.ok(pr.includes('THREAD RULES'), 'rules shown');
+    assert.ok(!pr.includes('THREAD CONTEXT'), 'no thread context for an orphan');
+    assert.ok(pr.indexOf('LEGACY MESSAGE') < pr.indexOf('<peer_message'), 'above the fenced peer text');
+  } finally { w.stop(); }
+});
+
+await t('2c. a thread header the gate rejects (bad signature) is NOT called legacy; a plain reply to our own --legacy send is not either; a plain reply to our thread message is', async () => {
+  const P = mkProject();
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:2c', topic: 'T2C' });
+  const env = JSON.parse(g.json); env.thread.sig = '00'.repeat(64);
+  const id = sha(`bad${++seq}`);
+  P.ib.put({ id, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify(env), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false } });
+  const w = await mkWorker(P);
+  try {
+    assert.ok(await until(w, stageDone(P, id, 'replied')), 'replied');
+    const pr = P.prompts()[0];
+    assert.ok(pr.includes('unusable thread header') && !pr.includes('LEGACY MESSAGE'), 'claimed-but-invalid header: note, not the legacy block');
+    assert.ok(pr.includes('until the peer has resent the message with a valid thread header') && /sent for you as a plain reply/.test(pr) && !pr.includes('signed reply pinned'), 'invalid header is no less restricted than a legacy message; rule 1 says plain reply');
+    const mkReply = (outConv, tag, outId, irt) => {
+      P.ib.outboundStage(outId, 'relay_accepted', { relayEventId: 'e' }, { to: P1.hex, convId: outConv, sent: 'q' });
+      const rid = sha(`rep${tag}${++seq}`);
+      P.ib.put({ id: rid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: tag.repeat(32).slice(0, 32), correlationId: 'c', inReplyTo: irt, text: `PLAINREPLY-${tag}` }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+      P.ib.stage(rid, 'classified'); P.ib.stage(rid, 'queued', { verdict: { wake: true, kind: 'a2a.reply', skill: '', inReplyTo: irt, noReply: true } });
+      return rid;
+    };
+    P.store.putThreadMeta('f'.repeat(64), { topic: 'x', participants: [SELFX, P1.hex].sort(), author: P1.hex, ts: 1000 });   // a real stored thread id
+    const MID = 'b'.repeat(64);   // thread sends are keyed sha256(mid|recipient); the peer's plain reply cites the mid
+    const r1 = mkReply('c-plain-convo', 'a', 'oa'.padEnd(32, '0'), 'oa'.padEnd(32, '0')); const r2 = mkReply('f'.repeat(64), 'b', sha(`${MID}|${P1.hex}`).slice(0, 32), MID);
+    assert.ok(await until(w, () => P.prompts().length >= 3), 'both replies delivered');
+    const p1 = P.prompts().find((x) => x.includes('PLAINREPLY-a')); const p2 = P.prompts().find((x) => x.includes('PLAINREPLY-b'));
+    assert.ok(!p1.includes('LEGACY MESSAGE'), 'reply to our own plain (--legacy) send is expected, not legacy');
+    assert.ok(p2.includes('LEGACY MESSAGE') && p2.includes('although you sent the original inside a thread'), 'plain reply to a thread message is flagged');
   } finally { w.stop(); }
 });
 
@@ -615,6 +665,19 @@ await t('18a. emit(): failure AFTER the pin never downgrades to a plain reply (o
   const r = replies(P); assert.equal(r.length, 1, 'exactly one reply'); assert.ok(r[0].env.thread && r[0].env.thread.tid === g.tid, 'it is the signed thread reply');
   assert.equal(P.ib.outboxList((o) => o.id === sha(`reply|${id}`).slice(0, 32)).length, 0, 'no plain-reply outbox record was created');
 });
+await t('18c. a transient thread-lock timeout is retried (still a signed thread reply), not downgraded to a plain reply', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:lockbusy' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  const orig = w.threads.prepareReply.bind(w.threads); let calls = 0;
+  w.threads.prepareReply = (rec, text) => { if (++calls <= 2) throw new Error('lock timeout: thread-xyz'); return orig(rec, text); };
+  try { assert.ok(await until(w, stageDone(P, id, 'replied'), 30000), 'replied after the retries'); } finally { w.stop(); }
+  assert.ok(calls >= 3, `retried (calls=${calls})`);
+  const r = replies(P); assert.equal(r.length, 1, 'exactly one reply'); assert.ok(r[0].env.thread && r[0].env.thread.tid === g.tid, 'signed thread reply, not plain');
+  assert.equal(P.ib.outboxList((o) => o.id === sha(`reply|${id}`).slice(0, 32)).length, 0, 'no plain-reply outbox record');
+});
+
 await t('18b. emit(): an authorization refusal (revoked author) sends NO reply at all (not even a plain one) and the ledger records why', async () => {
   const P = mkProject({ authorize: [P1] });
   const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:revoked' });

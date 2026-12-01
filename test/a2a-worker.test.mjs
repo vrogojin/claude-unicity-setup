@@ -14,7 +14,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
-import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
+import { Worker, loadWakeConfig, rollbackToManual } from '../lib/a2a-worker.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
@@ -404,6 +404,22 @@ console.log('\n── doctor (read-only) ──');
   });
   await t('doctor does not modify any record (read-only)', () => { assert.equal(state(P, 1), 'queued'); assert.equal(P.ib.outboxList().length, 0); });
 }
+
+await t('rollbackToManual is compare-and-set: a record a worker already claimed is left alone (no manual work item, no review stamp); a still-queued one is handed over exactly once', async () => {
+  const P = mkProject();
+  const mk = (n) => { const id = hex(60 + n); P.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: env(`rb${n}`, 'hello') }); P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', noReply: false } }); return id; };
+  const claimed = mk(1); const queued = mk(2);
+  assert.ok(P.ib.claim(claimed, { sessionKey: 'w' }), 'a worker claims the first record');
+  P.ib.stage(claimed, 'dispatched', {});
+  const saved = process.env.CLAUDE_PROJECT_DIR; process.env.CLAUDE_PROJECT_DIR = P.project;
+  try {
+    const moved = rollbackToManual(P.project);
+    assert.equal(moved, 1, 'only the still-queued record is handed over');
+    assert.equal(P.ib.get(claimed).state, 'dispatched', 'the claimed record keeps its worker state (not overwritten by review)');
+    assert.equal(P.ib.get(queued).state, 'review'); assert.equal(P.ib.get(queued).reason, 'rolled_back_to_manual');
+    assert.equal(rollbackToManual(P.project), 0, 'idempotent');
+  } finally { if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR; else process.env.CLAUDE_PROJECT_DIR = saved; }
+});
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

@@ -459,6 +459,13 @@ await t('status/doctor surfaces: bridge alive, deliveries counted, unread pointe
 });
 await t('pointerText is stable and short enough for a model to copy verbatim', () => { const p = pointerText({ peer8: 'aaaaaaaa', id: 'a'.repeat(64) }); assert.ok(p.length < 620, String(p.length)); assert.ok(!/[^\x20-\x7e\n]/.test(p)); });
 
+await t('createOnceFile: first writer wins with a COMPLETE file, second gets false, no temporaries left, readers never see a partial file', async () => {
+  const { createOnceFile } = await import('../lib/a2a-bridge-lib.mjs'); const { mkdtempSync, readdirSync, readFileSync: rf, rmSync: rm } = await import('node:fs'); const { tmpdir: td } = await import('node:os'); const { join: jn } = await import('node:path');
+  const d = mkdtempSync(jn(td(), 'cof-')); const p = jn(d, 'a.json');
+  assert.equal(createOnceFile(p, '{"x":1}'), true); assert.equal(createOnceFile(p, '{"x":2}'), false); assert.equal(rf(p, 'utf-8'), '{"x":1}');
+  assert.deepEqual(readdirSync(d), ['a.json']); rm(d, { recursive: true, force: true });
+});
+
 bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

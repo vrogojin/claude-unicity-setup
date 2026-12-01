@@ -53,7 +53,7 @@ WORKITEMS_DIR="$STATE_DIR/agent-workitems"
 QUARANTINE_DIR="$STATE_DIR/agent-quarantine"
 DEFERRED_DIR="$STATE_DIR/agent-deferred"
 SIF_GUARD="$HOOK_DIR/sif-guard.sh"
-LOCK="$STATE_FILE.classify.lock"
+LOCK="$STATE_FILE.lock"   # the SAME lock on-dm.sh / on-group-message.sh take to append: two writers with different locks lose messages (stamp rewrite drops a concurrent append)
 mkdir -p "$WORKITEMS_DIR" "$QUARANTINE_DIR" 2>/dev/null || true
 
 # Durable lifecycle ledger (lib/a2a-inbox.mjs). Located next to the transport helper, exactly as
@@ -578,7 +578,8 @@ done 3<<< "$UNCLASSIFIED_MSGS"
 #     so a concurrent append by the daemon is never clobbered) ---
 if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
   (
-    _pflock "$LOCK" 5 2>/dev/null || true
+    # never run the read-modify-write without the lock: on timeout skip the stamp (the messages stay unclassified and are stamped on the next pass)
+    _pflock "$LOCK" 5 2>/dev/null || exit 75
     if [ -f "$STATE_FILE" ]; then
       TMP="$STATE_FILE.tmp.$$"
       if jq --argjson stamps "$STAMPS" '

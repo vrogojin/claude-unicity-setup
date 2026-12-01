@@ -463,5 +463,31 @@ await t('held re-arm (CLI): resend leaves a held recipient untouched (no claim, 
   assert.equal(P.store.getOutManifest(out.tid, out.mid).state[P1].state, 'relay_accepted');
 });
 
+await t('plain send is refused when threads are enabled (exit 2, guidance), allowed with --legacy, and unchanged when threads are off', async () => {
+  const P = mkProject();
+  const r = P.send(['--to', P1, '--text', 'hello']);
+  assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /every message must belong to a thread/); assert.match(r.stderr, /--reply-to/); assert.match(r.stderr, /--legacy/);
+  assert.equal(P.sent().length, 0, 'nothing reached the transport'); assert.equal(P.ib.outboundList ? P.ib.outboundList().length : 0, 0);
+  const l = P.send(['--to', P1, '--legacy', '--text', 'hello legacy']);
+  assert.equal(l.status, 0, l.stderr); assert.equal(P.sent().length, 1);
+  const off = mkProject({ thread: { enabled: false } });
+  const o = off.send(['--to', P1, '--text', 'hello']); assert.equal(o.status, 0, o.stderr); assert.equal(off.sent().length, 1);
+});
+
+await t('CLI list --with <peer> shows only the threads that peer takes part in (hex or registry name); unknown peer exits 2', async () => {
+  const P = mkProject();
+  const s = seedPeerThread(P, {});
+  const withP1 = JSON.parse((await cli(P, 'list', '--with', P1, '--json')).out).threads;
+  assert.equal(withP1.length, 1); assert.equal(withP1[0].tid, s.tid); assert.ok(!('_parts' in withP1[0]));
+  const byName = JSON.parse((await cli(P, 'list', '--with', 'peer-1', '--json')).out).threads; assert.equal(byName.length, 1);
+  const none = JSON.parse((await cli(P, 'list', '--with', P2, '--json')).out).threads; assert.equal(none.length, 0);
+  assert.equal((await cli(P, 'list', '--with', 'nobody-at-all')).code, 2);
+  assert.equal((await cli(P, 'list', '--with')).code, 2, 'missing value is refused, not "list everything"');
+  assert.equal((await cli(P, 'list', '--with', '--json')).code, 2);
+  const g = seedPeerThread(mkProject(), { missingParent: true });   // sanity: partial thread seeds still work
+  const P3 = mkProject(); const s3 = seedPeerThread(P3, { missingParent: true });
+  const partial = JSON.parse((await cli(P3, 'list', '--with', P1, '--json')).out).threads; assert.equal(partial.length, 1, 'a thread with a missing parent is still found by its author/addressees');
+});
+
 console.log(failed ? `\n${failed} FAILED` : `\nall passed${skipped ? ` (${skipped} skipped)` : ''}`);
 process.exit(failed ? 1 : 0);

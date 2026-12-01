@@ -272,11 +272,17 @@ a2a_ingest() {  # ingest-redeem|ingest-grant|ingest-deny  --from H --body J
 # STDIN to the helper (never argv — mirrors rc_emit's secret-safe send).
 # ══════════════════════════════════════════════════════════════════════════════════════
 a2a_dm() {
-  local intro=1 ; local to="" ; local body_file="" ; local -a words=()
+  local intro=1 ; local to="" ; local body_file="" ; local dash=0 ; local -a words=()
   while [ $# -gt 0 ]; do case "$1" in
     --no-intro)  intro=0; shift;;
     --body-file) body_file="${2:-}"; shift; [ $# -gt 0 ] && shift;;
+    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -). It used to be stored as a literal word.
+    -) if [ -z "$to" ]; then to="$1"; else dash=1; fi; shift;;
     *) if [ -z "$to" ]; then to="$1"; else words+=("$1"); fi; shift;; esac; done
+  if [ "$dash" = 1 ]; then
+    [ "${#words[@]}" -eq 0 ] && [ -z "$body_file" ] || { _a2a_err "a2a dm: a bare '-' (read stdin) cannot be combined with message words or --body-file"; return 1; }
+    body_file="-"
+  fi
   [ -n "$to" ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
   # Message body from EITHER positional words OR --body-file <path> ('-'/'/dev/stdin' = stdin);
   # never both. Mirrors sphere-helper send-dm's --body-file|stdin (avoids flag text sent literally).
@@ -289,7 +295,7 @@ a2a_dm() {
       [ -f "$body_file" ] || { _a2a_err "a2a dm: --body-file '$body_file' not found"; return 1; }
       msg="$(cat -- "$body_file")"
     fi
-    [ -n "$msg" ] || { _a2a_err "a2a dm: empty message body from --body-file"; return 1; }
+    [ -n "$msg" ] || { _a2a_err "a2a dm: empty message body (stdin or --body-file) — nothing sent"; return 1; }
   else
     [ "${#words[@]}" -gt 0 ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
     msg="${words[*]}"
@@ -307,8 +313,11 @@ a2a_dm() {
     [ "$dec" = "quarantine" ] && { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
   fi
   local id; id="$(_a2a_identity)"
-  if printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" >/dev/null 2>&1; then
-    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')"
+  local sres sev sconf
+  if sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)"; then
+    # Say what the transport actually reported: a submission is not the recipient's ingestion. event id (when the helper gives one) + whether the relay confirmed storing it.
+    sev="$(printf '%s' "$sres" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"; sconf="$(printf '%s' "$sres" | jq -r 'if .relay_confirmed == true then "relay-confirmed" else "submitted, relay not confirmed" end' 2>/dev/null)"
+    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')${sev:+ event ${sev}…}${sconf:+ [${sconf}; this command cannot confirm the recipient inbox received it]}"
   else
     _a2a_err "send failed (transport). Try: a2a verify"; return 1
   fi

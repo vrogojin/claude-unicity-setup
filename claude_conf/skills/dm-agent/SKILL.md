@@ -64,7 +64,7 @@ and its actual role, so the remote knows who is reaching out and why.
    (reasons: …). Not sent." and stop. (With SIF disabled/keyless this returns `pass`, so
    it is a no-op on dev.)
 
-5. Send it:
+5. Send it. **If A2A threads are enabled** (`"thread": {"enabled": true}` in `.claude/agent/a2a-wake.json`) and the recipient is an authorized peer, do NOT use the raw helper below: every message must belong to a thread and reference what it answers. Use the `a2a-thread` skill (`$SEND --thread <tid> --reply-to <mid>` to continue, `$SEND --new-thread --topic "<phrase>" --to <peer>` to begin; `a2a-thread.sh list --with <peer>` first). The raw helper is for first contact with a peer that is not authorized yet, or a peer that cannot speak threads.
    ```bash
    node "$CLAUDE_PROJECT_DIR/../lib/sphere-helper.mjs" send-dm \
      "<recipient-npub>" "<final-message>" \
