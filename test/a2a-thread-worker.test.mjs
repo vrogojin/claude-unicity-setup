@@ -665,6 +665,19 @@ await t('18a. emit(): failure AFTER the pin never downgrades to a plain reply (o
   const r = replies(P); assert.equal(r.length, 1, 'exactly one reply'); assert.ok(r[0].env.thread && r[0].env.thread.tid === g.tid, 'it is the signed thread reply');
   assert.equal(P.ib.outboxList((o) => o.id === sha(`reply|${id}`).slice(0, 32)).length, 0, 'no plain-reply outbox record was created');
 });
+await t('18c. a transient thread-lock timeout is retried (still a signed thread reply), not downgraded to a plain reply', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:lockbusy' });
+  const id = recvT(P, P1, g);
+  const w = await mkWorker(P);
+  const orig = w.threads.prepareReply.bind(w.threads); let calls = 0;
+  w.threads.prepareReply = (rec, text) => { if (++calls <= 2) throw new Error('lock timeout: thread-xyz'); return orig(rec, text); };
+  try { assert.ok(await until(w, stageDone(P, id, 'replied'), 30000), 'replied after the retries'); } finally { w.stop(); }
+  assert.ok(calls >= 3, `retried (calls=${calls})`);
+  const r = replies(P); assert.equal(r.length, 1, 'exactly one reply'); assert.ok(r[0].env.thread && r[0].env.thread.tid === g.tid, 'signed thread reply, not plain');
+  assert.equal(P.ib.outboxList((o) => o.id === sha(`reply|${id}`).slice(0, 32)).length, 0, 'no plain-reply outbox record');
+});
+
 await t('18b. emit(): an authorization refusal (revoked author) sends NO reply at all (not even a plain one) and the ledger records why', async () => {
   const P = mkProject({ authorize: [P1] });
   const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:revoked' });
