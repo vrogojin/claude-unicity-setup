@@ -122,29 +122,42 @@ if [ "$NEW_COUNT" -eq 0 ] 2>/dev/null; then
 fi
 
 # --- Merge into state file ---
-if [ -f "$STATE_FILE" ]; then
-  CURRENT=$(cat "$STATE_FILE")
-else
-  CURRENT='{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}'
-fi
-
 # Cap the retained history so the shared state file cannot grow without bound (an
 # append-only .messages array was a measured O(n) leak: MB-scale files + a per-message
 # jq storm in classify-inbound.sh → 30s ingest timeouts). Keep the newest N (default 500;
 # override AGENT_MESSAGES_MAX). Trimmed-off messages are already classified/acted-on.
 CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
 
-# Merge: append new messages, update counts, then trim to the newest CAP.
-MERGED=$(echo "$CURRENT" | jq \
-  --argjson new_msgs "$(echo "$POLL_RESULT" | jq '.messages')" \
-  --argjson cap "$CAP" \
-  '.messages += $new_msgs |
-   .unread = true |
-   .unread_count = (.unread_count + ($new_msgs | length)) |
-   .priority_count = (.priority_count + ($new_msgs | map(select(.priority == true)) | length)) |
-   .messages |= .[-$cap:]')
-
-echo "$MERGED" > "$STATE_FILE"
+# The read-merge-write takes the SAME lock the intake hooks, the classifier and a2a.sh take ($STATE_FILE.lock) and reads CURRENT fresh
+# under it; an unlocked rewrite here could erase a message the daemon appended in between. On lock timeout nothing is written and the
+# last-OK floor is rolled back so the next poll re-fetches this window.
+. "$HOOK_DIR/pflock.sh" 2>/dev/null || true
+NEW_MSGS="$(echo "$POLL_RESULT" | jq -c '.messages')"
+MERGE_LOCK="$STATE_FILE.lock"
+(
+  _pflock "$MERGE_LOCK" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-comms-check: lock timeout on $STATE_FILE — poll NOT merged" >&2; exit 75; }
+  if [ -f "$STATE_FILE" ]; then
+    CURRENT=$(cat "$STATE_FILE")
+    echo "$CURRENT" | jq -e . >/dev/null 2>&1 || { echo "agent-comms-check: $STATE_FILE is not valid JSON — poll NOT merged" >&2; exit 70; }
+  else
+    CURRENT='{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}'
+  fi
+  # Merge: append new messages, update counts, then trim to the newest CAP.
+  MERGED=$(echo "$CURRENT" | jq \
+    --argjson new_msgs "$NEW_MSGS" \
+    --argjson cap "$CAP" \
+    '.messages += $new_msgs |
+     .unread = true |
+     .unread_count = (.unread_count + ($new_msgs | length)) |
+     .priority_count = (.priority_count + ($new_msgs | map(select(.priority == true)) | length)) |
+     .messages |= .[-$cap:]') || exit 70
+  echo "$MERGED" > "$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.tmp.$$"; exit 74; }
+) 9>"$MERGE_LOCK" || {
+  MRC=$?
+  # roll the lookback floor back so the un-merged window is polled again
+  [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null || true
+  exit "$MRC"
+}
 
 # --- Route newly-merged messages through the authorization classifier (DEFAULT-DENY) ---
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then

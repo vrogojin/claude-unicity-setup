@@ -225,8 +225,17 @@ await t('claim: a running worker pump is not double-sent (state sending is skipp
   P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
   assert.ok(claimOutbox(P.ib, id)); assert.equal(P.ib.outboxList((o) => o.state === 'pending').length, 0);
   assert.equal(claimOutbox(P.ib, id), null);                                   // second claimer loses
+  // a LIVE same-host sender (this process) that went quiet for 10 minutes keeps its claim: age alone does not prove a crash
   P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - 10 * 60 * 1000; return x; });
-  assert.ok(claimOutbox(P.ib, id));                                            // crashed sender: reclaimable
+  assert.equal(claimOutbox(P.ib, id), null, 'live holder is not stolen from on age alone');
+  // ...unless it has been silent for over an hour (hung)
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - 2 * 3600 * 1000; return x; });
+  assert.ok(claimOutbox(P.ib, id), 'a holder silent for over an hour is considered hung');
+  // crashed sender (dead pid on this host) or a claim without identity: reclaimable after CLAIM_STALE_MS
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - 10 * 60 * 1000; x.claimPid = 999999; return x; });
+  assert.ok(claimOutbox(P.ib, id), 'dead pid: reclaimable');
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - 10 * 60 * 1000; delete x.claimPid; delete x.claimHost; return x; });
+  assert.ok(claimOutbox(P.ib, id), 'claim without identity (older build): reclaimable by age');
 });
 
 await t('a record owned by another LIVE sender is reported queued (exit 0), not failed; a stuck/other state is still an error', async () => {

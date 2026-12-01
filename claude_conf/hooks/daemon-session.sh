@@ -127,7 +127,8 @@ ds_start() {
   # Serialize the check-then-start so two concurrent SessionStarts don't both spawn.
   local lock; lock="$(_ds_state_dir)/daemon-session.lock"
   (
-    _pflock "$lock" 5 2>/dev/null || true
+    # never run the check-then-start unlocked: on timeout another session is already starting the daemon (its pidfile is create-once, so a double start is harmless but pointless)
+    _pflock "$lock" 5 2>/dev/null || { _ds_log "daemon start lock busy — another session is starting it"; exit 0; }
     if _ds_daemon_running; then
       if [ "$A2A_DAEMON_RESTART_ON_START" = "1" ]; then
         _ds_log "daemon already running — restarting to pick up fresh config (A2A_DAEMON_RESTART_ON_START=1)"

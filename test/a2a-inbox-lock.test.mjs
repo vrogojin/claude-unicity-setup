@@ -45,8 +45,8 @@ await t('crashed holder (dead pid, this host) + 8 contenders x 12 rounds: exactl
     assert.deepEqual(r.codes, Array(8).fill(0), `round ${i}`); assert.equal(r.overlaps, 0, `overlap in round ${i}`); assert.equal(r.count, 8, `lost update in round ${i}`);
   }
 });
-await t('expired holder (live pid but older than staleMs) is stolen exactly once under contention', async () => {
-  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 120000, token: 'old' })); });
+await t('wedged holder (live pid, lock older than the absolute bound of 1 h) is stolen exactly once under contention', async () => {
+  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 2 * 3600000, token: 'old' })); });
   assert.deepEqual(r.codes, Array(8).fill(0)); assert.equal(r.overlaps, 0); assert.equal(r.count, 8);
 });
 await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer) is recovered', async () => {

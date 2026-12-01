@@ -41,6 +41,54 @@ TC_REGISTRY="$TC_HOOK_DIR/agent-registry.sh"
 TC_SIF="$TC_HOOK_DIR/sif-guard.sh"
 
 now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+
+# --- Portable UTC timestamp arithmetic (pure bash 3.2 integer math; no GNU `date -d`) --------
+# BSD/macOS `date` has no -d, so a `date -d` parse used to yield epoch 0 (= "expired") and
+# creation fell back to "now": a live coordinator could be displaced. These helpers use only
+# integer arithmetic (days-from-civil), so GNU, BSD and busybox behave identically.
+_tc_days_from_civil() {  # y m d -> days since 1970-01-01
+  local y=$((10#$1)) m=$((10#$2)) d=$((10#$3)) era yoe doy doe
+  [ "$m" -le 2 ] && y=$((y-1))
+  if [ "$y" -ge 0 ]; then era=$((y/400)); else era=$(((y-399)/400)); fi
+  yoe=$((y-era*400))
+  if [ "$m" -gt 2 ]; then doy=$(( (153*(m-3)+2)/5 + d-1 )); else doy=$(( (153*(m+9)+2)/5 + d-1 )); fi
+  doe=$((yoe*365+yoe/4-yoe/100+doy))
+  printf '%s' $((era*146097+doe-719468))
+}
+_tc_civil_from_days() {  # days -> "Y M D"
+  local z=$(($1+719468)) era doe yoe y doy mp d m
+  if [ "$z" -ge 0 ]; then era=$((z/146097)); else era=$(((z-146096)/146097)); fi
+  doe=$((z-era*146097))
+  yoe=$(((doe-doe/1460+doe/36524-doe/146096)/365))
+  y=$((yoe+era*400))
+  doy=$((doe-(365*yoe+yoe/4-yoe/100)))
+  mp=$(((5*doy+2)/153))
+  d=$((doy-(153*mp+2)/5+1))
+  if [ "$mp" -lt 10 ]; then m=$((mp+3)); else m=$((mp-9)); fi
+  [ "$m" -le 2 ] && y=$((y+1))
+  printf '%s %s %s' "$y" "$m" "$d"
+}
+# _tc_iso_to_epoch <YYYY-MM-DDTHH:MM:SS[.fff]Z>  -> epoch seconds on stdout; non-zero on ANY parse failure.
+_tc_iso_to_epoch() {
+  local re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?Z$'
+  [[ "${1:-}" =~ $re ]] || return 1
+  local Y=$((10#${BASH_REMATCH[1]})) M=$((10#${BASH_REMATCH[2]})) D=$((10#${BASH_REMATCH[3]}))
+  local h=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) se=$((10#${BASH_REMATCH[6]}))
+  { [ "$M" -ge 1 ] && [ "$M" -le 12 ] && [ "$D" -ge 1 ] && [ "$D" -le 31 ] && [ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$se" -le 60 ]; } || return 1
+  local days; days="$(_tc_days_from_civil "$Y" "$M" "$D")" || return 1
+  printf '%s' $((days*86400+h*3600+mi*60+se))
+}
+# _tc_epoch_to_iso <epoch>  -> YYYY-MM-DDTHH:MM:SSZ
+_tc_epoch_to_iso() {
+  local e="$1" days rem y m d
+  [[ "$e" =~ ^-?[0-9]+$ ]] || return 1
+  days=$((e/86400)); rem=$((e%86400)); if [ "$rem" -lt 0 ]; then rem=$((rem+86400)); days=$((days-1)); fi
+  read -r y m d <<<"$(_tc_civil_from_days "$days")"
+  printf '%04d-%02d-%02dT%02d:%02d:%02dZ' "$y" "$m" "$d" $((rem/3600)) $((rem%3600/60)) $((rem%60))
+}
+# _tc_iso_plus_seconds <seconds>  -> now+seconds as ISO (fails on a non-numeric argument; never silently "now").
+_tc_iso_plus_seconds() { [[ "${1:-}" =~ ^-?[0-9]+$ ]] || return 1; _tc_epoch_to_iso $(( $(date -u +%s) + $1 )); }
+_tc_iso_plus_hours()   { [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1; _tc_iso_plus_seconds $(( $1 * 3600 )); }
 _tc_uuid() {
   if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'; return; fi
   # portable fallback
@@ -94,16 +142,50 @@ team_dir() { printf '%s/%s' "$(team_root)" "$1"; }
 _tc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 
 # Atomic locked read-modify-write of a JSON file in a team dir.
-# _tc_write <file> <jq-filter> [jq-args...]
-_tc_write() {
+# _tc_write <file> <jq-filter> [jq-args...]        (an absent file starts as {})
+# _tc_write_i <init-json> <file> <jq-filter> ...   (an absent file starts as <init-json>)
+# FAIL CLOSED: the lock is mandatory. On a lock timeout the write is NOT performed and a
+# non-zero status is returned (callers must propagate it / not mark the driving event seen).
+# Initialization of a missing file happens UNDER the lock (tmp + rename, re-checked), so a
+# slow initializer can never erase an entry another writer committed in between.
+_tc_write_i() {
+  local init="$1"; shift
   local f="$1"; shift
   local filter="$1"; shift
   local dir; dir="$(dirname "$f")"; _tc_ensure_dir "$dir"
-  [ -f "$f" ] || printf '{}' > "$f"
   local lock="$f.lock" tmp="$f.tmp.$$"
   (
-    _pflock "$lock" 5 2>/dev/null || true
-    if jq "$@" "$filter" "$f" > "$tmp" 2>/dev/null; then mv "$tmp" "$f"; else rm -f "$tmp"; return 1; fi
+    _pflock "$lock" "${TC_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "ERR: lock timeout on $f" >&2; exit 3; }
+    if [ ! -f "$f" ]; then
+      printf '%s' "$init" > "$tmp.init" 2>/dev/null && mv "$tmp.init" "$f" 2>/dev/null || { rm -f "$tmp.init"; exit 1; }
+    fi
+    if jq "$@" "$filter" "$f" > "$tmp" 2>/dev/null; then mv "$tmp" "$f"; else rm -f "$tmp"; exit 1; fi
+  ) 9>"$lock"
+}
+_tc_write() { _tc_write_i '{}' "$@"; }
+
+# Create <file> with <content> only if it does not exist yet: complete tmp file + no-replace
+# link (EEXIST if it already exists), so an initializer can never erase committed state.
+_tc_init_file() {  # _tc_init_file <file> <content>
+  local f="$1" tmp="$1.init.$$.$RANDOM"
+  [ -f "$f" ] && return 0
+  _tc_ensure_dir "$(dirname "$f")"
+  printf '%s' "$2" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  ln "$tmp" "$f" 2>/dev/null; rm -f "$tmp"
+  [ -f "$f" ]
+}
+
+# Team-level mutex. Serializes every operation that validates team state (epoch / holder /
+# lease expiry / seen-set) and then writes based on it, so the check and the write are one
+# transaction. Lock order is always team.lock -> <file>.lock; nothing under a file lock takes
+# team.lock. Runs "$@" in a subshell with the lock held; fails (75) on timeout.
+_tc_team_locked() {  # _tc_team_locked <teamId> <command...>
+  local id="$1"; shift
+  local d; d="$(team_dir "$id")"; _tc_ensure_dir "$d"
+  local lock="$d/team.lock"
+  (
+    _pflock "$lock" "${TC_TEAM_LOCK_TIMEOUT:-20}" 2>/dev/null || { echo "ERR: team lock timeout for $id" >&2; exit 75; }
+    "$@"
   ) 9>"$lock"
 }
 
@@ -149,7 +231,11 @@ team_enqueue_event() {
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
        kind:$kind, team:$team, task:$task, epoch:$epoch, envelope:$env,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
-    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
+    || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
+  # Create-once: publish the COMPLETE temp file with a no-replace link. A racing producer (or a
+  # consumer that already flipped the record to "done") can never be overwritten back to "queued".
+  if ln "$ef.tmp.$$" "$ef" 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
+  else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
   printf '%s' "$eid"
 }
 
@@ -161,19 +247,20 @@ team_lamport_next() {
   local d; d="$(team_dir "$1")"; _tc_ensure_dir "$d"
   local f="$d/lamport" cur next
   (
-    _pflock "$f.lock" 5 2>/dev/null || true
-    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [ -n "$cur" ] || cur=0
-    next=$((cur+1)); printf '%s' "$next" > "$f"; printf '%s' "$next"
+    _pflock "$f.lock" "${TC_LOCK_TIMEOUT:-5}" 2>/dev/null || exit 3   # fail closed: never advance the clock unlocked
+    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+    next=$((cur+1)); printf '%s' "$next" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$next"
   ) 9>"$f.lock"
 }
 team_lamport_observe() {  # bump local clock to max(local, incoming)+1
   local d; d="$(team_dir "$1")"; _tc_ensure_dir "$d"
   local f="$d/lamport" cur inc="${2:-0}" nv
+  [[ "$inc" =~ ^[0-9]+$ ]] || inc=0
   (
-    _pflock "$f.lock" 5 2>/dev/null || true
-    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [ -n "$cur" ] || cur=0
+    _pflock "$f.lock" "${TC_LOCK_TIMEOUT:-5}" 2>/dev/null || exit 3
+    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
     [ "$inc" -gt "$cur" ] 2>/dev/null && cur="$inc"
-    nv=$((cur+1)); printf '%s' "$nv" > "$f"; printf '%s' "$nv"
+    nv=$((cur+1)); printf '%s' "$nv" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$nv"
   ) 9>"$f.lock"
 }
 team_seen_check() {  # exit 0 if already seen
@@ -182,20 +269,26 @@ team_seen_check() {  # exit 0 if already seen
 }
 team_seen_mark() {
   local f; f="$(team_dir "$1")/seen.json"; _tc_ensure_dir "$(dirname "$f")"
-  [ -f "$f" ] || printf '{"ids":[]}' > "$f"
-  _tc_write "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$2"
+  _tc_write_i '{"ids":[]}' "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$2"
 }
 
 # ============================================================================
 # Team lifecycle
 # ============================================================================
+_tc_publish_team_json() {  # <tmp> <dest> — rename under the dest's write lock; fail closed on timeout
+  local t="$1" dst="$2"
+  ( _pflock "$dst.lock" 5 2>/dev/null || exit 3; mv "$t" "$dst" ) 9>"$dst.lock" || { rm -f "$t"; echo "ERR: could not publish $dst" >&2; return 1; }
+}
 team_create() {  # team_create <teamId> <goal> [ttl_hours]
   local id="$1" goal="$2" ttl="${3:-168}"
   local d; d="$(team_dir "$id")"; _tc_ensure_dir "$d/knowledge"
   local me_npub me_name
   me_npub="$(team_self_npub)"; me_name="$(team_self_name)"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
-  cat > "$d/team.json" <<JSON
+  local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl-hours '$ttl'" >&2; return 1; }
+  # team.json is published atomically (complete tmp + rename) under its own write lock so a concurrent
+  # _tc_write reader/writer never sees a half-written file.
+  local _tj="$d/team.json" _tt="$d/team.json.new.$$"
+  cat > "$_tt" <<JSON
 {
   "teamId": $(jq -Rn --arg v "$id" '$v'),
   "goal": $(jq -Rn --arg v "$goal" '$v'),
@@ -211,9 +304,8 @@ team_create() {  # team_create <teamId> <goal> [ttl_hours]
   "createdByNpub": $(jq -Rn --arg v "$me_npub" '$v')
 }
 JSON
-  printf '[]' > "$d/tasks.json"
-  printf '{"ids":[]}' > "$d/seen.json"
-  printf '0' > "$d/lamport"
+  _tc_publish_team_json "$_tt" "$_tj" || return 1
+  _tc_init_file "$d/tasks.json" '[]' && _tc_init_file "$d/seen.json" '{"ids":[]}' && _tc_init_file "$d/lamport" '0' || return 1
   team_render "$id" >/dev/null 2>&1 || true
   cat "$d/team.json"
 }
@@ -234,8 +326,11 @@ team_join() {  # join a team from an invite. Flags OR positional:
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=168
   local d; d="$(team_dir "$id")"; _tc_ensure_dir "$d/knowledge"
   local me_npub; me_npub="$(team_self_npub)"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
-  cat > "$d/team.json" <<JSON
+  local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl-hours '$ttl'" >&2; return 1; }
+  # team.json is published atomically (complete tmp + rename) under its own write lock so a concurrent
+  # _tc_write reader/writer never sees a half-written file.
+  local _tj="$d/team.json" _tt="$d/team.json.new.$$"
+  cat > "$_tt" <<JSON
 {
   "teamId": $(jq -Rn --arg v "$id" '$v'),
   "goal": $(jq -Rn --arg v "$goal" '$v'),
@@ -251,9 +346,8 @@ team_join() {  # join a team from an invite. Flags OR positional:
   "selfNpub": $(jq -Rn --arg v "$me_npub" '$v')
 }
 JSON
-  printf '[]' > "$d/tasks.json"
-  printf '{"ids":[]}' > "$d/seen.json"
-  printf '0' > "$d/lamport"
+  _tc_publish_team_json "$_tt" "$_tj" || return 1
+  _tc_init_file "$d/tasks.json" '[]' && _tc_init_file "$d/seen.json" '{"ids":[]}' && _tc_init_file "$d/lamport" '0' || return 1
   team_render "$id" >/dev/null 2>&1 || true
   cat "$d/team.json"
 }
@@ -297,10 +391,10 @@ team_task_add() {  # --team <id> --subject S [--objective O --scope SC --artifac
     --scope) scope="$2"; shift 2;; --artifact) artifact="$2"; shift 2;; --accept) accept="$2"; shift 2;;
     --budget) budget="$2"; shift 2;; --blocked-by) blocked="$2"; shift 2;; *) shift;; esac; done
   [ -n "$id" ] && [ -n "$subject" ] || { echo "ERR: --team and --subject required" >&2; return 1; }
-  local f; f="$(team_dir "$id")/tasks.json"; [ -f "$f" ] || printf '[]' > "$f"
+  local f; f="$(team_dir "$id")/tasks.json"
   local tid; tid="t$(printf '%s' "$subject$(now_iso)$RANDOM" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local blockedjson; blockedjson="$(printf '%s' "$blocked" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
-  _tc_write "$f" '. + [ {
+  _tc_write_i '[]' "$f" '. + [ {
       taskId:$tid, subject:$subject, objective:$objective, exclusiveScope:$scope,
       artifactType:$artifact, acceptanceCriteria:$accept, effortBudget:$budget,
       blockedBy:$blocked, state:"todo", assigneeNpub:"", lease:null, bids:[],
@@ -338,12 +432,12 @@ team_ready_serialized() {
 
 _tc_task_patch() {  # <teamId> <taskId> <jq-expr operating on the task object as .>
   local f; f="$(team_dir "$1")/tasks.json"
-  _tc_write "$f" 'map(if .taskId==$tid then ('"$3"') else . end)' --arg tid "$2"
+  _tc_write_i '[]' "$f" 'map(if .taskId==$tid then ('"$3"') else . end)' --arg tid "$2"
 }
 
 team_open_cfp() {  # <teamId> <taskId> [deadline_iso]  → marks cfp, returns cfp envelope
   local id="$1" tid="$2" dl="${3:-}"
-  [ -n "$dl" ] || dl="$(date -u -d '+2 hours' +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
+  [ -n "$dl" ] || dl="$(_tc_iso_plus_hours 2)" || return 1
   _tc_task_patch "$id" "$tid" ".state=\"cfp\" | .cfpDeadline=\"$dl\" | .cfpAt=\"$(now_iso)\"" || return 1
   team_render "$id" >/dev/null 2>&1 || true
   local task; task="$(team_tasks "$id" | jq -c --arg t "$tid" '.[] | select(.taskId==$t)')"
@@ -357,7 +451,7 @@ team_record_bid() {  # <teamId> <taskId> --from-npub N --score S [--eta E --note
   while [ $# -gt 0 ]; do case "$1" in
     --from-npub) from="$2"; shift 2;; --score) score="$2"; shift 2;; --eta) eta="$2"; shift 2;; --note) note="$2"; shift 2;; *) shift;; esac; done
   local f; f="$(team_dir "$id")/tasks.json"
-  _tc_write "$f" 'map(if .taskId==$tid then (.bids = ((.bids // []) | map(select(.fromNpub != $from)) + [ {fromNpub:$from, score:($score|tonumber? // 0), eta:$eta, note:$note, at:$now} ])) else . end)' \
+  _tc_write_i '[]' "$f" 'map(if .taskId==$tid then (.bids = ((.bids // []) | map(select(.fromNpub != $from)) + [ {fromNpub:$from, score:($score|tonumber? // 0), eta:$eta, note:$note, at:$now} ])) else . end)' \
     --arg tid "$tid" --arg from "$from" --arg score "$score" --arg eta "$eta" --arg note "$note" --arg now "$(now_iso)" \
     && { team_render "$id" >/dev/null 2>&1 || true; }
 }
@@ -366,6 +460,17 @@ team_award() {  # <teamId> <taskId> [--winner-npub N] [--ttl-hours H]  → sets 
   local id="$1" tid="$2"; shift 2
   local winner="" ttl="4"
   while [ $# -gt 0 ]; do case "$1" in --winner-npub) winner="$2"; shift 2;; --ttl-hours) ttl="$2"; shift 2;; *) shift;; esac; done
+  local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl-hours '$ttl'" >&2; return 1; }
+  # Epoch read + award write are ONE transaction under the team lock: a concurrent lease adoption
+  # (epoch bump) can no longer slip between the read and the write.
+  local epoch; epoch="$(_tc_team_locked "$id" _tc_award_locked "$id" "$tid" "$winner" "$exp")" || return 1
+  winner="${epoch#* }"; epoch="${epoch%% *}"
+  team_render "$id" >/dev/null 2>&1 || true
+  local payload; payload="$(jq -nc --arg w "$winner" --arg exp "$exp" --argjson ep "$epoch" '{assigneeNpub:$w, lease:{epoch:$ep, expiresAt:$exp}}')"
+  team_envelope "$id" "task.award" --task "$tid" --payload "$payload"
+}
+_tc_award_locked() {  # <teamId> <taskId> <winner|""> <exp> — prints "<epoch> <winner>"
+  local id="$1" tid="$2" winner="$3" exp="$4"
   local task; task="$(team_tasks "$id" | jq -c --arg t "$tid" '.[] | select(.taskId==$t)')"
   [ -n "$task" ] || { echo "ERR: no such task $tid" >&2; return 1; }
   if [ -z "$winner" ]; then
@@ -373,11 +478,9 @@ team_award() {  # <teamId> <taskId> [--winner-npub N] [--ttl-hours H]  → sets 
   fi
   [ -n "$winner" ] && [ "$winner" != "null" ] || { echo "ERR: no winning bid for $tid" >&2; return 1; }
   local epoch; epoch="$(team_get "$id" | jq -r '.epoch // 1')"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
-  _tc_task_patch "$id" "$tid" ".state=\"awarded\" | .assigneeNpub=\"$winner\" | .lease={epoch:$epoch, assigneeNpub:\"$winner\", expiresAt:\"$exp\"} | .awardedAt=\"$(now_iso)\"" || return 1
-  team_render "$id" >/dev/null 2>&1 || true
-  local payload; payload="$(jq -nc --arg w "$winner" --arg exp "$exp" --argjson ep "$epoch" '{assigneeNpub:$w, lease:{epoch:$ep, expiresAt:$exp}}')"
-  team_envelope "$id" "task.award" --task "$tid" --payload "$payload"
+  _tc_write_i '[]' "$(team_dir "$id")/tasks.json" 'map(if .taskId==$tid then (.state="awarded" | .assigneeNpub=$w | .lease={epoch:$ep, assigneeNpub:$w, expiresAt:$exp} | .awardedAt=$now) else . end)' \
+    --arg tid "$tid" --arg w "$winner" --argjson ep "$epoch" --arg exp "$exp" --arg now "$(now_iso)" || return 1
+  printf '%s %s' "$epoch" "$winner"
 }
 
 team_accept_result() {  # <teamId> <taskId> [note]
@@ -396,30 +499,59 @@ team_lease_status() {  # prints: valid|expired <holderNpub> <epoch>
   local t; t="$(team_get "$1")"
   local exp holder epoch; exp="$(jq -r '.lease.expiresAt // ""' <<<"$t")"
   holder="$(jq -r '.lease.holderNpub // ""' <<<"$t")"; epoch="$(jq -r '.lease.epoch // .epoch // 1' <<<"$t")"
-  local now_s exp_s; now_s="$(date -u +%s)"; exp_s="$(date -u -d "$exp" +%s 2>/dev/null || echo 0)"
-  if [ "$exp_s" -gt "$now_s" ] 2>/dev/null; then printf 'valid %s %s\n' "$holder" "$epoch"; else printf 'expired %s %s\n' "$holder" "$epoch"; fi
+  local now_s exp_s; now_s="$(date -u +%s)"
+  if [ -z "$exp" ] || [ "$exp" = "null" ]; then
+    printf 'expired %s %s\n' "$holder" "$epoch"            # no lease recorded at all
+  elif exp_s="$(_tc_iso_to_epoch "$exp")"; then
+    if [ "$exp_s" -gt "$now_s" ]; then printf 'valid %s %s\n' "$holder" "$epoch"; else printf 'expired %s %s\n' "$holder" "$epoch"; fi
+  else
+    printf 'valid %s %s\n' "$holder" "$epoch"               # FAIL CLOSED: an unparseable expiry is never "expired"
+  fi
 }
 
 team_claim_coord() {  # take coordinator with epoch+1; returns a coord.lease envelope
   local id="$1" ttl="${2:-1}"
   local me; me="$(team_self_npub)"
-  local f; f="$(team_dir "$id")/team.json"
-  local newep; newep="$(( $(team_get "$id" | jq -r '.epoch // 1') + 1 ))"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
-  _tc_write "$f" '.epoch=$ep | .role="coordinator" | .coordinatorNpub=$me | .lease={epoch:$ep, holderNpub:$me, expiresAt:$exp}' \
-    --argjson ep "$newep" --arg me "$me" --arg exp "$exp" || return 1
+  local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl '$ttl'" >&2; return 1; }
+  local newep; newep="$(_tc_team_locked "$id" _tc_claim_locked "$id" "$me" "$exp")" || return 1
   team_render "$id" >/dev/null 2>&1 || true
   team_envelope "$id" "coord.lease" --payload "$(jq -nc --arg h "$me" --arg exp "$exp" --argjson ep "$newep" '{holderNpub:$h, epoch:$ep, expiresAt:$exp}')"
+}
+_tc_claim_locked() {  # <teamId> <me> <exp> — epoch/holder/expiry validated and written in ONE critical section
+  local id="$1" me="$2" exp="$3"
+  local f; f="$(team_dir "$id")/team.json"
+  [ -f "$f" ] || { echo "ERR: unknown team $id" >&2; return 1; }
+  local cur holder lstat
+  cur="$(jq -r '.epoch // 1' "$f")"; holder="$(jq -r '.coordinatorNpub // ""' "$f")"
+  lstat="$(team_lease_status "$id" | awk '{print $1}')"
+  if [ "$lstat" = "valid" ] && [ -n "$holder" ] && [ "$holder" != "$me" ]; then
+    echo "ERR: coordinator lease still valid (holder ${holder:0:16}…) — not claiming" >&2; return 1
+  fi
+  local newep=$((cur+1))
+  _tc_write "$f" 'if (.epoch // 1) != $cur then error("epoch changed") else .epoch=$ep | .role="coordinator" | .coordinatorNpub=$me | .lease={epoch:$ep, holderNpub:$me, expiresAt:$exp} end' \
+    --argjson cur "$cur" --argjson ep "$newep" --arg me "$me" --arg exp "$exp" || return 1
+  printf '%s' "$newep"
 }
 
 team_beat() {  # coordinator heartbeat: renew lease, return coord.lease envelope
   local id="$1" ttl="${2:-1}"
   local me; me="$(team_self_npub)"
-  local ep; ep="$(team_get "$id" | jq -r '.epoch // 1')"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || now_iso)"
-  local f; f="$(team_dir "$id")/team.json"
-  _tc_write "$f" '.lease={epoch:$ep, holderNpub:$me, expiresAt:$exp}' --argjson ep "$ep" --arg me "$me" --arg exp "$exp"
+  local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl '$ttl'" >&2; return 1; }
+  local ep; ep="$(_tc_team_locked "$id" _tc_beat_locked "$id" "$me" "$exp")" || return 1
   team_envelope "$id" "coord.lease" --payload "$(jq -nc --arg h "$me" --arg exp "$exp" --argjson ep "$ep" '{holderNpub:$h, epoch:$ep, expiresAt:$exp}')"
+}
+_tc_beat_locked() {  # <teamId> <me> <exp> — a heartbeat renews only OUR lease at the CURRENT epoch
+  local id="$1" me="$2" exp="$3"
+  local f; f="$(team_dir "$id")/team.json"
+  [ -f "$f" ] || { echo "ERR: unknown team $id" >&2; return 1; }
+  local ep holder
+  ep="$(jq -r '.epoch // 1' "$f")"; holder="$(jq -r '.coordinatorNpub // ""' "$f")"
+  if [ -n "$holder" ] && [ "$holder" != "$me" ]; then
+    echo "ERR: not the coordinator (holder ${holder:0:16}…) — heartbeat refused" >&2; return 1
+  fi
+  _tc_write "$f" 'if (.epoch // 1) != $ep then error("epoch changed") else .lease={epoch:$ep, holderNpub:$me, expiresAt:$exp} end' \
+    --argjson ep "$ep" --arg me "$me" --arg exp "$exp" || return 1
+  printf '%s' "$ep"
 }
 
 # ============================================================================
@@ -433,7 +565,7 @@ team_kb_add() {  # --team id --fact F [--confidence C --source S --author-npub N
     --supersedes) sup="$2"; shift 2;; --title) title="$2"; shift 2;; *) shift;; esac; done
   [ -n "$id" ] && [ -n "$fact" ] || { echo "ERR: --team and --fact required" >&2; return 1; }
   [ -n "$author" ] || author="$(team_self_npub)"
-  [ -n "$lam" ] || lam="$(team_lamport_next "$id")"
+  [ -n "$lam" ] || lam="$(team_lamport_next "$id")" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }
   [ -n "$title" ] || title="$(printf '%s' "$fact" | head -c 60 | tr '\n' ' ')"
   local cid; cid="kb-$(printf '%s%s%s' "$fact" "$author" "$lam" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
   local d; d="$(team_dir "$id")/knowledge"; _tc_ensure_dir "$d"
@@ -480,7 +612,8 @@ team_envelope() {
   kind="$(team_canon_verb "$kind")"
   local ep me name lam mid
   ep="$(team_get "$id" | jq -r '.epoch // 1')"; me="$(team_self_npub)"; name="$(team_self_name)"
-  lam="$(team_lamport_next "$id")"; mid="$(_tc_uuid)"
+  lam="$(team_lamport_next "$id")" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }
+  mid="$(_tc_uuid)"
   echo "$payload" | jq -e . >/dev/null 2>&1 || payload='{}'
   jq -nc --arg a2a "1" --arg kind "$kind" --arg team "$id" --argjson epoch "${ep:-1}" \
      --arg id "$mid" --argjson lamport "${lam:-1}" --arg task "$task" --arg deadline "$deadline" \
@@ -610,6 +743,16 @@ team_ingest() {
   fi
   team_exists "$team" || { echo "IGNORED: $kind for unknown team '$team'"; return 0; }
 
+  # Everything below is ONE transaction under the team lock: dedup check, epoch fence,
+  # state application and the seen-mark. Two consumers of the same event are serialized (the
+  # loser sees DUP), an epoch that was validated cannot be advanced before the write that
+  # depends on it, and the seen-mark is written only after every handler write succeeded.
+  # (The helper reads this function's locals through dynamic scope; the lock subshell inherits them.)
+  _tc_team_locked "$team" _team_ingest_locked
+}
+
+_team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's locals
+  local rc=0
   # Idempotency.
   if [ -n "$mid" ] && team_seen_check "$team" "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
 
@@ -619,30 +762,41 @@ team_ingest() {
     task.award|coord.lease|task.cfp|team.snapshot)
       if [ "${epoch:-0}" -lt "$cur_ep" ] 2>/dev/null; then
         echo "FENCED: $kind epoch $epoch < current $cur_ep — ignored"
-        [ -n "$mid" ] && team_seen_mark "$team" "$mid" >/dev/null 2>&1
+        if [ -n "$mid" ]; then team_seen_mark "$team" "$mid" >/dev/null 2>&1 || return 1; fi
         return 0
       fi;;
   esac
 
-  [ "${lam:-0}" -gt 0 ] 2>/dev/null && team_lamport_observe "$team" "$lam" >/dev/null 2>&1
+  # Lamport observe is part of the applied state: a failure to persist it must not mark the event seen.
+  if [ "${lam:-0}" -gt 0 ] 2>/dev/null; then team_lamport_observe "$team" "$lam" >/dev/null 2>&1 || return 1; fi
 
+  # Transitions are conditional: a replay (crash between apply and seen-mark) can never move a
+  # task backwards out of a terminal state ("done"; "submitted" for awards).
   case "$kind" in
-    task.cfp)      team_ingest_cfp "$team" "$task" "$env" "$from_npub";;
+    task.cfp)      team_ingest_cfp "$team" "$task" "$env" "$from_npub" || rc=1;;
     task.bid)      team_record_bid "$team" "$task" --from-npub "$from_npub" \
                      --score "$(jq -r '.score // 0' <<<"$payload")" \
                      --eta "$(jq -r '.eta // ""' <<<"$payload")" \
-                     --note "$(jq -r '.note // ""' <<<"$payload")"; echo "BID recorded: $from_npub → $task";;
-    task.award)    team_ingest_award "$team" "$task" "$env" "$from_npub";;
-    task.progress) _tc_task_patch "$team" "$task" ".progress=$(jq -c '.payload' <<<"$env") | .progressAt=\"$(now_iso)\"" ; team_render "$team" >/dev/null 2>&1; echo "PROGRESS: $task ($from_npub)";;
-    task.result)   _tc_task_patch "$team" "$task" ".state=\"submitted\" | .result=$(jq -c '.payload' <<<"$env") | .submittedByNpub=\"$from_npub\" | .submittedAt=\"$(now_iso)\"" ; team_render "$team" >/dev/null 2>&1; echo "RESULT submitted: $task ($from_npub)";;
-    task.result_accept) _tc_task_patch "$team" "$task" ".state=\"done\" | .verdict=\"accepted\"" ; team_render "$team" >/dev/null 2>&1; echo "RESULT accepted by coord: $task";;
-    task.result_reject) _tc_task_patch "$team" "$task" ".state=\"todo\" | .verdict=\"rejected\" | .assigneeNpub=\"\" | .lease=null" ; team_render "$team" >/dev/null 2>&1; echo "RESULT rejected by coord: $task";;
-    coord.lease)   team_ingest_lease "$team" "$env";;
-    team.snapshot) team_ingest_snapshot "$team" "$env"; echo "SNAPSHOT observed for $team";;
-    kb.publish)    team_ingest_kb "$team" "$env" "$from_npub";;
+                     --note "$(jq -r '.note // ""' <<<"$payload")" && echo "BID recorded: $from_npub → $task" || rc=1;;
+    task.award)    team_ingest_award "$team" "$task" "$env" "$from_npub" || rc=1;;
+    task.progress) _tc_task_patch "$team" "$task" "if ((.state // \"\") != \"done\") then (.progress=$(jq -c '.payload' <<<"$env") | .progressAt=\"$(now_iso)\") else . end" \
+                     && { team_render "$team" >/dev/null 2>&1; echo "PROGRESS: $task ($from_npub)"; } || rc=1;;
+    task.result)   _tc_task_patch "$team" "$task" "if ((.state // \"\") != \"done\") then (.state=\"submitted\" | .result=$(jq -c '.payload' <<<"$env") | .submittedByNpub=\"$from_npub\" | .submittedAt=\"$(now_iso)\") else . end" \
+                     && { team_render "$team" >/dev/null 2>&1; echo "RESULT submitted: $task ($from_npub)"; } || rc=1;;
+    task.result_accept) _tc_task_patch "$team" "$task" ".state=\"done\" | .verdict=\"accepted\"" \
+                     && { team_render "$team" >/dev/null 2>&1; echo "RESULT accepted by coord: $task"; } || rc=1;;
+    task.result_reject) _tc_task_patch "$team" "$task" "if ((.state // \"\") != \"done\") then (.state=\"todo\" | .verdict=\"rejected\" | .assigneeNpub=\"\" | .lease=null) else . end" \
+                     && { team_render "$team" >/dev/null 2>&1; echo "RESULT rejected by coord: $task"; } || rc=1;;
+    coord.lease)   team_ingest_lease "$team" "$env" || rc=1;;
+    team.snapshot) team_ingest_snapshot "$team" "$env" && echo "SNAPSHOT observed for $team" || rc=1;;
+    kb.publish)    team_ingest_kb "$team" "$env" "$from_npub" || rc=1;;
     *)             echo "IGNORED: unknown kind $kind";;
   esac
-  [ -n "$mid" ] && team_seen_mark "$team" "$mid" >/dev/null 2>&1
+  if [ "$rc" != 0 ]; then
+    echo "WRITE-FAILED: $kind not durably applied — NOT marking seen (will retry)" >&2
+    return 1
+  fi
+  if [ -n "$mid" ]; then team_seen_mark "$team" "$mid" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
   return 0
 }
 
@@ -678,11 +832,12 @@ team_ingest_cfp() {  # member side: record an open cfp as a to-consider task mir
   local team="$1" task="$2" env="$3" from="$4"
   local p; p="$(jq -c '.payload // {}' <<<"$env")"
   local dl; dl="$(jq -r '.deadline // ""' <<<"$env")"
-  local f; f="$(team_dir "$team")/tasks.json"; [ -f "$f" ] || printf '[]' > "$f"
-  _tc_write "$f" '
+  local f; f="$(team_dir "$team")/tasks.json"
+  # A replayed/late cfp must never move a task that already progressed (awarded/submitted/done...) back to cfp-open.
+  _tc_write_i '[]' "$f" '
     (map(.taskId) | index($tid)) as $ix
     | if $ix == null then . + [ ($p + {taskId:$tid, state:"cfp-open", cfpDeadline:$dl, fromCoordNpub:$from, bids:[], seenAt:$now}) ]
-      else map(if .taskId==$tid then (. + {state:"cfp-open", cfpDeadline:$dl, cfp:$p}) else . end) end' \
+      else map(if .taskId==$tid and ((["cfp-open","todo","cfp",""] | index(.state // "")) != null) then (. + {state:"cfp-open", cfpDeadline:$dl, cfp:$p}) else . end) end' \
     --arg tid "$task" --argjson p "$p" --arg dl "$dl" --arg from "$from" --arg now "$(now_iso)"
   team_render "$team" >/dev/null 2>&1 || true
   echo "CFP observed: $task (bid via /team-work)"
@@ -694,11 +849,11 @@ team_ingest_award() {  # worker side: accept an award for us (epoch-fenced)
   me="$(team_self_npub)"; assignee="$(jq -r '.payload.assigneeNpub // ""' <<<"$env")"
   ep="$(jq -r '.payload.lease.epoch // .epoch // 1' <<<"$env")"
   if [ "$assignee" != "$me" ]; then
-    _tc_task_patch "$team" "$task" ".state=\"awarded-other\" | .assigneeNpub=\"$assignee\"" >/dev/null 2>&1
+    _tc_task_patch "$team" "$task" "if (((.state // \"\") | IN(\"done\",\"submitted\")) | not) then (.state=\"awarded-other\" | .assigneeNpub=\"$assignee\") else . end" >/dev/null 2>&1 || return 1
     echo "AWARD to another member ($assignee) for $task — noted"; return 0
   fi
   local exp; exp="$(jq -r '.payload.lease.expiresAt // ""' <<<"$env")"
-  _tc_task_patch "$team" "$task" ".state=\"awarded\" | .assigneeNpub=\"$me\" | .lease={epoch:$ep, assigneeNpub:\"$me\", expiresAt:\"$exp\"} | .awardedAt=\"$(now_iso)\""
+  _tc_task_patch "$team" "$task" "if (((.state // \"\") | IN(\"done\",\"submitted\")) | not) then (.state=\"awarded\" | .assigneeNpub=\"$me\" | .lease={epoch:$ep, assigneeNpub:\"$me\", expiresAt:\"$exp\"} | .awardedAt=\"$(now_iso)\") else . end" || return 1
   team_render "$team" >/dev/null 2>&1 || true
   echo "AWARDED to us: $task (execute via /team-work)"
 }
@@ -712,6 +867,9 @@ team_ingest_lease() {  # coordinator heartbeat / claim — adopt higher epoch, f
   exp="$(jq -r '.payload.expiresAt // ""' <<<"$env")"
   cur="$(team_get "$team" | jq -r '.epoch // 1')"
   local me; me="$(team_self_npub)"
+  # An adopted lease must carry a parseable expiry (a garbage expiry would otherwise be stored and,
+  # fail-closed, read back as a never-expiring lease).
+  if ! _tc_iso_to_epoch "$exp" >/dev/null; then echo "LEASE REJECTED: unparseable expiresAt"; return 0; fi
   # SECURITY (item 16): a lease BINDS the coordinator role to the SENDER. A peer may not
   # install a THIRD PARTY (or a spoofed holder) as coordinator on someone else's behalf —
   # the claimed holderNpub must equal the envelope's fromNpub.
@@ -734,19 +892,19 @@ team_ingest_lease() {  # coordinator heartbeat / claim — adopt higher epoch, f
       echo "LEASE REJECTED: epoch $ep seizure while current lease valid (holder ${curh:0:12}…)"; return 0
     fi
     local role="member"; [ "$holder" = "$me" ] && role="coordinator"
-    _tc_write "$(team_dir "$team")/team.json" '.epoch=$ep | .coordinatorNpub=$h | .role=$role | .lease={epoch:$ep, holderNpub:$h, expiresAt:$exp}' \
-      --argjson ep "$ep" --arg h "$holder" --arg role "$role" --arg exp "$exp"
+    _tc_write "$(team_dir "$team")/team.json" 'if (.epoch // 1) != $cur then error("epoch changed") else .epoch=$ep | .coordinatorNpub=$h | .role=$role | .lease={epoch:$ep, holderNpub:$h, expiresAt:$exp} end' \
+      --argjson ep "$ep" --arg h "$holder" --arg role "$role" --arg exp "$exp" --argjson cur "$cur" || return 1
     echo "LEASE adopted: epoch $ep holder ${holder:0:16}…"
   elif [ "${ep:-0}" -eq "$cur" ] 2>/dev/null; then
     # Same epoch: lowest-npub holder wins (deterministic tiebreak); else just renew.
     local curh; curh="$(team_get "$team" | jq -r '.coordinatorNpub // ""')"
     if [ -n "$holder" ] && { [ -z "$curh" ] || [ "$holder" \< "$curh" ]; }; then
       local role="member"; [ "$holder" = "$me" ] && role="coordinator"
-      _tc_write "$(team_dir "$team")/team.json" '.coordinatorNpub=$h | .role=$role | .lease={epoch:$ep, holderNpub:$h, expiresAt:$exp}' \
-        --argjson ep "$ep" --arg h "$holder" --arg role "$role" --arg exp "$exp"
+      _tc_write "$(team_dir "$team")/team.json" 'if (.epoch // 1) != $cur then error("epoch changed") else .coordinatorNpub=$h | .role=$role | .lease={epoch:$ep, holderNpub:$h, expiresAt:$exp} end' \
+        --argjson ep "$ep" --arg h "$holder" --arg role "$role" --arg exp "$exp" --argjson cur "$cur" || return 1
       echo "LEASE tiebreak: coordinator → ${holder:0:16}… (epoch $ep)"
     else
-      _tc_write "$(team_dir "$team")/team.json" '.lease.expiresAt=$exp' --arg exp "$exp"
+      _tc_write "$(team_dir "$team")/team.json" 'if (.epoch // 1) != $cur then error("epoch changed") else .lease.expiresAt=$exp end' --arg exp "$exp" --argjson cur "$cur" || return 1
       echo "LEASE renewed (epoch $ep)"
     fi
   else
@@ -760,8 +918,8 @@ team_ingest_snapshot() {  # anti-entropy: merge coordinator's task digest if we 
   # Only a member mirrors; the coordinator is authoritative for its own ledger.
   local role; role="$(team_get "$team" | jq -r '.role // "member"')"
   [ "$role" = "coordinator" ] && return 0
-  local f; f="$(team_dir "$team")/tasks.json"; [ -f "$f" ] || printf '[]' > "$f"
-  _tc_write "$f" '
+  local f; f="$(team_dir "$team")/tasks.json"
+  _tc_write_i '[]' "$f" '
     ($snap | map({(.taskId): .}) | add // {}) as $s
     | ( [ .[] | .taskId ] ) as $have
     | map(. + ($s[.taskId] // {}))

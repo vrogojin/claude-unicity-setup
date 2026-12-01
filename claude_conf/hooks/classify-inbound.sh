@@ -130,6 +130,16 @@ rebuild_pending_surface() {
   fi
 }
 
+# Create-once publication of a COMPLETE temp file: `ln` fails with EEXIST when a racing producer already published (and a consumer may
+# have since advanced) the record, so a processed item is never reset to `queued`. An unconditional `mv` after an existence check could.
+publish_once() {  # <tmpfile> <final>
+  local t="$1" f="$2" rc=0
+  ln "$t" "$f" 2>/dev/null || rc=1
+  rm -f "$t" 2>/dev/null || true
+  [ "$rc" = 0 ] && return 0
+  [ -f "$f" ]   # lost the race to another producer: the record exists, which is the desired end state
+}
+
 # Enqueue a work item for an authorized sender (deterministic id ⇒ no duplicates).
 enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill] [msgid]
   local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" caps="$8" skill="${9:-}" msgid="${10:-}"
@@ -151,7 +161,7 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
      '{id:$id, status:"queued", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, capabilities:$caps, requestedSkill:$skill, type:$type,
        group:$group, body:$body, receivedAt:$ts, classifiedAt:$now}' > "$wf.tmp.$$" 2>/dev/null \
-     && mv "$wf.tmp.$$" "$wf" 2>/dev/null || { rm -f "$wf.tmp.$$" 2>/dev/null; return 1; }
+     && publish_once "$wf.tmp.$$" "$wf" || { rm -f "$wf.tmp.$$" 2>/dev/null; return 1; }
   return 0
 }
 
@@ -178,7 +188,7 @@ quarantine_message() {  # args: from ts body type group name npub sif_verdict_js
      '{id:$id, status:"quarantined", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, type:$type, group:$group, body:$body, receivedAt:$ts,
        quarantinedAt:$now, sif:$sif}' > "$qf.tmp.$$" 2>/dev/null \
-     && mv "$qf.tmp.$$" "$qf" 2>/dev/null || { rm -f "$qf.tmp.$$" 2>/dev/null; return 1; }
+     && publish_once "$qf.tmp.$$" "$qf" || { rm -f "$qf.tmp.$$" 2>/dev/null; return 1; }
   return 0
 }
 
@@ -236,7 +246,7 @@ stash_deferred() {  # from ts body npub name kind eventid
      --arg name "$name" --arg kind "$kind" --arg now "$(now_iso)" \
      '{from_pubkey:$from, receivedAt:$ts, body:$body, npub:$npub, unicityName:$name,
        kind:$kind, deferredAt:$now}' > "$df.tmp.$$" 2>/dev/null \
-     && mv "$df.tmp.$$" "$df" 2>/dev/null || rm -f "$df.tmp.$$" 2>/dev/null || true
+     && publish_once "$df.tmp.$$" "$df" || rm -f "$df.tmp.$$" 2>/dev/null || true
 }
 
 # Is this envelope kind a coordination verb (team OR peer) we know how to replay later?
@@ -532,7 +542,7 @@ while IFS= read -r MSG <&3; do
         [ -n "$ENV_NPUB" ] && EXTRA+=(--npub "$ENV_NPUB")
         bash "$REGISTRY" upsert-pending --pubkey "$FROM" --name "$CLAIMED_NAME" \
           --intro "$DISPLAY_BODY" --type "$TYPE" --group "$GROUP" \
-          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 || true
+          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 || CLS_FAIL=1   # registry write failed (e.g. lock timeout): leave unclassified, the daemon retries
         # First-contact chicken-and-egg (issue #14): a pending sender's opening COORDINATION
         # envelope would otherwise be dropped. Stash it (keyed by hex) so `authorize <sender>`
         # replays it — no manual re-send needed. Only coordination verbs have a replay path.
@@ -578,8 +588,8 @@ done 3<<< "$UNCLASSIFIED_MSGS"
 #     so a concurrent append by the daemon is never clobbered) ---
 if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
   (
-    # never run the read-modify-write without the lock: on timeout skip the stamp (the messages stay unclassified and are stamped on the next pass)
-    _pflock "$LOCK" 5 2>/dev/null || exit 75
+    # never run the read-modify-write without the lock: on timeout report failure (the messages stay unclassified and the daemon retries)
+    _pflock "$LOCK" 5 2>/dev/null || { echo "classify-inbound: lock timeout on $STATE_FILE — stamps NOT applied" >&2; exit 75; }
     if [ -f "$STATE_FILE" ]; then
       TMP="$STATE_FILE.tmp.$$"
       if jq --argjson stamps "$STAMPS" '
@@ -593,13 +603,15 @@ if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
                  | .authz ] | first) as $a
               | if $a then ($m + {authz:$a}) else $m end
             end)
-      ' "$STATE_FILE" > "$TMP" 2>/dev/null; then
-        mv "$TMP" "$STATE_FILE"
+      ' "$STATE_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$STATE_FILE" 2>/dev/null; then
+        :
       else
         rm -f "$TMP" 2>/dev/null || true
+        echo "classify-inbound: could not apply authz stamps to $STATE_FILE" >&2
+        exit 74
       fi
     fi
-  ) 9>"$LOCK"
+  ) 9>"$LOCK" || { SRC=$?; RC=$SRC; }
 fi
 
 rebuild_pending_surface

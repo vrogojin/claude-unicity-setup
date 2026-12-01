@@ -107,21 +107,27 @@ a2a_check() {
   fi
   local n; n="$(printf '%s' "$poll" | jq '.messages | length')"
   local sd sf; sd="$(_a2a_state_dir)"; sf="$sd/agent-messages.json"; mkdir -p "$sd"
-  [ -f "$sf" ] || printf '{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}' > "$sf"
   # Merge only messages whose id is not already in the state file (dedup — an improvement over
-  # the cooldown-poll path, which can double-append). Then hand off to the classifier.
-  local merged
-  merged="$(jq --argjson poll "$poll" '
-    (.messages | map(.id) ) as $have
-    | ($poll.messages | map(select((.id // "") as $i | ($i=="" or (($have|index($i))==null))))) as $fresh
-    | .messages += $fresh
-    | .unread = ((.unread) or (($fresh|length)>0))
-    | .unread_count = (.unread_count + ($fresh|length))
-    | .priority_count = (.priority_count + ($fresh|map(select(.priority==true))|length))
-    | ._a2a_fresh = ($fresh|length)
-  ' "$sf")"
-  local fresh; fresh="$(printf '%s' "$merged" | jq '._a2a_fresh')"
-  printf '%s' "$merged" | jq 'del(._a2a_fresh)' > "$sf.tmp.$$" && mv "$sf.tmp.$$" "$sf"
+  # the cooldown-poll path, which can double-append). The WHOLE read-merge-write runs under the SAME lock the intake hooks and the
+  # classifier take ($sf.lock): CURRENT is read fresh under it and published with tmp + rename, so a concurrent daemon append is never lost.
+  local fresh mrc=0 lock="$sf.lock"
+  fresh="$( (
+    _pflock "$lock" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "a2a check: lock timeout on $sf — poll result NOT merged (re-run)" >&2; exit 75; }
+    if [ -f "$sf" ]; then cur="$(cat "$sf")"; else cur='{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}'; fi
+    printf '%s' "$cur" | jq -e . >/dev/null 2>&1 || { echo "a2a check: $sf is not valid JSON — NOT merged" >&2; exit 70; }
+    merged="$(printf '%s' "$cur" | jq --argjson poll "$poll" '
+      (.messages | map(.id) ) as $have
+      | ($poll.messages | map(select((.id // "") as $i | ($i=="" or (($have|index($i))==null))))) as $fresh
+      | .messages += $fresh
+      | .unread = ((.unread) or (($fresh|length)>0))
+      | .unread_count = (.unread_count + ($fresh|length))
+      | .priority_count = (.priority_count + ($fresh|map(select(.priority==true))|length))
+      | ._a2a_fresh = ($fresh|length)
+    ')" || exit 70
+    printf '%s' "$merged" | jq 'del(._a2a_fresh)' > "$sf.tmp.$$" && mv "$sf.tmp.$$" "$sf" || { rm -f "$sf.tmp.$$"; exit 74; }
+    printf '%s' "$merged" | jq '._a2a_fresh'
+  ) 9>"$lock" )" || mrc=$?
+  if [ "$mrc" -ne 0 ]; then _a2a_err "could not merge the poll into $sf (rc=$mrc)"; return "$mrc"; fi
   if [ -f "$A2A_HOOK_DIR/classify-inbound.sh" ]; then
     CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
   fi

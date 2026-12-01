@@ -40,7 +40,8 @@ node "$DAEMON" status --probe --project "$PROJ" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 3 ] && ok "no PID → exit 3" || bad "no PID exit was $rc (want 3)"
 
 # (2) live PID + fresh heartbeat → exit 0, prints probe: OK
-echo "$$" > "$SD/sphere-daemon.pid"    # this test shell is alive → kill -0 succeeds
+# this test shell is alive; the pidfile now carries a process identity (pid + start token), as the daemon writes it
+DAEMON="$DAEMON" PIDARG="$$" node --input-type=module -e 'const m=await import(process.env.DAEMON);process.stdout.write(m.pidfileContent(m.makePidIdentity(Number(process.env.PIDARG))))' > "$SD/sphere-daemon.pid"
 printf '{"ts":%s,"pid":%s,"live":true,"watcher":true,"effectiveIntervalSecs":60}' "$NOW" "$$" > "$SD/daemon-heartbeat.json"
 OUT="$(node "$DAEMON" status --probe --project "$PROJ" 2>&1)"; rc=$?
 { [ "$rc" -eq 0 ] && echo "$OUT" | grep -q "probe: OK"; } && ok "live + fresh hb → exit 0 (probe: OK)" || bad "live+fresh exit=$rc out='$OUT'"
