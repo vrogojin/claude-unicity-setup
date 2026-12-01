@@ -177,9 +177,21 @@ Coordinator legitimacy is a **lease**, not a title:
   (the assignee field would itself count as membership, so recording it would enrol the winner). Awards under a valid lease enrol
   the winner and mirror the task; awards to ourselves are always recorded. The award must also pass the coordinator check.
   Announced roster tokens must be canonical keys (lowercase `npub1...` or 64-hex); names and hex prefixes are dropped at adoption
-  (counts logged). Broadcasts (`team_emit`) go only to roster keys that are AUTHORIZED in our registry by exact key; if the
+  (counts logged) for heartbeats/claims, awards (an award naming a non-key assignee is recorded but enrols nobody) AND snapshots;
+  existing members of legacy teams are untouched. Broadcasts (`team_emit`) go only to roster keys that are AUTHORIZED in our registry by exact key; if the
   registry is unavailable (`agent-registry.sh registry-ok` exits 5, or the script is missing) nothing is sent and the call returns 3
-  (retry). One failing recipient is logged and does not fail the broadcast while another one received it.
+  (retry). One failing recipient is logged and does not fail a PURE broadcast (cfp, heartbeat, kb.publish, snapshot) while another
+  one received it. **Target-bearing verbs** (`task.award` -> the winner, `task.result_accept` / `task.result_reject` -> the result's
+  owner, carried as `payload.targetNpub`) must reach their target: if that send fails, is SIF-blocked, or the target is not an
+  authorized recipient, `emit` exits **4** even when others received it, so `/team-work` retries instead of stalling until the lease
+  expires. `emit` exit codes: 0 delivered, 1 nothing delivered, 3 transport/registry unavailable (retry), 4 target not reached (retry).
+- **Registry read errors vs negative answers.** `agent-registry.sh get-authorized` selects and returns the entry from ONE registry
+  read and only returns an entry whose `status` is `authorized` (callers re-verify). A registry that cannot be READ at lookup time
+  (even right after a passing `registry-ok` probe) is distinct from "not authorized": `get-authorized` and `has-cap` exit 5
+  (`has-cap` prints `error`), `status --strict` exits 5 (plain `status` keeps printing `unknown`, exit 0). A broadcast then sends
+  nothing and returns 3; a held event is KEPT, never dropped, until the registry answers.
+- **Outbound content guard.** A team/remote-coord send is allowed only if the guard exits 0 AND its whole stdout is exactly one
+  JSON line with `.decision == "pass"`; anything else blocks. A missing guard script blocks only when SIF is enabled and required.
 - **Held events** (`held.json`): a `task.progress`, `task.result` or `coord.lease` from a sender that is not yet a member is held
   with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender displaces only its own older entries for the per-sender cap; once the 50-entry total cap is full of
   OTHER senders' entries, a new entry still evicts the oldest overall, so a flood from many senders can displace anyone's entries), 7 days

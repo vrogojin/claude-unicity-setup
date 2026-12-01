@@ -334,6 +334,14 @@ registry_status() {
   _ar_read -r --arg k "$key" '.agents[$k].status // "unknown"'
 }
 
+# 0 iff the registry file exists but cannot be read / parsed as the expected shape (an absent file is an empty registry, not an error).
+_ar_file_unreadable() {
+  [ -e "$AGENT_REGISTRY_FILE" ] || [ -L "$AGENT_REGISTRY_FILE" ] || return 1
+  [ -f "$AGENT_REGISTRY_FILE" ] && [ -r "$AGENT_REGISTRY_FILE" ] || return 0
+  jq -e '(type=="object") and ((.agents // null)|type=="object")' "$AGENT_REGISTRY_FILE" >/dev/null 2>&1 || return 0
+  return 1
+}
+
 # registry_has_cap <query> <capability> : exit 0 iff authorized AND cap granted
 registry_has_cap() {
   local key; key="$(_ar_resolve_key "$1")"
@@ -572,24 +580,44 @@ _ar_cli() {
     # name never makes it ambiguous). Several authorized matches => refused. For OUTBOUND
     # target resolution; owner commands (deny/authorize) keep using the strict resolver.
     get-authorized)
-      local aq="${1:-}" akey=""
+      local aq="${1:-}"
       case "$aq" in npub1*) aq="$(_ar_npub_to_hex "$aq" 2>/dev/null || true)";; esac
       [ -n "$aq" ] || { echo '{}'; return 1; }
-      akey="$(_ar_read -r --arg q "$aq" "$_AR_JQ_DEFS"'
-        ($q | ascii_downcase) as $ql | ($q | norm) as $qn
-        | [ .agents | to_entries[] | select(.value.status == "authorized") ] as $au
-        | def one($l): if ($l | length) == 1 then $l[0] else empty end;
-          if ($ql | test("^[0-9a-f]{64}$")) then one([ $au[] | select(.key | ascii_downcase == $ql) | .key ])
-          else ( one([ $au[] | select($qn != "" and (.value | lbl) == $qn) | .key ] | unique)
-                 // (if ($q | hexlike) then one([ $au[] | select(.key | ascii_downcase | startswith($ql)) | .key ] | unique) else empty end) ) end' | head -1)"
-      [ -n "$akey" ] || { echo '{}'; return 1; }
-      _ar_read --arg k "$akey" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs
+      # ONE registry read: the key selection AND the returned entry come from the same parse, and the entry must itself be
+      # status==authorized (a concurrent deny between two reads can never yield a denied object). A READ ERROR (unreadable /
+      # corrupt registry, jq failure) exits 5 and is distinct from a genuine "no authorized match" (exit 1, `{}`).
+      local aout arc
+      if [ -f "$AGENT_REGISTRY_FILE" ]; then
+        aout="$(jq -c --arg q "$aq" "$_AR_JQ_DEFS"'
+          ($q | ascii_downcase) as $ql | ($q | norm) as $qn
+          | [ .agents | to_entries[] | select(.value.status == "authorized") ] as $au
+          | def one($l): if ($l | length) == 1 then $l[0] else empty end;
+            ( if ($ql | test("^[0-9a-f]{64}$")) then one([ $au[] | select(.key | ascii_downcase == $ql) | .key ])
+              else ( one([ $au[] | select($qn != "" and (.value | lbl) == $qn) | .key ] | unique)
+                     // (if ($q | hexlike) then one([ $au[] | select(.key | ascii_downcase | startswith($ql)) | .key ] | unique) else empty end) ) end ) as $k
+          | $au[] | select(.key == $k) | .value | select(.status == "authorized") | .pubkey = $k' "$AGENT_REGISTRY_FILE" 2>/dev/null)"; arc=$?
+      else
+        aout="$(printf '%s' "$_AR_EMPTY" | jq -c --arg q "$aq" '.agents | empty' 2>/dev/null)"; arc=$?
+      fi
+      [ "$arc" = 0 ] || { echo '{}'; return 5; }
+      aout="$(printf '%s\n' "$aout" | head -1)"
+      [ -n "$aout" ] || { echo '{}'; return 1; }
+      printf '%s' "$aout" | _ar_derive_npubs
       ;;
 
-    status) registry_status "${1:-}" ;;
+    status)  # status [--strict] <query>: --strict exits 5 (no answer printed) when the registry cannot be read, instead of "unknown"
+      if [ "${1:-}" = "--strict" ]; then
+        shift
+        local sst; sst="$(registry_status "${1:-}")"
+        if [ "$sst" != authorized ] && _ar_file_unreadable; then echo "registry-unavailable"; return 5; fi
+        printf '%s\n' "$sst"
+      else registry_status "${1:-}"; fi
+      ;;
 
-    has-cap)  # has-cap <query> <cap> → prints yes|no, exit reflects result
-      if registry_has_cap "${1:-}" "${2:-}"; then echo yes; else echo no; return 1; fi
+    has-cap)  # has-cap <query> <cap> → prints yes|no, exit 0 yes / 1 no / 5 registry READ ERROR (prints "error"; not a denial)
+      if registry_has_cap "${1:-}" "${2:-}"; then echo yes
+      elif _ar_file_unreadable; then echo error; return 5
+      else echo no; return 1; fi
       ;;
 
     is-destructive-cap)
@@ -893,7 +921,9 @@ Usage: agent-registry.sh <command> [args]
   caps-destructive                       List capabilities that still need owner-confirm
   get <query>                            Print the matching entry (pubkey|npub|name|hex-prefix)
   status <query>                         authorized|pending|denied|unknown
-  has-cap <query> <cap>                  yes/no (+ exit code) — the enforcement gate
+  has-cap <query> <cap>                  yes/no (+ exit code; 5 + "error" = registry read error, not a denial) — the enforcement gate
+  status [--strict] <query>              authorized|pending|denied|unknown; --strict exits 5 on a registry read error
+  get-authorized exits 5 (prints {}) on a registry read error; 1 = no authorized match
   is-destructive-cap <cap>               yes/no
   list [status]                          JSON array (optionally filtered by status)
   upsert-pending --pubkey <hex> [--npub --name --intro --type --group]

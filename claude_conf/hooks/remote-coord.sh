@@ -865,14 +865,9 @@ rc_emit() {
   fi
   local n rc=0
   for n in "${recips[@]}"; do
-    if [ -f "$RC_SIF" ]; then
-      # Capture then parse (see the inbound note): sif-guard exits 10 on a flag, which
-      # under `set -o pipefail` would otherwise let `|| echo pass` mislabel it as a pass
-      # and send a flagged message. This egress guard must fail CLOSED on a real flag.
-      local sifout; sifout="$(printf '%s' "$env" | bash "$RC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null)"
-      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"
-      [ "$dec" = "pass" ] || { echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; }   # egress: only a clean pass sends
-    fi
+    # Strict outbound guard contract (shared with team-coord/a2a): guard exit 0 AND stdout exactly one line with .decision=="pass";
+    # a missing guard blocks only when SIF is enabled+required. Anything else blocks (fail closed; command-not-found also blocks).
+    if ! _tc_sif_outbound_allows "$RC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"
     # SECURITY: the envelope may carry a ticket SECRET (ticket.redeem) — pipe it via STDIN,

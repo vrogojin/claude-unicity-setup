@@ -473,8 +473,8 @@ chk "r6 failover: a member takes the lapsed team over" '[ "$(tc get r6f | jq -r 
 tc join --team r6s --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
 I "$ID_BOB" "$(jq -nc --arg b "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r6s",epoch:1,id:"r6-s0",lamport:0,payload:{tasks:[],members:[$b]}}')" >/dev/null
 chk "r6 members: a snapshot from a non-coordinator adds no member" '! tc get r6s | jq -e --arg b "$N_BOB" ".memberNpubs | index(\$b)" >/dev/null'
-I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"team.snapshot",team:"r6s",epoch:1,id:"r6-s1",lamport:0,payload:{tasks:[],members:["x\") | .role=\"coordinator\" | (\"","a b",5,null,{"a":1},"ok-member"]}}')" >/dev/null
-WANTM="$(jq -nc --arg a "$N_ALICE" '[$a,"ok-member"]|sort')"
+I "$ID_ALICE" "$(jq -nc --arg c "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r6s",epoch:1,id:"r6-s1",lamport:0,payload:{tasks:[],members:["x\") | .role=\"coordinator\" | (\"","a b",5,null,{"a":1},"ok-member",$c]}}')" >/dev/null
+WANTM="$(jq -nc --arg a "$N_ALICE" '[$a,"'"$N_BOB"'"]|sort')"   # round 11: non-key tokens ("ok-member") no longer enter the roster; a canonical key does
 chk "r6 members: hostile/non-token member entries are dropped, a safe token is kept, the team is untouched" '[ "$(tc get r6s | jq -c ".memberNpubs|sort")" = "$WANTM" ] && [ "$(tc get r6s | jq -r .role)" = member ]'
 # legacy team (no memberNpubs): the recorded coordinator is the only member
 tc join --team r6l --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
@@ -809,6 +809,119 @@ O4="$(EMIT4 "$TMP/guards/crash.sh")"
 chk "df4: a guard that crashes silently (no verdict) fails closed" 'grep -q "BLOCKED(sif)" <<<"$O4" && ! grep -q "DRY-RUN send" <<<"$O4"'
 O4="$(EMIT4 "$TMP/guards/pass.sh")"
 chk "df4: a clean pass verdict still sends" 'grep -q "DRY-RUN send → $N_CAROL" <<<"$O4" && ! grep -q "BLOCKED" <<<"$O4"'
+
+# ══ ROUND 11 ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+echo "── r11-1 target-bearing verbs must reach their target (exit 4) ──"
+tc create r11a g >/dev/null; tc add-member --team r11a --npub "$N_CAROL" >/dev/null; tc add-member --team r11a --npub "$N_ALICE" >/dev/null; tc add-member --team r11a --npub "$N_DAN" >/dev/null
+AWC="$(jq -nc --arg w "$N_CAROL" '{a2a:"1",kind:"task.award",team:"r11a",task:"t1",epoch:1,id:"aw",lamport:2,payload:{assigneeNpub:$w}}')"
+OUT11="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_CAROL" tcf team_emit r11a "$AWC" 2>&1)"; RC11=$?
+chk "r11-1: award target's send fails while two others succeed => non-zero (4)" '[ "$RC11" = 4 ] && grep -q "sent → $N_ALICE" <<<"$OUT11" && grep -q "FAILED send → $N_CAROL" <<<"$OUT11"'
+OUT11="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE" tcf team_emit r11a "$AWC" 2>&1)"; RC11=$?
+chk "r11-1: a NON-target recipient failing => still 0" '[ "$RC11" = 0 ] && grep -q "sent → $N_CAROL" <<<"$OUT11"'
+OUT11="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="" tcf team_emit r11a "$AWC" 2>&1)"; RC11=$?
+chk "r11-1: every send succeeds => 0" '[ "$RC11" = 0 ]'
+OUT11="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_DAN" tcf team_emit r11a '{"kind":"kb.publish","team":"r11a","payload":{}}' 2>&1)"; RC11=$?
+chk "r11-1: a pure broadcast keeps partial success (one member failing => 0)" '[ "$RC11" = 0 ]'
+RJ="$(jq -nc --arg w "$N_DAN" '{a2a:"1",kind:"task.result_reject",team:"r11a",task:"t1",epoch:1,id:"rj",lamport:3,payload:{verdict:"rejected",targetNpub:$w}}')"
+OUT11="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_DAN" tcf team_emit r11a "$RJ" 2>&1)"; RC11=$?
+chk "r11-1: result_reject whose owner's send fails => 4" '[ "$RC11" = 4 ]'
+T11="$(tc task-add --team r11a --subject w | tail -1)"
+jq --arg b "$N_DAN" '.[0].state="submitted" | .[0].assigneeNpub=$b' "$(tdir r11a)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r11a)/tasks.json"
+E11="$(tc reject-result r11a "$T11" why 2>/dev/null | tail -1)"
+chk "r11-1: reject-result captures the owner (cleared from the ledger) as payload.targetNpub" '[ "$(jq -r ".payload.targetNpub // \"\"" <<<"$E11")" = "$N_DAN" ]'
+
+echo "── r11-2 get-authorized: ONE registry read, returned entry must be authorized ──"
+R11="$TMP/r11reg.json"; cp "$AGENT_REGISTRY_FILE" "$R11"
+mkdir -p "$TMP/jqshim"; REALJQ="$(command -v jq)"
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$JQ_SHIM_LOG"\nexec "%s" "$@"\n' "$REALJQ" > "$TMP/jqshim/jq"; chmod +x "$TMP/jqshim/jq"
+: > "$TMP/jq.log"
+PATH="$TMP/jqshim:$PATH" JQ_SHIM_LOG="$TMP/jq.log" AGENT_REGISTRY_FILE="$R11" bash "$RGS" get-authorized "$ID_CAROL" >/dev/null 2>&1
+chk "r11-2: get-authorized reads the registry file exactly once" '[ "$(grep -c -F "$R11" "$TMP/jq.log")" = 1 ]'
+STUBDEN="$TMP/stubden.sh"
+printf '#!/bin/bash\ncase "$1" in registry-ok) exit 0;; get-authorized) echo "{\\"pubkey\\":\\"x\\",\\"status\\":\\"denied\\"}"; exit 0;; *) exit 1;; esac\n' > "$STUBDEN"
+bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; _tc_key_authorized "$3"' _ "$TC" "$STUBDEN" "$N_CAROL"; KRC=$?
+chk "r11-2: _tc_key_authorized rejects a returned entry whose status is not authorized" '[ "$KRC" = 1 ]'
+bash -c '. "$1" >/dev/null 2>&1; _tc_key_authorized "$2"' _ "$TC" "$N_CAROL"; KRC=$?
+chk "r11-2: ...and still accepts a really authorized key" '[ "$KRC" = 0 ]'
+
+echo "── r11-3 registry read error is distinct from a negative answer ──"
+BADREG="$TMP/badreg.json"; printf '{not json' > "$BADREG"
+O="$(AGENT_REGISTRY_FILE="$BADREG" bash "$RGS" get-authorized "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r11-3: get-authorized on a corrupt registry exits 5 (not 1)" '[ "$GRC" = 5 ]'
+AGENT_REGISTRY_FILE="$R11" bash "$RGS" get-authorized "$(printf '9%.0s' $(seq 1 64))" >/dev/null 2>&1; GRC=$?
+chk "r11-3: get-authorized for an unknown key still exits 1" '[ "$GRC" = 1 ]'
+O="$(AGENT_REGISTRY_FILE="$BADREG" bash "$RGS" status --strict "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r11-3: status --strict on a corrupt registry exits 5" '[ "$GRC" = 5 ]'
+O="$(AGENT_REGISTRY_FILE="$BADREG" bash "$RGS" status "$ID_CAROL" 2>/dev/null)"; GRC=$?
+chk "r11-3: plain status keeps its old contract (unknown, exit 0)" '[ "$GRC" = 0 ] && [ "$O" = unknown ]'
+O="$(AGENT_REGISTRY_FILE="$R11" bash "$RGS" status --strict "$ID_CAROL" 2>/dev/null)"
+chk "r11-3: status --strict answers normally on a good registry" '[ "$O" = authorized ]'
+O="$(AGENT_REGISTRY_FILE="$BADREG" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
+chk "r11-3: has-cap on a corrupt registry exits 5 (error)" '[ "$GRC" = 5 ] && [ "$O" = error ]'
+O="$(AGENT_REGISTRY_FILE="$R11" bash "$RGS" has-cap "$ID_CAROL" no-such-cap 2>/dev/null)"; GRC=$?
+chk "r11-3: has-cap negative on a good registry still exits 1 / no" '[ "$GRC" = 1 ] && [ "$O" = no ]'
+# registry-ok passes, the LOOKUP then fails (probe-then-lookup race)
+STUBRD="$TMP/stubrd.sh"
+cat > "$STUBRD" <<EOS
+#!/bin/bash
+case "\$1" in
+  registry-ok) exit 0;;
+  get-authorized) [ -e "$TMP/stub-rd" ] && { echo '{}'; exit 5; }; exec bash "$HOOKS/agent-registry.sh" "\$@";;
+  status) [ -e "$TMP/stub-rd" ] && exit 5; exec bash "$HOOKS/agent-registry.sh" "\$@";;
+  has-cap) [ -e "$TMP/stub-rd" ] && { echo error; exit 5; }; exec bash "$HOOKS/agent-registry.sh" "\$@";;
+  *) exec bash "$HOOKS/agent-registry.sh" "\$@";;
+esac
+EOS
+tc create r11b g >/dev/null; tc add-member --team r11b --npub "$N_CAROL" >/dev/null
+touch "$TMP/stub-rd"
+OUT11="$(bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; team_emit r11b "{\"kind\":\"kb.publish\",\"team\":\"r11b\",\"payload\":{}}"' _ "$TC" "$STUBRD" 2>&1)"; RC11=$?
+chk "r11-3: probe ok but lookup read-error => broadcast sends nothing and returns 3 (not 0)" '[ "$RC11" = 3 ] && ! grep -q "DRY-RUN send" <<<"$OUT11"'
+bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; _tc_held_authz "$3" knowledge-share' _ "$TC" "$STUBRD" "$ID_CAROL"; HRC=$?
+chk "r11-3: probe ok but lookup read-error => _tc_held_authz keeps the entry (2)" '[ "$HRC" = 2 ]'
+tc create r11h g >/dev/null; T11H="$(tc task-add --team r11h --subject w | tail -1)"
+jq --arg b "$N_BOB" '.[0].state="awarded" | .[0].assigneeNpub=$b' "$(tdir r11h)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r11h)/tasks.json"
+printf '%s' "[{\"skey\":\"$(tcf _tc_sender_token "$ID_BOB"):b-res\",\"from\":\"$N_BOB\",\"fp\":\"$ID_BOB\",\"ts\":$(date -u +%s),\"env\":{\"a2a\":\"1\",\"kind\":\"task.result\",\"team\":\"r11h\",\"task\":\"$T11H\",\"epoch\":1,\"id\":\"b-res\",\"lamport\":9,\"payload\":{\"summary\":\"x\"}}}]" > "$(tdir r11h)/held.json"
+bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; team=r11h; _tc_team_locked r11h _tc_reeval_held' _ "$TC" "$STUBRD" >/dev/null 2>&1
+chk "r11-3: held entry is KEPT when the lookup fails after a good probe" '[ "$(jq length "$(tdir r11h)/held.json")" = 1 ]'
+rm -f "$TMP/stub-rd"
+
+echo "── r11-4 strict outbound guard parser (team_emit and rc_emit) ──"
+G11="$TMP/g11"; mkdir -p "$G11"
+mkg() { printf '#!/bin/bash\ncat >/dev/null\n%s\n' "$2" > "$G11/$1.sh"; }
+mkg ok          'echo "{\"status\":\"clean\",\"decision\":\"pass\"}"; exit 0'
+mkg pass_then_q 'echo "{\"decision\":\"pass\"}"; echo "{\"decision\":\"quarantine\"}"; exit 0'
+mkg pass_junk   'echo "{\"decision\":\"pass\"}"; echo "garbage"; exit 0'
+mkg pass_exit10 'echo "{\"decision\":\"pass\"}"; exit 10'
+mkg dup_keys    'echo "{\"decision\":\"quarantine\",\"decision\":\"pass\"}"; exit 0'
+mkg empty       'exit 0'
+mkg garbage     'echo "not json"; exit 0'
+mkg quar        'echo "{\"decision\":\"quarantine\"}"; exit 0'
+mkg notobj      'echo "\"pass\""; exit 0'
+TE() { bash -c '. "$1" >/dev/null 2>&1; TC_SIF="$2"; team_emit r11b "{\"kind\":\"kb.publish\",\"team\":\"r11b\",\"payload\":{}}"' _ "$TC" "$1" 2>&1; }
+RE() { bash -c '. "$1" >/dev/null 2>&1; RC_SIF="$2"; rc_emit "{\"a2a\":\"1\",\"kind\":\"consult.open\",\"id\":\"x1\",\"payload\":{}}" --to "$3"' _ "$RC" "$1" "$N_CAROL" 2>&1; }
+for g in pass_then_q pass_junk pass_exit10 dup_keys empty garbage quar notobj; do
+  O="$(TE "$G11/$g.sh")"; chk "r11-4: team_emit blocks guard output '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+  O="$(RE "$G11/$g.sh")"; chk "r11-4: rc_emit blocks guard output '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+done
+O="$(TE "$G11/ok.sh")"; chk "r11-4: team_emit sends on exactly one clean pass line" 'grep -q "DRY-RUN send → $N_CAROL" <<<"$O"'
+O="$(RE "$G11/ok.sh")"; chk "r11-4: rc_emit sends on exactly one clean pass line" 'grep -q "DRY-RUN send" <<<"$O" && ! grep -q BLOCKED <<<"$O"'
+O="$(SIF_ENABLED=true SIF_REQUIRED=true TE "$G11/missing.sh")"; chk "r11-4: team_emit blocks a MISSING guard when sif is enabled+required" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+O="$(SIF_ENABLED=true SIF_REQUIRED=true RE "$G11/missing.sh")"; chk "r11-4: rc_emit blocks a MISSING guard when sif is enabled+required" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
+O="$(SIF_ENABLED=true SIF_REQUIRED=false TE "$G11/missing.sh")"; chk "r11-4: missing guard + sif enabled but not required => allowed" 'grep -q "DRY-RUN send" <<<"$O"'
+O="$(TE "$G11/missing.sh")"; chk "r11-4: missing guard + sif unconfigured => allowed" 'grep -q "DRY-RUN send" <<<"$O"'
+O="$(SIF_ENABLED=true SIF_REQUIRED=true TE "$G11/ok.sh")"; chk "r11-4: present clean guard still sends under enabled+required" 'grep -q "DRY-RUN send" <<<"$O"'
+
+echo "── r11-5 roster adoption: canonical keys only (snapshots and award assignees) ──"
+tc join --team r11s --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+EXPR11="$(tcf _tc_iso_plus_hours 2)"
+I "$ID_ALICE" "$(jq -nc --arg x "$EXPR11" --arg h "$N_ALICE" '{a2a:"1",kind:"coord.lease",team:"r11s",epoch:1,id:"hb",lamport:2,payload:{holderNpub:$h,epoch:1,expiresAt:$x}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc --arg c "$N_CAROL" '{a2a:"1",kind:"team.snapshot",team:"r11s",epoch:1,id:"snap",lamport:3,payload:{members:["carol","22222222",$c],tasks:[]}}')" >/dev/null
+chk "r11-5: snapshot members [carol, 22222222, <npub>] adds only the valid key" 'tc get r11s | jq -e --arg c "$N_CAROL" "(.memberNpubs|index(\$c)!=null) and (.memberNpubs|index(\"carol\")==null) and (.memberNpubs|index(\"22222222\")==null)" >/dev/null'
+tc join --team r11t --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc --arg x "$EXPR11" --arg h "$N_ALICE" '{a2a:"1",kind:"coord.lease",team:"r11t",epoch:1,id:"hb",lamport:2,payload:{holderNpub:$h,epoch:1,expiresAt:$x}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r11t",task:"t1",epoch:1,id:"cfp1",lamport:3,payload:{subject:"s"}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.award",team:"r11t",task:"t1",epoch:1,id:"aw1",lamport:4,payload:{assigneeNpub:"carol",lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
+chk "r11-5: an award naming 'carol' enrols nobody in memberNpubs" 'tc get r11t | jq -e "(.memberNpubs|index(\"carol\")==null)" >/dev/null'
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

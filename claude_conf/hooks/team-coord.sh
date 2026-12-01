@@ -167,11 +167,40 @@ _tc_registry_unavailable() {
   local rc; bash "$TC_REGISTRY" registry-ok >/dev/null 2>&1; rc=$?
   [ "$rc" = 5 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]
 }
-# Exact-key authorization lookup (no name/prefix resolution): 0 = an AUTHORIZED registry entry for exactly that key.
+# Exact-key authorization lookup (no name/prefix resolution): 0 = an AUTHORIZED registry entry for exactly that key; 1 = not
+# authorized; 2 = the registry could not be READ at lookup time (even if the earlier registry-ok probe passed).
 _tc_key_authorized() {
   _tc_key_tok "${1:-}" || return 1
-  local o; o="$(bash "$TC_REGISTRY" get-authorized "$1" 2>/dev/null)" || return 1
-  [ -n "$o" ] && [ "$o" != '{}' ]
+  local o rc; o="$(bash "$TC_REGISTRY" get-authorized "$1" 2>/dev/null)"; rc=$?
+  [ "$rc" = 5 ] && return 2        # registry READ ERROR: not "unauthorized" (callers keep/retry)
+  [ "$rc" = 0 ] || return 1
+  [ -n "$o" ] && jq -e '.status == "authorized"' <<<"$o" >/dev/null 2>&1   # the returned entry itself must be authorized
+}
+# OUTBOUND CONTENT GUARD (shared contract with a2a.sh / remote-coord.sh): a send is allowed ONLY IF the guard script (when it exists)
+# exits 0 AND its whole stdout is exactly ONE line of JSON whose .decision is the string "pass". Non-zero exit, empty / multi-line /
+# unparseable / contradictory output, or any other decision blocks. A MISSING guard script allows the send only when SIF is not
+# enabled+required (env SIF_ENABLED/SIF_REQUIRED, else .sif.* of the agent config); enabled+required blocks.
+# Usage: _tc_sif_outbound_allows <guard-script> <principal> <envelope-json>     0 = allowed, 1 = blocked
+_tc_in_list() { local x="$1"; shift; local y; for y in "$@"; do [ "$y" = "$x" ] && return 0; done; return 1; }
+_tc_sif_required_enabled() {
+  local en="${SIF_ENABLED:-}" rq="${SIF_REQUIRED:-}" cfg; cfg="$(_tc_agent_dir)/config.json"
+  if [ -f "$cfg" ]; then
+    [ -n "$en" ] || en="$(jq -r '.sif.enabled // empty' "$cfg" 2>/dev/null)"
+    [ -n "$rq" ] || rq="$(jq -r '.sif.required // empty' "$cfg" 2>/dev/null)"
+  fi
+  case "$en" in true|1|yes) ;; *) return 1;; esac
+  case "$rq" in true|1|yes) return 0;; *) return 1;; esac
+}
+_tc_sif_outbound_allows() {
+  local guard="$1" principal="$2" body="$3"
+  if [ ! -f "$guard" ]; then _tc_sif_required_enabled && return 1; return 0; fi
+  local out grc
+  out="$(printf '%s' "$body" | bash "$guard" check --direction outbound --principal "$principal" --source agent-comms 2>/dev/null)"; grc=$?
+  [ "$grc" = 0 ] || return 1
+  [ -n "$out" ] || return 1
+  case "$out" in *$'\n'*) return 1;; esac
+  [ "$(printf '%s' "$out" | grep -o '"decision"' | wc -l | tr -d ' ')" -le 1 ] || return 1   # duplicate decision keys are contradictory
+  printf '%s' "$out" | jq -e 'type=="object" and (.decision == "pass")' >/dev/null 2>&1
 }
 # The member list a coordinator announces (heartbeat / award / snapshot): coordinator + memberNpubs + legacy roster + ourselves.
 # Bounded; only safe identity tokens.
@@ -573,13 +602,21 @@ _tc_award_locked() {  # <teamId> <taskId> <winner|""> <exp> — prints "<epoch> 
   printf '%s %s' "$epoch" "$winner"
 }
 
+# The task's current assignee (the result's owner) when it is a canonical key, else "". Captured BEFORE a reject clears it.
+_tc_task_owner() {  # <team> <task>
+  local o; o="$(team_tasks "$1" 2>/dev/null | jq -r --arg t "$2" '[.[] | select(.taskId==$t) | .assigneeNpub // ""][0] // ""' 2>/dev/null)"
+  _tc_key_tok "$o" && printf '%s' "$o"
+  return 0
+}
 team_accept_result() {  # <teamId> <taskId> [note]
+  local _own; _own="$(_tc_task_owner "$1" "$2")"
   _tc_task_patch "$1" "$2" '.state="done" | .verdict="accepted" | .reviewedAt=$now | .reviewNote=$note' --arg now "$(now_iso)" --arg note "${3:-}" \
-    && { team_render "$1" >/dev/null 2>&1 || true; team_envelope "$1" "task.result_accept" --task "$2" --payload "$(jq -nc --arg n "${3:-}" '{verdict:"accepted", note:$n}')"; }
+    && { team_render "$1" >/dev/null 2>&1 || true; team_envelope "$1" "task.result_accept" --task "$2" --payload "$(jq -nc --arg n "${3:-}" --arg t "$_own" '{verdict:"accepted", note:$n} + (if $t != "" then {targetNpub:$t} else {} end)')"; }
 }
 team_reject_result() {  # <teamId> <taskId> [note]
+  local _own; _own="$(_tc_task_owner "$1" "$2")"
   _tc_task_patch "$1" "$2" '.state="todo" | .verdict="rejected" | .assigneeNpub="" | .lease=null | .reviewedAt=$now | .reviewNote=$note' --arg now "$(now_iso)" --arg note "${3:-}" \
-    && { team_render "$1" >/dev/null 2>&1 || true; team_envelope "$1" "task.result_reject" --task "$2" --payload "$(jq -nc --arg n "${3:-}" '{verdict:"rejected", note:$n}')"; }
+    && { team_render "$1" >/dev/null 2>&1 || true; team_envelope "$1" "task.result_reject" --task "$2" --payload "$(jq -nc --arg n "${3:-}" --arg t "$_own" '{verdict:"rejected", note:$n} + (if $t != "" then {targetNpub:$t} else {} end)')"; }
 }
 
 # ============================================================================
@@ -742,18 +779,28 @@ team_emit() {
         # EGRESS: the roster can contain keys a remote coordinator announced. Only peers AUTHORIZED in OUR registry receive a broadcast,
         # so a remote coordinator cannot direct our knowledge/claims/results to arbitrary third parties. An unavailable registry =
         # nothing sent (non-zero, retry-able), never an unfiltered broadcast.
-        local _skipped=0 _bad=0
+        local _skipped=0 _bad=0 _krc
         if _tc_registry_unavailable; then echo "ERROR(team_emit): registry unavailable — '$kind' broadcast NOT sent (retry)" >&2; return 3; fi
         while IFS= read -r n; do
           [ -n "$n" ] && [ "$n" != "$_me" ] || continue
           if ! _tc_key_tok "$n"; then _bad=$((_bad+1)); continue; fi
-          if _tc_key_authorized "$n"; then recips+=("$n"); else _skipped=$((_skipped+1)); fi
+          _tc_key_authorized "$n"; _krc=$?
+          if [ "$_krc" = 0 ]; then recips+=("$n")
+          elif [ "$_krc" = 2 ]; then echo "ERROR(team_emit): registry unreadable during lookup — '$kind' broadcast NOT sent (retry)" >&2; return 3
+          else _skipped=$((_skipped+1)); fi
         done < <(_tc_member_list "$id" | jq -r '.[]')
         [ "$_bad" -gt 0 ] && echo "team_emit: $_bad roster token(s) are not keys — skipped for $kind" >&2
         [ "$_skipped" -gt 0 ] && echo "team_emit: $_skipped roster member(s) not authorized in this registry — skipped for $kind" >&2;;
     esac
   fi
   if [ "${#recips[@]}" -eq 0 ]; then echo "WARN: no recipients for $kind on team $id" >&2; fi
+  # Target of a target-bearing verb (must receive it): the award winner / the result's owner. Only canonical keys count.
+  local target=""
+  case "$kind" in
+    task.award) target="$(jq -r '.payload.assigneeNpub // "" | if type=="string" then . else "" end' <<<"$env" 2>/dev/null)";;
+    task.result_accept|task.result_reject) target="$(jq -r '.payload.targetNpub // "" | if type=="string" then . else "" end' <<<"$env" 2>/dev/null)";;
+  esac
+  _tc_key_tok "$target" || target=""
   local helper; helper="$(_tc_sphere_helper)"
   local ident; ident="$(team_identity_path)"
   # Point NODE_PATH at the framework clone's node_modules (helper dir → ../node_modules) so
@@ -773,16 +820,11 @@ team_emit() {
       return 3
     fi
   fi
-  local sent=0 fail=0 n
+  local sent=0 fail=0 n tfail=0
+  [ -n "$target" ] && [ "$target" != "$(team_self_npub)" ] && [ "$tfail" = 0 ] && { _tc_in_list "$target" ${recips[@]+"${recips[@]}"} || { tfail=1; echo "team_emit: '$kind' target is not an authorized recipient — NOT delivered" >&2; }; }
   for n in "${recips[@]}"; do
-    # Egress content-guard (same posture as /dm-agent). Envelope JSON is the body.
-    if [ -f "$TC_SIF" ]; then
-      # Capture then parse: sif-guard exits 10 on a quarantine verdict; piped into `jq ... || echo pass`
-      # under `set -o pipefail` that appended a second line ("quarantine\npass") and let it through.
-      local sifout; sifout="$(printf '%s' "$env" | bash "$TC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null)"
-      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // ""' 2>/dev/null | head -n1)"   # fail CLOSED: only a clean "pass" sends (sif-guard always emits a verdict JSON; a crash/garbage is not a pass)
-      [ "$dec" = "pass" ] || { echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); continue; }
-    fi
+    # Egress content-guard (same posture as /dm-agent). Envelope JSON is the body; strict one-line-"pass" contract.
+    if ! _tc_sif_outbound_allows "$TC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); [ "$n" = "$target" ] && tfail=1; continue; fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     # SECURITY: pipe the envelope via STDIN, never argv, so a body is never exposed on
@@ -790,10 +832,13 @@ team_emit() {
     elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
       printf 'sent → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     else
-      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1))
+      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1)); [ "$n" = "$target" ] && tfail=1
     fi
   done
-  # One failing recipient must not fail the whole broadcast while others got it: rc 0 when at least one send went out.
+  # Exit codes: 0 delivered (a PURE broadcast — cfp, heartbeat, kb.publish, snapshot — is a success when at least one send went out);
+  # 1 nothing delivered; 3 transport/registry unavailable (nothing sent, retry); 4 a TARGET-BEARING verb (task.award, task.result_accept/
+  # reject: the named assignee/result owner) did not reach its target even if other members got it — the caller must retry.
+  if [ "$tfail" = 1 ]; then echo "ERROR(team_emit): '$kind' did not reach its target $target — retry (exit 4)" >&2; return 4; fi
   if [ "$fail" -gt 0 ]; then [ "$sent" -gt 0 ] && return 0; return 1; fi
   return 0
 }
@@ -891,10 +936,15 @@ _tc_hold_event() {
 _tc_held_authz() {  # <key-or-npub> <capability>
   [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
   _tc_registry_unavailable && return 2
-  local st; st="$(bash "$TC_REGISTRY" status "$1" 2>/dev/null)" || return 2
+  # --strict: a registry READ ERROR (exit 5) at lookup time — even right after a passing registry-ok probe — KEEPS the held entry
+  # (return 2); only a genuine negative answer drops it.
+  local st src; st="$(bash "$TC_REGISTRY" status --strict "$1" 2>/dev/null)"; src=$?
+  [ "$src" = 0 ] || return 2
   [ -n "$st" ] || return 2
   [ "$st" = authorized ] || return 1
-  bash "$TC_REGISTRY" has-cap "$1" "$2" >/dev/null 2>&1
+  local hrc; bash "$TC_REGISTRY" has-cap "$1" "$2" >/dev/null 2>&1; hrc=$?
+  [ "$hrc" = 5 ] && return 2
+  return "$hrc"
 }
 _tc_reeval_held() {  # runs inside the team lock, after a successful ingest: replay held events whose sender became a member
   [ "${TC_IN_REEVAL:-0}" = 1 ] && return 0
@@ -1175,7 +1225,9 @@ team_ingest_award() {  # worker side: accept an award for us (epoch-fenced; coor
   # no longer enrol third parties as members.
   # An award from a coordinator whose lease has LAPSED is not applied for a third party at all: the assignee field makes
   # _tc_is_member count the winner as a member, so recording it would enrol anyone the lapsed coordinator names.
-  if [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ]; then _tc_member_add "$team" "$assignee" || return 1
+  if [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ]; then
+    if _tc_key_tok "$assignee"; then _tc_member_add "$team" "$assignee" || return 1
+    else echo "AWARD: assignee is not a canonical key — recorded, not enrolled as a member" >&2; fi
   elif [ "$assignee" != "$me" ]; then echo "AWARD ignored: coordinator lease not valid (no enrolment)"; return 0; fi
   ep="$(jq -r '.payload.lease.epoch // .epoch // 1' <<<"$env")"; _tc_uint "$ep" || ep=1
   if [ "$assignee" != "$me" ]; then
@@ -1266,7 +1318,9 @@ team_ingest_snapshot() {  # <team> <env> <sender>  anti-entropy: merge the COORD
   # The coordinator's announced member list (npubs): union into our membership. Bounded; only safe identity tokens.
   local ml n; ml="$(jq -c '.payload.members // [] | if type=="array" then .[0:200] else [] end' <<<"$env" 2>/dev/null || echo '[]')"
   local mems=()
-  while IFS= read -r n; do [ -n "$n" ] && mems+=("$n"); done < <(jq -r '.[] | select(type=="string")' <<<"$ml" 2>/dev/null)
+  local _sbad=0   # canonical keys only (npub1... / 64-hex): a name or a prefix never enters memberNpubs
+  while IFS= read -r n; do [ -n "$n" ] || continue; if _tc_key_tok "$n"; then mems+=("$n"); else _sbad=$((_sbad+1)); fi; done < <(jq -r '.[] | select(type=="string")' <<<"$ml" 2>/dev/null)
+  [ "$_sbad" -gt 0 ] && echo "team: $_sbad snapshot roster token(s) on team $team are not keys — dropped" >&2
   if [ "${#mems[@]}" -gt 0 ]; then _tc_member_add "$team" "${mems[@]}" || return 1; fi
   local snap; snap="$(jq -c '.payload.tasks // []' <<<"$env")"
   local me; me="$(team_self_npub)"
