@@ -482,6 +482,11 @@ await t('CLI list --with <peer> shows only the threads that peer takes part in (
   const byName = JSON.parse((await cli(P, 'list', '--with', 'peer-1', '--json')).out).threads; assert.equal(byName.length, 1);
   const none = JSON.parse((await cli(P, 'list', '--with', P2, '--json')).out).threads; assert.equal(none.length, 0);
   assert.equal((await cli(P, 'list', '--with', 'nobody-at-all')).code, 2);
+  assert.equal((await cli(P, 'list', '--with')).code, 2, 'missing value is refused, not "list everything"');
+  assert.equal((await cli(P, 'list', '--with', '--json')).code, 2);
+  const g = seedPeerThread(mkProject(), { missingParent: true });   // sanity: partial thread seeds still work
+  const P3 = mkProject(); const s3 = seedPeerThread(P3, { missingParent: true });
+  const partial = JSON.parse((await cli(P3, 'list', '--with', P1, '--json')).out).threads; assert.equal(partial.length, 1, 'a thread with a missing parent is still found by its author/addressees');
 });
 
 console.log(failed ? `\n${failed} FAILED` : `\nall passed${skipped ? ` (${skipped} skipped)` : ''}`);

@@ -194,6 +194,33 @@ await t('2b. enabled: a legacy (thread-less) message wakes the agent with the up
   } finally { w.stop(); }
 });
 
+await t('2c. a thread header the gate rejects (bad signature) is NOT called legacy; a plain reply to our own --legacy send is not either; a plain reply to our thread message is', async () => {
+  const P = mkProject();
+  const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'CHALLENGE:2c', topic: 'T2C' });
+  const env = JSON.parse(g.json); env.thread.sig = '00'.repeat(64);
+  const id = sha(`bad${++seq}`);
+  P.ib.put({ id, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify(env), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false } });
+  const w = await mkWorker(P);
+  try {
+    assert.ok(await until(w, stageDone(P, id, 'replied')), 'replied');
+    const pr = P.prompts()[0];
+    assert.ok(pr.includes('unusable thread header') && !pr.includes('LEGACY MESSAGE'), 'claimed-but-invalid header: note only');
+    const mkReply = (outConv, tag) => {
+      P.ib.outboundStage(`o${tag}`.padEnd(32, '0'), 'relay_accepted', { relayEventId: 'e' }, { to: P1.hex, convId: outConv, sent: 'q' });
+      const rid = sha(`rep${tag}${++seq}`);
+      P.ib.put({ id: rid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: tag.repeat(32).slice(0, 32), correlationId: 'c', inReplyTo: `o${tag}`.padEnd(32, '0'), text: `PLAINREPLY-${tag}` }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+      P.ib.stage(rid, 'classified'); P.ib.stage(rid, 'queued', { verdict: { wake: true, kind: 'a2a.reply', skill: '', inReplyTo: `o${tag}`.padEnd(32, '0'), noReply: true } });
+      return rid;
+    };
+    const r1 = mkReply('c-plain-convo', 'a'); const r2 = mkReply('f'.repeat(64), 'b');
+    assert.ok(await until(w, () => P.prompts().length >= 3), 'both replies delivered');
+    const p1 = P.prompts().find((x) => x.includes('PLAINREPLY-a')); const p2 = P.prompts().find((x) => x.includes('PLAINREPLY-b'));
+    assert.ok(!p1.includes('LEGACY MESSAGE'), 'reply to our own plain (--legacy) send is expected, not legacy');
+    assert.ok(p2.includes('LEGACY MESSAGE') && p2.includes('although you sent the original inside a thread'), 'plain reply to a thread message is flagged');
+  } finally { w.stop(); }
+});
+
 // ---------------------------------------------------------------------------------------------------- 3
 await t('3. child before parent => held without spinning; when the parent arrives it is superseded (context) and the head wakes once', async () => {
   const P = mkProject();
