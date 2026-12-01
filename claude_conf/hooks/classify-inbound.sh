@@ -297,10 +297,19 @@ while IFS= read -r MSG <&3; do
   ENV_TEAM=""
   ENV_NPUB=""
   ENV_REPLYTO=""
+  ENV_TOPIC=""
   DISPLAY_BODY="$BODY"
   if echo "$BODY" | jq -e 'type=="object"' >/dev/null 2>&1; then
     ENV_NAME="$(echo "$BODY" | jq -r '(.from // .agentCard.name // .agent.name // .name // "") | tostring' 2>/dev/null)"
-    REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
+    # A thread envelope (has a `thread` object) carries its SIGNED skill in thread.skill; a top-level `skill` is rejected by the strict
+    # thread schema, so for those envelopes ONLY thread.skill counts (never a top-level alias, never the empty top-level).
+    if echo "$BODY" | jq -e '(.thread | type) == "object"' >/dev/null 2>&1; then
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.thread.skill // "") | if type=="string" then . else "" end' 2>/dev/null)"
+      # the genesis topic enters every later prompt: it must pass the same content guard as the text
+      ENV_TOPIC="$(echo "$BODY" | jq -r '(.thread.topic // "") | if type=="string" then . else "" end' 2>/dev/null)"
+    else
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
+    fi
     # Team-coordination envelope verb (kind) — routed capability-gated to the team queue.
     ENV_KIND="$(echo "$BODY" | jq -r '(.kind // "") | tostring' 2>/dev/null)"
     ENV_TEAM="$(echo "$BODY" | jq -r '(.team // "") | tostring' 2>/dev/null)"
@@ -439,7 +448,8 @@ while IFS= read -r MSG <&3; do
             # NB: sif-guard exits 10 on quarantine (0 on pass). Capture stdout via $() —
             # which ignores the exit code — and do NOT chain `|| echo` (a non-zero exit is
             # the quarantine signal, not a failure, and would corrupt the captured JSON).
-            SIF_OUT="$(printf '%s' "$DISPLAY_BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
+            SIF_TEXT="$DISPLAY_BODY"; [ -n "$ENV_TOPIC" ] && SIF_TEXT="$DISPLAY_BODY"$'\n'"$ENV_TOPIC"
+            SIF_OUT="$(printf '%s' "$SIF_TEXT" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
             [ -n "$SIF_OUT" ] || SIF_OUT='{}'
             [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
           fi
@@ -453,10 +463,23 @@ while IFS= read -r MSG <&3; do
             # which is exactly where out-of-scope asks get refused. Receipts never wake anything.
             WAKE=0; WAKE_KIND="${ENV_KIND:-a2a.message}"
             if [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
-              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt) WAKE=1 ;; esac
+              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt|a2a.thread.sync|a2a.thread.batch|a2a.thread.merge) WAKE=1 ;; esac
             fi
-            if [ "$WAKE" = "1" ] && [ "$WAKE_KIND" = "a2a.receipt" ]; then
-              ledger_stage "$MSGID" loop_suppressed '{"wake":false,"kind":"a2a.receipt"}' || CLS_FAIL=1
+            # A2A thread CONTROL kinds (sync request / batch response) are protocol traffic between thread-capable agents: they never wake a
+            # model and never become a legacy work item (even when wake is off). They are handled by the worker's thread service, which re-checks
+            # authorization and membership itself. Anything arriving while wake/the ledger is unavailable is dropped as `loop_suppressed`.
+            # a2a.thread.merge carries no text: it is only meaningful to the thread service. With threads off it must not wake a model.
+            THREADS_ON=0
+            if [ "$A2A_WAKE_ON" = "1" ] && jq -e '.thread.enabled == true' "$A2A_WAKE_CFG" >/dev/null 2>&1; then THREADS_ON=1; fi
+            case "$ENV_KIND" in a2a.thread.sync|a2a.thread.batch|a2a.thread.merge)
+              if [ "$WAKE" != "1" ] || { [ "$ENV_KIND" = "a2a.thread.merge" ] && [ "$THREADS_ON" != "1" ]; }; then
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$ENV_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
+              fi ;;
+            esac
+            if [ "$WAKE" = "2" ]; then :
+            elif [ "$WAKE" = "1" ] && { [ "$WAKE_KIND" = "a2a.receipt" ] || [ "$WAKE_KIND" = "a2a.thread.sync" ] || [ "$WAKE_KIND" = "a2a.thread.batch" ]; }; then
+              ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k}')" || CLS_FAIL=1
             elif [ "$WAKE" = "1" ]; then
               NEED_CAP="${REQ_SKILL:-chat}"
               PEER_OK=1
@@ -473,11 +496,16 @@ while IFS= read -r MSG <&3; do
                 # No spool record (message came via the polling fallback) → nowhere durable for the
                 # worker to find it: hand it to the legacy work item instead of stamping it into a void.
                 [ "$LEDGER_ABSENT" = "1" ] && WAKE=0
+              elif [ "$WAKE_KIND" = "a2a.thread.merge" ]; then
+                # A merge carries no text and is only meaningful to the thread service: an ineligible sender (peer allowlist, missing
+                # capability, destructive thread.skill) must NEVER turn it into an (empty) legacy work item. Ignore it.
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
               else
                 WAKE=0   # not eligible → legacy work item below
               fi
             fi
-            if [ "$WAKE" != "1" ]; then
+            if [ "$WAKE" != "1" ] && [ "$WAKE" != "2" ] && [ "$ENV_KIND" != "a2a.thread.merge" ]; then
               enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL" "$MSGID" || CLS_FAIL=1
             fi
           fi

@@ -12,6 +12,8 @@ Design and measurements: [`a2a-wake.md`](a2a-wake.md) (headless worker), [`a2a-b
 | **Wake worker** (opt-in) | An authorized peer's DM starts a real headless Claude Code or Codex turn in a dedicated workspace and sends the correlated reply back. | an agent that should answer on its own |
 | **Bridge** (opt-in, Claude) | An authorized peer's DM wakes *this interactive Claude Code session* (even idle) with a short pointer; you read and answer it. One bridge per host. | the Claude session you work in |
 
+| **Threads** (opt-in, on top of the worker) | Multi-party, causally ordered conversations: thread id and topic, signed messages, gap detection and recovery, sender-driven resend. See [`a2a-threads.md`](a2a-threads.md). | agents that hold longer or multi-peer conversations |
+
 Nothing wakes until you opt in. After the upgrade alone, behaviour is: same as before, plus durable intake.
 **Interactive Codex sessions and Codex Desktop cannot be woken yet** (work pending); Codex agents use the headless worker.
 
@@ -100,12 +102,53 @@ bash .claude/hooks/a2a-bridge.sh status                # bridge mode
 End-to-end proof needs a second identity. Do **not** use a real peer without the owner's consent. Maintainers can run the disposable-identity gates:
 `node test/a2a-bridge-live.mjs --count 20` and `node test/a2a-live.mjs --count 20 --burst 5` (private relay, throwaway identities).
 
+## Enabling A2A threads (opt-in)
+
+Threads are off by default; until you do the steps below nothing changes (behaviour is byte-for-byte the same). Guide:
+[`a2a-threads.md`](a2a-threads.md). Skill for the agent: `/a2a-thread`.
+
+1. **Requirement: the wake worker** (step 3a) is configured and running. Threads live inside the worker; the bridge mode does
+   not run the thread service. Every intended participant must be an authorized peer with the `chat` capability
+   (`/list-agents`; do not change grants as part of this upgrade, rule 1).
+2. **Set the flag** in `.claude/agent/a2a-wake.json` (keep every existing key):
+   ```json
+   "thread": { "enabled": true }
+   ```
+   Defaults for everything else are in `claude_conf/templates/a2a-wake.example.json` and the table in `a2a-threads.md`.
+3. **Restart the worker** so it reads the flag: `systemctl --user restart unicity-a2a-*`, or restart your `a2a-wake.sh supervise`
+   process. The worker log says `threads: enabled`; if it says `signing key unavailable`, it can receive but not send thread
+   messages (`sphere-helper signing-key` must work for your identity).
+4. **Verify**:
+   ```bash
+   node <clone>/lib/a2a-doctor.mjs --project .          # no thread_* codes; a `threads` section appears once threads exist
+   bash .claude/hooks/a2a-thread.sh list                # (no threads) on a fresh start
+   ```
+   End-to-end needs a second identity and the owner's consent; the hermetic suites in `a2a-threads.md` section 9.2 cover the logic.
+5. **Use it**: `node <clone>/lib/a2a-send.mjs --project . --new-thread --topic <T> --to <a,b> --text-file <f>` (see `a2a-threads.md`
+   section 7.2). A multi-party thread needs every participant to be thread-capable; the peer must have sent a valid thread header
+   first, or run `bash .claude/hooks/a2a-thread.sh peer <peer> --capable` if you know it already runs this version.
+   **Size limits (new):** one thread envelope is at most **30 000 bytes** and one sync-batch DM at most **34 000 bytes**. These are
+   deliberately far below NIP-44's 65 535: a thread DM is NIP-17 gift-wrapped (encrypted twice, with about 1.33x base64 inflation plus
+   padding), and a measured body of 39 KB wraps while 44 KB does not. Longer text must be split into several messages; an upgrade
+   from a build with the old 40 000 / 60 000 values needs no migration (the old limits only produced undeliverable messages).
+   **Catch-up after downtime:** when several messages addressed to you are queued, only the **newest addressed head** wakes the
+   model (once); the earlier ones become context in its prompt (`superseded`). Message age never demotes a message.
+   A thread merge message (`a2a.thread.merge`) is protocol bookkeeping: it never wakes a model and never becomes a work item.
+6. **Legacy peers are unaffected.** A peer that does not know threads keeps exchanging ordinary messages with you; thread
+   control messages (`a2a.thread.sync`, `a2a.thread.batch`) are never sent to a peer not marked thread-capable. A two-party
+   thread can start with a legacy peer (it ignores the extra header and answers as a plain message; that answer is not part of
+   the thread graph).
+7. **Roll back**: set `"thread": {"enabled": false}` (or delete the key) and restart the worker. Thread messages are then delivered as
+   ordinary messages and `a2a-send --new-thread/--thread` refuses. **Nothing is deleted**: `.claude/agent/a2a/threads/` stays
+   (covered by `.gitignore`), and re-enabling resumes from it.
+
 ## 5. Roll back (never deletes queued work)
 
 | Undo | Command |
 |---|---|
 | worker → manual | `bash .claude/hooks/a2a-wake.sh disable` (queued items become ordinary work items for `/process-agent-requests`) |
 | bridge → manual | `bash .claude/hooks/a2a-bridge.sh unregister`; whole host: `bash .claude/hooks/a2a-bridge.sh stop` and `uninstall-unit` |
+| threads → ordinary messages | set `"thread": {"enabled": false}` in `a2a-wake.json`, restart the worker (thread files stay) |
 | remove units | `bash .claude/hooks/a2a-wake.sh uninstall-units` |
 | code | `git checkout <previous revision>` in your clone, re-run `./setup.sh <project> --yes` |
 
@@ -129,5 +172,13 @@ The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; i
 | `session_not_running` | the registered interactive session ended | re-run `register` in the new session; queued messages are delivered then |
 | `messages_ambiguous` (a message in `ambiguous`) | execution could not be reconciled (answer window closed / harness crashed) — **never re-run automatically** | read `node <clone>/lib/a2a-inbox.mjs get <id> --project .`; decide manually; `node <clone>/lib/a2a-worker.mjs requeue <id> --project .` only if you are sure it did not run |
 | `messages_needs_approval` (a message in `needs_approval`) | the woken turn wanted a tool you did not allow | approve in your harness; it is not retried as a new turn |
+| `thread_pending_recipients` | thread messages older than 300 s are not yet receipted by every recipient | the worker retries; `bash .claude/hooks/a2a-thread.sh pending`, then `... resend` |
+| `thread_lost_placeholders` | cited thread messages were never recovered (declared lost; delivered flagged) | `bash .claude/hooks/a2a-thread.sh gaps`; they are re-requested on demand and a late arrival is accepted |
+| `thread_restricted` | a thread has a participant that is not an authorized peer (we never send to it) | `/authorize-agent <name> chat`, or ignore the thread |
+| `thread_ignored_peers` | a peer sent repeated invalid thread data and is ignored for 1 h | `bash .claude/hooks/a2a-thread.sh verify <tid>`; check the sender |
+| `thread_stats_unavailable` | the thread stores could not be read | check `.claude/agent/a2a/threads` and the `thread` config |
+| `thread_signing_unavailable` / `thread_runtime_failed` (worker status) | no signing key (cannot create or answer thread messages) / thread layer failed to start (thread gating off) | make `sphere-helper signing-key` work for the identity; read the worker log |
+| outbox record `held` with `lastError: recipient_not_authorized` | a thread recipient was revoked (or lost `chat`) after the message was queued; nothing was sent | `/authorize-agent <name> chat` then `bash .claude/hooks/a2a-thread.sh resend` (re-arms it only once the recipient is authorized with `chat` again; the manifest recipient is `held`, which counts as done for retention; a record held by the outbound content guard is not re-armed) |
+| CLI exit codes of `a2a-thread.sh` | 0 ok, 2 usage/refusal or resend left a recipient undelivered, 3 not found, 4 `verify` found problems | read the printed reason |
 
 Wake only ever fires for **authorized, opted-in direct messages** — never group chatter, never unknown or denied peers, never the destructive capabilities (`rebuild-reload-service`, `review-merge-pr`), which stay on the owner-confirmed path.

@@ -10,11 +10,11 @@ rc=0
 echo "== syntax sweep (shell) =="; while IFS= read -r f; do /bin/bash -n "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.sh' -not -path './.git/*')
 echo "== syntax check (JS) =="; while IFS= read -r f; do node --check "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.mjs' -not -path './.git/*' -not -path './node_modules/*')
 echo "== hermetic tests =="
-for t in test/portable-lock.test.sh test/ticket-secret-gen.test.sh test/gitignore-append.test.sh test/remote-sync-fetch-failure.test.sh test/a2a-intake-durability.test.sh test/a2a-wake-ops.test.sh; do
+for t in test/portable-lock.test.sh test/ticket-secret-gen.test.sh test/gitignore-append.test.sh test/remote-sync-fetch-failure.test.sh test/a2a-intake-durability.test.sh test/a2a-wake-ops.test.sh test/a2a-thread-classifier.test.sh; do
   [ -f "$t" ] || continue
   echo "-- $t"; if bash "$t" </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS $t"; else echo "  FAIL $t"; grep -E "FAIL|Error|illegal|not found" /tmp/out.$$ | head -12 | sed 's/^/      /'; rc=1; fi
 done
-for t in test/a2a-worker.test.mjs test/a2a-bridge.test.mjs; do
+for t in test/a2a-worker.test.mjs test/a2a-bridge.test.mjs test/a2a-thread-crypto.test.mjs test/a2a-thread-core.test.mjs test/a2a-thread-store.test.mjs test/a2a-thread-service.test.mjs test/a2a-thread-cli.test.mjs test/a2a-thread-worker.test.mjs; do
   [ -f "$t" ] || continue
   echo "-- $t"; if node "$t" </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS $t"; else echo "  FAIL $t"; grep -E "FAIL|Error|illegal|not found" /tmp/out.$$ | head -12 | sed 's/^/      /'; rc=1; fi
 done
