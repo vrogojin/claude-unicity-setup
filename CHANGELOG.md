@@ -87,6 +87,19 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   `authorized` entries; registry READ errors are distinct from negative answers (exit 5, `status --strict`), so broadcasts return 3 and
   held events are kept; snapshot and award roster adoption takes canonical keys only. Thread registry snapshots are age-capped (10 min)
   on every access, and a registry read failure holds a send as `registry_unavailable` (re-armed by `a2a-thread.sh resend`).
+* **Outbound guard, round 12:** a blocked plain `a2a-send` message is created directly as `held` (never visible as `pending`); the worker pump also
+  screens `plain-msg`. The guard's deadline is `max(sif.timeout_ms, 4000) + 2000` ms (it was a fixed 15 s) and a deadline expiry follows
+  `sif.required` (block when required, otherwise send with a logged warning); the worker uses a non-blocking check and yields between
+  records, so a slow guard no longer freezes wake handling for other peers. The guard answer must be exactly one JSON object with typed
+  verdict fields: a stream of documents, a wrong type or an unrecognised value is a guard error (previously several such answers were read
+  as "clean" even with `sif.required`). Thread recovery batches (`a2a.thread.batch`, which carry full message envelopes) are screened per
+  requester: a message the guard blocks for a requester, or whose copy for it is held, is omitted from its batch. Authorization holds are
+  compare-and-set and can no longer overwrite a `content_guard_quarantine`; `a2a-thread.sh release <outboxId> --reviewed` re-screens a
+  quarantined message and re-arms it only if the guard passes. Team: the guard parser requires one document with one `decision`;
+  `reject-result` keeps the owner so a retried reject still exits 4; a registry read error aborts nametag resolution instead of falling back
+  to the network; `get-authorized`/`has-cap` validate and query one registry snapshot (read error, empty file, directory, broken symlink,
+  invalid JSON => exit 5). Stray sif-guard private directories left by a killed process are swept after 60 minutes. Ticket base64url decoding
+  is identical with and without GNU `basenc`; the documented `redeem --ticket-file` snippet is fixed.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).
