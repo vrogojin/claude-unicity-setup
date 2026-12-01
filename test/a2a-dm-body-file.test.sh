@@ -90,6 +90,32 @@ else
   bad "usage-error path changed (rc=$rc)"
 fi
 
+# 7. (issue #80) a bare `-` reads stdin, exactly like --body-file -; the helper receives the body, never the literal "-".
+printf 'dm-canary' | CAPTURE_FILE="$SBX/cap7" bash "$A2A" dm "$PEER" - --no-intro >/dev/null 2>&1 || true
+if [ -f "$SBX/cap7" ] && [ "$(cat "$SBX/cap7")" = "dm-canary" ]; then ok "bare '-' reads stdin (issue #80)"; else bad "bare '-' sent: '$(cat "$SBX/cap7" 2>/dev/null)' (want dm-canary)"; fi
+
+# 8. multiline UTF-8 through the bare dash is byte-identical to --body-file -.
+printf 'zeile eins — äöü ✓\nline two 日本語\n' > "$SBX/utf.txt"; EXPU="$(cat "$SBX/utf.txt")"
+CAPTURE_FILE="$SBX/cap8a" bash "$A2A" dm "$PEER" - --no-intro < "$SBX/utf.txt" >/dev/null 2>&1 || true
+CAPTURE_FILE="$SBX/cap8b" bash "$A2A" dm "$PEER" --body-file - --no-intro < "$SBX/utf.txt" >/dev/null 2>&1 || true
+if [ "$(cat "$SBX/cap8a" 2>/dev/null)" = "$EXPU" ] && [ "$(cat "$SBX/cap8a")" = "$(cat "$SBX/cap8b")" ]; then ok "multiline UTF-8 via bare '-' == --body-file -"; else bad "UTF-8/multiline via bare '-' differs"; fi
+
+# 9. empty stdin through the bare dash is an error, nothing is sent (not a silent "sent").
+OUT="$(CAPTURE_FILE="$SBX/cap9" bash "$A2A" dm "$PEER" - --no-intro 2>&1 </dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] && [ ! -f "$SBX/cap9" ] && printf '%s' "$OUT" | grep -qi 'empty message body'; then ok "empty stdin via bare '-' rejected, nothing sent"; else bad "empty-stdin guard failed (rc=$rc out=$OUT)"; fi
+
+# 10. a bare `-` combined with words or --body-file is rejected clearly (never sent literally).
+OUT="$(printf x | CAPTURE_FILE="$SBX/cap10" bash "$A2A" dm "$PEER" hello - --no-intro 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && [ ! -f "$SBX/cap10" ] && printf '%s' "$OUT" | grep -qi "bare '-'"; then ok "'-' + words rejected"; else bad "'-' + words not rejected (rc=$rc)"; fi
+
+# 11. the confirmation reports what the transport said: event id and relay confirmation when the helper provides them.
+cat > "$SBX/fake-helper2.mjs" <<'EOF2'
+import { readFileSync } from 'node:fs';
+if (process.argv[2] === 'send-dm') { readFileSync(0, 'utf-8'); console.log(JSON.stringify({ status: 'sent', event_id: 'ab'.repeat(32), relay_confirmed: true })); }
+EOF2
+OUT="$(TEAM_SPHERE_HELPER="$SBX/fake-helper2.mjs" bash "$A2A" dm "$PEER" "hi" --no-intro 2>&1)"
+if printf '%s' "$OUT" | grep -q 'event abababababababab' && printf '%s' "$OUT" | grep -q 'relay-confirmed'; then ok "confirmation includes event id + relay confirmation"; else bad "confirmation lacks event id/relay status: $OUT"; fi
+
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -69,9 +69,9 @@ SID="$(_arm_field '.session_id')"; [ -n "$SID" ] || SID="anon-$$"
 SID_SAFE="$(printf '%s' "$SID" | tr -c 'A-Za-z0-9._-' '_')"
 ARM_MARK_DIR="$STATE_DIR/agent-session-arm"
 mkdir -p "$ARM_MARK_DIR" 2>/dev/null || true
-find "$ARM_MARK_DIR" -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # bounded
-# Atomic once-per-session claim — mkdir can't race the way test-then-write can.
-mkdir "$ARM_MARK_DIR/$SID_SAFE.d" 2>/dev/null || exit 0
+find "$ARM_MARK_DIR" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # bounded (files; older builds left .d dirs)
+# Atomic once-per-session claim: bash noclobber create (O_EXCL). NOT mkdir: uutils coreutils (Ubuntu 25.10+) lets concurrent mkdirs of one path all succeed.
+( set -C; : > "$ARM_MARK_DIR/$SID_SAFE.mark" ) 2>/dev/null || exit 0
 
 # --- Best-effort: classify any leftover inbound so counts are fresh (idempotent, bounded).
 if [ -f "$ARM_HOOK_DIR/classify-inbound.sh" ]; then
