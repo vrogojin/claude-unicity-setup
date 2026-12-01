@@ -273,7 +273,15 @@ if ! [ "$UNCLASSIFIED" -gt 0 ] 2>/dev/null; then
 fi
 
 RC=0          # non-zero if any message could not be durably classified (see EXIT CONTRACT)
-STAMPS='[]'   # [{from, ts, body, authz}] — applied to the file under lock at the end.
+# Stamps ({id, from, ts, body?, authz}, one JSON object per line) accumulate in a FILE and are applied to the state file under the lock at the end.
+# They used to live in a shell variable that was handed to jq as ONE command-line argument: past ~128 KB (a few hundred messages) that exceeds the
+# kernel's per-argument limit (E2BIG), the apply failed, and nothing was ever stamped. Messages are also processed against a TIME BUDGET
+# (newest first, so the message that triggered this hook is always handled), not all at once: a large backlog used to need > 60 s of subprocess
+# work and the daemon killed the hook at its timeout. Whatever is left stays unclassified and is picked up by the next run.
+find "${STATE_DIR:-/tmp}" -maxdepth 1 -name '.classify-stamps.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true   # leftovers of a run that was killed at the daemon's hook timeout
+STAMPS_FILE="$(mktemp "${STATE_DIR:-/tmp}/.classify-stamps.XXXXXX" 2>/dev/null)" || { echo "classify-inbound: cannot create the stamps file" >&2; exit 74; }
+trap 'rm -f "$STAMPS_FILE" 2>/dev/null' EXIT
+CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0
 
 # Extract the messages to classify in ONE jq pass — the UNCLASSIFIED ones only, compact,
 # one JSON object per line. The previous index loop ran `jq .messages[$i] "$file"` for every
@@ -284,10 +292,12 @@ STAMPS='[]'   # [{from, ts, body, authz}] — applied to the file under lock at 
 # on the small single-message JSON, so the authorization logic below is byte-for-byte unchanged.
 # The message stream is fed on fd 3 (not the loop's stdin) so body commands that read stdin
 # (sif-guard, ticket.sh, …) keep the caller's stdin, exactly as under the old C-style loop.
-UNCLASSIFIED_MSGS="$(jq -c '.messages[]? | select(.authz == null)' "$STATE_FILE" 2>/dev/null)"
+UNCLASSIFIED_MSGS="$(jq -c '[.messages[]? | select(.authz == null)] | reverse | .[]' "$STATE_FILE" 2>/dev/null)"   # newest first
 
 while IFS= read -r MSG <&3; do
   [ -n "$MSG" ] || continue
+  # time budget: stop taking new messages once it is spent; the rest stays unclassified for the next run (NOT a failure)
+  if [ $(( $(date +%s) - CLS_START )) -ge "$CLS_BUDGET_S" ]; then CLS_LEFT=$((CLS_LEFT + 1)); continue; fi
 
   FROM="$(echo "$MSG" | jq -r '.from // ""')"
   FROMNAME="$(echo "$MSG" | jq -r '.from_name // ""')"
@@ -582,27 +592,28 @@ while IFS= read -r MSG <&3; do
     if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
       echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2
       ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || true
-      STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
-        '. + [{id:$id, from:$from, ts:$ts, body:$body, authz:{role:"agent", status:"classify_failed", classified:true}}]')"
+      jq -nc --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+        '{id:$id, from:$from, ts:$ts, authz:{role:"agent", status:"classify_failed", classified:true}} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
       continue
     fi
     echo "classify-inbound: durable write failed for message ${MSGID:0:12} (attempt $FN) — left unclassified for retry" >&2
     RC=1
     continue
   fi
-  STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
-    --argjson authz "$AUTHZJSON" '. + [{id:$id, from:$from, ts:$ts, body:$body, authz:$authz}]')"
+  jq -nc --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+    --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
 done 3<<< "$UNCLASSIFIED_MSGS"
+[ "$CLS_LEFT" -gt 0 ] && echo "classify-inbound: time budget (${CLS_BUDGET_S}s) spent — $CLS_LEFT older message(s) left unclassified for the next run" >&2
 
 # --- Apply authz stamps to the message file atomically (match by content, not index,
 #     so a concurrent append by the daemon is never clobbered) ---
-if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
+if [ -s "$STAMPS_FILE" ]; then
   (
     # never run the read-modify-write without the lock: on timeout report failure (the messages stay unclassified and the daemon retries)
     _pflock "$LOCK" 5 2>/dev/null || { echo "classify-inbound: lock timeout on $STATE_FILE — stamps NOT applied" >&2; exit 75; }
     if [ -f "$STATE_FILE" ]; then
       TMP="$STATE_FILE.tmp.$$"
-      if jq --argjson stamps "$STAMPS" '
+      if jq --slurpfile stamps "$STAMPS_FILE" '
         .messages |= map(
           . as $m
           | if ($m.authz != null) then $m
