@@ -164,13 +164,16 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
   [ -n "$id" ] || return 1
   wf="$WORKITEMS_DIR/$id.json"
   [ -f "$wf" ] && return 0   # already queued (or already processed & left in place)
+  # the body travels through a FILE (--rawfile), never as an argv value: a 140 KB group body is a single argument over the kernel's 128 KB limit
+  printf '%s' "$body" > "$wf.body.$$" || { rm -f "$wf.body.$$" 2>/dev/null; return 1; }
   jq -nc --arg id "$id" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --argjson caps "$caps" --arg type "$type" --arg group "$group" \
-     --arg body "$body" --arg ts "$ts" --arg skill "$skill" --arg now "$(now_iso)" \
+     --rawfile body "$wf.body.$$" --arg ts "$ts" --arg skill "$skill" --arg now "$(now_iso)" \
      '{id:$id, status:"queued", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, capabilities:$caps, requestedSkill:$skill, type:$type,
        group:$group, body:$body, receivedAt:$ts, classifiedAt:$now}' > "$wf.tmp.$$" 2>/dev/null \
-     && publish_once "$wf.tmp.$$" "$wf" || { rm -f "$wf.tmp.$$" 2>/dev/null; return 1; }
+     && publish_once "$wf.tmp.$$" "$wf" || { rm -f "$wf.tmp.$$" "$wf.body.$$" 2>/dev/null; return 1; }
+  rm -f "$wf.body.$$" 2>/dev/null
   return 0
 }
 
@@ -191,13 +194,15 @@ quarantine_message() {  # args: from ts body type group name npub sif_verdict_js
   qf="$QUARANTINE_DIR/$id.json"
   [ -f "$qf" ] && return 0
   echo "$sif" | jq -e . >/dev/null 2>&1 || sif='{}'
+  printf '%s' "$body" > "$qf.body.$$" || { rm -f "$qf.body.$$" 2>/dev/null; return 1; }
   jq -nc --arg id "$id" --arg from "$from" --arg npub "$npub" --arg name "$name" \
-     --arg type "$type" --arg group "$group" --arg body "$body" --arg ts "$ts" \
+     --arg type "$type" --arg group "$group" --rawfile body "$qf.body.$$" --arg ts "$ts" \
      --argjson sif "$sif" --arg now "$(now_iso)" \
      '{id:$id, status:"quarantined", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, type:$type, group:$group, body:$body, receivedAt:$ts,
        quarantinedAt:$now, sif:$sif}' > "$qf.tmp.$$" 2>/dev/null \
-     && publish_once "$qf.tmp.$$" "$qf" || { rm -f "$qf.tmp.$$" 2>/dev/null; return 1; }
+     && publish_once "$qf.tmp.$$" "$qf" || { rm -f "$qf.tmp.$$" "$qf.body.$$" 2>/dev/null; return 1; }
+  rm -f "$qf.body.$$" 2>/dev/null
   return 0
 }
 
@@ -251,11 +256,13 @@ stash_deferred() {  # from ts body npub name kind eventid
       | while IFS= read -r old; do rm -f "$old" 2>/dev/null || true; done
   fi
 
-  jq -nc --arg from "$from" --arg ts "$ts" --arg body "$body" --arg npub "$npub" \
+  printf '%s' "$body" > "$df.body.$$" || { rm -f "$df.body.$$" 2>/dev/null; return 0; }
+  jq -nc --arg from "$from" --arg ts "$ts" --rawfile body "$df.body.$$" --arg npub "$npub" \
      --arg name "$name" --arg kind "$kind" --arg now "$(now_iso)" \
      '{from_pubkey:$from, receivedAt:$ts, body:$body, npub:$npub, unicityName:$name,
        kind:$kind, deferredAt:$now}' > "$df.tmp.$$" 2>/dev/null \
      && publish_once "$df.tmp.$$" "$df" || rm -f "$df.tmp.$$" 2>/dev/null || true
+  rm -f "$df.body.$$" 2>/dev/null || true
 }
 
 # Is this envelope kind a coordination verb (team OR peer) we know how to replay later?
@@ -264,6 +271,46 @@ is_coord_verb() {  # kind
   { type team_is_verb >/dev/null 2>&1 && team_is_verb "$k"; } && return 0
   { type rc_is_verb   >/dev/null 2>&1 && rc_is_verb   "$k"; } && return 0
   return 1
+}
+
+# Overflowed messages (stamped terminal by the intake hooks / poll merge when the unclassified backlog exceeded its cap) must not be silent: every
+# one that has a canonical id gets ledger stage `review` (reason state_backlog_overflow) so the doctor's messages_review lists it. The stage is
+# idempotent; a per-message marker (authz.ledgered) records that it was done. Bounded per run (CLASSIFY_LEDGER_MAX, default 40, and the time budget)
+# because each stage is a node call; the rest is picked up by the next run. A failed stage is retried next run and never fails the hook.
+overflow_ledger_sweep() {
+  [ -f "$STATE_FILE" ] || return 0
+  local idsf="$STATE_DIR/.ovf-ids.$$" donef="$STATE_DIR/.ovf-done.$$" id n=0 max="${CLASSIFY_LEDGER_MAX:-40}" t0
+  case "$max" in ''|*[!0-9]*) max=40 ;; esac
+  jq -r '.messages[]? | select(.authz.status == "overflow" and (.authz.ledgered != true)) | (.id // "")' "$STATE_FILE" 2>/dev/null \
+    | grep -E '^[0-9a-f]{64}$' > "$idsf" 2>/dev/null
+  if [ ! -s "$idsf" ]; then rm -f "$idsf" "$donef"; return 0; fi
+  : > "$donef"; t0="$(date +%s)"
+  while IFS= read -r id; do
+    [ "$n" -lt "$max" ] || break
+    [ $(( $(date +%s) - t0 )) -lt $(( ${CLASSIFY_BUDGET_S:-25} / 2 )) ] || break
+    if ledger_stage "$id" review '{"reason":"state_backlog_overflow"}'; then printf '%s\n' "$id" >> "$donef"; n=$((n + 1)); fi
+  done < "$idsf"
+  if [ -s "$donef" ]; then
+    (
+      _pflock "$LOCK" 5 2>/dev/null || exit 75
+      jq --rawfile d "$donef" '($d | split("\n") | map(select(. != "")) | map({key: ., value: true}) | from_entries) as $set
+        | .messages |= map(if (.authz.status == "overflow") and ((.id // "") != "") and $set[.id] then .authz.ledgered = true else . end)' "$STATE_FILE" > "$STATE_FILE.tmp.$$" 2>/dev/null \
+        && mv "$STATE_FILE.tmp.$$" "$STATE_FILE" 2>/dev/null || { rm -f "$STATE_FILE.tmp.$$"; exit 74; }
+    ) 9>"$LOCK" || echo "classify-inbound: could not mark overflow ledger entries (retried next run)" >&2
+  fi
+  rm -f "$idsf" "$donef" 2>/dev/null
+  return 0
+}
+overflow_ledger_sweep
+
+# A re-delivered message that carried the overflow stamp is re-evaluated (the hooks strip the stamp and set `reeval`). Its ledger record is
+# terminal `review`/state_backlog_overflow, and a terminal state is sticky — so before classifying it again put the record back to `classified`.
+ledger_rearm() {  # <msgid> ; rc 0 = nothing to do or re-armed
+  local mid="$1" rec
+  [ -n "$A2A_INBOX_CLI" ] && [[ "$mid" =~ ^[0-9a-f]{64}$ ]] || return 0
+  rec="$(node "$A2A_INBOX_CLI" get "$mid" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" 2>/dev/null)" || return 1
+  echo "$rec" | jq -e '(.state == "review") and ((.verdict.reason // .reason // "") == "state_backlog_overflow")' >/dev/null 2>&1 || return 0
+  node "$A2A_INBOX_CLI" rewind "$mid" classified --reason overflow_reevaluated --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1
 }
 
 # Nothing to scan yet — still refresh the surface (reflects registry edits) and exit.
@@ -287,6 +334,10 @@ RC=0          # non-zero if any message could not be durably classified (see EXI
 find "${STATE_DIR:-/tmp}" -maxdepth 1 -name '.classify-stamps.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true   # leftovers of a run that was killed at the daemon's hook timeout
 STAMPS_FILE="$(mktemp "${STATE_DIR:-/tmp}/.classify-stamps.XXXXXX" 2>/dev/null)" || { echo "classify-inbound: cannot create the stamps file" >&2; exit 74; }
 trap 'rm -f "$STAMPS_FILE" 2>/dev/null' EXIT
+STAMP_BODYF="$STATE_DIR/.classify-body.$$"
+trap 'rm -f "$STAMPS_FILE" "$STAMP_BODYF" 2>/dev/null' EXIT
+# the body is only part of a stamp for legacy messages WITHOUT an id (matched by content); it travels via a file, never argv
+stamp_body_file() { if [ -z "$MSGID" ]; then printf '%s' "$BODY" > "$STAMP_BODYF"; else : > "$STAMP_BODYF"; fi; }
 CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0
 
 # Extract the messages to classify in ONE jq pass — the UNCLASSIFIED ones only, compact,
@@ -298,6 +349,7 @@ CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0
 # on the small single-message JSON, so the authorization logic below is byte-for-byte unchanged.
 # The message stream is fed on fd 3 (not the loop's stdin) so body commands that read stdin
 # (sif-guard, ticket.sh, …) keep the caller's stdin, exactly as under the old C-style loop.
+REEVAL_IDS="$(jq -r '.messages[]? | select(.authz == null and .reeval == true) | (.id // "")' "$STATE_FILE" 2>/dev/null | tr '\n' ' ')"
 UNCLASSIFIED_MSGS="$(jq -c '[.messages[]? | select(.authz == null)] | reverse | .[]' "$STATE_FILE" 2>/dev/null)"   # newest first
 
 while IFS= read -r MSG <&3; do
@@ -312,6 +364,7 @@ while IFS= read -r MSG <&3; do
   TS="$(echo "$MSG" | jq -r '.timestamp // ""')"
   TYPE="$(echo "$MSG" | jq -r '.type // ""')"
   GROUP="$(echo "$MSG" | jq -r '.group.name // ""')"
+  GROUP="${GROUP:0:256}"; FROMNAME="${FROMNAME:0:200}"; FROM="${FROM:0:256}"
   PRI="$(echo "$MSG" | jq -r '.priority // false')"
   CLS_FAIL_T=0   # a TRANSIENT failure (registry lock timeout, rc 75): retried like CLS_FAIL but never counted against CLASSIFY_MAX_FAILS
   CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
@@ -322,6 +375,7 @@ while IFS= read -r MSG <&3; do
   # capability enum), and a human-readable message. Plain-text bodies fall through.
   # The claimed name is display/intent only — NEVER an identity (that is the pubkey).
   CLAIMED_NAME="$FROMNAME"
+  case " $REEVAL_IDS " in *" $MSGID "*) [ -n "$MSGID" ] && { ledger_rearm "$MSGID" || CLS_FAIL_T=1; } ;; esac
   REQ_SKILL=""
   ENV_KIND=""
   ENV_TEAM=""
@@ -356,6 +410,8 @@ while IFS= read -r MSG <&3; do
     [ "$ENV_KIND" = "null" ] && ENV_KIND=""
     [ "$ENV_TEAM" = "null" ] && ENV_TEAM=""
     [ "$ENV_NPUB" = "null" ] && ENV_NPUB=""
+    # peer-controlled scalars become argv values below: cap them (a name / kind / skill is never legitimately longer)
+    ENV_NAME="${ENV_NAME:0:200}"; REQ_SKILL="${REQ_SKILL:0:256}"; ENV_KIND="${ENV_KIND:0:128}"; ENV_TEAM="${ENV_TEAM:0:256}"; ENV_NPUB="${ENV_NPUB:0:256}"
     { [ -z "$CLAIMED_NAME" ] && [ -n "$ENV_NAME" ] && [ "$ENV_NAME" != "null" ]; } && CLAIMED_NAME="$ENV_NAME"
     { [ -n "$ENV_MSG" ] && [ "$ENV_MSG" != "null" ]; } && DISPLAY_BODY="$ENV_MSG"
   fi
@@ -561,7 +617,7 @@ while IFS= read -r MSG <&3; do
         [ -n "$SUSPECT" ] && EXTRA+=(--suspect-of "$SUSPECT")
         [ -n "$ENV_NPUB" ] && EXTRA+=(--npub "$ENV_NPUB")
         bash "$REGISTRY" upsert-pending --pubkey "$FROM" --name "$CLAIMED_NAME" \
-          --intro "$DISPLAY_BODY" --type "$TYPE" --group "$GROUP" \
+          --intro "${DISPLAY_BODY:0:2000}" --type "$TYPE" --group "$GROUP" \
           ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 \
           || { URC=$?; if [ "$URC" = 75 ]; then CLS_FAIL_T=1; else CLS_FAIL=1; fi; }   # registry write failed: leave unclassified, the daemon retries (a lock timeout is transient and not budgeted)
         # First-contact chicken-and-egg (issue #14): a pending sender's opening COORDINATION
@@ -598,7 +654,8 @@ while IFS= read -r MSG <&3; do
     if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
       echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2
       ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || true
-      jq -nc --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+      stamp_body_file
+      jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
         '{id:$id, from:$from, ts:$ts, authz:{role:"agent", status:"classify_failed", classified:true}} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
       continue
     fi
@@ -606,7 +663,8 @@ while IFS= read -r MSG <&3; do
     RC=1
     continue
   fi
-  jq -nc --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" --arg id "$MSGID" \
+  stamp_body_file
+  jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
     --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
 done 3<<< "$UNCLASSIFIED_MSGS"
 [ "$CLS_LEFT" -gt 0 ] && echo "classify-inbound: time budget (${CLS_BUDGET_S}s) spent — $CLS_LEFT older message(s) left unclassified for the next run" >&2
@@ -629,7 +687,7 @@ if [ -s "$STAMPS_FILE" ]; then
             if (.authz != null) then .
             else
               (if ((.id // "") != "") then "i:" + .id else ["c", .from, .timestamp, .body] | tojson end) as $k
-              | if ($idx | has($k)) then (. + {authz: $idx[$k]}) else . end
+              | if ($idx | has($k)) then (. + {authz: $idx[$k]} | del(.reeval)) else . end
             end)
       ' "$STATE_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$STATE_FILE" 2>/dev/null; then
         :

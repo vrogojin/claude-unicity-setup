@@ -229,11 +229,12 @@ team_enqueue_event() {
   team="$(printf '%s' "$env" | jq -r '.team // ""')"
   task="$(printf '%s' "$env" | jq -r '.task // ""')"
   epoch="$(printf '%s' "$env" | jq -r '.epoch // 0')"; [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=0   # --argjson needs a number
-  jq -nc --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
+  # Envelope on STDIN (`.`), not argv: a >128 KB body would E2BIG with `--argjson env`.
+  printf '%s' "$env" | jq -c --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --arg kind "$kind" --arg team "$team" --arg task "$task" --argjson epoch "${epoch:-0}" \
-     --argjson env "$env" --arg ts "$ts" --arg now "$(now_iso)" \
+     --arg ts "$ts" --arg now "$(now_iso)" \
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
-       kind:$kind, team:$team, task:$task, epoch:$epoch, envelope:$env,
+       kind:$kind, team:$team, task:$task, epoch:$epoch, envelope:.,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
     || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
   # Create-once: publish the COMPLETE temp file with a no-replace link. A racing producer (or a
@@ -733,14 +734,25 @@ team_ingest() {
   epoch="$(jq -r '.epoch // 0' <<<"$env")"
   mid="$(jq -r '.id // ""' <<<"$env")"
   from_npub="$(jq -r '.fromNpub // ""' <<<"$env")"
-  # If the wrapper carried a from_pubkey and we don't have fromNpub, resolve via registry.
-  if [ -z "$from_npub" ] || [ "$from_npub" = "null" ]; then
-    local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
-    [ -n "$fp" ] && from_npub="$(bash "$TC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+  # fromNpub is peer-claimed: when the wrapper carries the transport from_pubkey, the sender's
+  # npub is derived from THAT key (registry); the claim is only a fallback for an unknown key.
+  local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
+  if [ -n "$fp" ] && [ "$fp" != "null" ]; then
+    local dn; dn="$(bash "$TC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+    [ -n "$dn" ] && from_npub="$dn"
   fi
+  [ "$from_npub" = "null" ] && from_npub=""
   lam="$(jq -r '.lamport // 0' <<<"$env")"
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
+  # Every verb handler hands the payload to jq as an argv string; one over the per-argument
+  # kernel limit (128 KB) would fail with E2BIG on EVERY retry (a poison event). No legitimate
+  # verb payload is anywhere near this size: reject it once, explicitly, and consume the event.
+  local plen; plen="$(printf '%s' "$payload" | wc -c | tr -d ' ')"
+  if [ "${plen:-0}" -gt "${COORD_MAX_PAYLOAD_BYTES:-100000}" ]; then
+    echo "REJECTED: payload of $plen bytes exceeds ${COORD_MAX_PAYLOAD_BYTES:-100000} — verb dropped" >&2
+    return 0
+  fi
 
   # team.invite may target a team we don't have yet — handled specially (does NOT require
   # an existing local team). All other verbs require the team to exist locally.

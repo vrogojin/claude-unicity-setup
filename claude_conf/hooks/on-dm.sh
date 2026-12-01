@@ -13,6 +13,7 @@ set -euo pipefail
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 . "$HOOK_DIR/pflock.sh"
+. "$HOOK_DIR/state-overflow.sh"
 STATE_FILE="$STATE_DIR/agent-messages.json"
 IDENTITY_FILE="$CLAUDE_PROJECT_DIR/.claude/agent/identity.json"
 CONFIG_FILE="$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
@@ -24,6 +25,7 @@ MSG_JSON=$(cat)
 
 # Extract fields
 SENDER=$(echo "$MSG_JSON" | jq -r '.pubkey // .from // "unknown"')
+SENDER="${SENDER:0:256}"   # never an argv-sized value (a real pubkey is 64 hex characters; a longer one can match nothing)
 BODY=$(echo "$MSG_JSON" | jq -r '.content // .body // ""')
 TIMESTAMP=$(echo "$MSG_JSON" | jq -r '.created_at // empty')
 # Canonical message id (relay event id, set by the daemon) + intended recipient + correlation id.
@@ -40,6 +42,7 @@ if [[ "$TIMESTAMP" =~ ^[0-9]+$ ]]; then
     echo "$TIMESTAMP")
 fi
 TIMESTAMP="${TIMESTAMP:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
+MSG_ID="${MSG_ID:0:256}"; MSG_TO="${MSG_TO:0:256}"; MSG_CORR="${MSG_CORR:0:256}"; TIMESTAMP="${TIMESTAMP:0:64}"   # scalars passed as jq --arg: never argv-sized
 
 # Resolve sender name from config
 FROM_NAME=""
@@ -110,7 +113,7 @@ append_message() {
 
   # Everything below works on FILES, never on argv: the message and the state file can be far larger than the kernel's 128 KB
   # per-argument limit (a 25 KB body of control characters is ~150 KB once JSON-escaped), and E2BIG used to make the hook fail forever.
-  local SRC="$STATE_FILE" DEFF="" MSGF="$STATE_FILE.msg.$$" TMP="$STATE_FILE.tmp.$$" info DUP NUNC OVER=0
+  local SRC="$STATE_FILE" DEFF="" MSGF="$STATE_FILE.msg.$$" TMP="$STATE_FILE.tmp.$$" info DUP NUNC DOVF OVER=0 REGB
   trap 'rm -f "$MSGF" "$TMP" "$DEFF" 2>/dev/null' RETURN
   # A file that fails to parse is moved ASIDE (never truncated/overwritten in place); the corrupt copy is kept for forensics.
   if [ -f "$STATE_FILE" ] && jq -e . "$STATE_FILE" >/dev/null 2>&1; then
@@ -126,40 +129,59 @@ append_message() {
   printf '%s' "$NEW_MSG" > "$MSGF" || return 74
 
   # Idempotent by canonical id: a hook retry (or a live/replay redelivery of the same event) must not append a second copy.
-  # Messages WITHOUT an id (legacy callers) are always appended. One pass also counts the unclassified backlog.
-  info=$(jq -r --arg id "$MSG_ID" '[((($id != "") and any(.messages[]?; .id == $id))), ([.messages[]? | select(.authz == null)] | length)] | @tsv' "$SRC" 2>/dev/null) || info=""
+  # Messages WITHOUT an id (legacy callers) are always appended. One pass also counts the unclassified backlog and tells whether the
+  # already-stored copy carries the `overflow` stamp.
+  info=$(jq -r --arg id "$MSG_ID" '[((($id != "") and any(.messages[]?; .id == $id))), ([.messages[]? | select(.authz == null)] | length), ((($id != "") and any(.messages[]?; .id == $id and .authz.status == "overflow")))] | @tsv' "$SRC" 2>/dev/null) || info=""
   [ -n "$info" ] || { echo "on-dm.sh: cannot inspect $STATE_FILE (jq error) — exiting non-zero so the daemon retries" >&2; return 70; }
-  DUP="${info%%[[:space:]]*}"; NUNC="${info##*[[:space:]]}"
-  [ "$DUP" = true ] && return 0
+  IFS=$'\t' read -r DUP NUNC DOVF <<EOI
+$info
+EOI
   case "$NUNC" in ''|*[!0-9]*) NUNC=0 ;; esac
+  REGB="$STATE_FILE.ovf.$$"; trap 'rm -f "$MSGF" "$TMP" "$DEFF" "$REGB.reg" "$REGB.verdict" "$TMP.stats" 2>/dev/null' RETURN
+  if [ "$DUP" = true ]; then
+    [ "$DOVF" = true ] || return 0
+    # A re-delivery of a message that an earlier backlog overflow stamped terminal. It must not be "duplicate, done" forever: when the sender is
+    # exempt now (priority / owner / authorized) or the backlog is below the cap, strip the stamp so the classifier evaluates it for real.
+    ovf_prepare "$HOOK_DIR" "$CONFIG_FILE" "$REGB" || return $?
+    jq -r --arg id "$MSG_ID" --slurpfile reg "$REGB.reg" --arg owner "$OVF_OWNER" --arg oname "$OVF_ONAME" --argjson nunc "$NUNC" --argjson ucap "$UCAP" \
+      "$OVF_DEFS"' (first(.messages[]? | select(.id == $id)) // {}) as $m | if (($m | exempt($reg[0]; $owner; $oname)) or ($nunc + 1 <= $ucap)) then "yes" else "no" end' "$SRC" > "$REGB.verdict" 2>/dev/null || { echo "on-dm.sh: cannot evaluate the overflowed re-delivery (jq error) — exiting non-zero so the daemon retries" >&2; return 70; }
+    [ "$(cat "$REGB.verdict")" = yes ] || return 0
+    if jq --arg id "$MSG_ID" '.messages |= map(if (.id == $id) and (.authz.status == "overflow") then del(.authz) | .reeval = true else . end)' "$SRC" > "$TMP" 2>/dev/null && jq -e . "$TMP" >/dev/null 2>&1 \
+       && mv "$TMP" "$STATE_FILE" 2>/dev/null; then
+      echo "on-dm.sh: re-delivered message ${MSG_ID:0:12} was stamped overflow; re-evaluating it (exempt now or backlog below the cap)" >&2
+      return 0
+    fi
+    echo "on-dm.sh: could not re-arm the overflowed message — exiting non-zero so the daemon retries" >&2; return 70
+  fi
   if [ $(( NUNC + 1 )) -gt "$UCAP" ]; then
     OVER=$(( NUNC + 1 - UCAP ))
-    echo "on-dm.sh: unclassified backlog cap ($UCAP) exceeded — stamping the $OVER oldest as overflow (they remain in the durable spool)" >&2
+    ovf_prepare "$HOOK_DIR" "$CONFIG_FILE" "$REGB" || return $?
+  else
+    printf '{}' > "$REGB.reg" || return 74; OVF_REG_FILE="$REGB.reg"; OVF_OWNER=""; OVF_ONAME=""
   fi
 
-  if jq \
+  if jq -c \
     --slurpfile msg "$MSGF" \
+    --slurpfile reg "$OVF_REG_FILE" --arg owner "$OVF_OWNER" --arg oname "$OVF_ONAME" \
     --argjson is_priority "$IS_PRIORITY" \
     --argjson cap "$CAP" \
     --argjson over "$OVER" \
-    '.messages += [$msg[0]] |
+    "$OVF_DEFS"'
+    .messages += [$msg[0]] |
      .unread = true |
      .unread_count = (.unread_count + 1) |
      .priority_count = (if $is_priority then .priority_count + 1 else .priority_count end) |
-     (if $over > 0 then
-        (reduce range(0; (.messages | length)) as $i ({n: 0, m: .messages};
-           if (.n < $over) and (.m[$i].authz == null)
-           then .n += 1 | .m[$i].authz = {role:"agent", status:"overflow", classified:true, reason:"state-file backlog cap"}
-           else . end) | .m) as $stamped
-        | .messages = $stamped
-      else . end) |
-     .messages |= (
-       if length <= $cap then . else
-         (length - $cap) as $drop
-         | (reduce .[] as $m ({out: [], dropped: 0};
-             if (.dropped < $drop) and ($m.authz != null) then .dropped += 1 else .out += [$m] end) | .out)
-       end)' \
-    "$SRC" > "$TMP" 2>/dev/null && jq -e . "$TMP" >/dev/null 2>&1; then
+     (if $over > 0 then apply_overflow($over; $reg[0]; $owner; $oname) else {messages: .messages, n: 0} end) as $r
+     | .messages = $r.messages
+     | (.messages | trim_state($cap)) as $t
+     | .messages = $t.out
+     | ({stamped: $r.n, evicted: $t.ovf} | stderr | empty), .' \
+    "$SRC" > "$TMP" 2>"$TMP.stats" && jq -e . "$TMP" >/dev/null 2>&1; then
+    if [ "$OVER" -gt 0 ]; then
+      echo "on-dm.sh: unclassified backlog cap ($UCAP) exceeded — stamped overflow: $(jq -r '.stamped // 0' "$TMP.stats" 2>/dev/null || echo ?) oldest non-exempt message(s) (priority, owner and authorized-peer messages are exempt; each overflowed id is staged review/state_backlog_overflow in the ledger); evicted by retention: $(jq -r '.evicted // 0' "$TMP.stats" 2>/dev/null || echo ?)" >&2
+    elif [ "$(jq -r '.evicted // 0' "$TMP.stats" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null; then
+      echo "on-dm.sh: retention evicted $(jq -r '.evicted' "$TMP.stats") overflow-stamped message(s)" >&2
+    fi
     mv "$TMP" "$STATE_FILE" 2>/dev/null || { echo "on-dm.sh: could not write $STATE_FILE" >&2; return 74; }
   else
     echo "on-dm.sh: failed to build updated state (jq error) — $STATE_FILE untouched, exiting non-zero so the daemon retries" >&2

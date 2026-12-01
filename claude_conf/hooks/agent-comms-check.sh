@@ -132,6 +132,7 @@ CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
 # under it; an unlocked rewrite here could erase a message the daemon appended in between. On lock timeout nothing is written and the
 # last-OK floor is rolled back so the next poll re-fetches this window.
 . "$HOOK_DIR/pflock.sh" 2>/dev/null || true
+. "$HOOK_DIR/state-overflow.sh" || { echo "agent-comms-check: state-overflow.sh missing" >&2; exit 70; }
 # The poll result can be far larger than the kernel's 128 KB per-ARGUMENT limit (about 7 DMs of 20 KB): it travels through files
 # (--slurpfile), never as an argv value. Dedup is by canonical id (as on-dm.sh); trimming evicts ONLY classified messages.
 UCAP="${CLASSIFY_MAX_UNCLASSIFIED:-500}"; case "$UCAP" in ''|*[!0-9]*) UCAP=500 ;; esac; [ "$UCAP" -ge 1 ] || UCAP=500
@@ -139,7 +140,7 @@ MERGE_LOCK="$STATE_FILE.lock"
 POLLF="$STATE_FILE.poll.$$"
 printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f "$POLLF"; echo "agent-comms-check: cannot read the poll result" >&2; exit 70; }
 (
-  trap 'rm -f "$POLLF" "$STATE_FILE.tmp.$$" "$STATE_FILE.def.$$" 2>/dev/null' EXIT
+  trap 'rm -f "$POLLF" "$STATE_FILE.tmp.$$" "$STATE_FILE.def.$$" "$STATE_FILE.ovf.$$.reg" "$STATE_FILE.tmp.$$.stats" 2>/dev/null' EXIT
   _pflock "$MERGE_LOCK" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-comms-check: lock timeout on $STATE_FILE — poll NOT merged" >&2; exit 75; }
   SRC="$STATE_FILE"
   if [ -f "$STATE_FILE" ]; then
@@ -147,12 +148,15 @@ printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f
   else
     SRC="$STATE_FILE.def.$$"; printf '%s' '{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}' > "$SRC" || exit 74
   fi
-  # Merge: append the messages whose id is not already present, update the counts, stamp the OLDEST unclassified beyond the backlog
-  # cap as overflow (they stay in the durable spool), then trim to the newest CAP evicting classified messages only.
-  jq \
-    --slurpfile new "$POLLF" \
+  # Merge: append the messages whose id is not already present, update the counts, stamp the OLDEST unclassified NON-EXEMPT messages beyond the
+  # backlog cap as overflow (priority, owner and authorized-peer messages are exempt: the polling path has no spool, so an overflowed message
+  # is gone for good), then trim to the newest CAP evicting classified messages only. The exempt set comes from the registry file and the owner
+  # identity through ONE jq pass.
+  ovf_prepare "$HOOK_DIR" "$CONFIG_FILE" "$STATE_FILE.ovf.$$" || exit $?
+  jq -c \
+    --slurpfile new "$POLLF" --slurpfile reg "$OVF_REG_FILE" --arg owner "$OVF_OWNER" --arg oname "$OVF_ONAME" \
     --argjson cap "$CAP" --argjson ucap "$UCAP" \
-    '($new[0] // []) as $nm
+    "$OVF_DEFS"'($new[0] // []) as $nm
      | (.messages | map(.id // "") | map(select(. != "")) | reduce .[] as $i ({}; .[$i] = true)) as $have
      | (reduce $nm[] as $m ({seen: $have, out: []};
           if (($m.id // "") != "") then
@@ -164,19 +168,13 @@ printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f
      | .priority_count = (.priority_count + ($fresh | map(select(.priority == true)) | length))
      | ([.messages[] | select(.authz == null)] | length) as $nunc
      | (if $nunc > $ucap then ($nunc - $ucap) else 0 end) as $over
-     | (if $over > 0 then
-          (reduce range(0; (.messages | length)) as $i ({n: 0, m: .messages};
-             if (.n < $over) and (.m[$i].authz == null)
-             then .n += 1 | .m[$i].authz = {role:"agent", status:"overflow", classified:true, reason:"state-file backlog cap"}
-             else . end) | .m) as $st
-          | .messages = $st
-        else . end)
-     | .messages |= (
-         if length <= $cap then . else
-           (length - $cap) as $drop
-           | (reduce .[] as $m ({out: [], dropped: 0};
-               if (.dropped < $drop) and ($m.authz != null) then .dropped += 1 else .out += [$m] end) | .out)
-         end)' "$SRC" > "$STATE_FILE.tmp.$$" 2>/dev/null || exit 70
+     | (if $over > 0 then apply_overflow($over; $reg[0]; $owner; $oname) else {messages: .messages, n: 0} end) as $r
+     | .messages = $r.messages
+     | (.messages | trim_state($cap)) as $t
+     | .messages = $t.out
+     | ({stamped: $r.n, evicted: $t.ovf} | stderr | empty), .' "$SRC" > "$STATE_FILE.tmp.$$" 2>"$STATE_FILE.tmp.$$.stats" || exit 70
+  OVS="$(jq -r '.stamped // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"; OVE="$(jq -r '.evicted // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"
+  { [ "${OVS:-0}" -gt 0 ] || [ "${OVE:-0}" -gt 0 ]; } 2>/dev/null && echo "agent-comms-check: unclassified backlog cap ($UCAP): stamped $OVS oldest non-exempt message(s) overflow (NOT recoverable on the polling path); retention evicted $OVE overflow-stamped message(s). Priority, owner and authorized-peer messages are exempt." >&2
   mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || exit 74
 ) 9>"$MERGE_LOCK" || {
   MRC=$?

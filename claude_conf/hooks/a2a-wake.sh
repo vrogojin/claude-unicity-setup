@@ -65,7 +65,9 @@ stop_worker() {
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
   # by PID, never pkill -f; and only a pid whose command line really is the A2A worker (a stale status file can carry a reused pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+    local _cmd; _cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
+    case "$_cmd" in
+      "") echo "a2a-wake: cannot verify that pid $pid is the A2A worker (ps unsupported or unusable?) — not rolling back" >&2; return 1 ;;   # FAIL CLOSED: alive but unidentifiable
       *a2a-worker*) kill -TERM "$pid" 2>/dev/null
         # WAIT for it to exit (bounded): a rollback while the worker still owns records would hand the same message to a manual work item AND the worker
         local n=0; while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "${A2A_WAKE_STOP_WAIT_S:-30}" ]; do sleep 1; n=$((n + 1)); done
@@ -89,9 +91,17 @@ case "${1:-}" in
     _w="$(cd -P -- "$WS" 2>/dev/null && pwd -P)" || { err "workspace not accessible: $WS"; exit 2; }
     _p="$(cd -P -- "$PROJECT" 2>/dev/null && pwd -P || echo "$PROJECT")"
     _h="$(cd -P -- "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
+    # Case-insensitive filesystems (macOS, or any fs where a case-swapped spelling is the same directory): compare folded.
+    _ci=0; [ "$(uname -s 2>/dev/null)" = "Darwin" ] && _ci=1
+    if [ "$_ci" = 0 ]; then
+      _sw="$(basename "$_w" | tr 'A-Za-z' 'a-zA-Z')"
+      [ "$_sw" != "$(basename "$_w")" ] && [ -d "$(dirname "$_w")/$_sw" ] && [ "$(cd -P -- "$(dirname "$_w")/$_sw" 2>/dev/null && pwd -P)" = "$_w" ] && _ci=1
+    fi
+    _f() { if [ "$_ci" = 1 ]; then printf '%s' "$1" | tr 'A-Z' 'a-z'; else printf '%s' "$1"; fi; }
     [ "$_w" != "/" ] || { err "workspace rule: the filesystem root is not a dedicated workspace"; exit 2; }
-    [ "$_w" != "$_h" ] || { err "workspace rule: the home directory is not a dedicated workspace"; exit 2; }
-    case "$_p/" in "$_w"/*|"$_w//"*) err "workspace rule: the workspace must not be the project directory or an ancestor of it"; exit 2;; esac
+    [ "$(_f "$_w")" != "$(_f "$_h")" ] || { err "workspace rule: the home directory is not a dedicated workspace"; exit 2; }
+    _fw="$(_f "$_w")"; _fp="$(_f "$_p")"
+    case "$_fp/" in "$_fw"/*|"$_fw//"*) err "workspace rule: the workspace must not be the project directory or an ancestor of it"; exit 2;; esac
     _d="$_w"
     while :; do
       if [ -f "$_d/.claude/agent/identity.json" ]; then
@@ -102,6 +112,9 @@ case "${1:-}" in
       [ "$_d" = "/" ] && break
       _d="$(dirname "$_d")"
     done
+    # Nothing below the workspace may be another project (bounded scan: depth <= 4, no node_modules/.git, entry cap; symlinks are not followed).
+    _below="$(find "$_w" -maxdepth 7 \( -name node_modules -o -name .git \) -prune -o -print 2>/dev/null | head -n 20000 | grep -m1 '/\.claude/agent/identity\.json$')" || true
+    if [ -n "$_below" ]; then err "workspace rule: the workspace must not contain another project (${_below%/.claude/agent/identity.json} holds .claude/agent/identity.json)"; exit 2; fi
     command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
     write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }

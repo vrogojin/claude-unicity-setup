@@ -252,11 +252,13 @@ rc_enqueue_event() {
   kind="$(printf '%s' "$env" | jq -r '.kind // ""')"
   cid="$(printf '%s' "$env" | jq -r '.consult // ""')"
   area="$(printf '%s' "$env" | jq -r '.area // ""')"
-  jq -nc --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
+  # The envelope goes in on STDIN (as `.`), never as an argv string: a 140 KB group body is
+  # over the per-argument limit (MAX_ARG_STRLEN 128 KB) and `--argjson env` would E2BIG.
+  printf '%s' "$env" | jq -c --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --arg kind "$kind" --arg cid "$cid" --arg area "$area" \
-     --argjson env "$env" --arg ts "$ts" --arg now "$(rc_now)" \
+     --arg ts "$ts" --arg now "$(rc_now)" \
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
-       kind:$kind, consult:$cid, area:$area, envelope:$env,
+       kind:$kind, consult:$cid, area:$area, envelope:.,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
     || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
   # Create-once: complete temp file + no-replace link (no hard links: noclobber exclusive create); a racing producer can never reset a processed ("done") record to "queued".
@@ -783,9 +785,11 @@ rc_resolve_target() {
   esac
   if printf '%s' "$target" | grep -Eiq '^[0-9a-f]{64}$'; then printf '%s' "$target"; return 0; fi
 
-  # Nametag path. Cache hit? (registry resolves a peer by its unicityName.)
+  # Nametag path. Cache hit? Only an AUTHORIZED registry entry is an outbound target by name
+  # (a pending/unknown entry's name is peer-claimed text); the npub is the registry's own
+  # derivation from the entry KEY, never stored text.
   local cached
-  cached="$(bash "$RC_REGISTRY" get "$target" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+  cached="$(bash "$RC_REGISTRY" get "$target" 2>/dev/null | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"
   case "$cached" in
     npub1*) printf '%s' "$cached"; return 0;;
   esac
@@ -888,12 +892,27 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   mid="$(jq -r '.id // ""' <<<"$env")"
   from_npub="$(jq -r '.fromNpub // ""' <<<"$env")"
   from_name="$(jq -r '.from // ""' <<<"$env")"
+  # The envelope's fromNpub is peer-claimed: when the wrapper names the transport pubkey, the
+  # sender's npub is derived from THAT key (registry), and the claim is used only if the
+  # key is unknown to the registry.
+  local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
+  if [ -n "$fp" ] && [ "$fp" != "null" ]; then
+    local dn; dn="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+    [ -n "$dn" ] && from_npub="$dn"
+  fi
   if [ -z "$from_npub" ] || [ "$from_npub" = "null" ]; then
-    local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
-    [ -n "$fp" ] && from_npub="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+    from_npub=""
   fi
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
+  # Every verb handler hands the payload to jq as an argv string; one over the per-argument
+  # kernel limit (128 KB) would fail with E2BIG on EVERY retry (a poison event). No legitimate
+  # verb payload is anywhere near this size: reject it once, explicitly, and consume the event.
+  local plen; plen="$(printf '%s' "$payload" | wc -c | tr -d ' ')"
+  if [ "${plen:-0}" -gt "${COORD_MAX_PAYLOAD_BYTES:-100000}" ]; then
+    echo "REJECTED: payload of $plen bytes exceeds ${COORD_MAX_PAYLOAD_BYTES:-100000} — verb dropped" >&2
+    return 0
+  fi
   # ONE transaction under the coord lock: dedup check + state application + seen-mark. Two
   # consumers of the same event are serialized (the loser sees DUP), so a replay can no longer
   # restore state an operator closed in between. (Locals above are read via dynamic scope.)

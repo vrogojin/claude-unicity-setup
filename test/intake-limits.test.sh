@@ -145,6 +145,90 @@ run_check; rc=$?
 chk "classifier failure -> non-zero exit (was || true)" '[ "$rc" = 3 ]'
 chk "classifier failure -> cursor not advanced" '[ "$(cat "$SD/agent-comms-last-ok")" -lt 1700000000 ] || [ "$(cat "$SD/agent-comms-last-ok")" -le "$(( $(now_s) - 86400 + 60 ))" ]'
 
+# ───────────── 5b. overflow must never eat a legitimate message (poll path) ─────────────
+echo; echo "── 5b. poll path: authorized-peer + owner DMs older than 510 stranger DMs survive the overflow cap ──"
+PEER="$(printf 'a%.0s' $(seq 1 64))"; OWNERHEX="$(printf 'e%.0s' $(seq 1 64))"
+ID1="$(printf '1%.0s' $(seq 1 64))"; ID2="$(printf '2%.0s' $(seq 1 64))"
+peer_registry() { jq -n --arg p "$PEER" '{version:1,agents:{($p):{pubkey:$p,status:"authorized",capabilities:["chat"],unicityName:"peer"}}}' > "$AGENT_REGISTRY_FILE"; }
+mk_project six
+cp "$TMP/five/project/stub-helper.mjs" "$P/stub-helper.mjs"; export TEAM_SPHERE_HELPER="$P/stub-helper.mjs" STUB_POLL="$TMP/poll6.json"
+printf '{"agent_nametag":"me","owner_npub":"%s","owner_nametag":""}' "$OWNERHEX" > "$P/.claude/agent/config.json"
+peer_registry
+printf '#!/bin/bash\nexit 0\n' > "$HK/classify-inbound.sh"   # isolate the merge: nothing gets classified
+jq -n --arg peer "$PEER" --arg owner "$OWNERHEX" --arg s "$STRANGER" --arg i1 "$ID1" --arg i2 "$ID2" '{messages:(
+  [{type:"dm",from:$peer,body:"peer request",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$i1},
+   {type:"dm",from:$owner,body:"owner says",timestamp:"2026-01-01T00:00:01Z",priority:true,read:false,id:$i2}]
+  + ([range(0;510)] | map({type:"dm",from:$s,body:"spam",timestamp:"2026-01-01T00:01:00Z",priority:false,read:false,id:((. + 1) | tostring | ("c" * (64 - length)) + .)}))),complete:true}' > "$STUB_POLL"
+run_check; rc=$?
+chk "poll merge exit 0" '[ "$rc" = 0 ]'
+chk "the authorized-peer DM is still in the state file, NOT overflowed" '[ "$(jq -r --arg id "$ID1" "[.messages[] | select(.id == \$id)] | length" "$MSGFILE")" = 1 ] && [ "$(jq -r --arg id "$ID1" "[.messages[] | select(.id == \$id)][0].authz.status // \"none\"" "$MSGFILE")" = none ]'
+chk "the owner DM (priority) is still in the state file, NOT overflowed" '[ "$(jq -r --arg id "$ID2" "[.messages[] | select(.id == \$id)] | length" "$MSGFILE")" = 1 ] && [ "$(jq -r --arg id "$ID2" "[.messages[] | select(.id == \$id)][0].authz.status // \"none\"" "$MSGFILE")" = none ]'
+chk "strangers were stamped overflow and evicted down to the retention cap (500); none left stamped" '[ "$(jq ".messages | length" "$MSGFILE")" = 500 ] && [ "$(jq "[.messages[] | select(.authz.status == \"overflow\")] | length" "$MSGFILE")" = 0 ]'
+chk "the eviction is logged (counts only, no bodies)" 'grep -q "stamped 12 oldest non-exempt" "$TMP/err.txt" && grep -q "evicted" "$TMP/err.txt" && ! grep -q "peer request" "$TMP/err.txt"'
+mk_project six_b
+cp "$TMP/five/project/stub-helper.mjs" "$P/stub-helper.mjs"; export TEAM_SPHERE_HELPER="$P/stub-helper.mjs"
+peer_registry
+printf '#!/bin/bash\nexit 0\n' > "$HK/classify-inbound.sh"
+jq -n --arg peer "$PEER" '{messages:([range(0;30)] | map({type:"dm",from:$peer,body:"p",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:((. + 1) | tostring | ("9" * (64 - length)) + .)})),complete:true}' > "$STUB_POLL"
+CLASSIFY_MAX_UNCLASSIFIED=10 run_check; rc=$?
+chk "30 authorized-peer messages with cap 10: none overflowed (cap not enforced for exempt ones)" '[ "$rc" = 0 ] && [ "$(jq ".messages | length" "$MSGFILE")" = 30 ] && [ "$(jq "[.messages[] | select(.authz != null)] | length" "$MSGFILE")" = 0 ]'
+
+# ───────────── 5c. daemon path: exempt + ledger visibility + re-evaluation ─────────────
+echo; echo "── 5c. daemon path: authorized-peer message is exempt; overflow is ledger-visible; a re-delivery is re-evaluated ──"
+mk_project seven
+export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"   # resolves lib/a2a-inbox.mjs (the durable ledger)
+peer_registry
+inbox() { node "$REPO/lib/a2a-inbox.mjs" "$@" --project "$P"; }
+PID1="$(hex 501)"
+for i in 502 503 504 505 506; do jq -nc --arg id "$(hex $i)" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"s",type:"dm"}' | inbox put >/dev/null; done
+jq -nc --arg id "$PID1" --arg pk "$PEER" '{id:$id,pubkey:$pk,content:"please help",type:"dm"}' | inbox put >/dev/null
+{ jq -nc --arg peer "$PEER" --arg pid "$PID1" '{type:"dm",from:$peer,from_name:"",body:"please help",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$pid}'
+  for i in 502 503 504 505 506; do jq -nc --arg s "$STRANGER" --arg id "$(hex $i)" '{type:"dm",from:$s,from_name:"",body:"s",timestamp:"2026-01-01T00:00:01Z",priority:false,read:false,id:$id}'; done; } \
+  | jq -sc '{unread:true,unread_count:6,priority_count:0,messages:.}' > "$MSGFILE"
+jq -nc --arg id "$(hex 600)" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"newest",type:"dm"}' > "$TMP/in600.json"
+inbox put < "$TMP/in600.json" >/dev/null
+CLASSIFY_MAX_UNCLASSIFIED=5 CLASSIFY_BUDGET_S=60 bash "$HK/on-dm.sh" < "$TMP/in600.json" 2>"$TMP/err.txt"; rc=$?
+chk "hook exit 0" '[ "$rc" = 0 ]'
+chk "the authorized peer message was NOT stamped overflow (classified for real: authorized)" '[ "$(jq -r --arg id "$PID1" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = authorized ]'
+chk "a work item exists for the peer message" '[ -f "$SD/agent-workitems/$PID1.json" ]'
+OVFID="$(jq -r '[.messages[] | select(.authz.status == "overflow")][0].id // ""' "$MSGFILE")"
+chk "strangers WERE overflowed (non-exempt victims exist)" '[ -n "$OVFID" ]'
+chk "an overflowed stranger is ledger-visible: state review, reason state_backlog_overflow" '[ "$(inbox state "$OVFID")" = review ] && inbox get "$OVFID" | jq -e "(.verdict.reason // .reason) == \"state_backlog_overflow\"" >/dev/null'
+chk "overflow stamps are marked ledgered (no re-staging next run)" '[ "$(jq "[.messages[] | select(.authz.status == \"overflow\" and .authz.ledgered != true)] | length" "$MSGFILE")" = 0 ]'
+# re-delivery of an overflowed id with the backlog now below the cap: re-evaluated, not "duplicate, done"
+jq -nc --arg id "$OVFID" --arg pk "$STRANGER" '{id:$id,pubkey:$pk,content:"s",type:"dm"}' > "$TMP/redeliver.json"
+CLASSIFY_MAX_UNCLASSIFIED=500 bash "$HK/on-dm.sh" < "$TMP/redeliver.json" 2>"$TMP/err.txt"; rc=$?
+chk "re-delivery of an overflowed id: exit 0" '[ "$rc" = 0 ]'
+chk "re-delivery: classified for real (pending), not left overflow, not duplicated" '[ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = pending ] && [ "$(jq -r --arg id "$OVFID" "[.messages[] | select(.id == \$id)] | length" "$MSGFILE")" = 1 ]'
+chk "re-delivery: the ledger record left the overflow review (now sender_not_authorized)" 'inbox get "$OVFID" | jq -e "(.verdict.reason // .reason) == \"sender_not_authorized\"" >/dev/null'
+# an overflowed AUTHORIZED peer message (state written by an older version) is re-evaluated even while the backlog is above the cap
+mk_project seven_b
+export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"
+peer_registry
+PIDX="$(hex 700)"
+{ jq -nc --arg peer "$PEER" --arg pid "$PIDX" '{type:"dm",from:$peer,from_name:"",body:"old overflowed",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$pid,authz:{role:"agent",status:"overflow",classified:true,reason:"state-file backlog cap"}}'
+  for i in 1 2 3 4 5 6 7 8; do jq -nc --arg s "$STRANGER" --arg id "$(hex $((800+i)))" '{type:"dm",from:$s,from_name:"",body:"s",timestamp:"2026-01-01T00:00:01Z",priority:false,read:false,id:$id}'; done; } \
+  | jq -sc '{unread:true,unread_count:9,priority_count:0,messages:.}' > "$MSGFILE"
+jq -nc --arg id "$PIDX" --arg pk "$PEER" '{id:$id,pubkey:$pk,content:"old overflowed",type:"dm"}' > "$TMP/redeliver2.json"
+CLASSIFY_MAX_UNCLASSIFIED=3 bash "$HK/on-dm.sh" < "$TMP/redeliver2.json" 2>"$TMP/err.txt"; rc=$?
+chk "authorized peer re-delivery above the cap: exit 0, re-evaluated -> authorized + work item" '[ "$rc" = 0 ] && [ "$(jq -r --arg id "$PIDX" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = authorized ] && [ -f "$SD/agent-workitems/$PIDX.json" ]'
+
+# ───────────── 5d. B2: oversized bodies never become argv values in the classifier ─────────────
+echo; echo "── 5d. 150 KB group bodies from an authorized peer and from a stranger ──"
+mk_project eight
+unset TEAM_SPHERE_HELPER
+peer_registry
+head -c 150000 /dev/zero | tr '\0' 'q' > "$TMP/b150.txt"
+for who in peer stranger; do
+  if [ "$who" = peer ]; then pk="$PEER"; id="$(hex 901)"; want=authorized; else pk="$STRANGER"; id="$(hex 902)"; want=pending; fi
+  jq -Rs --arg id "$id" --arg pk "$pk" '{id:$id, pubkey:$pk, content:., created_at:1767225600, tags:[["h","grp1"]]}' "$TMP/b150.txt" > "$TMP/in150.json"
+  bash "$HK/on-group-message.sh" < "$TMP/in150.json" 2>"$TMP/err.txt"; rc=$?
+  chk "$who: 150 KB group body: hook exit 0 (was 'durable write failed' / classify_failed)" '[ "$rc" = 0 ]'
+  chk "$who: classified for real ($want, not classify_failed)" '[ "$(jq -r --arg id "$id" "[.messages[] | select(.id == \$id)][0].authz.status" "$MSGFILE")" = "$want" ]'
+done
+chk "authorized peer: the work item holds the whole 150000-char body" '[ "$(jq ".body | length" "$SD/agent-workitems/$(hex 901).json")" = 150000 ]'
+chk "stranger: the pending intro is capped (<= 2000 characters, not empty)" 'L="$(bash "$HK/agent-registry.sh" get "$STRANGER" | jq ".intro | length")"; [ "$L" -le 2000 ] && [ "$L" -gt 0 ]'
+
 # ───────────── 6. fake-helper writes no stray ./undefined ─────────────
 echo; echo "── 6. test/lib/fake-helper.mjs without FAKE_HELPER_COUNT ──"
 mkdir -p "$TMP/cwd"

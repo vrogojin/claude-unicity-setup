@@ -614,21 +614,38 @@ fi
 # exist in the project is removed again if the copy brought one in (it is runtime-generated, never framework-owned).
 AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json a2a-wake.json"
 AGENT_STATE_SNAP=""
-if [ "$DRY_RUN" != "true" ]; then
-  AGENT_STATE_SNAP="$(mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP"
-  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f"; done
-fi
-run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
-if [ "$DRY_RUN" != "true" ] && [ -n "$AGENT_STATE_SNAP" ]; then
+AGENT_STATE_ARMED=0
+# Put the project's agent state back and remove the snapshot (it holds the real nsec). Runs on EVERY exit once the copy has started
+# (success, set -e abort, INT, TERM). The snapshot is deleted only after the restore succeeded; otherwise it is kept and its path printed.
+_agent_state_restore() {
+  [ "$AGENT_STATE_ARMED" = 1 ] || return 0
+  AGENT_STATE_ARMED=0
+  local f bad=0
   for f in $AGENT_STATE_FILES; do
     if [ -f "$AGENT_STATE_SNAP/$f" ]; then
-      cmp -s "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f" 2>/dev/null || { cp -p "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f.restore.$$" && mv "$CLAUDE_DIR/agent/$f.restore.$$" "$CLAUDE_DIR/agent/$f"; warn "restored $f (the framework copy tried to replace it — check $CONF_DIR/agent for a stray file)"; }
-    else
-      [ -f "$CLAUDE_DIR/agent/$f" ] && { rm -f "$CLAUDE_DIR/agent/$f"; warn "removed stray $f that the framework copy brought into a project that had none"; }
+      if ! cmp -s "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f" 2>/dev/null; then
+        if cp -p "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f.restore.$$" && mv "$CLAUDE_DIR/agent/$f.restore.$$" "$CLAUDE_DIR/agent/$f"; then
+          warn "restored $f (the framework copy tried to replace it — check $CONF_DIR/agent for a stray file)"
+        else rm -f "$CLAUDE_DIR/agent/$f.restore.$$"; bad=1; fi
+      fi
+    elif [ -f "$CLAUDE_DIR/agent/$f" ]; then
+      if rm -f "$CLAUDE_DIR/agent/$f"; then warn "removed stray $f that the framework copy brought into a project that had none"; else bad=1; fi
     fi
   done
-  rm -rf "$AGENT_STATE_SNAP"
+  if [ "$bad" = 0 ]; then rm -rf "$AGENT_STATE_SNAP"
+  else err "could not restore the agent state — the original files are kept in $AGENT_STATE_SNAP (contains secrets; restore them by hand, then delete it)"; fi
+}
+_setup_on_exit() { _agent_state_restore; [ -n "${TICKET_TMP:-}" ] && rm -f "$TICKET_TMP"; return 0; }
+trap _setup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$DRY_RUN" != "true" ]; then
+  AGENT_STATE_SNAP="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP" || die "cannot create the agent-state snapshot directory"
+  AGENT_STATE_ARMED=1
+  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && { cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f" || die "cannot snapshot $f"; }; done
 fi
+run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
+_agent_state_restore
 ok "Copied claude_conf/ → .claude/"
 
 if [ "$DRY_RUN" = "true" ]; then
@@ -1486,7 +1503,7 @@ if [ -n "$TICKET_STR" ] && [ "$DRY_RUN" != "true" ]; then
   # The ticket embeds a bearer SECRET — hand it to ticket.sh via a 0600 file (auto-removed),
   # NOT on argv, so no child process re-exposes it on `ps` / /proc/<pid>/cmdline.
   TICKET_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/onboard-ticket.XXXXXX")"
-  trap 'rm -f "$TICKET_TMP"' EXIT
+  # (TICKET_TMP is removed by _setup_on_exit)
   printf '%s' "$TICKET_STR" > "$TICKET_TMP"
   if CLAUDE_PROJECT_DIR="$TARGET_DIR" bash "$CLAUDE_DIR/hooks/ticket.sh" redeem --ticket-file "$TICKET_TMP" --yes; then
     echo ""

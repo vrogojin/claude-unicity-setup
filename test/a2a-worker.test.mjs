@@ -14,7 +14,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
-import { Worker, loadWakeConfig, rollbackToManual } from '../lib/a2a-worker.mjs';
+import { Worker, loadWakeConfig, rollbackToManual, workspaceRuleViolation } from '../lib/a2a-worker.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
@@ -403,6 +403,27 @@ console.log('\n── workspace rules (config validation) ──');
       assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), /workspace rule/);
     });
   }
+  await t('config refused: a workspace that CONTAINS another project below it (depth 3)', () => {
+    const P = mkProject(); const W = join(P.base, 'srcroot'); const deep = join(W, 'a', 'b', 'dream');
+    mkdirSync(join(deep, '.claude', 'agent'), { recursive: true }); writeFileSync(join(deep, '.claude/agent/identity.json'), '{}');
+    writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(P.project, '.claude/agent/a2a-wake.json'), 'utf-8')), workspace: W }));
+    const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), /must not contain another project/);
+  });
+  await t('a workspace with a project only BELOW the scan depth, or only under node_modules/.git, is accepted', () => {
+    const P = mkProject(); const W = join(P.base, 'wsdeep');
+    for (const d of [join(W, 'a', 'b', 'c', 'd', 'e'), join(W, 'node_modules', 'x'), join(W, '.git', 'y')]) { mkdirSync(join(d, '.claude', 'agent'), { recursive: true }); writeFileSync(join(d, '.claude/agent/identity.json'), '{}'); }
+    assert.equal(workspaceRuleViolation(W, P.project), '');
+  });
+  await t('case-insensitive filesystems (darwin): /USERS/me style spellings cannot evade the home / project / ancestor checks', () => {
+    const P = mkProject(); const fakeHome = join(P.base, 'Fakehome'); mkdirSync(fakeHome);
+    const upper = join(P.base, 'FAKEHOME');                       // does not exist on this (case-sensitive) fs
+    assert.equal(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: false }), '', 'case-sensitive: distinct paths');
+    assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: true }), /home directory/);
+    assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, platform: 'darwin' }), /home directory/);
+    const ws = join(P.base, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });
+    assert.match(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: true }), /project directory or an ancestor/);
+    assert.equal(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: false }), '');
+  });
   await t('a dedicated empty directory is still accepted', () => { const P = mkProject(); assert.equal(loadWakeConfig(P.project).ok, true); });
 }
 

@@ -242,6 +242,42 @@ P9B="$SBX/proj9b"; mkdir -p "$P9B/.git"; OUT9B="$(bash "$SRC9/setup.sh" "$P9B" -
 check "[ ! -f '$P9B/.claude/agent/agent-registry.json' ] || ! grep -q STRAY '$P9B/.claude/agent/agent-registry.json'" "a project with NO registry does not get the stray one either"
 check "[ ! -f '$P9B/.claude/agent/a2a-wake.json' ]" "a project with NO a2a-wake.json does not get the stray one"
 
+echo "== T10: an ABORTED setup (read-only target file) still restores the project identity and leaves no secret snapshot =="
+P10="$SBX/proj10"; seed_configured "$P10"; mkdir -p "$P10/.claude/hooks"; echo '# ro' > "$P10/.claude/hooks/notify.sh"; chmod 0444 "$P10/.claude/hooks/notify.sh"
+ID10_BEFORE="$(cat "$P10/.claude/agent/identity.json")"; T10TMP="$SBX/tmp10"; mkdir -p "$T10TMP"
+if [ "$(id -u)" = 0 ]; then echo "  SKIP T10 abort case (root can overwrite a 0444 file)"; else
+  OUT10="$(TMPDIR="$T10TMP" bash "$SRC9/setup.sh" "$P10" --yes </dev/null 2>&1)"; RC10=$?
+  check "[ $RC10 -ne 0 ]" "setup aborts on the unwritable target file (rc=$RC10)"
+  check "[ \"\$(cat '$P10/.claude/agent/identity.json')\" = \"\$ID10_BEFORE\" ]" "the project's identity.json is byte-identical after the abort"
+  check "! grep -rq STRAY '$P10/.claude/agent/'" "no stray content left in the project's agent state after the abort"
+  check "[ -z \"\$(ls -A '$T10TMP' | grep '^unicity-agent-state')\" ]" "no unicity-agent-state.* snapshot directory (it holds the nsec) is left in TMPDIR"
+fi
+chmod 0644 "$P10/.claude/hooks/notify.sh"
+echo "== T11: the success path leaves no snapshot dir, and the snapshot is created 0700 =="
+P11="$SBX/proj11"; seed_configured "$P11"; T11TMP="$SBX/tmp11"; mkdir -p "$T11TMP"
+TMPDIR="$T11TMP" bash "$SRC9/setup.sh" "$P11" --yes </dev/null >/dev/null 2>&1; RC11=$?
+check "[ $RC11 -eq 0 ]" "setup succeeds"
+check "[ -z \"\$(ls -A '$T11TMP' | grep '^unicity-agent-state')\" ]" "no snapshot directory left after success"
+grep -q 'umask 077; mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state' "$REPO/setup.sh" && ok "snapshot dir is created under umask 077 (+ chmod 700)" || bad "snapshot dir creation is not 0700"
+
+echo "== T12: a2a-wake disable fails CLOSED when ps cannot identify a live worker pid; enable refuses a workspace that contains a project =="
+P12="$SBX/proj12"; seed_configured "$P12"; cp -r "$REPO/claude_conf/hooks" "$P12/.claude/hooks.t" 2>/dev/null
+HK12="$REPO/claude_conf/hooks"; mkdir -p "$P12/.claude/agent/a2a" "$SBX/bin12"
+printf '#!/bin/sh\nexit 1\n' > "$SBX/bin12/ps"; chmod +x "$SBX/bin12/ps"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"'"$SBX"'/ws12"}' > "$P12/.claude/agent/a2a-wake.json"
+sleep 60 & SLP=$!
+echo '{"pid":'"$SLP"'}' > "$P12/.claude/agent/a2a/worker-status.json"
+OUT12="$(PATH="$SBX/bin12:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" disable 2>&1)"; RC12=$?
+kill -0 "$SLP" 2>/dev/null; ALIVE12=$?; kill "$SLP" 2>/dev/null; wait "$SLP" 2>/dev/null
+check "[ $RC12 -eq 3 ]" "disable exits 3 when the pid cannot be verified (rc=$RC12)"
+check "grep -q 'cannot verify that pid' <<< \"\$OUT12\"" "the refusal says the pid cannot be verified"
+check "[ $ALIVE12 -eq 0 ]" "the unverifiable pid was NOT signalled"
+check "[ \"\$(jq -r .enabled '$P12/.claude/agent/a2a-wake.json')\" = true ]" "enabled=true is restored"
+mkdir -p "$SBX/ws13/a/b/proj/.claude/agent" "$SBX/bin13"; echo '{}' > "$SBX/ws13/a/b/proj/.claude/agent/identity.json"
+printf '#!/bin/sh\nexit 0\n' > "$SBX/bin13/claude"; chmod +x "$SBX/bin13/claude"
+OUT13="$(PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$SBX/ws13" --no-services 2>&1)"; RC13=$?
+check "[ $RC13 -ne 0 ] && grep -q 'must not contain another project' <<< \"\$OUT13\"" "enable refuses a workspace with a project below it"
+
 echo ""
 echo "== setup-idempotency: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]

@@ -259,5 +259,55 @@ tc enqueue-event pkhex 2026-01-01T00:00:01Z '{"a2a":"1","kind":"task.bid","team"
 chk "A2A_FORCE_NO_LINK: queue record is create-once (done stays done)" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/nl-1.json")" = done ]'
 unset A2A_FORCE_NO_LINK
 
+echo "── identity round 3: outbound targets come from AUTHORIZED keys only; npub derived from the key; large envelopes ──"
+b32() { node -e '
+const CH="qpzry9x8gf2tvdw0s3jn54khce6mua7l",G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+const pm=v=>{let c=1;for(const x of v){const b=c>>>25;c=((c&0x1ffffff)<<5)^x;for(let i=0;i<5;i++)if((b>>i)&1)c^=G[i];}return c>>>0;};
+const hx=process.argv[1],by=[...Buffer.from(hx,"hex")];let acc=0,bits=0;const d=[];
+for(const b of by){acc=(acc<<8)|b;bits+=8;while(bits>=5){bits-=5;d.push((acc>>bits)&31);}}if(bits)d.push((acc<<(5-bits))&31);
+const hrp=[3,3,3,3,0,14,16,21,2];const m=pm(hrp.concat(d,[0,0,0,0,0,0]))^1;
+const cs=[];for(let i=0;i<6;i++)cs.push((m>>(5*(5-i)))&31);
+console.log("npub1"+d.concat(cs).map(i=>CH[i]).join(""));' "$1"; }
+ID_ALICE="$(printf '1%.0s' $(seq 1 64))"; ID_STR="$(printf 'f%.0s' $(seq 1 64))"; ID_BOB="$(printf 'e%.0s' $(seq 1 64))"
+N_ALICE="$(b32 "$ID_ALICE")"; N_STR="$(b32 "$ID_STR")"; N_BOB="$(b32 "$ID_BOB")"
+RGS="$HOOKS/agent-registry.sh"
+export AGENT_REGISTRY_FILE="$PROJ/.claude/agent/id-registry.json"; rm -f "$AGENT_REGISTRY_FILE"
+# 1d: a pending stranger claiming "alice" is never an outbound target by name
+bash "$RGS" upsert-pending --pubkey "$ID_STR" --name alice >/dev/null
+OUT1D="$(rcf rc_resolve_target alice 2>&1)"; RC1D=$?
+chk "1d: rc_resolve_target <name claimed by a pending stranger> does not return its npub" '[ "$RC1D" != 0 ] && ! grep -q "$N_STR" <<< "$OUT1D"'
+OUT1D="$(tc_dummy=1 rcf rc_emit '{"a2a":"1","kind":"consult.open","id":"x1","payload":{}}' --to alice 2>&1)"; RC1D=$?
+chk "1d: rc_emit --to <pending stranger name> sends nothing" '[ "$RC1D" != 0 ] && ! grep -q "DRY-RUN send" <<< "$OUT1D"'
+bash "$RGS" authorize "$ID_ALICE" chat --owner --note "teammate: alice" >/dev/null
+chk "1d: the AUTHORIZED teammate's name resolves to the npub derived from ITS key (verified beats pending)" '[ "$(rcf rc_resolve_target alice 2>/dev/null)" = "$N_ALICE" ]'
+chk "1d: ...and rc_emit --to alice goes to the teammate" 'rcf rc_emit "{\"a2a\":\"1\",\"kind\":\"consult.open\",\"id\":\"x2\",\"payload\":{}}" --to alice 2>&1 | grep -q "DRY-RUN send → $N_ALICE"'
+# 7: legacy registry: the authorized stranger-keyed entry carries the VICTIM's npub as stored text
+bash "$RGS" authorize "$ID_STR" chat --owner >/dev/null
+jq --arg k "$ID_STR" --arg n "$N_BOB" '.agents[$k].npub=$n' "$AGENT_REGISTRY_FILE" > "$AGENT_REGISTRY_FILE.x" && mv "$AGENT_REGISTRY_FILE.x" "$AGENT_REGISTRY_FILE"
+chk "7: _rc_npub_authorized does not trust a stored npub on the wrong key (victim npub is NOT authorized)" '! rcf _rc_npub_authorized "$N_BOB"'
+chk "7: ...while the entry's own key-derived npub is" 'rcf _rc_npub_authorized "$N_STR"'
+OUT7="$(rcf rc_emit '{"a2a":"1","kind":"consult.open","id":"x3","payload":{}}' --to-all-peers 2>&1)"
+chk "7: --to-all-peers sends to key-derived npubs only (never the stored victim npub)" 'grep -q "→ $N_STR" <<< "$OUT7" && grep -q "→ $N_ALICE" <<< "$OUT7" && ! grep -q "$N_BOB" <<< "$OUT7"'
+# large envelope: no E2BIG anywhere on the enqueue path (150 KB body)
+BIGF="$TMP/big-env.json"
+node -e 'const b="x".repeat(150000);process.stdout.write(JSON.stringify({a2a:"1",kind:process.argv[1],team:"bigteam",consult:"cbig",id:process.argv[2],fromNpub:process.argv[3],payload:{intent:b,note:b}}))' consult.open bigrc-1 "$N_ALICE" > "$BIGF"
+node -e 'const b="x".repeat(150000);process.stdout.write(JSON.stringify({a2a:"1",kind:"task.bid",team:"bigteam",id:"bigtc-1",payload:{note:b}}))' > "$TMP/big-team.json"
+rcf bash -c 'true' >/dev/null 2>&1
+bash -c '. "$1" >/dev/null 2>&1; e="$(cat "$2")"; rc_enqueue_event pkhex 2026-01-01T00:00:00Z "$e" npub1x nm' _ "$RC" "$BIGF" >/dev/null 2>&1; RCB1=$?
+chk "rc_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB1" = 0 ] && [ "$(jq -r ".envelope.payload.intent|length" "$STATE_DIR/agent-consult-events/bigrc-1.json")" = 150000 ]'
+bash -c '. "$1" >/dev/null 2>&1; e="$(cat "$2")"; team_enqueue_event pkhex 2026-01-01T00:00:00Z "$e" npub1x nm' _ "$TC" "$TMP/big-team.json" >/dev/null 2>&1; RCB2=$?
+chk "team_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB2" = 0 ] && [ "$(jq -r ".envelope.payload.note|length" "$STATE_DIR/agent-team-events/bigtc-1.json")" = 150000 ]'
+rc ingest "$STATE_DIR/agent-consult-events/bigrc-1.json" >"$TMP/bigi.out" 2>&1; RCB3=$?
+chk "rc ingest of a 150 KB-payload verb is rejected cleanly (exit 0, explicit message), not an E2BIG retry loop" '[ "$RCB3" = 0 ] && grep -q "REJECTED" "$TMP/bigi.out"'
+tc ingest "$STATE_DIR/agent-team-events/bigtc-1.json" >"$TMP/bigt.out" 2>&1; RCB4=$?
+chk "tc ingest of a 150 KB-payload verb is rejected cleanly" '[ "$RCB4" = 0 ] && grep -q "REJECTED" "$TMP/bigt.out"'
+# ingest derives the sender npub from the transport key, not the envelope's claim
+export AGENT_REGISTRY_FILE="$PROJ/.claude/agent/id-registry2.json"; rm -f "$AGENT_REGISTRY_FILE"
+bash "$RGS" authorize "$ID_STR" consult,claim-area --owner >/dev/null
+jq -nc --arg from "$ID_STR" --arg claim "$N_BOB" '{from_pubkey:$from, envelope:{a2a:"1",kind:"consult.request",consult:"cid-spoof",id:"sp-1",fromNpub:$claim,payload:{intent:"hi"}}}' > "$TMP/spoof.json"
+rc ingest "$TMP/spoof.json" >"$TMP/spoof.out" 2>&1
+
+chk "ingest: the consult peer is the key-derived npub, not the envelope's fromNpub claim" 'grep -q "from $N_STR" "$TMP/spoof.out" && ! grep -q "$N_BOB" "$TMP/spoof.out"'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

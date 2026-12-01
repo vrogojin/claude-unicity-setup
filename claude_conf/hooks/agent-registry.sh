@@ -199,41 +199,92 @@ _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argume
   fi
 }
 
-# --- Lookup: resolve a free-form query → the pubkey KEY of the matching entry ----
-# Matches (in order): exact key, exact npub, exact unicityName (case-insensitive),
-# unique short hex-prefix. Prints the key on stdout, or nothing (exit 1) if no/ambiguous.
-# Prints the resolved pubkey key, or the sentinel "__AMBIGUOUS__" when a NAME (or hex
-# prefix) matches more than one distinct pubkey — so name-based authorize/deny refuses
-# rather than acting on the wrong (possibly impersonating) key. Exact key/npub always win
-# and are unique.
+# --- Identity = the transport pubkey ONLY ----------------------------------------------
+# Every string a PEER chooses (claimed name, envelope `from`, claimed npub) is untrusted
+# display text. Resolution of an owner command therefore goes: exact full key (64 hex, never
+# by name) > unique key PREFIX for hex-looking queries (>=8 hex) > canonical LABEL (verified
+# entries beat pending ones) > short key prefix. Stored npub text is never consulted.
+#
+# Shared jq helpers. `norm`: lowercase, control characters -> removed (tab/newline/CR become a
+# space first), whitespace collapsed + trimmed. `lbl`: the ONE canonical display label of an
+# entry = normalised unicityName, else the label derived from a "teammate: <name>" note (what
+# onboard-teammate.sh writes) — used by resolution, find-name, impersonation detection, list.
+_AR_JQ_DEFS='
+def norm: (. // "") | tostring | ascii_downcase | explode
+  | map(if . == 9 or . == 10 or . == 13 then 32 else . end)
+  | map(select(. > 31 and . != 127)) | implode
+  | gsub("\\s+"; " ") | gsub("^ | $"; "");
+def dlbl: ((.unicityName // "") | tostring) as $u
+  | if $u != "" then $u
+    else ((.note // "") | tostring | if startswith("teammate: ") then (ltrimstr("teammate: ") | split(" — ")[0]) else "" end) end;
+def lbl: dlbl | norm;
+def hexlike: test("^[0-9a-fA-F]{8,}$");
+def impof($a; $k): ($a[$k] // {}) as $e
+  | if ($e.status // "pending") != "pending" then ""
+    else ($e | lbl) as $l
+      | if $l == "" then ""
+        else ( [ $a | to_entries[] | select(.key != $k and (.value.status // "pending") != "pending" and (.value | lbl) == $l) | .key ] | first // "" ) end
+    end;
+'
+
+# Prints the resolved pubkey KEY, or the sentinel "__AMBIGUOUS__" when a prefix/NAME matches
+# more than one distinct key. Nothing (exit 1) when there is no match.
 _ar_resolve_key() {
   local q="$1"
   [ -n "$q" ] || return 1
   # An npub query is resolved by the KEY it decodes to — NEVER by the stored npub text,
-  # which a peer controls (envelope fromNpub): matching it let a stranger be authorized
-  # under a teammate's npub. A non-decodable npub matches nothing.
+  # which a peer controls. A non-decodable npub matches nothing.
   case "$q" in
     npub1*) q="$(_ar_npub_to_hex "$q" 2>/dev/null || true)"; [ -n "$q" ] || return 1;;
   esac
-  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" '
+  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" "$_AR_JQ_DEFS"'
     .agents as $a
     | ($q | ascii_downcase) as $ql
-    | ( [ $a | keys[] | select(. == $q) ] ) as $idmatch
-    | if ($idmatch | length) > 0 then ($idmatch | first)
-      else
-        ( [ $a | to_entries[]
-            | select((.value.unicityName // "" | ascii_downcase) == $ql and $ql != "") | .key ]
-          | unique ) as $named
-        | if   ($named | length) == 1 then $named[0]
-          elif ($named | length) >  1 then "__AMBIGUOUS__"
-          else
-            ( [ $a | keys[] | select(startswith($q)) ] | unique ) as $pre
-            | if   ($pre | length) == 1 then $pre[0]
-              elif ($pre | length) >  1 then "__AMBIGUOUS__"
-              else empty end
-          end
-      end
+    | ($q | norm) as $qn
+    | def one($l): if ($l | length) == 1 then $l[0] elif ($l | length) > 1 then "__AMBIGUOUS__" else empty end;
+      def byname:
+        ( [ $a | to_entries[] | select(($qn != "") and (.value | lbl) == $qn) ] ) as $m
+        | ( [ $m[] | select((.value.status // "pending") != "pending") | .key ] | unique ) as $ver
+        | ( [ $m[] | select((.value.status // "pending") == "pending") | .key ] | unique ) as $pen
+        | if ($ver | length) > 0 then one($ver) elif ($pen | length) > 0 then one($pen) else empty end;
+      def byprefix: one([ $a | keys[] | select(ascii_downcase | startswith($ql)) ] | unique);
+    if ($ql | test("^[0-9a-f]{64}$")) then
+      ( [ $a | keys[] | select(ascii_downcase == $ql) ] | first // empty )
+    elif ($q | hexlike) then
+      ( [ $a | keys[] | select(ascii_downcase | startswith($ql)) ] | unique ) as $pre
+      | if ($pre | length) > 0 then one($pre) else byname end
+    else
+      ( byname // byprefix )
+    end
   ' 2>/dev/null | head -1
+}
+
+# _ar_derive_npubs : stdin = JSON (array of entries, or one entry object, each with a
+# `pubkey` field); stdout = same JSON with `npub` REPLACED by the bech32 encoding of the
+# entry's own pubkey (or "" when the key is not a 64-hex key / node is unavailable).
+# Stored npub text is peer-claimed and may sit on the wrong entry in registries saved by
+# older versions: it is never trusted, and the file is not rewritten on a read path.
+_ar_derive_npubs() {
+  local in; in="$(cat)"
+  if command -v node >/dev/null 2>&1; then
+    local out
+    out="$(printf '%s' "$in" | node -e '
+      const CH="qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+      const polymod=(v)=>{const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];let c=1;for(const x of v){const b=c>>>25;c=((c&0x1ffffff)<<5)^x;for(let i=0;i<5;i++)if((b>>i)&1)c^=G[i];}return c>>>0;};
+      const hrpE=(h)=>[...[...h].map(c=>c.charCodeAt(0)>>5),0,...[...h].map(c=>c.charCodeAt(0)&31)];
+      const enc=(hex)=>{ if(!/^[0-9a-fA-F]{64}$/.test(hex)) return "";
+        const bytes=Buffer.from(hex,"hex"); let acc=0,bits=0; const d=[];
+        for(const b of bytes){acc=(acc<<8)|b;bits+=8;while(bits>=5){bits-=5;d.push((acc>>bits)&31);}} if(bits)d.push((acc<<(5-bits))&31);
+        const pm=polymod(hrpE("npub").concat(d,[0,0,0,0,0,0]))^1; const cs=[];for(let i=0;i<6;i++)cs.push((pm>>(5*(5-i)))&31);
+        return "npub1"+d.concat(cs).map(x=>CH[x]).join(""); };
+      let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        const j=JSON.parse(s);
+        const fix=(e)=>{ if(e&&typeof e==="object"&&!Array.isArray(e)&&e.pubkey!==undefined){ e.npub=enc(String(e.pubkey||"")); } return e; };
+        process.stdout.write(JSON.stringify(Array.isArray(j)?j.map(fix):fix(j)));
+      });' 2>/dev/null)" && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  fi
+  # No node (or failure): fail closed — blank every npub rather than echo peer-claimed text.
+  printf '%s' "$in" | jq -c 'def f: if type=="object" and has("pubkey") then .npub="" else . end; if type=="array" then map(f) else f end'
 }
 
 # _ar_npub_matches <npub> <pubkeyhex> : echo the npub iff it decodes to that key, else empty.
@@ -422,7 +473,7 @@ _ar_cli() {
       local key; key="$(_ar_resolve_key "${1:-}")"
       [ "$key" = "__AMBIGUOUS__" ] && { echo "ERR: '${1:-}' is ambiguous (matches multiple pubkeys) — pass the exact pubkey or npub" >&2; echo '{}'; return 1; }
       [ -n "$key" ] || { echo '{}'; return 1; }
-      _ar_read --arg k "$key" '.agents[$k]'
+      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs
       ;;
 
     status) registry_status "${1:-}" ;;
@@ -435,32 +486,34 @@ _ar_cli() {
       if _ar_is_destructive_cap "${1:-}"; then echo yes; else echo no; return 1; fi
       ;;
 
-    list)  # list [status] → compact JSON array
-      _ar_read --arg s "${1:-}" '
-        [ .agents | to_entries[]
+    list)  # list [status] → compact JSON array (npub derived from each KEY, never stored text)
+      _ar_read --arg s "${1:-}" "$_AR_JQ_DEFS"'
+        .agents as $a
+        | [ .agents | to_entries[]
           | select($s == "" or .value.status == $s)
-          | { name: (if (.value.unicityName // "") != "" then .value.unicityName
-                     else ((.value.note // "") | if startswith("teammate: ") then (ltrimstr("teammate: ") | split(" — ")[0]) else "" end) end),
+          | { name: (.value | dlbl),
               status: .value.status,
               capabilities: (.value.capabilities // []),
-              npub: (.value.npub // ""), pubkey: .key,
+              npub: "", pubkey: .key,
               did: ("did:nostr:" + .key),
               intro: (.value.intro // ""), firstContact: (.value.firstContact // ""),
               requestedSkill: (.value.requestedSkill // ""),
-              impersonationSuspect: (.value.impersonationSuspect // false),
-              impersonationOf: (.value.impersonationOf // ""),
+              impersonationSuspect: ((.value.impersonationSuspect // false) or (impof($a; .key) != "")),
+              impersonationOf: ((.value.impersonationOf // "") as $o | if $o != "" then $o else impof($a; .key) end),
               firstSeen: .value.firstSeen, lastSeen: (.value.lastSeen // ""),
-              note: (.value.note // "") } ]'
+              note: (.value.note // "") } ]' | _ar_derive_npubs
       ;;
 
-    # find-name <name> → JSON array of {pubkey,status,npub} whose claimed name matches
-    # (case-insensitive). Used to detect a name claimed by a DIFFERENT pubkey.
+    # find-name <name> → JSON array of {pubkey,status,npub} whose canonical label matches
+    # (normalised: lowercase, control chars stripped, whitespace collapsed). The label is the
+    # unicityName, else the note-derived label — the same one list/resolution use. npub is
+    # derived from the key. Used to detect a name claimed by a DIFFERENT pubkey.
     find-name)
-      _ar_read --arg n "${1:-}" '
-        ($n | ascii_downcase) as $nl
+      _ar_read --arg n "${1:-}" "$_AR_JQ_DEFS"'
+        ($n | norm) as $nl
         | [ .agents | to_entries[]
-            | select((.value.unicityName // "" | ascii_downcase) == $nl and $nl != "")
-            | { pubkey: .key, status: .value.status, npub: (.value.npub // "") } ]'
+            | select($nl != "" and (.value | lbl) == $nl)
+            | { pubkey: .key, status: .value.status, npub: "" } ]' | _ar_derive_npubs
       ;;
 
     upsert-pending)
@@ -484,8 +537,13 @@ _ar_cli() {
       [ -n "$pubkey" ] || { echo "ERR: --pubkey required" >&2; return 1; }
       # Only keep an npub that decodes to THIS entry's own key (the field is peer-claimed).
       npub="$(_ar_npub_matches "$npub" "$pubkey")"
-      _ar_write '
-        ($name | explode | map(select(. > 31 and . != 127)) | implode | .[0:120]) as $name
+      # The claimed name is normalised FIRST (control chars stripped, whitespace collapsed) and a
+      # name that looks like a hex key/prefix or an npub is stored EMPTY: such a string would let
+      # a stranger ride a later by-name/prefix owner command onto someone else's key.
+      _ar_write "$_AR_JQ_DEFS"'
+        ($name | explode | map(if . == 9 or . == 10 or . == 13 then 32 else . end) | map(select(. > 31 and . != 127)) | implode
+           | gsub("\\s+"; " ") | gsub("^ | $"; "") | .[0:120]) as $name
+        | (if ($name | hexlike) or ($name | ascii_downcase | startswith("npub1")) then "" else $name end) as $name
         | ($intro | explode | map(select(. == 9 or . == 10 or (. > 31 and . != 127))) | implode | .[0:2000]) as $intro
         | .updated_at=$now
         | .agents[$k] =
@@ -502,6 +560,9 @@ _ar_cli() {
             | (if $skill   != "" then .requestedSkill = $skill else . end)
             | (if $suspect != "" then (.impersonationSuspect = true | .impersonationOf = $suspect) else . end)
           )
+        | (impof(.agents; $k)) as $imp
+        | (if $imp != "" and ((.agents[$k].impersonationSuspect // false) | not)
+             then (.agents[$k].impersonationSuspect = true | .agents[$k].impersonationOf = $imp) else . end)
       ' --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
         --arg intro "$intro" --arg mtype "$mtype" --arg suspect "$suspect" --arg skill "$skill" \
         --arg now "$(_ar_now)" \
@@ -540,9 +601,26 @@ _ar_cli() {
             preauth_npub="$q"
             ;;
           *)
-            echo "ERR: no registry entry matches '$q' (must have made contact first, or pass its exact pubkey/npub)" >&2; return 1
+            if printf '%s' "$q" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+              # A full 64-hex key with no entry is an unknown peer: pre-authorize THAT key (never
+              # another entry that merely claims it).
+              key="$(printf '%s' "$q" | tr 'A-F' 'a-f')"
+            else
+              echo "ERR: no registry entry matches '$q' (must have made contact first, or pass its exact pubkey/npub)" >&2; return 1
+            fi
             ;;
         esac
+      elif ! printf '%s' "$q" | grep -Eiq '^(npub1.*|[0-9a-f]{8,})$'; then
+        # Resolved BY NAME: refuse a pending entry that impersonates a known peer (its claimed
+        # name equals the label of a verified entry, or it was flagged at first contact). The
+        # owner must then authorize by pubkey.
+        local imp; imp="$(_ar_read -r --arg k "$key" "$_AR_JQ_DEFS"'
+          .agents as $a | ($a[$k] // {}) as $e
+          | if ($e.status // "") == "pending" and (($e.impersonationSuspect // false) or (impof($a; $k) != "")) then "yes" else "" end')"
+        if [ "$imp" = "yes" ]; then
+          echo "ERR: '$q' resolves to a PENDING entry (${key:0:12}…) whose claimed name matches a known peer — possible impersonation. Authorize by its exact pubkey (agent-registry.sh authorize <64-hex>) only if you have verified it." >&2
+          return 4
+        fi
       fi
       # DENY IS STICKY. If this key is currently `denied`, only an OWNER-EXPLICIT authorize
       # (--owner) may un-deny it. Every automatic path (ticket redeem / finalize-grant /
@@ -579,7 +657,7 @@ _ar_cli() {
       fi
       [ "$arc" = 0 ] || return "$arc"
       _ar_clear_denied_reauth "$key" || true
-      _ar_read --arg k "$key" '.agents[$k]'; _ar_replay_deferred_for "$key"
+      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; _ar_replay_deferred_for "$key"
       ;;
 
     deny)  # deny <query> [--note <text>]
@@ -596,7 +674,7 @@ _ar_cli() {
         | .agents[$k].decidedAt=$now
         | (if $note != "" then .agents[$k].note=$note else . end)
       ' --arg k "$key" --arg note "$note" --arg now "$(_ar_now)" \
-        && _ar_read --arg k "$key" '.agents[$k]'
+        && { _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; }
       ;;
 
     set-name)  # set-name <query> <name>  (label a peer, e.g. before outbound first-contact)

@@ -65,6 +65,7 @@ jobs:
             test/shell-registry-races.test.sh \
             test/coord-races.test.sh \
             test/intake-limits.test.sh \
+            test/sif-guard-limits.test.sh \
             test/setup-idempotency.test.sh \
             test/a2a-daemon-lifecycle.test.sh \
             test/team-coordination.test.sh \

@@ -148,7 +148,9 @@ mk_project h
 reg ensure >/dev/null 2>&1
 HBODY="$(head -c 900 /dev/zero | tr '\0' 'x')"
 jq -n --arg b "$HBODY" --arg f "$STRANGER" '{unread:true,unread_count:150,priority_count:0,messages:[range(0;150)|{id:("m\(.)"),type:"dm",from:$f,from_name:"",body:$b,timestamp:"2026-01-01T00:00:00Z",priority:false,read:false}]}' > "$MSGFILE"
-chk "the backlog is bigger than the kernel's 128 KB single-argument limit" '[ "$(jq -c "[.messages[]|{id,from,ts:.timestamp,body}]" "$MSGFILE" | wc -c)" -gt 131072 ]'
+# (computed outside eval: bash 3.2 brace-expands {id,from,...} inside an eval'd double-quoted substitution)
+HSZ="$(jq -c '[.messages[]|{id,from,ts:.timestamp,body}]' "$MSGFILE" | wc -c | tr -d ' ')"
+chk "the backlog is bigger than the kernel's 128 KB single-argument limit" '[ "$HSZ" -gt 131072 ]'
 CLASSIFY_BUDGET_S=2 CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$REG" bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/h.err"; RCH=$?
 DONE1="$(jq '[.messages[]|select(.authz!=null)]|length' "$MSGFILE")"
 chk "one budget-limited run exits 0 (a backlog is not a failure) and applied its stamps" '[ "$RCH" = 0 ] && [ "$DONE1" -gt 0 ]'
@@ -245,6 +247,97 @@ done
 chk "no wake config was written by the refused attempts" '[ ! -f "$P/.claude/agent/a2a-wake.json" ]'
 OUTJ="$(enable_ws "$TMP/j/ok" | head -3)"
 chk "a dedicated empty directory is accepted" '[ -f "$P/.claude/agent/a2a-wake.json" ] && grep -q "wrote" <<< "$OUTJ"'
+
+echo "── K. identity = transport pubkey ONLY: peer-chosen name/from/npub never decides an owner command ──"
+mk_project k
+export CLAUDE_PROJECT_DIR="$P"
+RG="$HK/agent-registry.sh"
+TEAMM="$(printf '1%.0s' $(seq 1 64))"; BOB="$(printf 'e%.0s' $(seq 1 64))"; FFFF="$(printf 'f%.0s' $(seq 1 64))"
+TEAMN="$(b32 "$TEAMM")"; BOBN="$(b32 "$BOB")"
+# 1a: a stranger's envelope `from` field names a teammate's full 64-hex key
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k1.json"
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "$TEAMM" >/dev/null
+chk "1a: a name that is a 64-hex key is not stored" '[ "$(jq -r --arg k "$FFFF" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE")" = "" ]'
+bash "$RG" authorize "$TEAMM" chat --owner >/dev/null 2>&1
+chk "1a: authorize <teammate-hex> grants THAT key (pre-authorize), never the stranger" '[ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" status "$FFFF")" = pending ]'
+chk "1a: has-cap by the stranger key is no" '! bash "$RG" has-cap "$FFFF" chat >/dev/null 2>&1'
+# legacy registry where the stranger entry already holds the hex as its name
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k1b.json"
+bash "$RG" upsert-pending --pubkey "$FFFF" >/dev/null
+jq --arg k "$FFFF" --arg n "$TEAMM" '.agents[$k].unicityName=$n' "$AGENT_REGISTRY_FILE" > "$AGENT_REGISTRY_FILE.x" && mv "$AGENT_REGISTRY_FILE.x" "$AGENT_REGISTRY_FILE"
+bash "$RG" authorize "$TEAMM" chat --owner >/dev/null 2>&1
+chk "1a (legacy name=hex): full 64-hex resolves by key exactly, never by claimed name" '[ "$(bash "$RG" status "$FFFF")" = pending ] && [ "$(bash "$RG" status "$TEAMM")" = authorized ]'
+chk "1a (legacy): status/has-cap of the unknown-to-registry-by-key stay correct" '[ "$(bash "$RG" status "$(printf '9%.0s' $(seq 1 64))")" = unknown ]'
+# 1b: hex-looking prefix query beats a name
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k2.json"
+bash "$RG" authorize "$BOB" chat --owner >/dev/null
+bash "$RG" upsert-pending --pubkey "$(printf 'd%.0s' $(seq 1 64))" --name eeeeeeeeeeee >/dev/null
+chk "1b: a hex-looking claimed name is stored empty" '[ "$(jq -r --arg k "$(printf 'd%.0s' $(seq 1 64))" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE")" = "" ]'
+bash "$RG" authorize eeeeeeeeeeee chat,consult --owner >/dev/null 2>&1
+chk "1b: authorize <12-hex prefix> acts on bob's key (prefix), not the stranger" '[ "$(bash "$RG" get "$BOB" | jq -c .capabilities)" = "[\"chat\",\"consult\"]" ] && [ "$(bash "$RG" status "$(printf 'd%.0s' $(seq 1 64))")" = pending ]'
+jq --arg k "$(printf 'd%.0s' $(seq 1 64))" '.agents[$k].unicityName="eeeeeeeeeeee"' "$AGENT_REGISTRY_FILE" > "$AGENT_REGISTRY_FILE.x" && mv "$AGENT_REGISTRY_FILE.x" "$AGENT_REGISTRY_FILE"
+bash "$RG" authorize eeeeeeeeeeee chat --owner >/dev/null 2>&1
+chk "1b (legacy name=prefix): still resolves to the key prefix" '[ "$(bash "$RG" status "$(printf 'd%.0s' $(seq 1 64))")" = pending ]'
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "$BOBN" >/dev/null
+chk "1b: a claimed npub-looking name is stored empty" '[ "$(jq -r --arg k "$FFFF" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE")" = "" ]'
+# prefix ambiguity still refuses
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k2b.json"
+bash "$RG" upsert-pending --pubkey "abcdef01$(printf '1%.0s' $(seq 1 56))" >/dev/null; bash "$RG" upsert-pending --pubkey "abcdef01$(printf '2%.0s' $(seq 1 56))" >/dev/null
+bash "$RG" authorize abcdef01 chat --owner >/dev/null 2>"$TMP/k.err"; RCK=$?
+chk "1b: an ambiguous key prefix is refused" '[ "$RCK" != 0 ] && grep -q ambiguous "$TMP/k.err"'
+# 1c: onboard-style teammate (note-derived label) vs a stranger claiming that label
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k3.json"
+bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: alice — onboarded" >/dev/null
+chk "1c: list derives the label from the note" '[ "$(bash "$RG" list authorized | jq -r ".[0].name")" = alice ]'
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "Alice" >/dev/null
+FN="$(bash "$RG" find-name "alice")"
+chk "1c: find-name sees the note-derived label (teammate found)" '[ "$(jq -r ".[0].pubkey" <<<"$FN")" = "$TEAMM" ]'
+chk "1c: the stranger pending entry is flagged impersonationSuspect by the registry itself" '[ "$(bash "$RG" list pending | jq -r ".[0].impersonationSuspect")" = true ] && [ "$(bash "$RG" list pending | jq -r ".[0].impersonationOf")" = "$TEAMM" ]'
+bash "$RG" authorize alice chat --owner >/dev/null 2>"$TMP/k.err"; RCK=$?
+chk "1c: by-name authorize resolves to the verified teammate, not the stranger" '[ "$(bash "$RG" status "$FFFF")" = pending ]'
+# a name that matches ONLY a pending suspect: refused
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k3b.json"
+bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: carol" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "Carol" --suspect-of "$TEAMM" >/dev/null
+bash "$RG" deny "$TEAMM" >/dev/null     # teammate entry no longer matched as authorized... still non-pending
+bash "$RG" authorize carol chat --owner >/dev/null 2>"$TMP/k.err"
+chk "1c: by-name authorize never grants the pending stranger (verified label wins)" '[ "$(bash "$RG" status "$FFFF")" = pending ]'
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k3c.json"
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "dave" --suspect-of "$TEAMM" >/dev/null
+bash "$RG" authorize dave chat --owner >/dev/null 2>"$TMP/k.err"; RCK=$?
+chk "1c: by-name authorize of a flagged pending entry is refused (non-zero, explains)" '[ "$RCK" != 0 ] && grep -qi "impersonat" "$TMP/k.err" && [ "$(bash "$RG" status "$FFFF")" = pending ]'
+bash "$RG" authorize "$FFFF" chat --owner >/dev/null 2>&1
+chk "1c: ...but the owner can authorize it by pubkey" '[ "$(bash "$RG" status "$FFFF")" = authorized ]'
+# verified (authorized) beats pending by name
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k3d.json"
+bash "$RG" upsert-pending --pubkey "$FFFF" --name erin >/dev/null
+bash "$RG" authorize "$TEAMM" chat --owner >/dev/null; bash "$RG" set-name "$TEAMM" erin >/dev/null
+chk "1c: by-name resolution prefers the verified entry" '[ "$(bash "$RG" get erin | jq -r .pubkey)" = "$TEAMM" ]'
+# 1e: control characters are normalised BEFORE the comparison
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k4.json"
+bash "$RG" authorize "$TEAMN" chat --owner --note "teammate: alice" >/dev/null
+bash "$RG" upsert-pending --pubkey "$FFFF" --name "$(printf 'ali\001ce')" >/dev/null
+chk "1e: ali<ctrl>ce is stored as alice and flagged as impersonating" '[ "$(jq -r --arg k "$FFFF" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE")" = alice ] && [ "$(bash "$RG" list pending | jq -r ".[0].impersonationSuspect")" = true ]'
+CTLN="$(printf 'AL\001ICE')"
+chk "1e: find-name normalises its argument too" '[ "$(bash "$RG" find-name "$CTLN" | jq length)" -ge 1 ]'
+chk "1e: whitespace-collapsed name matches" '[ "$(bash "$RG" find-name "  alice  " | jq length)" -ge 1 ]'
+# 7: a legacy registry holding a peer-claimed npub on the wrong entry
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k5.json"
+bash "$RG" authorize "$BOB" chat --owner >/dev/null; bash "$RG" upsert-pending --pubkey "$FFFF" --name zed >/dev/null
+jq --arg k "$FFFF" --arg n "$BOBN" '.agents[$k].npub=$n' "$AGENT_REGISTRY_FILE" > "$AGENT_REGISTRY_FILE.x" && mv "$AGENT_REGISTRY_FILE.x" "$AGENT_REGISTRY_FILE"
+SUM0="$(cksum < "$AGENT_REGISTRY_FILE")"
+chk "7: get/list report the npub derived from the KEY (a mismatching stored npub is ignored)" '[ "$(bash "$RG" get "$FFFF" | jq -r .npub)" = "$(b32 "$FFFF")" ] && [ "$(bash "$RG" list | jq -r --arg k "$FFFF" ".[]|select(.pubkey==\$k)|.npub")" = "$(b32 "$FFFF")" ] && [ "$(bash "$RG" get "$BOB" | jq -r .npub)" = "$BOBN" ]'
+chk "7: the read paths did not rewrite the registry file" '[ "$(cksum < "$AGENT_REGISTRY_FILE")" = "$SUM0" ]'
+# keep working: pre-authorize by npub, by name shown in pending, get by npub/name/prefix
+export AGENT_REGISTRY_FILE="$P/.claude/agent/k6.json"
+bash "$RG" upsert-pending --pubkey "$FFFF" --name frank --intro hi >/dev/null
+bash "$RG" authorize frank chat --owner >/dev/null 2>&1
+chk "keeps: authorize by the name shown in the pending list (unambiguous, not impersonating)" '[ "$(bash "$RG" status "$FFFF")" = authorized ] && [ "$(bash "$RG" has-cap frank chat)" = yes ]'
+bash "$RG" authorize "$TEAMN" chat --owner >/dev/null 2>&1
+chk "keeps: pre-authorize by the npub of a not-yet-seen peer" '[ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" get "$TEAMN" | jq -r .pubkey)" = "$TEAMM" ]'
+chk "keeps: get by prefix" '[ "$(bash "$RG" get "${FFFF:0:10}" | jq -r .pubkey)" = "$FFFF" ]'
+bash "$RG" deny "$FFFF" >/dev/null; bash "$RG" authorize "$FFFF" chat >/dev/null 2>&1
+chk "keeps: deny stays sticky against a non-owner authorize" '[ "$(bash "$RG" status "$FFFF")" = denied ]'
 
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS: shell-registry-races"; else echo "FAILED: shell-registry-races"; fi
