@@ -28,7 +28,7 @@ export CLAUDE_PROJECT_DIR="$SBX/proj" COORD_ROOT="$SBX/coord" \
   TICKET_RELAY_STUB="$SBX/relay"
 NP="$(cd "$(dirname "$HELPER")/.." && pwd)/node_modules"
 helper() { NODE_PATH="$NP:${NODE_PATH:-}" node "$HELPER" "$@"; }
-sha12() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+sha12() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}'; }
 
 helper create-identity > "$SBX/proj/.claude/agent/identity.json" 2>/dev/null
 printf '{"agent_nametag":"test-coord","transport":{"helper_path":"%s"}}' "$HELPER" > "$SBX/proj/.claude/agent/config.json"

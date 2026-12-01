@@ -195,7 +195,10 @@ chk "a past expiry is expired" '[ "$(tc lease-status t20 | awk "{print \$1}")" =
 tc join --team t20b --goal g --coord npub1other --epoch 2 --ttl-hours 5 >/dev/null 2>&1
 PATH="$SHIM:$PATH" tc claim-coord t20b >/dev/null 2>&1; rc20=$?
 chk "live foreign coordinator not displaced when date -d is unavailable" '[ "$rc20" -ne 0 ] && [ "$(tc get t20b | jq -r .epoch)" = 2 ]'
-chk "a lease with an unparseable expiresAt is rejected on ingest" '[ -n "$(tc ingest "$(jq -nc "{a2a:\"1\",kind:\"coord.lease\",team:\"t20b\",epoch:2,id:\"bad-l\",lamport:1,fromNpub:\"npub1other\",payload:{holderNpub:\"npub1other\",epoch:2,expiresAt:\"garbage\"}}")" | grep "unparseable")" ]'
+# (envelope built OUTSIDE eval: bash 3.2 brace-expands {a,b} inside an eval'd double-quoted substitution)
+BADLEASE="$(jq -nc '{a2a:"1",kind:"coord.lease",team:"t20b",epoch:2,id:"bad-l",lamport:1,fromNpub:"npub1other",payload:{holderNpub:"npub1other",epoch:2,expiresAt:"garbage"}}')"
+BADLEASE_OUT="$(tc ingest "$BADLEASE" 2>&1 | grep unparseable)"
+chk "a lease with an unparseable expiresAt is rejected on ingest" '[ -n "$BADLEASE_OUT" ]'
 
 echo "── review fixes: handler write failures, event retry budget, lease renewal, no-link fallback ──"
 mkteam() { tc join --team "$1" --goal g --coord npub1other --epoch 1 --ttl-hours 5 >/dev/null 2>&1; }

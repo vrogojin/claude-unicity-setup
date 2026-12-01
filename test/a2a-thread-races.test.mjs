@@ -2,7 +2,7 @@
 // Hermetic regression tests for the thread service/store race audit (docs/a2a-concurrency-audit.md, Astra #10/#13/#14/#15/#16/#25, Fable #8).
 // Each interleaving is forced deterministically by a hook that runs "the other process" between the two racing steps.
 // Real core + store + Inbox + crypto, injected clock, fake registry (same style as a2a-thread-service.test.mjs).
-import fs, { mkdtempSync, readFileSync, readlinkSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, readlinkSync, realpathSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -162,8 +162,8 @@ t('R9 (Astra #25) store duplicate-success paths fsync the existing record and th
     try {
       const target = join(root, 'threads', 'deep', 'a', 'b', 'f.json');
       s._createOnce(target, '{}'); assert.equal(readFileSync(target, 'utf-8'), '{}');
-      for (const d of [join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a'), join(root, 'threads', 'deep', 'a', 'b')]) assert.ok(synced.has(d), `new directory ${d} was fsynced`);
-      for (const d of [join(root, 'threads'), join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a')]) assert.ok(synced.has(d), `parent ${d} (which gained an entry) was fsynced`);
+      for (const d of [join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a'), join(root, 'threads', 'deep', 'a', 'b')]) assert.ok(synced.has(realpathSync(d)), `new directory ${d} was fsynced`);
+      for (const d of [join(root, 'threads'), join(root, 'threads', 'deep'), join(root, 'threads', 'deep', 'a')]) assert.ok(synced.has(realpathSync(d)), `parent ${d} (which gained an entry) was fsynced`);
     } finally { fs.fsyncSync = realFsync; syncBuiltinESMExports(); }
   }
 });

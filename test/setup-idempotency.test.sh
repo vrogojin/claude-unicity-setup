@@ -245,7 +245,10 @@ check "[ ! -f '$P9B/.claude/agent/a2a-wake.json' ]" "a project with NO a2a-wake.
 echo "== T10: an ABORTED setup (read-only target file) still restores the project identity and leaves no secret snapshot =="
 P10="$SBX/proj10"; seed_configured "$P10"; mkdir -p "$P10/.claude/hooks"; echo '# ro' > "$P10/.claude/hooks/notify.sh"; chmod 0444 "$P10/.claude/hooks/notify.sh"
 ID10_BEFORE="$(cat "$P10/.claude/agent/identity.json")"; T10TMP="$SBX/tmp10"; mkdir -p "$T10TMP"
-if [ "$(id -u)" = 0 ]; then echo "  SKIP T10 abort case (root can overwrite a 0444 file)"; else
+_ro="$SBX/ro-probe"; mkdir -p "$_ro/src" "$_ro/dst"; echo new > "$_ro/src/f"; echo old > "$_ro/dst/f"; chmod 0444 "$_ro/dst/f"
+if [ "$(id -u)" = 0 ]; then echo "  SKIP T10 abort case (root can overwrite a 0444 file)"
+elif cp -r "$_ro/src/." "$_ro/dst/" 2>/dev/null; then echo "  SKIP T10 abort case (this cp silently overwrites read-only files, e.g. busybox; GNU/BSD cp refuse)"
+else
   OUT10="$(TMPDIR="$T10TMP" bash "$SRC9/setup.sh" "$P10" --yes </dev/null 2>&1)"; RC10=$?
   check "[ $RC10 -ne 0 ]" "setup aborts on the unwritable target file (rc=$RC10)"
   check "[ \"\$(cat '$P10/.claude/agent/identity.json')\" = \"\$ID10_BEFORE\" ]" "the project's identity.json is byte-identical after the abort"

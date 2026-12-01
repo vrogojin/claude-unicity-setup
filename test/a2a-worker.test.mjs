@@ -415,12 +415,13 @@ console.log('\n── workspace rules (config validation) ──');
     assert.equal(workspaceRuleViolation(W, P.project), '');
   });
   await t('case-insensitive filesystems (darwin): /USERS/me style spellings cannot evade the home / project / ancestor checks', () => {
-    const P = mkProject(); const fakeHome = join(P.base, 'Fakehome'); mkdirSync(fakeHome);
-    const upper = join(P.base, 'FAKEHOME');                       // does not exist on this (case-sensitive) fs
+    const P = mkProject(); const RB = realpathSync(P.base);   // resolved base: a symlinked TMPDIR (macOS /var -> /private/var) must not defeat the injected spellings
+    const fakeHome = join(RB, 'Fakehome'); mkdirSync(fakeHome);
+    const upper = join(RB, 'FAKEHOME');                       // does not exist on this (case-sensitive) fs
     assert.equal(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: false }), '', 'case-sensitive: distinct paths');
     assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: true }), /home directory/);
     assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, platform: 'darwin' }), /home directory/);
-    const ws = join(P.base, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });
+    const ws = join(RB, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });
     assert.match(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: true }), /project directory or an ancestor/);
     assert.equal(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: false }), '');
   });
