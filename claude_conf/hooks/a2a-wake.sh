@@ -90,7 +90,13 @@ case "${1:-}" in
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
     command -v "$NODE" >/dev/null 2>&1 || { err "node is required to validate the workspace ($NODE not found)"; exit 2; }
-    _wsr="$("$NODE" "$LIB/a2a-worker.mjs" check-workspace --project "$PROJECT" --workspace "$WS" 2>&1 >/dev/null)" || { err "${_wsr:-workspace check failed}"; exit 2; }
+    # FAIL CLOSED on a half-upgrade (hooks newer than lib): an old a2a-worker.mjs treats ANY command as "run the worker", so never invoke
+    # a verb the lib does not name. Refusal by the rules is exit 2 (rule text); a lib without the verb is exit 64 -> update the clone.
+    _upd="this lib does not support the workspace check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"
+    grep -q "'check-workspace'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "$_upd"; exit 2; }
+    _wsr="$("$NODE" "$LIB/a2a-worker.mjs" check-workspace --project "$PROJECT" --workspace "$WS" 2>&1 >/dev/null)"; _wrc=$?
+    [ "$_wrc" -eq 64 ] && { err "$_upd"; exit 2; }
+    [ "$_wrc" -eq 0 ] || { err "${_wsr:-workspace check failed}"; exit 2; }
     command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
     write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }

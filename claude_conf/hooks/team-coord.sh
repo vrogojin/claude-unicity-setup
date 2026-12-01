@@ -141,6 +141,26 @@ team_dir() { printf '%s/%s' "$(team_root)" "$1"; }
 
 _tc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 
+# --- Team MEMBERSHIP (key-derived npubs) ------------------------------------------------------------
+# team.json .memberNpubs is the set of identities (npubs derived from TRANSPORT keys, never envelope claims) allowed to take part in
+# coordinator succession and to report work. Seeds: the inviting coordinator (join) / the creator (create); grows only from
+# (a) the coordinator's own announced list (team.snapshot, from the current unexpired key-verified coordinator) and (b) the
+# coordinator's local acts (add-member, award). A team WITHOUT the field (created before this release) has exactly one member until
+# a snapshot lists others: its recorded coordinator. We ourselves are always a member of a team we hold.
+_tc_is_member() {  # <team> <npub>
+  [ -n "${2:-}" ] || return 1
+  [ "$2" = "$(team_self_npub)" ] && return 0
+  team_get "$1" 2>/dev/null | jq -e --arg n "$2" '([.coordinatorNpub // ""] + (.memberNpubs // [])) | index($n) != null' >/dev/null 2>&1
+}
+_tc_member_add() {  # <team> <npub>...   (bounded; each must be a safe identity token)
+  local id="$1"; shift
+  local list='[]' n
+  for n in "$@"; do _tc_tok "$n" && list="$(jq -c --arg n "$n" '. + [$n]' <<<"$list")"; done
+  [ "$list" = '[]' ] && return 0
+  _tc_write "$(team_dir "$id")/team.json" '.memberNpubs = (((.memberNpubs // []) + $new) | unique | .[0:$max])' \
+    --argjson new "$list" --argjson max "${TC_MAX_MEMBERS:-200}"
+}
+
 # Atomic locked read-modify-write of a JSON file in a team dir.
 # _tc_write <file> <jq-filter> [jq-args...]        (an absent file starts as {})
 # _tc_write_i <init-json> <file> <jq-filter> ...   (an absent file starts as <init-json>)
@@ -201,6 +221,8 @@ _tc_team_locked() {  # _tc_team_locked <teamId> <command...>
 team_verb_cap() {
   case "$1" in
     team.invite|team.cfp|task.cfp|task.award|task.progress|team.snapshot|coord.lease) echo "team-coordinate";;
+    # coordinator-side verdicts: a member learns accept/reject through these (coordinator-only at ingest)
+    task.result_accept|task.result_reject) echo "team-coordinate";;
     task.bid|task.result) echo "task-bid";;
     kb.publish) echo "knowledge-share";;
     *) echo "";;
@@ -214,13 +236,23 @@ team_canon_verb() { case "$1" in team.cfp) echo "task.cfp";; *) echo "$1";; esac
 # Inbound event queue (written by classify-inbound.sh, drained by /team-work)
 # ============================================================================
 # team_enqueue_event <from_pubkey> <ts> <envelope-json> <npub> <name>
-# Idempotent by the envelope's own id (falls back to a content hash).
+# Idempotent by (sender key, envelope id) (falls back to a content hash); the queue record id is "<sender16>-<envelope id>".
+# _tc_sender_token <from_pubkey> : 16 hex chars of the transport key (lowercased), or a hash of a non-key fixture string.
+_tc_sender_token() {
+  local f="${1:-}"
+  if [[ "$f" =~ ^[0-9a-fA-F]{64}$ ]]; then printf '%s' "$f" | tr 'A-F' 'a-f' | cut -c1-16
+  else printf 'x%s' "$(printf '%s' "$f" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-15)"; fi
+}
 team_enqueue_event() {
   local from="$1" ts="$2" env="$3" npub="${4:-}" name="${5:-}"
   _tc_ensure_dir "$TEAM_EVENTS_DIR"
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
   { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"   # peer-chosen id must be a safe filename token
   [ -n "$eid" ] || return 1   # no usable id (no hasher?) must surface as a failure, never as a silent drop
+  # DEDUP KEY = (sender transport key, envelope id). The envelope id is PEER-CHOSEN: keyed on the id alone, one peer could
+  # pre-register the coordinator's id (re-sending its broadcast verbatim) and the genuine copy would be dropped as "already queued".
+  local sk; sk="$(_tc_sender_token "$from")"; [ -n "$sk" ] || return 1
+  eid="$sk-$eid"
   local ef="$TEAM_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0
   local kind team task epoch
@@ -268,9 +300,11 @@ team_lamport_observe() {  # bump local clock to max(local, incoming)+1
     nv=$((cur+1)); printf '%s' "$nv" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$nv"
   ) 9>"$f.lock"
 }
+# Seen-set entries are "<sender16>:<envelope id>" (new) or a bare "<envelope id>" (written before the sender was part of the key).
+# team_seen_check <team> <key> [<legacy-bare-id>]: seen if EITHER form is recorded (old entries keep their old meaning).
 team_seen_check() {  # exit 0 if already seen
   local f; f="$(team_dir "$1")/seen.json"; [ -f "$f" ] || return 1
-  jq -e --arg id "$2" '(.ids // []) | index($id)' "$f" >/dev/null 2>&1
+  jq -e --arg id "$2" --arg old "${3:-$2}" '(.ids // []) | (index($id) != null or index($old) != null)' "$f" >/dev/null 2>&1
 }
 team_seen_mark() {
   local f; f="$(team_dir "$1")/seen.json"; _tc_ensure_dir "$(dirname "$f")"
@@ -302,6 +336,7 @@ team_create() {  # team_create <teamId> <goal> [ttl_hours]
   "epoch": 1,
   "role": "coordinator",
   "members": [],
+  "memberNpubs": [$(jq -Rn --arg v "$me_npub" 'select($v != "") | $v')],
   "lease": { "epoch": 1, "holderNpub": $(jq -Rn --arg v "$me_npub" '$v'), "expiresAt": $(jq -Rn --arg v "$exp" '$v') },
   "status": "active",
   "ttlHours": ${ttl},
@@ -344,6 +379,7 @@ team_join() {  # join a team from an invite. Flags OR positional:
   "epoch": ${epoch},
   "role": "member",
   "members": [],
+  "memberNpubs": [$(jq -Rn --arg v "$coord" 'select($v != "") | $v')],
   "lease": { "epoch": ${epoch}, "holderNpub": $(jq -Rn --arg v "$coord" '$v'), "expiresAt": $(jq -Rn --arg v "$exp" '$v') },
   "status": "active",
   "ttlHours": ${ttl},
@@ -380,7 +416,12 @@ team_add_member() {  # --team <id> --npub <npub> [--pubkey hex] [--name n] [--ro
     .members = ((.members // []) | map(select(.npub != $npub or $npub=="")) )
     | .members += [ { npub:$npub, pubkey:$pk, name:$name, role:$role, addedAt:$now } ]
   ' --arg npub "$npub" --arg pk "$pubkey" --arg name "$name" --arg role "$role" --arg now "$(now_iso)" \
-    && jq -c '.members' "$f"
+    || return 1
+  # The coordinator's acknowledgement of a member is the membership record (key-derived npub; a pubkey-only add is resolved via the registry).
+  local mn="$npub"
+  if [ -z "$mn" ] && [ -n "$pubkey" ]; then mn="$(bash "$TC_REGISTRY" get "$pubkey" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || true)"; fi
+  [ -n "$mn" ] && { _tc_member_add "$id" "$mn" || return 1; }
+  jq -c '.members' "$f"
 }
 team_members() { local f; f="$(team_dir "$1")/team.json"; [ -f "$f" ] && jq -c '.members // []' "$f" || echo '[]'; }
 
@@ -475,6 +516,7 @@ team_award() {  # <teamId> <taskId> [--winner-npub N] [--ttl-hours H]  → sets 
   # (epoch bump) can no longer slip between the read and the write.
   local epoch; epoch="$(_tc_team_locked "$id" _tc_award_locked "$id" "$tid" "$winner" "$exp")" || return 1
   winner="${epoch#* }"; epoch="${epoch%% *}"
+  _tc_member_add "$id" "$winner" || return 1   # awarding acknowledges the winner as a member (it will report results)
   team_render "$id" >/dev/null 2>&1 || true
   local payload; payload="$(jq -nc --arg w "$winner" --arg exp "$exp" --argjson ep "$epoch" '{assigneeNpub:$w, lease:{epoch:$ep, expiresAt:$exp}}')"
   team_envelope "$id" "task.award" --task "$tid" --payload "$payload"
@@ -627,6 +669,9 @@ team_envelope() {
   lam="$(team_lamport_next "$id")" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }
   mid="$(_tc_uuid)"
   echo "$payload" | jq -e . >/dev/null 2>&1 || payload='{}'
+  if [ "$kind" = "team.snapshot" ]; then   # the coordinator announces its member list (npubs) with every snapshot
+    payload="$(jq -c --argjson m "$(team_get "$id" | jq -c '[.coordinatorNpub // empty] + (.memberNpubs // []) | unique')" '. + {members:$m}' <<<"$payload")" || payload='{}'
+  fi
   jq -nc --arg a2a "1" --arg kind "$kind" --arg team "$id" --argjson epoch "${ep:-1}" \
      --arg id "$mid" --argjson lamport "${lam:-1}" --arg task "$task" --arg deadline "$deadline" \
      --arg from "$name" --arg fromNpub "$me" --argjson payload "$payload" --arg now "$(now_iso)" \
@@ -745,6 +790,14 @@ _tc_exp_clamp() {
 # Is <npub> the coordinator we currently recognise for <team>? (empty never is)
 _tc_is_coord() { [ -n "${2:-}" ] && [ "$(team_get "$1" | jq -r '.coordinatorNpub // ""')" = "$2" ]; }
 
+# May <npub> report progress/result for <task>? Only when the task is ASSIGNED, the assignee IS that (key-derived) sender, the sender
+# is a team member and the task is in a state a worker reports from (not an auction mirror: awarded-other / cfp-open / todo).
+_tc_task_reporter_ok() {  # <team> <task> <npub>
+  _tc_is_member "$1" "$3" || return 1
+  team_tasks "$1" | jq -e --arg t "$2" --arg n "$3" \
+    '[.[] | select(.taskId==$t and (.assigneeNpub // "") == $n and ((.state // "") | IN("awarded","in-progress","submitted")))] | length == 1' >/dev/null 2>&1
+}
+
 # team_ingest <event-json-or-file>  (event = the queued wrapper OR a raw envelope)
 team_ingest() {
   local raw="$1" ev
@@ -766,13 +819,24 @@ team_ingest() {
   from_npub="$(jq -r '.fromNpub // ""' <<<"$env" 2>/dev/null)"
   local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev" 2>/dev/null)"
   if [ -n "$fp" ] && [ "$fp" != "null" ]; then
-    local dn; dn="$(bash "$TC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+    # Three outcomes: derived (use it); definitely unknown (the registry has no such key: consume the verb); COULD NOT EVALUATE
+    # (registry says the key exists but the npub derivation failed, e.g. node missing): transient, return 75 so the drain retries
+    # the event (no attempt burn) instead of marking a genuine coordinator verb done.
+    local dn dnout dnrc; dnout="$(bash "$TC_REGISTRY" get "$fp" 2>/dev/null)"; dnrc=$?
+    dn="$(jq -r '.npub // ""' <<<"$dnout" 2>/dev/null || echo "")"
     if [ -n "$dn" ]; then from_npub="$dn"
-    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then from_npub=""
+    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      if [ "$dnrc" -eq 0 ]; then echo "DEFERRED: $kind — sender npub could not be derived right now (will retry)" >&2; return 75; fi
+      from_npub=""
     fi
   fi
   [ "$from_npub" = "null" ] && from_npub=""
   _tc_tok "$from_npub" || from_npub=""
+  # Seen-set key = (sender transport key, envelope id): a peer-chosen id can never consume the id for another sender.
+  local skey=""
+  if [ -n "$mid" ]; then
+    if [ -n "$fp" ] && [ "$fp" != "null" ]; then skey="$(_tc_sender_token "$fp"):$mid"; else skey="local:$mid"; fi
+  fi
   payload="$(jq -c '.payload // {}' <<<"$env" 2>/dev/null)" || payload="{}"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
   # Every verb handler hands the payload to jq as an argv string; one over the per-argument
@@ -808,7 +872,7 @@ team_ingest() {
 _team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's locals
   local rc=0
   # Idempotency.
-  if [ -n "$mid" ] && team_seen_check "$team" "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
+  if [ -n "$mid" ] && team_seen_check "$team" "$skey" "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
 
   # Epoch fence: ignore coordination/award traffic from a superseded epoch.
   local cur_ep; cur_ep="$(team_get "$team" | jq -r '.epoch // 1')"
@@ -816,7 +880,7 @@ _team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's loca
     task.award|coord.lease|task.cfp|team.snapshot)
       if [ "${epoch:-0}" -lt "$cur_ep" ] 2>/dev/null; then
         echo "FENCED: $kind epoch $epoch < current $cur_ep — ignored"
-        if [ -n "$mid" ]; then team_seen_mark "$team" "$mid" >/dev/null 2>&1 || return 1; fi
+        if [ -n "$mid" ]; then team_seen_mark "$team" "$skey" >/dev/null 2>&1 || return 1; fi
         return 0
       fi;;
   esac
@@ -826,7 +890,7 @@ _team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's loca
     task.cfp|task.award|task.result_accept|task.result_reject)
       if ! _tc_is_coord "$team" "$from_npub"; then
         echo "IGNORED: $kind from ${from_npub:0:12}… who is not the coordinator"
-        if [ -n "$mid" ]; then team_seen_mark "$team" "$mid" >/dev/null 2>&1 || return 1; fi
+        if [ -n "$mid" ]; then team_seen_mark "$team" "$skey" >/dev/null 2>&1 || return 1; fi
         return 0
       fi;;
   esac
@@ -849,15 +913,17 @@ _team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's loca
     task.award)    team_ingest_award "$team" "$task" "$env" "$from_npub" || rc=1;;
     task.progress)
       if [ -z "$from_npub" ]; then echo "PROGRESS ignored: no sender identity"
+      elif ! _tc_task_reporter_ok "$team" "$task" "$from_npub"; then echo "PROGRESS ignored: $task is not assigned to member ${from_npub:0:12}…"
       else
-        _tc_task_patch "$team" "$task" 'if ((.state // "") != "done" and ((.assigneeNpub // "") == "" or .assigneeNpub == $from)) then (.progress=$p | .progressAt=$now) else . end' \
+        _tc_task_patch "$team" "$task" 'if ((.state // "") != "done" and (.assigneeNpub // "") != "" and .assigneeNpub == $from) then (.progress=$p | .progressAt=$now) else . end' \
           --argjson p "$(jq -c '.payload' <<<"$env")" --arg from "$from_npub" --arg now "$(now_iso)" \
           && { team_render "$team" >/dev/null 2>&1; echo "PROGRESS: $task ($from_npub)"; } || rc=1
       fi;;
     task.result)
       if [ -z "$from_npub" ]; then echo "RESULT ignored: no sender identity"
+      elif ! _tc_task_reporter_ok "$team" "$task" "$from_npub"; then echo "RESULT ignored: $task is not assigned to member ${from_npub:0:12}…"
       else
-        _tc_task_patch "$team" "$task" 'if ((.state // "") != "done" and ((.assigneeNpub // "") == "" or .assigneeNpub == $from)) then (.state="submitted" | .result=$p | .submittedByNpub=$from | .submittedAt=$now) else . end' \
+        _tc_task_patch "$team" "$task" 'if ((.state // "") != "done" and (.assigneeNpub // "") != "" and .assigneeNpub == $from) then (.state="submitted" | .result=$p | .submittedByNpub=$from | .submittedAt=$now) else . end' \
           --argjson p "$(jq -c '.payload' <<<"$env")" --arg from "$from_npub" --arg now "$(now_iso)" \
           && { team_render "$team" >/dev/null 2>&1; echo "RESULT submitted: $task ($from_npub)"; } || rc=1
       fi;;
@@ -874,7 +940,7 @@ _team_ingest_locked() {  # runs inside _tc_team_locked; reads team_ingest's loca
     echo "WRITE-FAILED: $kind not durably applied — NOT marking seen (will retry)" >&2
     return 1
   fi
-  if [ -n "$mid" ]; then team_seen_mark "$team" "$mid" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
+  if [ -n "$mid" ]; then team_seen_mark "$team" "$skey" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
   return 0
 }
 
@@ -960,6 +1026,11 @@ team_ingest_lease() {  # <team> <env> <sender>   coordinator heartbeat / claim �
   if [ -n "$claimed" ] && [ "$claimed" != "$holder" ]; then
     echo "LEASE REJECTED: holder ${claimed:0:12}… != sender ${holder:0:12}… (unbound seizure)"; return 0
   fi
+  # MEMBERSHIP: only a member of THIS team may hold, renew, claim or take over its coordinator lease, even after the current lease
+  # lapsed (a lapsed lease must never hand the team to any authorized peer that merely holds team-coordinate).
+  if ! _tc_is_member "$team" "$holder"; then
+    echo "LEASE IGNORED: sender ${holder:0:12}… is not a member of team $team"; return 0
+  fi
   ep="$(jq -r '.payload.epoch // .epoch // 1' <<<"$env")"
   _tc_uint "$ep" || { echo "LEASE REJECTED: bad epoch"; return 0; }
   exp="$(jq -r '.payload.expiresAt // "" | if type=="string" then . else "" end' <<<"$env")"
@@ -1014,6 +1085,11 @@ team_ingest_snapshot() {  # <team> <env> <sender>  anti-entropy: merge the COORD
   if ! _tc_is_coord "$team" "$from" || [ "$(team_lease_status "$team" | awk '{print $1}')" != "valid" ]; then
     echo "SNAPSHOT ignored: sender ${from:0:12}… is not the current lease-holding coordinator"; return 0
   fi
+  # The coordinator's announced member list (npubs): union into our membership. Bounded; only safe identity tokens.
+  local ml n; ml="$(jq -c '.payload.members // [] | if type=="array" then .[0:200] else [] end' <<<"$env" 2>/dev/null || echo '[]')"
+  local mems=()
+  while IFS= read -r n; do [ -n "$n" ] && mems+=("$n"); done < <(jq -r '.[] | select(type=="string")' <<<"$ml" 2>/dev/null)
+  if [ "${#mems[@]}" -gt 0 ]; then _tc_member_add "$team" "${mems[@]}" || return 1; fi
   local snap; snap="$(jq -c '.payload.tasks // []' <<<"$env")"
   local me; me="$(team_self_npub)"
   local f; f="$(team_dir "$team")/tasks.json"

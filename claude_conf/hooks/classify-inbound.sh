@@ -354,7 +354,7 @@ STAMP_BODYF="$STATE_DIR/.classify-body.$$"
 trap 'rm -f "$STAMPS_FILE" "$STAMP_BODYF" 2>/dev/null' EXIT
 # the body is only part of a stamp for legacy messages WITHOUT an id (matched by content); it travels via a file, never argv
 stamp_body_file() { if [ -z "$MSGID" ]; then printf '%s' "$BODY" > "$STAMP_BODYF"; else : > "$STAMP_BODYF"; fi; }
-CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0
+CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0; PENDING_CAP_N=0; PENDING_CAP=0
 
 # Extract the messages to classify in ONE jq pass — the UNCLASSIFIED ones only, compact,
 # one JSON object per line. The previous index loop ran `jq .messages[$i] "$file"` for every
@@ -632,7 +632,7 @@ while IFS= read -r MSG <&3; do
         # Impersonation guard: a message CLAIMING a name already tied to a DIFFERENT
         # pubkey is a possible impersonation. We surface the discrepancy to the owner and
         # keep it pending — the claimed name never grants anything; only the pubkey does.
-        SUSPECT=""
+        SUSPECT=""; PENDING_CAP=0
         if [ -n "$CLAIMED_NAME" ]; then
           SUSPECT="$(bash "$REGISTRY" find-name "$CLAIMED_NAME" 2>/dev/null \
             | jq -r --arg me "$FROM" '[ .[] | select(.pubkey != $me) ] | (first.pubkey // "")' 2>/dev/null || echo "")"
@@ -644,11 +644,18 @@ while IFS= read -r MSG <&3; do
         bash "$REGISTRY" upsert-pending --pubkey "$FROM" --name "$CLAIMED_NAME" \
           --intro "${DISPLAY_BODY:0:2000}" --type "$TYPE" --group "$GROUP" \
           ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 \
-          || { URC=$?; if [ "$URC" = 75 ]; then CLS_FAIL_T=1; else CLS_FAIL=1; fi; }   # registry write failed: leave unclassified, the daemon retries (a lock timeout is transient and not budgeted)
+          || { URC=$?; if [ "$URC" = 75 ]; then CLS_FAIL_T=1; elif [ "$URC" = 6 ]; then PENDING_CAP=1; else CLS_FAIL=1; fi; }   # registry write failed: leave unclassified, the daemon retries (a lock timeout is transient and not budgeted)
         # First-contact chicken-and-egg (issue #14): a pending sender's opening COORDINATION
         # envelope would otherwise be dropped. Stash it (keyed by hex) so `authorize <sender>`
         # replays it — no manual re-send needed. Only coordination verbs have a replay path.
         DEFERRED=false
+        if [ "$PENDING_CAP" = 1 ]; then
+          # The pending list is full of FRESH entries (flood of throwaway keys): this sender is NOT added to the
+          # owner's list, but the message stays in the ledger for review (a2a-doctor messages_review). Not a failure, not retried.
+          PENDING_CAP_N=$((PENDING_CAP_N + 1))
+          ledger_stage "$MSGID" review '{"reason":"pending_cap_full"}' || CLS_FAIL=1
+          AUTHZJSON='{"role":"agent","status":"pending_cap","classified":true}'
+        else
         if is_coord_verb "$ENV_KIND"; then
           stash_deferred "$FROM" "$TS" "$BODY" "$ENV_NPUB" "$CLAIMED_NAME" "$ENV_KIND" "$MSGID"
           DEFERRED=true
@@ -657,6 +664,7 @@ while IFS= read -r MSG <&3; do
         NAME2="$(bash "$REGISTRY" get "$FROM" 2>/dev/null | jq -r '.unicityName // ""' 2>/dev/null || echo "")"
         AUTHZJSON="$(jq -nc --arg name "$NAME2" --arg suspect "$SUSPECT" --argjson deferred "$DEFERRED" \
           '{role:"agent", status:"pending", unicityName:$name, impersonationSuspect:($suspect!=""), deferred:$deferred, classified:true}')"
+        fi
         ;;
     esac
   fi
@@ -693,6 +701,7 @@ while IFS= read -r MSG <&3; do
   jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
     --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
 done 3<<< "$UNCLASSIFIED_MSGS"
+[ "$PENDING_CAP_N" -gt 0 ] && echo "classify-inbound: pending cap full — $PENDING_CAP_N message(s) from new senders held out of the owner list (ledger review/pending_cap_full)" >&2
 [ "$CLS_LEFT" -gt 0 ] && echo "classify-inbound: time budget (${CLS_BUDGET_S}s) spent — $CLS_LEFT older message(s) left unclassified for the next run" >&2
 
 # --- Apply authz stamps to the message file atomically (match by content, not index,

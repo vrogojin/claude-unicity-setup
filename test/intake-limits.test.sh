@@ -273,6 +273,29 @@ chk "no ./undefined file created" '[ ! -e "$TMP/cwd/undefined" ] && [ -z "$(ls -
 ( cd "$TMP/cwd" && echo '{"kind":"x"}' | FAKE_HELPER_COUNT="$TMP/cnt" FAKE_HELPER_LOG="$TMP/fh.log" node "$REPO/test/lib/fake-helper.mjs" send-dm abc >/dev/null )
 chk "counter still works when the variable is set" '[ "$(cat "$TMP/cnt")" = 1 ]'
 
+# ───────────── 7. pending cap full: new senders held out, ledger review, not a failure ─────────────
+echo; echo "── 7. pending cap: a flood of throwaway keys cannot evict a real request; held-out messages are review/pending_cap_full ──"
+mk_project cap
+export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"
+inbox() { node "$REPO/lib/a2a-inbox.mjs" "$@" --project "$P"; }
+export AR_MAX_PENDING=3
+send7() { jq -nc --arg id "$1" --arg pk "$2" --arg b "$3" '{id:$id,pubkey:$pk,content:$b,type:"dm"}' > "$TMP/in7.json"; inbox put < "$TMP/in7.json" >/dev/null; bash "$HK/on-dm.sh" < "$TMP/in7.json" 2>>"$TMP/err7.txt"; }
+GENU="$(printf 'e%.0s' $(seq 1 64))"
+send7 "$(hex 7000)" "$GENU" "Hi, I am alice from the sphere team, please authorize me"; RC0=$?
+RCSUM=0; for i in 1 2 3 4 5 6; do send7 "$(hex $((7000+i)))" "$(hex $((800+i)))" "spam $i"; r=$?; [ "$r" = 0 ] || RCSUM=1; done
+PENDN="$(bash "$HK/agent-registry.sh" list pending | jq length)"
+chk "the genuine pending request survives (still in the registry and on the Stop-gate surface)" '[ "$RC0" = 0 ] && bash "$HK/agent-registry.sh" list pending | jq -e --arg k "$GENU" "any(.[]; .pubkey == \$k)" >/dev/null && [ "$PENDN" = 3 ]'
+chk "every hook run exited 0 (the cap is not a failure)" '[ "$RCSUM" = 0 ]'
+HELD="$(jq -r '[.messages[] | select(.authz.status == "pending_cap")] | length' "$MSGFILE")"
+chk "held-out messages (spam 3..6) are stamped pending_cap and classified (no retry loop)" '[ "$HELD" = 4 ] && [ "$(jq "[.messages[] | select(.authz == null)] | length" "$MSGFILE")" = 0 ]'
+chk "a held-out message is ledger state review, reason pending_cap_full" '[ "$(inbox state "$(hex 7006)")" = review ] && inbox get "$(hex 7006)" | jq -e "(.verdict.reason // .reason) == \"pending_cap_full\"" >/dev/null'
+chk "no registry entry was created for a held-out sender" '[ "$(bash "$HK/agent-registry.sh" status "$(hex 806)")" = unknown ]'
+send7 "$(hex 7010)" "$(hex 810)" "spam body xyzzy" ; jq -nc --arg s "$(hex 811)" --arg id "$(hex 7011)" '{type:"dm",from:$s,from_name:"",body:"spam body xyzzy",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$id}' > "$TMP/m7.json"
+jq -c '.messages += [input]' "$MSGFILE" "$TMP/m7.json" > "$TMP/mf7.json" && cp "$TMP/mf7.json" "$MSGFILE"
+bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/cls7.txt"; RCC=$?
+chk "classifier: exit 0, one counts-only log line, no message body" '[ "$RCC" = 0 ] && [ "$(grep -c "pending cap full" "$TMP/cls7.txt")" = 1 ] && ! grep -q xyzzy "$TMP/cls7.txt"'
+unset AR_MAX_PENDING
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi
 exit "$FAIL"

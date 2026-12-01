@@ -71,9 +71,12 @@ const ctlRec = (from, bodyObj) => ({ id: sha256hex(`ctl${++seq}`), from, body: t
 const solicited = (A, from, bodyObj) => { A.svc._noteRid(bodyObj.rid, bodyObj.tid, from); return ctlRec(from, bodyObj); };   // a batch answers a sync we sent
 const syncBody = (tid, o = {}) => ({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid${String(++seq).padStart(8, '0')}`, tid, heads: [], want: [], ...o });
 const outboxBy = (A, kind) => A.inbox.outboxList((o) => !kind || o.kind === kind);
+// These tests exercise the abuse-cap MECHANISMS, so they pin the tight (unauthorized-sender) values for the authorized peer too. The generous
+// defaults an authorized conversation really gets are covered by test/a2a-sustained-rate.test.mjs.
+const TIGHT = { maxUnresolvedPerAuthor: 8, maxUnresolvedPerAuthorAuthorized: 8, maxUnverifiedPerThread: 32, maxUnverifiedPerThreadAuthorized: 32, contMaxPerWindow: 20, contMaxPerWindowAuthorized: 20, maxPlaceholdersPerThread: 64, maxPlaceholdersPerThreadAuthorized: 64 };
 function pair(cfg) { // A (under test) + peer X, mutual authorization
   const clk = { t: Date.now() }; const X = mkPeer('X');
-  const A = mkAgent('A', clk, { authorized: [X.hex], cfg });
+  const A = mkAgent('A', clk, { authorized: [X.hex], cfg: { ...TIGHT, ...cfg } });
   return { clk, X, A };
 }
 const genesis = (peer, parts, to, o = {}) => bm(peer, { kind: 'a2a.message', tid: null, topic: 'topic', participants: parts, to, text: 'genesis', ...o });

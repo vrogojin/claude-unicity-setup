@@ -180,6 +180,7 @@ _ar_write() {
     else
       local rc=1
       grep -q 'DENIED_STICKY' "$tmp.err" 2>/dev/null && rc=3
+      grep -q 'PENDING_CAP_FULL' "$tmp.err" 2>/dev/null && rc=6
       rm -f "$tmp" "$tmp.err" 2>/dev/null || true
       exit "$rc"
     fi
@@ -577,6 +578,8 @@ _ar_cli() {
       local cap="${AR_MAX_PENDING:-500}" pre_n=0 pre_new=0
       case "$cap" in ''|*[!0-9]*) cap=500;; esac
       [ "$cap" -ge 1 ] || cap=500
+      local minage="${AR_PENDING_MIN_AGE:-86400}"
+      case "$minage" in ''|*[!0-9]*) minage=86400;; esac
       pre_n="$(_ar_read --arg k "$pubkey" '[.agents[] | select((.status // "pending") == "pending")] | length' 2>/dev/null || echo 0)"
       pre_new="$(_ar_read -r --arg k "$pubkey" 'if .agents[$k] == null then 1 else 0 end' 2>/dev/null || echo 0)"
       _ar_write "$_AR_JQ_DEFS"'
@@ -606,13 +609,22 @@ _ar_cli() {
         | if $isnew then
             ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending") ] | length ) as $np
             | if $np > $cap then
+                # Only entries FIRST SEEN more than $minage seconds ago may be evicted (a flood of
+                # throwaway keys must not push out a genuine, recent first-contact request, and a
+                # spammer cannot refresh an age); among those, impersonation-flagged first, then oldest.
+                # No evictable entry => the NEW entry is refused (rc 6), the cap holds.
                 ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending" and .key != $k)
-                    | { key: .key, o: [ (if (.value.impersonationSuspect // false) then 1 else 0 end), (.value.lastSeen // .value.firstSeen // "") ] } ]
-                  | sort_by(.o) | .[0:($np - $cap)] | map(.key) ) as $ev
-                | reduce $ev[] as $x (.; del(.agents[$x]))
+                    | select( (try (($now | fromdateiso8601) - ((.value.firstSeen // "") | fromdateiso8601)) catch 999999999) >= $minage )
+                    | { key: .key, o: [ (if (.value.impersonationSuspect // false) then 0 else 1 end), (.value.firstSeen // "") ] } ]
+                  | sort_by(.o) ) as $cand
+                | ($np - $cap) as $need
+                | if ($cand | length) < $need then error("PENDING_CAP_FULL")
+                  else ( $cand | .[0:$need] | map(.key) ) as $ev
+                    | reduce $ev[] as $x (.; del(.agents[$x]))
+                  end
               else . end
           else . end
-      ' --argjson cap "$cap" --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
+      ' --argjson cap "$cap" --argjson minage "$minage" --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
         --arg intro "$intro" --arg mtype "$mtype" --arg suspect "$suspect" --arg skill "$skill" \
         --arg now "$(_ar_now)" \
         && { [ "$pre_new" = 1 ] && [ "${pre_n:-0}" -ge "$cap" ] 2>/dev/null \

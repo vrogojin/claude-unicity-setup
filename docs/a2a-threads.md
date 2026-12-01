@@ -650,6 +650,34 @@ values are **not type-checked**, so change them only with care.
 Environment: `A2A_THREAD_SIGNING_HELPER` / `TEAM_SPHERE_HELPER` select the helper that provides the signing key (default
 `lib/sphere-helper.mjs`).
 
+### 7.4a Rate limits and conversation throughput (authorized peers are never throttled by a normal conversation)
+
+Requirement and guarantee: two authorized agents can hold a free real-time conversation of **up to 10 messages per minute per direction**
+(tested at 20/min per direction for 30 virtual minutes, bursts of 60/min per peer and per thread, 300+ threads with one peer) with nothing
+throttled, flagged, struck or dropped. Every limiter an authorized conversation can touch has two values: the original key is the tight
+value for **unauthorized** senders, a `<key>Authorized` key is the generous one for authorized peers (setting only the original key
+applies that value to everyone, so older configs keep their meaning).
+
+| Limiter | Unauthorized sender | Authorized peer | What it protects against |
+|---|---|---|---|
+| `maxThreadsPerPeer` (threads counted) | 200, lifetime | 5000 in the last 30 days (`threadsWindowDays`) | thread-table flooding |
+| `maxNewThreadsPerPeerPerHour` | 20 | 600 | thread-start floods |
+| `maxUnresolvedGenesisPerPeer` | 32 | 256 | fabricated thread ids |
+| `maxUnverifiedPerThread` | 32 | 256 | unverifiable-thread floods |
+| `maxUnresolvedPerAuthor` | 8 | 64 | fabricated parents (gap stalls) |
+| `maxPlaceholdersPerThread` | 64 | 256 | gap-table growth |
+| `serveMaxPerMin` (recovery serving) | 20 | 240 | recovery amplification |
+| `verifyPerPeerPerMin` (signature checks on recovered batches) | 256 | 1200 | CPU exhaustion |
+| `contMaxPerWindow` per `contWindowSec` 600 (gap-recovery follow-ups only) | 20 | 120 | recovery storms |
+| store per-author / total byte caps | 8 MB / 64 MB | 512 MB / 2 GB | disk exhaustion |
+| worker `maxPerPeerPerMin` (woken turns; DEFERS, never drops) | 60 | 60 | wake floods / model cost |
+
+Unchanged: `maxInvalidPerPeerPerMin: 10` (invalid headers only), `strikesToIgnore: 3` / `ignoreSec: 3600` (strikes come only from invalid entries
+inside a recovery batch; duplicates, reordering and recovered messages never strike), `serveMaxPerReqPerTidSec`, `maxGraphCache: 64` (an evicted
+graph is rebuilt from disk: slower, still correct). Measure it yourself: `node test/a2a-sustained-rate.test.mjs` (prints the effective table).
+The real throughput ceiling is the model: a headless turn takes seconds, so a worker answers about 6-8 messages a minute; for threads only the
+newest addressed head wakes the model, so a fast conversation stays real time and earlier messages arrive as context.
+
 ### 7.5 Retention and storage layout
 
 Under `.claude/agent/a2a/threads/` (directories 0700, files 0600, every id validated as 64 lowercase hex):

@@ -37,6 +37,7 @@ rc() { bash "$RC" "$@"; }
 tcf() { bash -c '. "$1" >/dev/null 2>&1; shift; "$@"' _ "$TC" "$@"; }
 rcf() { bash -c '. "$1" >/dev/null 2>&1; shift; "$@"' _ "$RC" "$@"; }
 tdir() { printf '%s/%s' "$TEAM_ROOT" "$1"; }
+QS="$(tcf _tc_sender_token pkhex)"   # queue record ids are "<sender16>-<envelope id>"
 waitpids() { local p; for p in "$@"; do wait "$p" 2>/dev/null || true; done; }
 
 # Hold <lockfile> (the _pflock lock used by the library) for <secs> in the background.
@@ -89,17 +90,17 @@ echo "── #17 create-once queues cannot be reset from done back to queued ─
 export STATE_DIR   # team/remote queues live under it
 ENV='{"a2a":"1","kind":"task.bid","team":"t4k","id":"q-1","lamport":1,"payload":{}}'
 tc enqueue-event pkhex 2026-01-01T00:00:00Z "$ENV" npub1x nm >/dev/null
-tc event-done q-1 >/dev/null
+tc event-done $QS-q-1 >/dev/null
 tc enqueue-event pkhex 2026-01-01T00:00:01Z "$ENV" npub1x nm >/dev/null
-chk "team queue: re-enqueue keeps status done" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/q-1.json")" = done ]'
+chk "team queue: re-enqueue keeps status done" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/$QS-q-1.json")" = done ]'
 pids=""; for i in 1 2 3 4 5 6; do tc enqueue-event pkhex 2026-01-01T00:00:02Z '{"a2a":"1","kind":"task.bid","team":"t4k","id":"q-2","payload":{}}' npub1x nm >/dev/null 2>&1 & pids="$pids $!"; done; waitpids $pids
-chk "team queue: concurrent producers leave one complete record" '[ "$(jq -r .id "$STATE_DIR/agent-team-events/q-2.json")" = q-2 ] && ! ls "$STATE_DIR"/agent-team-events/*.tmp.* >/dev/null 2>&1'
+chk "team queue: concurrent producers leave one complete record" '[ "$(jq -r .id "$STATE_DIR/agent-team-events/$QS-q-2.json")" = "$QS-q-2" ] && ! ls "$STATE_DIR"/agent-team-events/*.tmp.* >/dev/null 2>&1'
 RENV='{"a2a":"1","kind":"peer.announce","id":"r-1","payload":{}}'
 rc enqueue-event pkhex 2026-01-01T00:00:00Z "$RENV" npub1x nm >/dev/null 2>&1
 RQ="$(ls -d "$STATE_DIR"/agent-*events 2>/dev/null | grep -v team | head -1)"
-if [ -n "$RQ" ] && [ -f "$RQ/r-1.json" ]; then
-  rc event-done r-1 >/dev/null 2>&1; rc enqueue-event pkhex 2026-01-01T00:00:01Z "$RENV" npub1x nm >/dev/null 2>&1
-  chk "remote queue: re-enqueue keeps status done" '[ "$(jq -r .status "$RQ/r-1.json")" = done ]'
+if [ -n "$RQ" ] && [ -f "$RQ/$QS-r-1.json" ]; then
+  rc event-done $QS-r-1 >/dev/null 2>&1; rc enqueue-event pkhex 2026-01-01T00:00:01Z "$RENV" npub1x nm >/dev/null 2>&1
+  chk "remote queue: re-enqueue keeps status done" '[ "$(jq -r .status "$RQ/$QS-r-1.json")" = done ]'
 else fail "remote queue dir not found"; fi
 
 echo "── #18 dedup + apply is one transaction; replay never moves a closed state back ──"
@@ -143,6 +144,7 @@ chk "remote: 4 concurrent consumers -> 1 applied, 3 DUP" '[ "$(cat "$OUTR"/* | g
 
 echo "── #19 epoch fencing: validation and write are one critical section ──"
 tc join --team t19 --goal g --coord npub1holderM --epoch 1 --ttl-hours 0 >/dev/null   # lease already expired
+tcf _tc_member_add t19 npub1holderA npub1holderB npub1holderC >/dev/null   # the racing candidates are members (non-members are ignored)
 # (a lease expiry beyond the 30-day horizon is refused on ingest, so the fixtures use a near-future expiry)
 LEXP="$(tcf _tc_iso_plus_hours 48)"
 L() { jq -nc --arg id "$1" --argjson ep "$2" --arg h "$3" --arg x "$LEXP" '{a2a:"1",kind:"coord.lease",team:"t19",epoch:$ep,id:$id,lamport:1,fromNpub:$h,payload:{holderNpub:$h,epoch:$ep,expiresAt:$x}}'; }
@@ -209,39 +211,39 @@ ev() { jq -nc --arg k "$1" --arg t "$2" --arg id "$3" --argjson p "$4" '{a2a:"1"
 mkteam rv1
 echo 'garbage{' > "$(tdir rv1)/tasks.json"
 tc ingest "$(ev task.cfp rv1 cfp-1 '{"subject":"s"}')" >/dev/null 2>&1; rcc=$?
-chk "task.cfp with a failing write: ingest non-zero and NOT marked seen" '[ "$rcc" -ne 0 ] && ! tc seen-check rv1 cfp-1 >/dev/null 2>&1'
+chk "task.cfp with a failing write: ingest non-zero and NOT marked seen" '[ "$rcc" -ne 0 ] && ! tc seen-check rv1 local:cfp-1 >/dev/null 2>&1'
 tc ingest "$(ev team.snapshot rv1 snap-1 '{"tasks":[{"taskId":"a"}]}')" >/dev/null 2>&1; rcs=$?
-chk "team.snapshot with a failing write: ingest non-zero and NOT marked seen" '[ "$rcs" -ne 0 ] && ! tc seen-check rv1 snap-1 >/dev/null 2>&1'
+chk "team.snapshot with a failing write: ingest non-zero and NOT marked seen" '[ "$rcs" -ne 0 ] && ! tc seen-check rv1 local:snap-1 >/dev/null 2>&1'
 rm -rf "$(tdir rv1)/knowledge"; : > "$(tdir rv1)/knowledge"
 tc ingest "$(ev kb.publish rv1 kb-1 '{"fact":"f"}')" >/dev/null 2>&1; rck=$?
-chk "kb.publish with a failing write: ingest non-zero and NOT marked seen" '[ "$rck" -ne 0 ] && ! tc seen-check rv1 kb-1 >/dev/null 2>&1'
+chk "kb.publish with a failing write: ingest non-zero and NOT marked seen" '[ "$rck" -ne 0 ] && ! tc seen-check rv1 local:kb-1 >/dev/null 2>&1'
 echo '[]' > "$(tdir rv1)/tasks.json"; rm -f "$(tdir rv1)/knowledge"
 tc ingest "$(ev task.cfp rv1 cfp-1 '{"subject":"s"}')" >/dev/null 2>&1; rcc2=$?
-chk "after the fault is cleared the same cfp applies and is marked seen" '[ "$rcc2" -eq 0 ] && tc seen-check rv1 cfp-1 >/dev/null 2>&1'
+chk "after the fault is cleared the same cfp applies and is marked seen" '[ "$rcc2" -eq 0 ] && tc seen-check rv1 local:cfp-1 >/dev/null 2>&1'
 
 # event-fail: poison event parked after 5 real attempts; lock timeouts (75) are not attempts
 mkevent() { tc enqueue-event pkhex 2026-01-01T00:00:00Z "$1" npub1x nm >/dev/null 2>&1; }
 mkevent "$(ev task.cfp rv1 poison-1 '"notanobject"' | jq -c '.task="tkpoison"')"
 for i in 1 2 3 4; do
-  tc ingest "$STATE_DIR/agent-team-events/poison-1.json" >/dev/null 2>&1 && break
-  out="$(tc event-fail poison-1 1)"
+  tc ingest "$STATE_DIR/agent-team-events/$QS-poison-1.json" >/dev/null 2>&1 && break
+  out="$(tc event-fail $QS-poison-1 1)"
 done
-chk "poison event (payload not an object): ingest fails every time" '! tc ingest "$STATE_DIR/agent-team-events/poison-1.json" >/dev/null 2>&1'
-chk "after 4 failures the event is still queued with attempts=4" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/poison-1.json")" = queued ] && [ "$(jq -r .attempts "$STATE_DIR/agent-team-events/poison-1.json")" = 4 ]'
-out5="$(tc event-fail poison-1 1)"
-chk "5th failure parks it as failed (file kept, not listed as queued)" '[ "$out5" = failed ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/poison-1.json")" = failed ] && ! tc events | grep -q poison-1 && tc events failed | grep -q poison-1'
+chk "poison event (payload not an object): ingest fails every time" '! tc ingest "$STATE_DIR/agent-team-events/$QS-poison-1.json" >/dev/null 2>&1'
+chk "after 4 failures the event is still queued with attempts=4" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/$QS-poison-1.json")" = queued ] && [ "$(jq -r .attempts "$STATE_DIR/agent-team-events/$QS-poison-1.json")" = 4 ]'
+out5="$(tc event-fail $QS-poison-1 1)"
+chk "5th failure parks it as failed (file kept, not listed as queued)" '[ "$out5" = failed ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/$QS-poison-1.json")" = failed ] && ! tc events | grep -q poison-1 && tc events failed | grep -q poison-1'
 mkevent "$(ev task.cfp rv1 lockev-1 '{}')"
-for i in 1 2 3 4 5 6 7 8; do tc event-fail lockev-1 75 >/dev/null; done
-chk "8 lock-timeout failures (rc 75) burn no attempts and keep it queued" '[ "$(jq -r ".attempts // 0" "$STATE_DIR/agent-team-events/lockev-1.json")" = 0 ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/lockev-1.json")" = queued ]'
+for i in 1 2 3 4 5 6 7 8; do tc event-fail $QS-lockev-1 75 >/dev/null; done
+chk "8 lock-timeout failures (rc 75) burn no attempts and keep it queued" '[ "$(jq -r ".attempts // 0" "$STATE_DIR/agent-team-events/$QS-lockev-1.json")" = 0 ] && [ "$(jq -r .status "$STATE_DIR/agent-team-events/$QS-lockev-1.json")" = queued ]'
 # the skill drain loop only marks done after a successful ingest
 mkevent "$(ev task.cfp rv1 good-1 '{"subject":"ok"}')"
-f="$STATE_DIR/agent-team-events/good-1.json"; if tc ingest "$f" >/dev/null 2>&1; then tc event-done good-1 >/dev/null; else tc event-fail good-1 $? >/dev/null; fi
+f="$STATE_DIR/agent-team-events/$QS-good-1.json"; if tc ingest "$f" >/dev/null 2>&1; then tc event-done $QS-good-1 >/dev/null; else tc event-fail $QS-good-1 $? >/dev/null; fi
 chk "successful ingest then event-done" '[ "$(jq -r .status "$f")" = done ]'
 RQD="$(ls -d "$STATE_DIR"/agent-*events 2>/dev/null | grep -v team | head -1)"
 if [ -n "$RQD" ]; then
   rc enqueue-event pkhex 2026-01-01T00:00:00Z '{"a2a":"1","kind":"peer.announce","id":"rpoison","payload":{}}' npub1x nm >/dev/null 2>&1
-  for i in 1 2 3 4 5; do rc event-fail rpoison 1 >/dev/null; done
-  chk "remote-coord: event-fail parks a poison event after 5 attempts" '[ "$(jq -r .status "$RQD/rpoison.json")" = failed ] && [ "$(jq -r .attempts "$RQD/rpoison.json")" = 5 ]'
+  for i in 1 2 3 4 5; do rc event-fail $QS-rpoison 1 >/dev/null; done
+  chk "remote-coord: event-fail parks a poison event after 5 attempts" '[ "$(jq -r .status "$RQD/$QS-rpoison.json")" = failed ] && [ "$(jq -r .attempts "$RQD/$QS-rpoison.json")" = 5 ]'
 fi
 
 # lease renewal only by the current holder
@@ -260,9 +262,9 @@ chk "A2A_FORCE_NO_LINK: team creation initializes tasks/seen/lamport (rc 0)" '[ 
 echo 'keep' > "$(tdir rv3)/lamport"; tc create rv3 "again" >/dev/null 2>&1
 chk "A2A_FORCE_NO_LINK: re-init never replaces an existing file" '[ "$(cat "$(tdir rv3)/lamport")" = keep ]'
 tc enqueue-event pkhex 2026-01-01T00:00:00Z '{"a2a":"1","kind":"task.bid","team":"rv3","id":"nl-1","payload":{}}' npub1x nm >/dev/null 2>&1
-tc event-done nl-1 >/dev/null
+tc event-done $QS-nl-1 >/dev/null
 tc enqueue-event pkhex 2026-01-01T00:00:01Z '{"a2a":"1","kind":"task.bid","team":"rv3","id":"nl-1","payload":{}}' npub1x nm >/dev/null 2>&1
-chk "A2A_FORCE_NO_LINK: queue record is create-once (done stays done)" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/nl-1.json")" = done ]'
+chk "A2A_FORCE_NO_LINK: queue record is create-once (done stays done)" '[ "$(jq -r .status "$STATE_DIR/agent-team-events/$QS-nl-1.json")" = done ]'
 unset A2A_FORCE_NO_LINK
 
 echo "── identity round 3: outbound targets come from AUTHORIZED keys only; npub derived from the key; large envelopes ──"
@@ -300,12 +302,12 @@ node -e 'const b="x".repeat(150000);process.stdout.write(JSON.stringify({a2a:"1"
 node -e 'const b="x".repeat(150000);process.stdout.write(JSON.stringify({a2a:"1",kind:"task.bid",team:"bigteam",id:"bigtc-1",payload:{note:b}}))' > "$TMP/big-team.json"
 rcf bash -c 'true' >/dev/null 2>&1
 bash -c '. "$1" >/dev/null 2>&1; e="$(cat "$2")"; rc_enqueue_event pkhex 2026-01-01T00:00:00Z "$e" npub1x nm' _ "$RC" "$BIGF" >/dev/null 2>&1; RCB1=$?
-chk "rc_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB1" = 0 ] && [ "$(jq -r ".envelope.payload.intent|length" "$STATE_DIR/agent-consult-events/bigrc-1.json")" = 150000 ]'
+chk "rc_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB1" = 0 ] && [ "$(jq -r ".envelope.payload.intent|length" "$STATE_DIR/agent-consult-events/$QS-bigrc-1.json")" = 150000 ]'
 bash -c '. "$1" >/dev/null 2>&1; e="$(cat "$2")"; team_enqueue_event pkhex 2026-01-01T00:00:00Z "$e" npub1x nm' _ "$TC" "$TMP/big-team.json" >/dev/null 2>&1; RCB2=$?
-chk "team_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB2" = 0 ] && [ "$(jq -r ".envelope.payload.note|length" "$STATE_DIR/agent-team-events/bigtc-1.json")" = 150000 ]'
-rc ingest "$STATE_DIR/agent-consult-events/bigrc-1.json" >"$TMP/bigi.out" 2>&1; RCB3=$?
+chk "team_enqueue_event: a 150 KB envelope enqueues (no E2BIG) and round-trips intact" '[ "$RCB2" = 0 ] && [ "$(jq -r ".envelope.payload.note|length" "$STATE_DIR/agent-team-events/$QS-bigtc-1.json")" = 150000 ]'
+rc ingest "$STATE_DIR/agent-consult-events/$QS-bigrc-1.json" >"$TMP/bigi.out" 2>&1; RCB3=$?
 chk "rc ingest of a 150 KB-payload verb is rejected cleanly (exit 0, explicit message), not an E2BIG retry loop" '[ "$RCB3" = 0 ] && grep -q "REJECTED" "$TMP/bigi.out"'
-tc ingest "$STATE_DIR/agent-team-events/bigtc-1.json" >"$TMP/bigt.out" 2>&1; RCB4=$?
+tc ingest "$STATE_DIR/agent-team-events/$QS-bigtc-1.json" >"$TMP/bigt.out" 2>&1; RCB4=$?
 chk "tc ingest of a 150 KB-payload verb is rejected cleanly" '[ "$RCB4" = 0 ] && grep -q "REJECTED" "$TMP/bigt.out"'
 # ingest derives the sender npub from the transport key, not the envelope's claim
 export AGENT_REGISTRY_FILE="$PROJ/.claude/agent/id-registry2.json"; rm -f "$AGENT_REGISTRY_FILE"
@@ -341,6 +343,8 @@ chk "r4 lease: a higher-epoch seizure while the current lease is valid is refuse
 # (4) a team lease is renewed only by its holder; takeover only after expiry; horizon enforced
 tc join --team r4m --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
 E0="$(tc get r4m | jq -r .lease.expiresAt)"
+# BOB becomes a member through the coordinator's announced member list (key-verified snapshot from the unexpired lease holder)
+tc ingest "$(W "$ID_ALICE" "$(jq -nc --arg b "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r4m",epoch:1,id:"r4-m0",lamport:0,payload:{tasks:[],members:[$b]}}')")" >/dev/null 2>&1
 LB() { jq -nc --arg id "$1" --arg x "$2" --argjson ep "${3:-1}" '{a2a:"1",kind:"coord.lease",team:"r4m",epoch:$ep,id:$id,lamport:0,fromNpub:"whatever",payload:{epoch:$ep,expiresAt:$x}}'; }
 tc ingest "$(W "$ID_BOB" "$(LB r4-m1 "$EXP2D")")" >/dev/null 2>&1
 chk "r4 lease: a member (not the holder) cannot renew the holder's lease" '[ "$(tc get r4m | jq -r .lease.expiresAt)" = "$E0" ] && [ "$(tc get r4m | jq -r .coordinatorNpub)" = "$N_ALICE" ]'
@@ -440,6 +444,138 @@ tc join --team r4g --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/nul
 AWG="$(jq -nc --arg me "$ME" '{a2a:"1",kind:"task.award",team:"r4g",epoch:1,id:"r4-g1",lamport:0,task:"tG",payload:{assigneeNpub:$me,lease:{epoch:1}}}')"
 tc ingest "$(W "$ID_BOB" "$AWG")" >/dev/null 2>&1
 chk "r4 award: a member that is not the coordinator cannot award us a task" '[ "$(tc tasks r4g | jq -r length)" = 0 ] || [ "$(tc tasks r4g | jq -r "map(select(.state==\"awarded\"))|length")" = 0 ]'
+
+echo "── round 6: team membership, (sender,id) dedup, assigned-only results, transient sender derivation, verdict routing ──"
+EXP5D="$(tcf _tc_iso_plus_hours 120)"
+I() { tc ingest "$(W "$1" "$2")" 2>&1; }   # <transport-key> <envelope>
+LEASEB() { jq -nc --arg t "$1" --arg id "$2" --arg x "$3" --arg h "${4:-}" --argjson ep "${5:-1}" '{a2a:"1",kind:"coord.lease",team:$t,epoch:$ep,id:$id,lamport:0,payload:({epoch:$ep,expiresAt:$x} + (if $h != "" then {holderNpub:$h} else {} end))}'; }
+# 1. HIJACK AFTER LEASE LAPSE: a non-member holding team-coordinate cannot take a lapsed team (the reviewer's repro)
+tc join --team r6h --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+setexp r6h 2001-01-01T00:00:00Z
+I "$ID_BOB" "$(LEASEB r6h r6-h1 "$EXP2D" "$N_BOB")" >/dev/null
+chk "r6 hijack: a lapsed lease is NOT taken by a non-member (same epoch)" '[ "$(tc get r6h | jq -r .coordinatorNpub)" = "$N_ALICE" ] && [ "$(tc get r6h | jq -r .epoch)" = 1 ]'
+I "$ID_BOB" "$(LEASEB r6h r6-h2 "$EXP2D" "$N_BOB" 2)" >/dev/null
+chk "r6 hijack: ...nor by epoch+1 from a non-member" '[ "$(tc get r6h | jq -r .coordinatorNpub)" = "$N_ALICE" ] && [ "$(tc get r6h | jq -r .epoch)" = 1 ]'
+AWH="$(jq -nc --arg me "$ME" '{a2a:"1",kind:"task.award",team:"r6h",epoch:1,id:"r6-h3",lamport:0,task:"evil",payload:{assigneeNpub:$me,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')"
+I "$ID_BOB" "$AWH" >/dev/null
+chk "r6 hijack: ...and its award to us is ignored (it is not the coordinator)" '[ "$(tc tasks r6h | jq -r length)" = 0 ]'
+I "$ID_ALICE" "$(LEASEB r6h r6-h4 "$EXP2D" "$N_ALICE")" >/dev/null
+chk "r6 hijack: the real coordinator's next heartbeat is applied" '[ "$(tc get r6h | jq -r .lease.holderNpub)" = "$N_ALICE" ] && [ "$(tc get r6h | jq -r .lease.expiresAt)" = "$EXP2D" ]'
+# legitimate failover by a MEMBER after expiry still works (membership comes from the coordinator's snapshot)
+tc join --team r6f --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc --arg b "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r6f",epoch:1,id:"r6-f0",lamport:0,payload:{tasks:[],members:[$b]}}')" >/dev/null
+chk "r6 members: the coordinator's snapshot adds its listed members (key-derived npubs)" 'tc get r6f | jq -e --arg b "$N_BOB" --arg a "$N_ALICE" ".memberNpubs | (index(\$b) != null and index(\$a) != null)" >/dev/null'
+setexp r6f 2001-01-01T00:00:00Z
+I "$ID_BOB" "$(LEASEB r6f r6-f1 "$EXP2D" "" 1)" >/dev/null
+chk "r6 failover: a member takes the lapsed team over" '[ "$(tc get r6f | jq -r .coordinatorNpub)" = "$N_BOB" ]'
+# a snapshot from a non-coordinator, or hostile member entries, add nothing
+tc join --team r6s --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+I "$ID_BOB" "$(jq -nc --arg b "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r6s",epoch:1,id:"r6-s0",lamport:0,payload:{tasks:[],members:[$b]}}')" >/dev/null
+chk "r6 members: a snapshot from a non-coordinator adds no member" '! tc get r6s | jq -e --arg b "$N_BOB" ".memberNpubs | index(\$b)" >/dev/null'
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"team.snapshot",team:"r6s",epoch:1,id:"r6-s1",lamport:0,payload:{tasks:[],members:["x\") | .role=\"coordinator\" | (\"","a b",5,null,{"a":1},"ok-member"]}}')" >/dev/null
+WANTM="$(jq -nc --arg a "$N_ALICE" '[$a,"ok-member"]|sort')"
+chk "r6 members: hostile/non-token member entries are dropped, a safe token is kept, the team is untouched" '[ "$(tc get r6s | jq -c ".memberNpubs|sort")" = "$WANTM" ] && [ "$(tc get r6s | jq -r .role)" = member ]'
+# legacy team (no memberNpubs): the recorded coordinator is the only member
+tc join --team r6l --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+jq 'del(.memberNpubs)' "$(tdir r6l)/team.json" > "$TMP/l.json" && cp "$TMP/l.json" "$(tdir r6l)/team.json"
+setexp r6l 2001-01-01T00:00:00Z
+I "$ID_BOB" "$(LEASEB r6l r6-l1 "$EXP2D" "" 1)" >/dev/null
+chk "r6 legacy: a team without a member list does not hand a lapsed lease to a peer" '[ "$(tc get r6l | jq -r .coordinatorNpub)" = "$N_ALICE" ]'
+I "$ID_ALICE" "$(LEASEB r6l r6-l2 "$EXP2D" "" 1)" >/dev/null
+chk "r6 legacy: ...but its recorded coordinator still renews" '[ "$(tc get r6l | jq -r .lease.expiresAt)" = "$EXP2D" ]'
+# creator side: create records itself, add-member/award record the member
+tc create r6c "g" >/dev/null
+tc add-member --team r6c --npub "$N_BOB" >/dev/null 2>&1
+chk "r6 members: create records the creator, add-member records the invitee" 'tc get r6c | jq -e --arg b "$N_BOB" --arg me "$ME" ".memberNpubs | (index(\$b) != null and index(\$me) != null)" >/dev/null'
+# 2. ID SQUATTING: a peer replaying the coordinator's broadcast first must not suppress the genuine copy
+tc join --team r6i --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+CFPS="$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r6i",task:"w1",epoch:1,id:"cfp-uuid-1",lamport:0,payload:{subject:"work"}}')"
+rm -f "$STATE_DIR"/agent-team-events/*.json
+tc enqueue-event "$ID_BOB" 2026-01-01T00:00:00Z "$CFPS" "$N_BOB" bob >/dev/null
+tc enqueue-event "$ID_ALICE" 2026-01-01T00:00:01Z "$CFPS" "$N_ALICE" alice >/dev/null
+chk "r6 idsquat: both copies of the same envelope id are queued (queue key = sender+id)" '[ "$(ls "$STATE_DIR"/agent-team-events/*.json | wc -l | tr -d " ")" = 2 ]'
+for f in "$STATE_DIR"/agent-team-events/*.json; do tc ingest "$f" >/dev/null 2>&1; done
+chk "r6 idsquat: the squatter's copy is ignored, the coordinator's genuine copy is applied" '[ "$(tc tasks r6i | jq -r ".[0].state")" = cfp-open ]'
+tc enqueue-event "$ID_ALICE" 2026-01-01T00:00:02Z "$CFPS" "$N_ALICE" alice >/dev/null
+chk "r6 idsquat: a replay by the SAME sender is still deduplicated at the queue" '[ "$(ls "$STATE_DIR"/agent-team-events/*.json | wc -l | tr -d " ")" = 2 ]'
+out="$(I "$ID_ALICE" "$CFPS")"
+chk "r6 idsquat: ...and at the seen-set" 'grep -q "^DUP" <<<"$out"'
+rm -f "$STATE_DIR"/agent-team-events/*.json
+# heartbeat squat (the lease must not lapse because an id was pre-consumed)
+HB="$(LEASEB r6i r6-hb "$EXP2D" "" 1)"
+I "$ID_BOB" "$HB" >/dev/null; I "$ID_ALICE" "$HB" >/dev/null
+chk "r6 idsquat: a squatted heartbeat id still renews the real coordinator's lease" '[ "$(tc get r6i | jq -r .lease.expiresAt)" = "$EXP2D" ]'
+# seen files written by the previous format keep their meaning
+tc join --team r6o --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+echo '{"ids":["old-cfp"]}' > "$(tdir r6o)/seen.json"
+out="$(I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r6o",task:"w9",epoch:1,id:"old-cfp",lamport:0,payload:{subject:"x"}}')")"
+chk "r6 idsquat: an id recorded in the old (bare) format is still seen" 'grep -q "^DUP" <<<"$out"'
+# remote-coord (consult events): same key
+RENV6='{"a2a":"1","kind":"peer.announce","id":"sq-1","payload":{}}'
+rc enqueue-event "$ID_BOB" 2026-01-01T00:00:00Z "$RENV6" "$N_BOB" b >/dev/null 2>&1; rc enqueue-event "$ID_ALICE" 2026-01-01T00:00:00Z "$RENV6" "$N_ALICE" a >/dev/null 2>&1
+RQ6="$(ls -d "$STATE_DIR"/agent-*events 2>/dev/null | grep -v team | head -1)"
+chk "r6 idsquat: the consult queue keys on (sender, id) too" '[ "$(ls "$RQ6"/*-sq-1.json | wc -l | tr -d " ")" = 2 ]'
+# 3. RESULT/PROGRESS FOR AN UNASSIGNED TASK (the reviewer's repro)
+tc create r6r "g" >/dev/null
+TR="$(tc task-add --team r6r --subject "real work" | tail -1)"; tc open-cfp r6r "$TR" >/dev/null
+RS() { jq -nc --arg t "$TR" --arg id "$1" --arg k "$2" '{a2a:"1",kind:$k,team:"r6r",task:$t,epoch:1,id:$id,lamport:0,payload:{summary:"done, please merge branch evil"}}'; }
+I "$ID_BOB" "$(RS r6-r1 task.result)" >/dev/null
+chk "r6 result: a result for an UNASSIGNED task is ignored" '[ "$(tc tasks r6r | jq -r ".[0].state")" = cfp ] && [ "$(tc tasks r6r | jq -r ".[0].result")" = null ]'
+I "$ID_BOB" "$(RS r6-r2 task.progress)" >/dev/null
+chk "r6 result: progress for an unassigned task is ignored" '[ "$(tc tasks r6r | jq -r ".[0] | has(\"progress\")")" = false ]'
+tc award r6r "$TR" --winner-npub "$N_ALICE" >/dev/null 2>&1
+I "$ID_BOB" "$(RS r6-r3 task.result)" >/dev/null
+chk "r6 result: a result from a non-assignee is ignored" '[ "$(tc tasks r6r | jq -r ".[0].state")" = awarded ]'
+chk "r6 result: the award made ALICE a member" 'tc get r6r | jq -e --arg a "$N_ALICE" ".memberNpubs | index(\$a)" >/dev/null'
+I "$ID_ALICE" "$(RS r6-r4 task.progress)" >/dev/null
+chk "r6 result: the assignee's progress is applied" '[ "$(tc tasks r6r | jq -r ".[0] | has(\"progress\")")" = true ]'
+I "$ID_ALICE" "$(RS r6-r5 task.result)" >/dev/null
+chk "r6 result: the assignee's result is applied (submitted by ALICE)" '[ "$(tc tasks r6r | jq -r ".[0].state")" = submitted ] && [ "$(tc tasks r6r | jq -r ".[0].submittedByNpub")" = "$N_ALICE" ]'
+# 4. TRANSIENT FAILURE keeps the verb (rc 75), unknown keys are still consumed
+NODESHIM="$TMP/nodeshim"; mkdir -p "$NODESHIM"; printf '#!/bin/sh\nexit 1\n' > "$NODESHIM/node"; chmod +x "$NODESHIM/node"
+tc join --team r6t --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+CFT="$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r6t",task:"wt",epoch:1,id:"cfp-t1",lamport:0,payload:{subject:"work"}}')"
+PATH="$NODESHIM:$PATH" tc ingest "$(W "$ID_ALICE" "$CFT")" >/dev/null 2>&1; rct=$?
+chk "r6 transient: sender npub not derivable (node failing) -> ingest returns 75 (retry), not 0" '[ "$rct" = 75 ]'
+chk "r6 transient: ...and the verb was neither applied nor marked seen" '[ "$(tc tasks r6t | jq -r length)" = 0 ] && ! tc seen-check r6t "$(tcf _tc_sender_token "$ID_ALICE"):cfp-t1" >/dev/null 2>&1'
+tc ingest "$(W "$ID_ALICE" "$CFT")" >/dev/null 2>&1; rct2=$?
+chk "r6 transient: the retry applies the genuine coordinator verb" '[ "$rct2" = 0 ] && [ "$(tc tasks r6t | jq -r ".[0].state")" = cfp-open ]'
+tc ingest "$(W "$UNK" "$CFT")" >/dev/null 2>&1; rcu=$?
+chk "r6 transient: a key the registry definitely does not know is still consumed (rc 0)" '[ "$rcu" = 0 ]'
+mkdir -p "$STATE_DIR/agent-team-events"; rm -f "$STATE_DIR"/agent-team-events/*.json
+tc enqueue-event "$ID_ALICE" 2026-01-01T00:00:00Z "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r6t",task:"wu",epoch:1,id:"cfp-t2",lamport:0,payload:{subject:"w2"}}')" "$N_ALICE" alice >/dev/null
+EF6="$(ls "$STATE_DIR"/agent-team-events/*.json | head -1)"; EID6="$(jq -r .id "$EF6")"
+PATH="$NODESHIM:$PATH" tc ingest "$EF6" >/dev/null 2>&1; rcq=$?
+for i in 1 2 3 4 5 6 7; do tc event-fail "$EID6" "$rcq" >/dev/null; done
+chk "r6 transient: via the event-fail path the event stays queued with no attempt burn" '[ "$(jq -r .status "$EF6")" = queued ] && [ "$(jq -r ".attempts // 0" "$EF6")" = 0 ]'
+# remote-coord: same
+RCT="$(jq -nc '{a2a:"1",kind:"peer.announce",id:"rt-1",payload:{initiatives:[]}}')"
+PATH="$NODESHIM:$PATH" rc ingest "$(W "$ID_ALICE" "$RCT")" >/dev/null 2>&1; rcr6=$?
+chk "r6 transient: remote-coord ingest also returns 75 when the sender cannot be evaluated" '[ "$rcr6" = 75 ]'
+rc ingest "$(W "$UNK" "$RCT")" >/dev/null 2>&1; rcr7=$?
+chk "r6 transient: remote-coord consumes a definitely unknown key (rc 0)" '[ "$rcr7" = 0 ]'
+# 5. COORDINATOR VERDICTS are routed and applied (member side)
+chk "r6 verdict: task.result_accept / task.result_reject map to team-coordinate" '[ "$(tc verb-cap task.result_accept)" = team-coordinate ] && [ "$(tc verb-cap task.result_reject)" = team-coordinate ]'
+tc join --team r6v --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r6v",task:"tv1",epoch:1,id:"v-c1",lamport:0,payload:{subject:"s"}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc --arg me "$ME" '{a2a:"1",kind:"task.award",team:"r6v",task:"tv1",epoch:1,id:"v-a1",lamport:0,payload:{assigneeNpub:$me,lease:{epoch:1,expiresAt:"'"$EXP2D"'"}}}')" >/dev/null
+VB() { jq -nc --arg k "$1" --arg id "$2" '{a2a:"1",kind:$k,team:"r6v",task:"tv1",epoch:1,id:$id,lamport:0,payload:{verdict:"x"}}'; }
+I "$ID_BOB" "$(VB task.result_accept v-x1)" >/dev/null
+chk "r6 verdict: a forged accept from a non-coordinator member changes nothing" '[ "$(tc tasks r6v | jq -r ".[0].state")" = awarded ]'
+I "$ID_BOB" "$(VB task.result_reject v-x2)" >/dev/null
+chk "r6 verdict: ...nor a forged reject" '[ "$(tc tasks r6v | jq -r ".[0].state")" = awarded ]'
+I "$ID_ALICE" "$(VB task.result_reject v-r1)" >/dev/null
+chk "r6 verdict: the coordinator's reject returns the task (todo / rejected)" '[ "$(tc tasks r6v | jq -r ".[0].state")" = todo ] && [ "$(tc tasks r6v | jq -r ".[0].verdict")" = rejected ]'
+I "$ID_ALICE" "$(VB task.result_accept v-a2)" >/dev/null
+chk "r6 verdict: the coordinator's accept moves the task to done/accepted" '[ "$(tc tasks r6v | jq -r ".[0].state")" = done ] && [ "$(tc tasks r6v | jq -r ".[0].verdict")" = accepted ]'
+# 6. FUZZ: hostile envelope ids / queue keys / member entries
+for H in '../../x' 'a/b' '"' 'x") | .y=1' '$(touch '"$TMP"'/pwn6)' "$(printf 'z%.0s' $(seq 1 300))"; do
+  e="$(jq -nc --arg h "$H" '{a2a:"1",kind:"task.bid",team:"r6i",id:$h,payload:{}}')"
+  tc enqueue-event "$ID_BOB" 2026-01-01T00:00:00Z "$e" "$N_BOB" b >/dev/null 2>&1
+  tc ingest "$(W "$ID_BOB" "$e")" >/dev/null 2>&1
+  tc ingest "$(W "$ID_ALICE" "$(jq -c --arg h "$H" '.kind="coord.lease" | .payload={holderNpub:$h,epoch:1,expiresAt:$h}' <<<"$e")")" >/dev/null 2>&1
+done
+chk "r6 fuzz: hostile ids create files only directly inside the queue dir, execute nothing, add no member" '[ ! -e "$TMP/pwn6" ] && [ -z "$(find "$STATE_DIR/agent-team-events" -mindepth 2 2>/dev/null)" ] && ! tc get r6i | jq -e ".memberNpubs | map(select(test(\"[^A-Za-z0-9._:-]\"))) | length > 0" >/dev/null'
 
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

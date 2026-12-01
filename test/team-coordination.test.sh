@@ -148,7 +148,7 @@ chk "teammate card stored with source provenance" 'grep -rqi "source: teammate/'
 # 12) Idempotency: replaying the same bid id does not double-count.
 deliver "$WORKER_PK" "$BID"
 for f in "$TE_DIR"/*.json; do bash "$TC" ingest "$f" >/dev/null 2>&1; done
-DUP="$(bash "$TC" ingest "$BID")"
+DUP="$(bash "$TC" ingest "$(jq -nc --arg k "$WORKER_PK" --argjson e "$BID" '{from_pubkey:$k,envelope:$e}')")"
 chk "duplicate message id is de-duplicated" 'echo "$DUP" | grep -qi dup'
 
 echo; echo "── Member side: join → cfp-open → awarded-to-us; scope serialization ──"

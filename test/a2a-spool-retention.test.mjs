@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { Inbox, replayMessage } from '../lib/a2a-inbox.mjs';
+import { Inbox, replayMessage, scheduleRetention } from '../lib/a2a-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const DOCTOR = join(HERE, '..', 'lib', 'a2a-doctor.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-spool-ret-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
@@ -143,6 +143,93 @@ await t('doctor memory stays flat at N legacy-format records (~80 KB each)', asy
   console.log(`        spool ~${Math.round(bytes / 1048576)} MB on disk, doctor maxRSS ${Math.round(d.rssMb)} MB, reported spool.bytes ${Math.round(d.json.spool.bytes / 1048576)} MB`);
   assert.equal(d.json.queue.total, N);
   assert.ok(d.rssMb > 0 && d.rssMb < 100, `doctor RSS ${d.rssMb} MB`);
+});
+
+// ---- round 6: the owner / self / peers are never quota'd; retention runs in both modes; skeleton TTL; doctor looks at the last 7 days ----
+const B32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const npubOf = (hexKey) => {   // test-side bech32 encoder (BIP-173)
+  const bytes = [...Buffer.from(hexKey, 'hex')]; const words = []; let acc = 0, bits = 0;
+  for (const b of bytes) { acc = (acc << 8) | b; bits += 8; while (bits >= 5) { bits -= 5; words.push((acc >> bits) & 31); acc &= (1 << bits) - 1; } }
+  if (bits) words.push((acc << (5 - bits)) & 31);
+  const pm = (v) => { const G = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]; let c = 1; for (const x of v) { const b = c >>> 25; c = ((c & 0x1ffffff) << 5) ^ x; for (let i = 0; i < 5; i++) if ((b >>> i) & 1) c ^= G[i]; } return c >>> 0; };
+  const hrp = [...'npub']; const exp = hrp.map((c) => c.charCodeAt(0) >> 5).concat([0], hrp.map((c) => c.charCodeAt(0) & 31));
+  const mod = pm(exp.concat(words, [0, 0, 0, 0, 0, 0])) ^ 1; const chk = []; for (let i = 0; i < 6; i++) chk.push((mod >>> (5 * (5 - i))) & 31);
+  return 'npub1' + words.concat(chk).map((x) => B32[x]).join('');
+};
+const putAll = (ib, n0, from, count, extra = {}) => { const st = {}; for (let i = 0; i < count; i++) { const r = ib.put(msg(n0 + i, from, 'm' + i, extra)); const k = r.quota || (ib.get(r.id)?.skeleton ? 'skeleton' : r.status); st[k] = (st[k] || 0) + 1; } return st; };
+
+await t('the OWNER (config.json owner_npub, hex or bech32) and OUR key are never quota-limited; a stranger still is', async () => {
+  process.env.A2A_UNAUTH_PER_SENDER = '5'; process.env.A2A_UNAUTH_SKELETON_MAX = '10';
+  try {
+    for (const fmt of ['hex', 'npub']) {
+      const { p, ib } = mk(); const owner = fromHex(7001), self = fromHex(7002), bad = fromHex(7003);
+      writeFileSync(join(p, '.claude', 'agent', 'config.json'), JSON.stringify({ owner_npub: fmt === 'hex' ? owner : npubOf(owner) }));
+      writeFileSync(join(p, '.claude', 'agent', 'identity.json'), JSON.stringify({ public_key: '02' + self }));
+      writeFileSync(join(p, '.claude', 'agent', 'agent-registry.json'), JSON.stringify({ agents: {} }));
+      assert.deepEqual(putAll(ib, 10000, owner, 300), { new: 300 }, fmt);
+      assert.deepEqual(putAll(ib, 11000, self, 300), { new: 300 }, fmt);
+      const st = putAll(ib, 12000, bad, 30); assert.equal(st.new, 5); assert.equal(st.skeleton, 10); assert.equal(st.aggregate, 15);
+      assert.equal(ib.list().filter((r) => r.from === owner && (r.skeleton || !r.body)).length, 0);
+    }
+    // 5000 puts, cap 5: the owner is never skeletonized and never 'dup'ed away
+    const { p, ib } = mk(); const owner = fromHex(7010);
+    writeFileSync(join(p, '.claude', 'agent', 'config.json'), JSON.stringify({ owner_npub: owner }));
+    assert.deepEqual(putAll(ib, 20000, owner, 5000), { new: 5000 });
+    // owner key unresolvable: only a nametag hint (as classify-inbound.sh): honoured, others quota'd
+    const o2 = mk(); writeFileSync(join(o2.p, '.claude', 'agent', 'config.json'), JSON.stringify({ owner_nametag: 'boss' }));
+    assert.deepEqual(putAll(o2.ib, 30000, fromHex(7020), 20, { from_name: 'boss' }), { new: 20 });
+    assert.equal(putAll(o2.ib, 31000, fromHex(7021), 20, { from_name: 'mallory' }).new, 5);
+  } finally { delete process.env.A2A_UNAUTH_PER_SENDER; delete process.env.A2A_UNAUTH_SKELETON_MAX; }
+});
+
+await t('retention + quota resync are scheduled in BOTH daemon modes (polling used to never run them) and a stranger resyncs back under the cap', async () => {
+  const src = readFileSync(join(HERE, '..', 'lib', 'sphere-daemon.mjs'), 'utf-8');
+  const calls = [...src.matchAll(/scheduleRetention\(/g)].length; assert.equal(calls, 1, 'one call, outside the live-only branch');
+  assert.ok(src.indexOf('scheduleRetention(spool') < src.indexOf('if (liveMode) {'), 'scheduled before the mode branch');
+  assert.ok(!/redactOld/.test(src.slice(src.indexOf('if (liveMode) {'))), 'no live-only redactOld left');
+  process.env.A2A_UNAUTH_PER_SENDER = '5';
+  try {
+    const { ib } = mk(); const timers = []; const fake = (kind) => (fn, ms) => { timers.push({ kind, fn, ms }); return {}; };
+    const tick = scheduleRetention(ib, { retDays: 30, setTimeoutFn: fake('t'), setIntervalFn: fake('i') });
+    assert.deepEqual(timers.map((x) => [x.kind, x.ms]), [['t', 60000], ['i', 3600000]]);
+    const bad = fromHex(7030); putAll(ib, 40000, bad, 8);
+    for (const r of ib.list()) setRec(ib, r.id, 'skipped', 1);   // all handled; none old enough to prune
+    for (const r of ib.list().filter((x) => x.skeleton)) setRec(ib, r.id, 'review', 20);   // skeletons past 14d
+    const n = await timers[1].fn();   // the hourly interval callback
+    await tick();
+    const q = ib.quotaStats().find((x) => bad.startsWith(x.from));
+    assert.equal(ib.list().filter((r) => r.skeleton).length, 0); assert.equal(q.skeleton, 0); assert.equal(q.full, 5);
+  } finally { delete process.env.A2A_UNAUTH_PER_SENDER; }
+});
+
+await t('skeleton records are deleted after 2x A2A_SPOOL_REDACT_DAYS (default 14d), counters kept; doctor only reports the last 7 days', async () => {
+  process.env.A2A_UNAUTH_PER_SENDER = '2'; process.env.A2A_UNAUTH_SKELETON_MAX = '10';
+  try {
+    const { p, ib } = mk(); const bad = fromHex(7040); putAll(ib, 50000, bad, 6);   // 2 full + 4 skeleton
+    const sk = ib.list().filter((r) => r.skeleton); assert.equal(sk.length, 4);
+    let d = doctor(p); assert.ok(d.json.degraded.some((x) => x.code === 'spool_unauth_quota'));
+    assert.equal(d.json.spool.quotaSkeletons, 4);
+    for (const r of sk) setRec(ib, r.id, 'review', 10);   // older than 7 days, younger than 14
+    d = doctor(p); assert.ok(!d.json.degraded.some((x) => x.code === 'spool_unauth_quota'), 'stale (>7d) skeletons no longer degrade the doctor');
+    await ib.redactOld(30); assert.equal(ib.list().filter((r) => r.skeleton).length, 4, 'still within the 14-day TTL');
+    for (const r of sk) setRec(ib, r.id, 'review', 15);
+    await ib.redactOld(30); assert.equal(ib.list().filter((r) => r.skeleton).length, 0, 'deleted past the TTL');
+    assert.ok(ib.quotaStats().find((x) => bad.startsWith(x.from)), 'the sender counter file is kept');
+    // env scales it
+    putAll(ib, 51000, fromHex(7041), 6); const s2 = ib.list().filter((r) => r.skeleton && r.from === fromHex(7041));
+    for (const r of s2) setRec(ib, r.id, 'review', 3);
+    process.env.A2A_SPOOL_REDACT_DAYS = '1'; await ib.redactOld(30); delete process.env.A2A_SPOOL_REDACT_DAYS;
+    assert.equal(ib.list().filter((r) => r.skeleton && r.from === fromHex(7041)).length, 0);
+    // aggregate-only counters age out of the doctor view too
+    const q = ib.quotaStats(); assert.ok(q.length >= 1);
+  } finally { delete process.env.A2A_UNAUTH_PER_SENDER; delete process.env.A2A_UNAUTH_SKELETON_MAX; }
+});
+
+await t('measure: stored size per 40 KB message', async () => {
+  const { ib } = mk(); const body = 'z'.repeat(40000);
+  ib.put({ id: idOf(60000), type: 'dm', from: fromHex(7050), to: hex(1, 'c'), content: body, created_at: 1 });
+  const sz = statSync(ib.path(idOf(60000))).size; console.log(`        ${Math.round(sz / 1024)} KB on disk per 40 KB message`);
+  assert.ok(sz < 50000);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

@@ -377,7 +377,7 @@ chk "3: list pending after the cap is fast" '[ $((T1-T0)) -lt 2 ]'
 # small cap, many distinct keys through the real CLI
 export AGENT_REGISTRY_FILE="$P/.claude/agent/k11.json"
 bash "$RG" authorize "$TEAMN" chat --owner >/dev/null
-i=0; while [ "$i" -lt 60 ]; do i=$((i+1)); AR_MAX_PENDING=10 bash "$RG" upsert-pending --pubkey "c$((100000+i))$(printf 0%.0s $(seq 1 58))" --name "s$i" >/dev/null 2>&1; done
+i=0; while [ "$i" -lt 60 ]; do i=$((i+1)); AR_PENDING_MIN_AGE=0 AR_MAX_PENDING=10 bash "$RG" upsert-pending --pubkey "c$((100000+i))$(printf 0%.0s $(seq 1 58))" --name "s$i" >/dev/null 2>&1; done
 chk "3: 60 distinct keys with AR_MAX_PENDING=10 end with exactly 10 pending + the authorized one" '[ "$(bash "$RG" list pending | jq length)" = 10 ] && [ "$(bash "$RG" status "$TEAMM")" = authorized ] && [ "$(bash "$RG" status "c$((100000+60))$(printf 0%.0s $(seq 1 58))")" = pending ]'
 # 7: a legacy registry holding a peer-claimed npub on the wrong entry
 export AGENT_REGISTRY_FILE="$P/.claude/agent/k5.json"
@@ -396,6 +396,62 @@ chk "keeps: pre-authorize by the npub of a not-yet-seen peer" '[ "$(bash "$RG" s
 chk "keeps: get by prefix" '[ "$(bash "$RG" get "${FFFF:0:10}" | jq -r .pubkey)" = "$FFFF" ]'
 bash "$RG" deny "$FFFF" >/dev/null; bash "$RG" authorize "$FFFF" chat >/dev/null 2>&1
 chk "keeps: deny stays sticky against a non-owner authorize" '[ "$(bash "$RG" status "$FFFF")" = denied ]'
+
+echo "── L. pending cap: throwaway keys never evict a recent genuine request; eviction only after the minimum age, flagged first ──"
+mk_project l
+RG="$HK/agent-registry.sh"; export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/l1.json"
+GEN="$(printf 'e%.0s' $(seq 1 64))"
+export AR_MAX_PENDING=5
+bash "$RG" upsert-pending --pubkey "$GEN" --name alice --intro "genuine" >/dev/null 2>&1
+sleep 1
+RCS=""; for i in 1 2 3 4 5 6 7; do bash "$RG" upsert-pending --pubkey "$(printf '%064x' $((900+i)))" --name "spam$i" >/dev/null 2>"$TMP/l.err$i"; RCS="$RCS $?"; done
+chk "L1: the genuine pending request survives a flood of throwaway keys" '[ "$(bash "$RG" status "$GEN")" = pending ] && [ "$(bash "$RG" list pending | jq length)" = 5 ]'
+chk "L1: spam beyond the cap is refused with rc 6 and creates NO entry" '[ "$RCS" = " 0 0 0 0 6 6 6" ] && [ "$(bash "$RG" status "$(printf "%064x" 906)")" = unknown ] && [ "$(bash "$RG" status "$(printf "%064x" 905)")" = unknown ]'
+chk "L1: a refused new key leaves existing entries (and an already-pending key) intact" '[ "$(bash "$RG" status "$(printf "%064x" 901)")" = pending ] && bash "$RG" upsert-pending --pubkey "$GEN" --name alice >/dev/null 2>&1'
+# eviction after the minimum age
+export AR_PENDING_MIN_AGE=0
+bash "$RG" upsert-pending --pubkey "$(printf '%064x' 950)" --name late >/dev/null 2>&1; RCL=$?
+chk "L2: with AR_PENDING_MIN_AGE=0 the oldest first-seen entry is evicted and the new one admitted" '[ "$RCL" = 0 ] && [ "$(bash "$RG" status "$(printf "%064x" 950)")" = pending ] && [ "$(bash "$RG" status "$GEN")" = unknown ] && [ "$(bash "$RG" list pending | jq length)" = 5 ]'
+unset AR_PENDING_MIN_AGE
+# flagged before benign among evictable; authorized / denied never evicted
+export AGENT_REGISTRY_FILE="$P/.claude/agent/l3.json"
+OLDB="$(printf 'b%.0s' $(seq 1 64))"; FLAG="$(printf 'c%.0s' $(seq 1 64))"; AUTH="$(printf 'a%.0s' $(seq 1 64))"; DEN="$(printf 'd%.0s' $(seq 1 64))"
+jq -n --arg b "$OLDB" --arg f "$FLAG" --arg a "$AUTH" --arg d "$DEN" '{version:1,updated_at:"",agents:{
+  ($b):{pubkey:$b,status:"pending",unicityName:"oldbenign",capabilities:[],firstSeen:"2020-01-01T00:00:00Z",lastSeen:"2020-01-01T00:00:00Z",intro:"",note:""},
+  ($f):{pubkey:$f,status:"pending",unicityName:"flagged",capabilities:[],firstSeen:"2020-06-01T00:00:00Z",lastSeen:"2020-06-01T00:00:00Z",impersonationSuspect:true,intro:"",note:""},
+  ($a):{pubkey:$a,status:"authorized",unicityName:"auth",capabilities:["chat"],firstSeen:"2019-01-01T00:00:00Z",lastSeen:"2019-01-01T00:00:00Z",intro:"",note:""},
+  ($d):{pubkey:$d,status:"denied",unicityName:"den",capabilities:[],firstSeen:"2019-01-01T00:00:00Z",lastSeen:"2019-01-01T00:00:00Z",intro:"",note:""}}}' > "$AGENT_REGISTRY_FILE"
+export AR_MAX_PENDING=2
+bash "$RG" upsert-pending --pubkey "$(printf '%064x' 960)" --name n1 >/dev/null 2>&1; RC1=$?
+chk "L3: both old pending entries are evictable at the default min age; the cap-overflow evicts the FLAGGED one before the older benign one" '[ "$RC1" = 0 ] && [ "$(bash "$RG" status "$FLAG")" = unknown ] && [ "$(bash "$RG" status "$OLDB")" = pending ]'
+bash "$RG" upsert-pending --pubkey "$(printf '%064x' 961)" --name n2 >/dev/null 2>&1; RC2=$?
+chk "L3: the next newcomer finds only fresh/old evictable entries as configured: old benign evicted, authorized and denied never touched" '[ "$RC2" = 0 ] && [ "$(bash "$RG" status "$OLDB")" = unknown ] && [ "$(bash "$RG" status "$AUTH")" = authorized ] && [ "$(bash "$RG" status "$DEN")" = denied ]'
+bash "$RG" upsert-pending --pubkey "$(printf '%064x' 962)" --name n3 >/dev/null 2>&1; RC3=$?
+chk "L3: now only fresh entries (n1,n2) are pending: n3 refused rc 6, authorized/denied still untouched" '[ "$RC3" = 6 ] && [ "$(bash "$RG" status "$AUTH")" = authorized ] && [ "$(bash "$RG" status "$DEN")" = denied ] && [ "$(bash "$RG" list pending | jq length)" = 2 ]'
+unset AR_MAX_PENDING CLAUDE_PROJECT_DIR AGENT_REGISTRY_FILE
+
+echo "── M. a2a-wake enable fails closed when lib/a2a-worker.mjs is older than the hooks ──"
+mk_project m
+mkdir -p "$P/.claude/agent/a2a" "$TMP/m/ws"
+# an OLD-style worker: knows no check-workspace, treats ANY command as "run the worker" (here: record and run forever)
+rm -f "$L/a2a-worker.mjs"
+printf '%s\n' 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.STUB_MARK, process.argv.slice(2).join(" ")); setInterval(() => {}, 1000);' > "$L/a2a-worker.mjs"
+BINM="$TMP/m/bin"; mkdir -p "$BINM"; printf '#!/bin/sh\nexit 0\n' > "$BINM/claude"; chmod +x "$BINM/claude"
+MARK="$TMP/m/started"
+( STUB_MARK="$MARK" PATH="$BINM:$PATH" CLAUDE_PROJECT_DIR="$P" TEAM_SPHERE_HELPER="$L/sphere-helper.mjs" bash "$HK/a2a-wake.sh" enable --harness claude --workspace "$TMP/m/ws" --no-services >"$TMP/m.out" 2>&1 ) & MP=$!; BGPIDS+=($MP)
+N=0; while kill -0 "$MP" 2>/dev/null && [ "$N" -lt 60 ]; do sleep 0.25; N=$((N+1)); done
+if kill -0 "$MP" 2>/dev/null; then kill "$MP" 2>/dev/null; MRC=hang; else wait "$MP"; MRC=$?; fi
+pgrep -f "$L/a2a-worker.mjs" >/dev/null 2>&1 && echo "  (stray stub worker present)"
+chk "M1: enable exits 2 (did not hang, did not start the old worker) and names the clone update" '[ "$MRC" = 2 ] && [ ! -e "$MARK" ] && grep -qi "update" "$TMP/m.out"'
+chk "M1: no wake config written" '[ ! -f "$P/.claude/agent/a2a-wake.json" ]'
+# an older worker that DOES contain the verb string but answers 64 (the new unknown-command code) is refused the same way
+printf '%s\n' "// 'check-workspace'" 'process.exit(64);' > "$L/a2a-worker.mjs"
+OUTM="$(PATH="$BINM:$PATH" CLAUDE_PROJECT_DIR="$P" TEAM_SPHERE_HELPER="$L/sphere-helper.mjs" bash "$HK/a2a-wake.sh" enable --harness claude --workspace "$TMP/m/ws" --no-services 2>&1)"; RCM2=$?
+chk "M2: exit 64 from the lib = 'unknown command' -> refuse with the update message (distinct from a refused workspace)" '[ "$RCM2" = 2 ] && grep -qi "update" <<< "$OUTM" && ! grep -q "workspace rule" <<< "$OUTM"'
+# the real CLI: unknown / empty command never runs the worker
+OUTU="$(node "$REPO/lib/a2a-worker.mjs" frobnicate --project "$P" 2>&1)"; RCU=$?
+OUTE="$(node "$REPO/lib/a2a-worker.mjs" --project "$P" 2>&1)"; RCE=$?
+chk "M3: the real a2a-worker.mjs exits 64 with usage for an unknown or empty command (never starts the worker)" '[ "$RCU" = 64 ] && [ "$RCE" = 64 ] && grep -q usage <<< "$OUTU"'
 
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS: shell-registry-races"; else echo "FAILED: shell-registry-races"; fi

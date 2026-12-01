@@ -47,6 +47,17 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   cfp/award/accept/reject are accepted only from the current coordinator, progress/result only from the task's assignee; a snapshot can
   never create or change a task assigned to us. Every peer-fed jq program uses `--arg`/`--argjson` (a crafted `task.award` could run
   arbitrary jq and read environment variables).
+* **Free real-time conversation is guaranteed.** Two authorized agents can exchange up to 10 messages per minute per direction (tested at
+  20/min per direction for 30 virtual minutes with branching threads, bursts of 60/min, and 300+ threads with one peer) with nothing
+  throttled, flagged, struck or dropped: every limiter has 3x or more headroom for authorized peers and keeps its tight value for
+  unauthorized senders (the table is in [`docs/a2a-threads.md`](docs/a2a-threads.md) section 7.4a). The worker's per-peer wake rate default is
+  60 turns/min (it defers, never drops), the thread-per-peer cap counts the last 30 days instead of a lifetime, and authorized peers, the
+  owner and our own key are exempt from the unauthorized-sender spool quota.
+* **Security: team membership.** A team keeps a membership set of key-derived identities (the coordinator that invited us, members it announces
+  in snapshots, award winners). A lease, claim or takeover from a non-member is ignored even after expiry. Team events are deduplicated by
+  (sender key, envelope id), so a peer can no longer suppress the coordinator's messages by reusing their ids. Progress/result are accepted
+  only from the task's assignee. Teams created before this release keep working: until a snapshot lists others, the recorded coordinator is
+  the only member (no other peer can take over a lapsed lease); members are only ever added, never removed (no revoke verb yet).
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).
@@ -59,11 +70,11 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   per hook, under the daemon's 60 s timeout. The backlog cap never overflows owner/priority messages or messages from authorized senders;
   an overflowed message is staged `review` (reason `state_backlog_overflow`) in the ledger so `a2a-doctor` shows it, and a re-delivered
   one is re-evaluated. (The polling fallback has no spool, so overflowed stranger messages there are logged and not recoverable.)
-* **Bounded growth under hostile traffic:** the registry keeps at most 500 pending entries (oldest evicted, never an authorized/denied entry);
+* **Bounded growth under hostile traffic:** the registry keeps at most 500 pending entries (never an authorized/denied entry); only entries older than a day (`AR_PENDING_MIN_AGE`) are evicted, flagged impersonators first, and when the list is full of fresh entries a new contact is held out of the list and recorded in the ledger as `review` / `pending_cap_full` (visible in `a2a-doctor`);
   the spool redacts `skipped`/`denied`/`failed` records after 7 days and `review`/`quarantined` after 14, stores each body once, and keeps
   a per-sender quota for unauthorized senders (200 full records, then body-less skeletons); `a2a-doctor` streams the spool (flat memory) and
   reports `spool_unauth_quota` / `spool_bytes`. Tunables: `AR_MAX_PENDING`, `A2A_SPOOL_REDACT_DAYS`, `A2A_UNAUTH_PER_SENDER`,
-  `A2A_UNAUTH_SKELETON_MAX`, `A2A_SPOOL_WARN_MB`.
+  `A2A_UNAUTH_SKELETON_MAX`, `A2A_SPOOL_WARN_MB`, `AR_PENDING_MIN_AGE`. A record now takes about as much disk as its body (~1x).
 * **macOS:** ticket redemption computed an empty expiry (GNU `date -d`, python3 fallback) and denied every ticket as "expired" on a Mac without
   Xcode tools; `steelman-plan.sh` used GNU `stat -c`. Both are portable now. CI installs the npm dependencies (the suites need the SDK).
 * `setup.sh` restores the agent state files and removes its secret-bearing snapshot on **any** exit, including a failed copy; it refuses jq < 1.6.
@@ -83,6 +94,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * **A wake worker's workspace may not be `/`, your home directory, the project, an ancestor of the project, a directory that is or
   sits inside another project, or one that CONTAINS another project (bounded scan, depth 4)** (a dedicated directory such as `~/a2a-workspaces/<name>` is what the docs always asked for). A worker
   whose existing config violates this reports `wake_config_invalid` and does not start until you point it at a dedicated directory.
+* The worker CLI refuses an unknown command (exit 64) instead of starting a worker, and `a2a-wake.sh enable` refuses (exit 2) when the lib is older than the hooks.
 * `setup.sh`'s state guard also protects `a2a-wake.json`; the settings merge still re-adds template permissions you had removed (risk R17).
 * The daemon pidfile now carries a process identity (line 1 is still the pid); the daemon's `stop` verifies it.
 
@@ -99,8 +111,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * Interactive Codex sessions, Codex Desktop and the Dots agent cannot be woken (headless Codex works).
   Plan and acceptance criteria: [`docs/a2a-codex-handoff.md`](docs/a2a-codex-handoff.md).
 * Names are compared after ASCII lowercasing only: a Unicode look-alike of a teammate's name is a different (pending) name and is not
-  flagged; always authorize by public key. `deny <name>` with an impersonator sharing the name denies the verified entry (safe
-  direction): deny by key.
+  flagged; always authorize and deny by public key. A name claimed by more than one entry is refused by `deny`/`authorize`/`set-name`.
 * Residual risks (reused pid on the same boot, wall-clock bridge lease renewal, macOS-only paths covered by forced-fallback tests only):
   see the audit document.
 

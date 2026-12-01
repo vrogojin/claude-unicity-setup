@@ -9,7 +9,7 @@
   "timeoutSec": 600,
   "maxDispatchAttempts": 3,
   "maxReplyAttempts": 6,
-  "maxPerPeerPerMin": 20,
+  "maxPerPeerPerMin": 60,
   "claude": {
     "model": null,
     "permissionMode": "default",

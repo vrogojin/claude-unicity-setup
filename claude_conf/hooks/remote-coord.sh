@@ -179,9 +179,16 @@ rc_lamport_next() {
     next=$((cur+1)); printf '%s' "$next" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$next"
   ) 9>"$f.lock"
 }
+# Seen entries are "<sender16>:<envelope id>" (new) or a bare envelope id (older): rc_seen_check <key> [<legacy-bare-id>] is true for either.
 rc_seen_check() {
   local f; f="$(_rc_seen_file)"; [ -f "$f" ] || return 1
-  jq -e --arg id "$1" '(.ids // []) | index($id)' "$f" >/dev/null 2>&1
+  jq -e --arg id "$1" --arg old "${2:-$1}" '(.ids // []) | (index($id) != null or index($old) != null)' "$f" >/dev/null 2>&1
+}
+# 16 hex chars of the sender transport key (lowercased) or a hash of a non-key fixture string: the sender half of every dedup key.
+_rc_sender_token() {
+  local f="${1:-}"
+  if [[ "$f" =~ ^[0-9a-fA-F]{64}$ ]]; then printf '%s' "$f" | tr 'A-F' 'a-f' | cut -c1-16
+  else printf 'x%s' "$(printf '%s' "$f" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-15)"; fi
 }
 rc_seen_mark() {
   local f; f="$(_rc_seen_file)"; _rc_ensure_dir "$(dirname "$f")"
@@ -246,6 +253,8 @@ rc_enqueue_event() {
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
   { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"   # peer-chosen id must be a safe filename token
   [ -n "$eid" ] || return 1   # no usable id (no hasher?) must surface as a failure, never as a silent drop
+  # dedup key = (sender key, envelope id): a peer-chosen id must not pre-empt another sender's identical id
+  eid="$(_rc_sender_token "$from")-$eid"
   local ef="$CONSULT_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0
   local kind cid area
@@ -899,9 +908,13 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   # The claim survives solely for a bare local envelope or a non-hex test-fixture "key" (a real transport key is 64 hex).
   local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
   if [ -n "$fp" ] && [ "$fp" != "null" ]; then
-    local dn; dn="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+    # derived / definitely unknown (consume) / could not evaluate (registry knows the key, npub derivation failed): rc 75 = retry later
+    local dn dnout dnrc; dnout="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null)"; dnrc=$?
+    dn="$(jq -r '.npub // ""' <<<"$dnout" 2>/dev/null || echo "")"
     if [ -n "$dn" ]; then from_npub="$dn"
-    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then from_npub=""
+    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      if [ "$dnrc" -eq 0 ]; then echo "DEFERRED: $kind — sender npub could not be derived right now (will retry)" >&2; return 75; fi
+      from_npub=""
     fi
   fi
   if [ -z "$from_npub" ] || [ "$from_npub" = "null" ] || ! [[ "$from_npub" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
@@ -911,6 +924,10 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   # check", so acting on such a verb would bypass them. Refuse it (consumed, not retried).
   if [ -z "$from_npub" ] && [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "IGNORED: $kind — sender identity could not be derived from the transport key" >&2; return 0
+  fi
+  local skey=""
+  if [ -n "$mid" ]; then
+    if [ -n "$fp" ] && [ "$fp" != "null" ]; then skey="$(_rc_sender_token "$fp"):$mid"; else skey="local:$mid"; fi
   fi
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
@@ -929,7 +946,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
 }
 
 _rc_ingest_locked() {  # runs inside _rc_coord_locked; reads rc_ingest's locals
-  if [ -n "$mid" ] && rc_seen_check "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
+  if [ -n "$mid" ] && rc_seen_check "$skey" "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
   # SECURITY (item 15): track durable-write failures across the handler. A non-zero
   # value at the end means a lock timeout / jq error lost the write → we must NOT mark
   # the event seen, so it is retried on the next drain instead of silently vanishing.
@@ -1199,7 +1216,7 @@ _rc_ingest_locked() {  # runs inside _rc_coord_locked; reads rc_ingest's locals
     echo "WRITE-FAILED(rc=$wrc): $kind not durably recorded — NOT marking seen (will retry)" >&2
     return 1
   fi
-  if [ -n "$mid" ]; then rc_seen_mark "$mid" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
+  if [ -n "$mid" ]; then rc_seen_mark "$skey" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
   return 0
 }
 

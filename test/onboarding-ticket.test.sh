@@ -206,12 +206,12 @@ DENV=$(jq -nc '{a2a:"1",kind:"consult.request",id:"defer-14",consult:"c14",area:
 jq -nc --arg b "$DENV" --arg np "$DN" '{body:$b,receivedAt:"2026-01-01T00:00:00Z",npub:$np,unicityName:"d14",kind:"consult.request"}' > "$SD/agent-deferred/$DH/defer-14.json"
 # Redeem → authorizes DH with cap consult → fires the deferred-replay.
 redeem_msg "$DH" "$TIDD" "$SECD" "$DN" | bash "$TICKET" ingest-redeem - >/dev/null 2>&1
-if [ -f "$SD/agent-consult-events/defer-14.json" ] && [ ! -d "$SD/agent-deferred/$DH" ]; then
+if [ -f "$SD/agent-consult-events/${DH:0:16}-defer-14.json" ] && [ ! -d "$SD/agent-deferred/$DH" ]; then
   ok "stashed envelope replayed onto consult queue on ticket-authorize"
 else
   bad "deferred envelope not replayed (#14)"
 fi
-rm -f "$SD/agent-consult-events/defer-14.json"; rm -rf "$SD/agent-deferred/$DH"  # clean our shared-STATE_DIR footprint
+rm -f "$SD/agent-consult-events/${DH:0:16}-defer-14.json"; rm -rf "$SD/agent-deferred/$DH"  # clean our shared-STATE_DIR footprint
 
 echo "== 15. secret NEVER on child (node) argv — piped via stdin only =="
 # Shim `node` on PATH to record every child invocation's argv; the secret-bearing input to

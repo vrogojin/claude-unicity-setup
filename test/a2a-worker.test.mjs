@@ -428,6 +428,35 @@ console.log('\n── workspace rules (config validation) ──');
   await t('a dedicated empty directory is still accepted', () => { const P = mkProject(); assert.equal(loadWakeConfig(P.project).ok, true); });
 }
 
+console.log('\n── sustained conversation rate (a free real-time conversation of 10 msg/min per direction must never be throttled) ──');
+{
+  const P0 = mkProject(); P0.ctl({});
+  await t('default per-peer wake rate is >= 60/min (3x headroom over 20 msgs/min per pair) and the template agrees', () => {
+    assert.ok(loadWakeConfig(P0.project).cfg.maxPerPeerPerMin >= 60, String(loadWakeConfig(P0.project).cfg.maxPerPeerPerMin));
+    assert.ok(JSON.parse(readFileSync(join(HERE, '..', 'claude_conf', 'templates', 'a2a-wake.example.json'), 'utf-8')).maxPerPeerPerMin >= 60);
+  });
+  // 25 messages from one authorized peer arrive within a minute (burst above the steady 10/min): NONE may be deferred as rate_limited
+  const P = mkProject(); P.ctl({});
+  for (let i = 0; i < 25; i++) queue(P, 200 + i, env(`rate${i}`, `msg ${i}`));
+  const w = await run(P, { keep: true });
+  await t('25 messages in one minute from an authorized peer: all answered, none deferred by the rate limiter', () => {
+    for (let i = 0; i < 25; i++) assert.equal(P.ib.get(hex(200 + i)).state, 'replied', `msg ${i}: ${P.ib.get(hex(200 + i)).state}`);
+    const deferred = P.ib.list((r) => (r.events || []).some((e) => /rate_limited/.test(JSON.stringify(e))));
+    assert.equal(deferred.length, 0, `${deferred.length} messages were rate-limit deferred`);
+  });
+  w.stop();
+  // the limiter still works when an operator configures it low (flood protection is intact, and it DEFERS, never drops)
+  const Q = mkProject({ wake: { maxPerPeerPerMin: 5 } }); Q.ctl({});
+  for (let i = 0; i < 9; i++) queue(Q, 300 + i, env(`rl${i}`, `m${i}`));
+  const lcQ = loadWakeConfig(Q.project); const wq = new Worker({ project: Q.project, cfg: lcQ.cfg, log: () => {} }); await wq.start(); await wq.drain();
+  await t('a low configured limit defers the overflow (not drops it): >= 1 message is still queued with a retry time', () => {
+    const queued = Q.ib.list((r) => r.state === 'queued' && r.verdict?.wake);
+    assert.ok(queued.length >= 1, 'nothing was deferred'); assert.ok(queued.every((r) => r.nextAttemptAt || r.retryAt || r.events?.length), 'deferred messages keep their record');
+    assert.equal(Q.ib.list((r) => r.state === 'skipped').length, 0, 'nothing is skipped');
+  });
+  wq.stop();
+}
+
 console.log('\n── doctor (read-only) ──');
 {
   const P = mkProject(); P.ctl({}); queue(P, 1, env('d1', 'CHALLENGE:SECRETBODY')); queue(P, 2, env('d2', 'second')); P.ib.stage(hex(2), 'ambiguous', { reason: 'test' });
