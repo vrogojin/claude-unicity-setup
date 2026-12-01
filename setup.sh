@@ -603,7 +603,27 @@ if [ -f "$CLAUDE_DIR/settings.local.json" ] && jq -e 'type == "object"' "$CLAUDE
   OLD_SETTINGS_LOCAL=$(cat "$CLAUDE_DIR/settings.local.json")
 fi
 
+# AGENT STATE must survive the copy no matter what the source tree contains. claude_conf/agent/ is not supposed to hold identity.json / config.json /
+# daemon.json / agent-registry.json, but a stray (git-ignored, untracked) local copy there would silently overwrite the project's live peer
+# authorizations / identity. Snapshot the project's runtime state files before the copy and put them back after it; a state file that did NOT
+# exist in the project is removed again if the copy brought one in (it is runtime-generated, never framework-owned).
+AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json"
+AGENT_STATE_SNAP=""
+if [ "$DRY_RUN" != "true" ]; then
+  AGENT_STATE_SNAP="$(mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP"
+  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f"; done
+fi
 run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
+if [ "$DRY_RUN" != "true" ] && [ -n "$AGENT_STATE_SNAP" ]; then
+  for f in $AGENT_STATE_FILES; do
+    if [ -f "$AGENT_STATE_SNAP/$f" ]; then
+      cmp -s "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f" 2>/dev/null || { cp -p "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f.restore.$$" && mv "$CLAUDE_DIR/agent/$f.restore.$$" "$CLAUDE_DIR/agent/$f"; warn "restored $f (the framework copy tried to replace it — check $CONF_DIR/agent for a stray file)"; }
+    else
+      [ -f "$CLAUDE_DIR/agent/$f" ] && { rm -f "$CLAUDE_DIR/agent/$f"; warn "removed stray $f that the framework copy brought into a project that had none"; }
+    fi
+  done
+  rm -rf "$AGENT_STATE_SNAP"
+fi
 ok "Copied claude_conf/ → .claude/"
 
 if [ "$DRY_RUN" = "true" ]; then
