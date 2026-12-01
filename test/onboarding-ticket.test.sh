@@ -315,6 +315,54 @@ for NG in nogn nogn2; do
   ! grep -qi 'command not found' "$SBX/ng-r.out" && redeem_ok "$SBX/ng-r.out" && ok "[$NG] v2 redeem runs without GNU sha256sum/basenc" || bad "[$NG] redeem error: $(head -c 300 "$SBX/ng-r.out")"
 done
 
+echo "== 15d. base64url decode: GNU basenc and node paths agree on the safe superset =="
+mk_path "$SBX/nogn3" basenc
+TP1D="$(bash "$TICKET" issue --v1 --caps consult --name b64d 2>/dev/null)"; WANTD="$(bash "$TICKET" decode "$TP1D" 2>/dev/null)"
+PFX="unicity-ticket:v1."; B64D="${TP1D#"$PFX"}"
+WRAP="$(printf '%s' "$B64D" | fold -w 20)"
+for PV in default nogn3; do
+  if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
+  for FORM in plain nl wrapped wrapped-crlf; do
+    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | sed 's/$/\r/')";; esac
+    GOTD="$(PATH="$PP" bash "$TICKET" decode "$T" 2>/dev/null)"
+    [ -n "$WANTD" ] && [ "$GOTD" = "$WANTD" ] && ok "[$PV] $FORM ticket decodes identically" || bad "[$PV] $FORM ticket decode differs/failed"
+  done
+  for BADB in 'YQ==YQ==' 'YQ==YQ' 'YQ=A' '=YQ=' 'YQ=' 'Y@Q=' 'YWJj YQ='; do
+    GOTD="$(PATH="$PP" bash "$TICKET" decode "${PFX}${BADB}" 2>/dev/null)"
+    [ -z "$GOTD" ] && ok "[$PV] rejects invalid base64url '$BADB'" || bad "[$PV] accepted invalid base64url '$BADB'"
+  done
+done
+# the unit itself, byte-exact, on both paths
+for PV in default nogn3; do
+  if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
+  R="$(PATH="$PP" bash -c ". '$TICKET' >/dev/null 2>&1; printf 'YWJj\nZGVm\n' | _tk_b64url_dec")"
+  [ "$R" = "abcdef" ] && ok "[$PV] _tk_b64url_dec joins wrapped lines" || bad "[$PV] wrapped lines gave '$R'"
+  PATH="$PP" bash -c ". '$TICKET' >/dev/null 2>&1; printf 'YQ==YQ==' | _tk_b64url_dec" >/dev/null 2>&1 && bad "[$PV] concatenated padding accepted" || ok "[$PV] concatenated padding rejected"
+done
+
+echo "== 15e. SKILL.md documented --ticket-file snippet, run literally =="
+SK="$REPO/claude_conf/skills/redeem-ticket/SKILL.md"
+awk '/^```bash/{blk="";inb=1;next} /^```/{if(inb&&blk ~ /ticket-file/)print blk; inb=0; next} inb{blk=blk $0 "\n"}' "$SK" > "$SBX/snippet.sh"
+SNP="$SBX/snip"; mkdir -p "$SNP/.claude/hooks" "$SNP/tmp"
+cat > "$SNP/.claude/hooks/ticket.sh" <<'STUB'
+#!/bin/bash
+# dry-run redeem: record the path/content/mode it was given, never contact a relay
+[ "$1" = redeem ] && [ "$2" = --ticket-file ] || exit 2
+[ -n "$3" ] && [ -f "$3" ] || { echo "EMPTY-OR-MISSING-PATH:[$3]" > "$SNIP_REC"; exit 3; }
+{ echo "path=$3"; echo "content=$(cat "$3")"; echo "mode=$(stat -c %a "$3" 2>/dev/null || stat -f %Lp "$3")"; } > "$SNIP_REC"
+STUB
+[ -s "$SBX/snippet.sh" ] && ok "snippet extracted from SKILL.md" || bad "no ticket-file snippet found in SKILL.md"
+( cd "$SNP" && printf 'ut2_SECRETTICKET' | SNIP_REC="$SNP/rec" TMPDIR="$SNP/tmp" bash "$SBX/snippet.sh" ) >/dev/null 2>&1; SRC=$?
+grep -q '^content=ut2_SECRETTICKET$' "$SNP/rec" 2>/dev/null && ok "redeem received a real path holding the ticket" || bad "redeem got no/empty path: $(cat "$SNP/rec" 2>/dev/null)"
+grep -q '^mode=600$' "$SNP/rec" 2>/dev/null && ok "ticket file is 0600" || bad "ticket file mode not 600"
+[ -z "$(ls -A "$SNP/tmp")" ] && ok "secret-bearing temp file removed after redeem" || bad "temp file left behind: $(ls "$SNP/tmp")"
+cat > "$SNP/.claude/hooks/ticket.sh" <<'STUB'
+#!/bin/bash
+exit 7
+STUB
+( cd "$SNP" && printf 'ut2_X' | TMPDIR="$SNP/tmp" bash "$SBX/snippet.sh" ) >/dev/null 2>&1
+[ -z "$(ls -A "$SNP/tmp")" ] && ok "temp file removed even when redeem fails" || bad "temp file left after failed redeem"
+
 echo "== 16. least-privilege + short-lived defaults (#25 a/e) =="
 TDEF=$(issue --name defaults)                 # NO --caps / --ttl → defaults apply
 DPL=$(v2_payload_of "$TDEF")

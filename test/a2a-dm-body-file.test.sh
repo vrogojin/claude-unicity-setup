@@ -136,6 +136,16 @@ guard 'echo "{\"decision\":\"pass\"}"; exit 10'
 if ! sent12; then ok "contract: pass JSON but exit 10 => blocked"; else bad "contract: exit 10 with pass JSON was sent"; fi
 guard 'echo "{\"decision\":\"pass\"}"; exit 0'
 if sent12; then ok "contract: single-line pass, exit 0 => sent"; else bad "contract: clean one-line pass blocked"; fi
+guard 'echo "{\"decision\":\"pass\"} {"; exit 0'
+if ! sent12; then ok "round12: pass doc + trailing '{' on one line => blocked"; else bad "round12: '{\"decision\":\"pass\"} {' was SENT"; fi
+guard 'echo "{\"decision\":\"pass\"}{\"decision\":\"quarantine\"}"; exit 0'
+if ! sent12; then ok "round12: concatenated pass+quarantine docs => blocked"; else bad "round12: concatenated docs SENT"; fi
+guard 'echo "{} {\"decision\":\"pass\"}"; exit 0'
+if ! sent12; then ok "round12: {} then pass doc => blocked"; else bad "round12: '{} {pass}' SENT"; fi
+guard 'echo "[{\"decision\":\"pass\"}]"; exit 0'
+if ! sent12; then ok "round12: array-wrapped pass => blocked"; else bad "round12: array pass SENT"; fi
+guard 'echo "{\"status\":\"clean\",\"decision\":\"pass\",\"reasons\":[]}"; exit 0'
+if sent12; then ok "round12: one clean line => sent"; else bad "round12: clean line blocked"; fi
 rm -f "$HK/sif-guard.sh"
 if SIF_ENABLED=1 SIF_REQUIRED=1 sent12; then bad "contract: missing guard + enabled+required was SENT"; else ok "contract: missing guard + enabled+required => blocked"; fi
 if SIF_ENABLED=1 sent12; then ok "contract: missing guard + enabled, not required => sent"; else bad "contract: missing guard + not required blocked"; fi

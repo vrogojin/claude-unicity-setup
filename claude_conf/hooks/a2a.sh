@@ -290,7 +290,9 @@ _a2a_sif_pass() {  # <exit-code> <stdout>
   local out="$2"
   [ -n "$out" ] || return 1
   case "$out" in *$'\n'*) return 1;; esac
-  [ "$(printf '%s' "$out" | jq -r 'if type=="object" then (.decision // "" | tostring) else "" end' 2>/dev/null)" = "pass" ]
+  # The WHOLE output must be exactly one JSON document (jq -s: a trailing `{`, a second document or any garbage fails the parse) and jq's own
+  # exit status is checked: a `pass` document followed by junk used to be accepted because only jq's stdout was compared.
+  printf '%s' "$out" | jq -e -s 'length==1 and (.[0]|type=="object") and .[0].decision=="pass"' >/dev/null 2>&1
 }
 # Is the sif guard configured enabled AND required? Same sources as sif-guard.sh (env > config.json). Used only when the guard script is missing.
 _a2a_sif_enabled_required() {

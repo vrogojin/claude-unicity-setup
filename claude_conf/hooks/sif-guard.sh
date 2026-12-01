@@ -100,10 +100,21 @@ command -v curl >/dev/null 2>&1 || _failmode "curl not available"
 # response. No predictable sibling paths, nothing inherits a lax umask, and the whole directory goes away on every exit path.
 SIF_DIR=""; SIF_CPID=""
 _sif_cleanup() {
-  [ -n "$SIF_CPID" ] && kill "$SIF_CPID" 2>/dev/null
+  if [ -n "$SIF_CPID" ]; then kill "$SIF_CPID" 2>/dev/null; wait "$SIF_CPID" 2>/dev/null; fi
   [ -n "$SIF_DIR" ] && rm -rf "$SIF_DIR" 2>/dev/null
 }
 trap _sif_cleanup EXIT
+# Stale sweep: a SIGKILLed run cannot clean up, so remove OLD private dirs it left (body + bearer config). Only real directories (not
+# symlinks) named exactly sif-guard.XXXXXX, owned by us, older than 60 minutes, directly inside our TMPDIR; never recursing through a symlink.
+_sif_sweep() {
+  local root="${TMPDIR:-/tmp}" d
+  [ -d "$root" ] || return 0
+  find "$root" -maxdepth 1 -type d -name 'sif-guard.??????' -user "$(id -u)" -mmin +60 2>/dev/null | while IFS= read -r d; do
+    [ -L "$d" ] && continue
+    case "${d##*/}" in sif-guard.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) rm -rf "$d" 2>/dev/null;; esac
+  done
+}
+_sif_sweep
 trap 'exit 130' INT
 trap 'exit 143' TERM
 SIF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sif-guard.XXXXXX" 2>/dev/null)" || { SIF_DIR=""; _failmode "cannot create a private temp directory"; }
@@ -137,18 +148,34 @@ SIF_CPID=""
 HTTP="$(cat "$SIF_DIR/status" 2>/dev/null)"
 case "$HTTP" in 2[0-9][0-9]) ;; *) _failmode "guard returned HTTP ${HTTP:-?}";; esac
 [ -s "$SIF_DIR/resp" ] || _failmode "empty guard response"
-jq -e 'type=="object" and (has("flagged") or has("blocked") or has("allowed") or has("safe") or has("action") or has("decision") or has("verdict"))' \
-  "$SIF_DIR/resp" >/dev/null 2>&1 || _failmode "guard response is not JSON with a recognised verdict field"
+# The body must be EXACTLY ONE JSON document (a stream like `{"flagged":true}\n{"flagged":false}` is rejected, never read as clean).
+jq -e -s 'length==1 and (.[0]|type=="object")' "$SIF_DIR/resp" >/dev/null 2>&1 || _failmode "guard response is not exactly one JSON object"
+# ONE jq program with explicit type handling: booleans for flagged/blocked/allowed/safe, strings for action/decision/verdict. Output is
+# `flag` (a genuine flag), `clean` (a recognised clean verdict) or `bad` (no verdict field, a wrong type or an unrecognised value). Only `flag`
+# quarantines unconditionally; `bad` and any jq error go through _failmode (required => quarantine, otherwise logged fail-open).
+VERDICT_CLASS="$(jq -r -s '
+  .[0] as $o
+  | ["flagged","blocked","allowed","safe"] as $bk
+  | ["action","decision","verdict"] as $sk
+  | [$bk[] | . as $k | select($o|has($k))] as $bp
+  | [$sk[] | . as $k | select($o|has($k))] as $sp
+  | if (($bp|length)+($sp|length))==0 then "bad"
+    elif ([$bp[] | . as $k | select(($o[$k]|type)!="boolean")] | length) > 0 then "bad"
+    elif ([$sp[] | . as $k | select(($o[$k]|type)!="string")] | length) > 0 then "bad"
+    elif (($o.flagged==true) or ($o.blocked==true) or ($o.allowed==false) or ($o.safe==false)
+          or (($o.action   // "")|ascii_downcase|test("^(block|deny|quarantine)$"))
+          or (($o.decision // "")|ascii_downcase|test("block|deny|quarantine"))
+          or (($o.verdict  // "")|ascii_downcase|test("block|unsafe|malicious|deny"))) then "flag"
+    elif ([ ($o.action // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|none|)$")|not)),
+            ($o.decision // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|approve|approved|)$")|not)),
+            ($o.verdict // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|benign|)$")|not)) ] | length) > 0 then "bad"
+    else "clean" end' "$SIF_DIR/resp" 2>/dev/null)" || VERDICT_CLASS="bad"
 RESP="$(cat "$SIF_DIR/resp")"
-
-# Liberal flag detection across plausible SIF response shapes (fail-closed reading:
-# the guard blocks on a flag).
-FLAGGED="$(echo "$RESP" | jq -r '
-  ((.flagged==true) or (.blocked==true) or (.allowed==false) or (.safe==false)
-   or ((.action   // "")|ascii_downcase=="block")
-   or ((.decision // "")|ascii_downcase|test("block|deny|quarantine"))
-   or ((.verdict  // "")|ascii_downcase|test("block|unsafe|malicious|deny")))
-' 2>/dev/null || echo "false")"
+case "$VERDICT_CLASS" in
+  flag|clean) ;;
+  *) _failmode "guard response has no recognised verdict (missing field, wrong type or unknown value)";;
+esac
+FLAGGED=false; [ "$VERDICT_CLASS" = flag ] && FLAGGED=true
 REASONS="$(echo "$RESP" | jq -r '[(.reasons // .rules // .categories // .labels // [])[]? | tostring] | join("|")' 2>/dev/null || echo "")"
 
 if [ "$FLAGGED" = "true" ]; then

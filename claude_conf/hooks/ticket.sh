@@ -62,8 +62,16 @@ _tk_b64url_enc() {
   fi
 }
 _tk_b64url_dec() {
-  if command -v basenc >/dev/null 2>&1; then basenc --decode --base64url 2>/dev/null
-  else node -e 'const s=require("fs").readFileSync(0).toString("latin1"); if(!/^[A-Za-z0-9_-]*={0,2}$/.test(s)||s.length%4!==0) process.exit(1); process.stdout.write(Buffer.from(s.replace(/-/g,"+").replace(/_/g,"/"),"base64"))' 2>/dev/null
+  # Both paths accept the same SAFE superset: whitespace/newlines are stripped BEFORE decoding (a wrapped or newline-terminated ticket),
+  # then the text must be strict padded base64url (alphabet [A-Za-z0-9_-], '=' only as 0-2 trailing pad chars, length % 4 == 0). GNU basenc
+  # alone would also accept concatenated padded chunks (YQ==YQ==); the shell check below rejects them on BOTH paths.
+  local s; s="$(tr -d ' \t\r\n')"
+  case "$s" in *[!A-Za-z0-9_=-]*) return 1;; esac
+  local core="${s%%=*}"; local pad="${s#"$core"}"
+  case "$pad" in ""|"="|"==") ;; *) return 1;; esac
+  [ $(( ${#s} % 4 )) -eq 0 ] || return 1
+  if command -v basenc >/dev/null 2>&1; then printf '%s' "$s" | basenc --decode --base64url 2>/dev/null
+  else printf '%s' "$s" | node -e 'const s=require("fs").readFileSync(0).toString("latin1"); process.stdout.write(Buffer.from(s.replace(/-/g,"+").replace(/_/g,"/"),"base64"))' 2>/dev/null
   fi
 }
 _tk_warn()   { echo "WARN(ticket): $*" >&2; }

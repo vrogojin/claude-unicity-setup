@@ -35,6 +35,7 @@ case "$SHIM_MODE" in
   flag) body='{"flagged":true,"reasons":["x"]}';; noverdict) body='{"hello":"world"}';;
   legacy) [ "$bad" = 1 ] && { code=401; body='{"error":"unauthorized"}'; } ;;
 esac
+[ -n "${SHIM_BODY+x}" ] && body="$SHIM_BODY"
 [ -n "$out" ] && printf '%s' "$body" > "$out" || printf '%s' "$body"
 printf '%s' "$wfmt" | grep -q http_code && printf '%s' "$code"
 exit 0
@@ -82,4 +83,32 @@ chk "200 flagged: quarantine, status flagged" '[ $rc = 10 ] && printf %s "$o" | 
 o="$(SIF_REQUIRED=1 SIF_GUARD_TOKEN=tok run legacy)"; rc=$?
 chk "old-curl shim (rejects -H @file) + token + required: still authenticates, passes clean" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"clean\"" >/dev/null'
 chk "token never on curl argv" '[ -s "$SHIM_LOG.argv" ] && ! grep -q "tok" "$SHIM_LOG.argv"'
+echo "── round 12: verdict typing, single document, stale sweep ──"
+bodyrun() { : > "$SHIM_LOG"; SHIM_MODE=200 SHIM_BODY="$1" PATH="$TMP/bin:$PATH" bash "$G" check --direction outbound <<< "x" 2>/dev/null; }
+NL=$'\n'
+for B in '{"verdict":"block","action":1}' '{"decision":{"label":"block"}}' '{"flagged":"true"}' '{"allowed":"false"}' \
+         '{"flagged":true}'"$NL"'{"flagged":false}' '{"flagged":false} {"flagged":true}' '[{"flagged":true}]' '{"flagged":false,"action":null}' '{"verdict":"suspicious-ish"}'; do
+  o="$(SIF_REQUIRED=1 bodyrun "$B")"; rc=$?
+  chk "required + unreadable verdict $(printf %s "$B" | tr '\n' ' ' | cut -c1-44): quarantine exit 10" '[ $rc = 10 ]'
+  o="$(bodyrun "$B")"; rc=$?
+  chk "not required + unreadable verdict: pass error-failopen (never clean)" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"error-failopen\"" >/dev/null'
+done
+for B in '{"flagged":true}' '{"verdict":"block"}' '{"action":"quarantine"}' '{"allowed":false}' '{"safe":false}' '{"decision":"deny"}' '{"blocked":true}'; do
+  o="$(bodyrun "$B")"; rc=$?
+  chk "genuine flag $B quarantines even when not required" '[ $rc = 10 ] && printf %s "$o" | jq -e ".status==\"flagged\"" >/dev/null'
+done
+for B in '{"flagged":false}' '{"allowed":true,"safe":true}' '{"decision":"allow"}' '{"verdict":"safe","flagged":false,"reasons":[]}'; do
+  o="$(SIF_REQUIRED=1 bodyrun "$B")"; rc=$?
+  chk "clean $B passes when required" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"clean\"" >/dev/null'
+done
+# stale sweep
+rm -rf "$TMP/tmp"; mkdir -p "$TMP/tmp"
+mkdir -p "$TMP/tmp/sif-guard.OLD123" "$TMP/tmp/sif-guard.NEW123" "$TMP/tmp/other.OLD123" "$TMP/tmp/sif-guard.OLD123x" "$TMP/victim"
+echo secret > "$TMP/tmp/sif-guard.OLD123/body"; echo keep > "$TMP/victim/f"; ln -s "$TMP/victim" "$TMP/tmp/sif-guard.LNK123"
+touch -t 202001010000 "$TMP/tmp/sif-guard.OLD123" "$TMP/tmp/other.OLD123" "$TMP/tmp/sif-guard.OLD123x"; touch -h -t 202001010000 "$TMP/tmp/sif-guard.LNK123" 2>/dev/null
+o="$(run 200)"
+chk "sweep removed the stale sif-guard dir" '[ ! -e "$TMP/tmp/sif-guard.OLD123" ]'
+chk "sweep kept a fresh sif-guard dir" '[ -d "$TMP/tmp/sif-guard.NEW123" ]'
+chk "sweep kept non-matching names (other prefix, wrong suffix length)" '[ -d "$TMP/tmp/other.OLD123" ] && [ -d "$TMP/tmp/sif-guard.OLD123x" ]'
+chk "sweep never followed a symlink" '[ -f "$TMP/victim/f" ] && [ -L "$TMP/tmp/sif-guard.LNK123" ]'
 [ "$FAIL" = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
