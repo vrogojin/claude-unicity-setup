@@ -76,7 +76,8 @@ function onDm(P, msg) {
 async function soak(label, N) {
   const P = mkProject(label);
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
-  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+  const wlog = [];   // worker log kept in memory (bounded) and dumped with the stuck records when a check fails
+  const w = new Worker({ project: P.project, cfg: lc.cfg, log: (m) => { wlog.push(`${new Date(realNow()).toISOString()} ${m}`); if (wlog.length > 5000) wlog.shift(); } });
   await w.start();
   let stop = false; const seen = {}; const peerIds = [];
   const pumper = (async () => { while (!stop) { try { await w.drain(); await w.pump(); } catch {} for (const id of peerIds) if (!seen[id] && P.ib.get(id)?.state === 'replied') seen[id] = realNow(); await sleep(40); } })();
@@ -146,6 +147,15 @@ async function soak(label, N) {
   ok(`${label}: stranger never woke a harness turn (turns == authorized only: ${wakeLog} == ${N})`, strangerWoke === 0 && wakeLog === N, `woke=${strangerWoke} turns=${wakeLog}`);
   ok(`${label}: stranger left at most ONE pending registry entry`, regPending <= 1, `pending=${regPending}`);
   ok(`${label}: stranger messages land in review/pending states, never queued`, recs(ids.stranger).every((r) => !r.stages?.queued && r.state !== 'replied'), JSON.stringify(strHist));
+  if (failed) {
+    for (const id of ids.peer) {
+      const r = P.ib.get(id); if (r && r.state === 'replied') continue;
+      const obs = P.ib.outboxList((o) => o.msgId === id).map((o) => ({ id: o.id, kind: o.kind, state: o.state, attempts: o.attempts, nextAttemptAt: o.nextAttemptAt, sendingAt: o.sendingAt, lastError: o.lastError, sentAt: o.sentAt }));
+      console.log(`  STUCK ${id.slice(-8)} state=${r?.state} stages=${JSON.stringify(Object.keys(r?.stages || {}))} events=${JSON.stringify((r?.events || []).slice(-6))} outbox=${JSON.stringify(obs)}`);
+      for (const l of wlog.filter((l) => obs.some((o) => l.includes(o.id.slice(0, 10))))) console.log(`    log: ${l}`);
+    }
+    for (const l of wlog.filter((l) => /error|lost|timeout|FAILED/i.test(l)).slice(-30)) console.log(`    log!: ${l}`);
+  }
   console.log(`  wall ${wall} ms (send phase ${tSendDone - t0} ms), latency p50 ${sum.latencyMs.p50} ms p95 ${sum.latencyMs.p95} ms max ${sum.latencyMs.max} ms`);
   void strangerPending; void TERMINAL;
   return sum;
