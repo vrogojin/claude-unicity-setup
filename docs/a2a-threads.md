@@ -675,10 +675,14 @@ applies that value to everyone, so older configs keep their meaning).
 
 **Registry reads.** The admission limits above are looked up in one registry snapshot (a single `list authorized` call per 10 s TTL). If a
 refresh fails, the last good snapshot keeps being served (stale-while-error) for up to 10 minutes, then the registry is treated as empty
-(fail closed). The refresh call is bounded (3 s timeout) and the next attempt is scheduled from the end of the failed call with an idle gap
-of at least 4x its duration, so a slow failing registry cannot monopolise the event loop. The **send check** (`canSendTo`) is different: it is
-uncached, so a revocation applies to the very next send, and it **fails closed** on a registry read failure (no stale snapshot is used; the
-queued message is held, not sent, and can be re-armed with a CLI resend once the registry reads again).
+(fail closed). The age cap (10 minutes from the last GOOD refresh) is checked on **every** access, including during the retry backoff, so an
+expired snapshot is never served again after one failed refresh. The refresh call is bounded (3 s timeout) and the next attempt is scheduled
+from the end of the failed call with an idle gap of `max(retryMs, min(4 x call duration, ttl))`, i.e. 4x the call duration capped at the 10 s
+TTL (about 3.3x for a call that timed out at 3 s), and at least `retryMs` (2 s), so a slow failing registry cannot monopolise the event loop.
+The **send check** (`canSendTo`) is different: it is uncached, has no backoff window (the next send re-reads), and it **fails closed** on a
+registry read failure (no stale snapshot is used). A read failure holds the queued message with the distinct reason `registry_unavailable`
+(not `recipient_not_authorized`); `a2a-thread.sh resend --tid <tid>` re-arms it once the registry reads again, and the CLI message names
+that command.
 
 "Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
 per TTL, not per author): a revocation or a new authorization takes effect within that TTL after a successful refresh. If the registry cannot be read (error, timeout or oversize output) the last good snapshot keeps being served and a revoked peer may keep authorized limits for up to 10 minutes (the stale cap); after that, or if there never was a good snapshot, all peers are treated as unauthorized (fail closed). A counts-only warning is logged once per failure streak and `registryRefreshFailures` / `registrySnapshotAgeMs` appear in `stats()`. An operator who sets only a plain key
@@ -758,7 +762,17 @@ converted like any queued item.
   message was queued gets nothing: the outbox record is `held` with `lastError: recipient_not_authorized`, the manifest recipient
   is marked `held` (see "Held recipients" below) and a log line is written. After re-authorizing, `a2a-thread.sh resend` re-arms exactly
   those held records, and only when `canSendTo(recipient)` is true again (a still-unauthorized one is left held, reported as
-  `recipient_not_authorized`, and never claimed). A record held by the outbound content guard is never re-armed this way. Legacy kinds (plain reply, receipt) are unaffected.
+  `recipient_not_authorized`, and never claimed). A record held by the outbound content guard is never re-armed this way.
+
+* **Outbound content guard on every text-carrying send.** Thread messages (`thread-msg`, the CLI send and every resend), plain
+  `a2a-send` messages and the worker's replies / CCs are screened with `sif-guard.sh check --direction outbound --principal <peer>
+  --source agent-comms` (body on stdin, never argv) by one shared helper, `lib/a2a-outbound-guard.mjs`. A send is allowed only if the guard
+  exits 0 and prints exactly one JSON line with `decision` = `pass`; any other outcome (quarantine/exit 10, crash, timeout, empty,
+  multi-line or unparseable output) blocks. If `sif-guard.sh` is missing the send is allowed only when sif is not both enabled and required
+  (a fresh install without sif config still sends). A blocked message is recorded as an outbox record `held` with
+  `lastError: content_guard_quarantine` (visible in `a2a-doctor` as `outbox_held`), the thread recipient is marked `held`, the CLI prints a
+  "NOT SENT" message and exits 2. Control traffic (`a2a.thread.sync|batch`, receipts) carries ids and stage names only and is not screened.
+  Legacy kinds (plain reply, receipt) are unaffected.
 * **One outbox claim protocol.** The worker pump and the CLI both claim a record by moving `pending` to `sending` with `sendingAt` and a
   `claimToken` inside the per-record lock, then verify their token won. A `sending` claim older than 120 s belongs to a crashed
   sender and is reclaimed by either side. A concurrent worker and CLI therefore send a record exactly once. A send tries each relay

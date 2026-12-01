@@ -33,6 +33,9 @@ ok(reg.health().registrySnapshotAgeMs > 10000, 'snapshot age reported');
 
 t += 700000;
 ok(reg.status(hex(1)).authorized === false, 'stale snapshot older than the cap fails closed');
+ok(reg.status(hex(1)).authorized === false && reg.authorizedKeys().size === 0, 'second lookup at the SAME time (retry backoff) stays closed: no stale grants regained');
+t += 500;
+ok(reg.status(hex(1)).authorized === false, 'and still closed inside the backoff window after more time passes');
 
 rmSync(mode); t += 2500;
 ok(reg.status(hex(1)).authorized === true && reg.status(hex(200)).authorized === false, 'recovery after the registry returns (retry sooner than a TTL); revoked peer dropped');
@@ -49,8 +52,10 @@ ok(reg.status(hex(2)).authorized === false && reg.status(hex(1)).authorized === 
   ok(can(hex(1)) === false, 'send check fails closed at once when the registry read fails');
   await new Promise((r) => setTimeout(r, 2500));
   ok(can(hex(1)) === false, 'send check still closed 2.5 s later (no stale snapshot on the send path)');
-  rmSync(m2); await new Promise((r) => setTimeout(r, 2200));
-  ok(can(hex(1)) === true, 'send check recovers once the registry reads again');
+  ok(can.check(hex(1)).reason === 'registry_unavailable', 'a read failure is reported as registry_unavailable, not recipient_not_authorized');
+  rmSync(m2);
+  ok(can(hex(1)) === true, 'send check recovers on the very next call once the registry reads again (no backoff window)');
+  ok(can.check(hex(9)).reason === 'recipient_not_authorized', 'an unknown peer on a healthy registry is recipient_not_authorized');
 }
 // ---- a slow failing registry cannot hog the event loop ----
 {

@@ -97,6 +97,7 @@ a reply wakes one turn that is told it is terminal and must not respond ⇒ no a
 * Intake classification is the existing default-deny flow. Wake additionally requires `a2a-wake.json enabled`,
   a DM with a canonical id, the capability (`chat`, or the requested `skill` which must be granted) and the optional
   `peers` allowlist. Anything else keeps the legacy work-item path. Exactly **one owner** per item.
+* Outbound content guard: every peer-visible text we send (worker replies and CCs, thread messages, plain `a2a-send`) goes through `lib/a2a-outbound-guard.mjs` (`sif-guard.sh check --direction outbound`, body on stdin). Only exit 0 plus exactly one JSON line `decision:"pass"` allows the send; anything else holds the outbox record as `content_guard_quarantine` (never silently dropped, shown by `a2a-doctor`). Missing guard script: allowed unless sif is enabled and required.
 * Re-checked at dispatch against the live registry (revocation/narrowing/recipient/allowlist).
 * Peer text is data: fenced, labelled untrusted, delivered on **stdin** (never argv/shell). The harness binary, workspace,
   session and model come only from local config. Config validation **refuses** `bypassPermissions`,

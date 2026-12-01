@@ -590,6 +590,26 @@ await t('15. a held reply_cc (msgId = reply mid, no inbox record) does not end t
   assert.equal(P.sent().length, 1, 'the later record was still sent'); assert.equal(P.sent()[0].to, P1.hex);
 });
 
+await t('15b. worker screens thread-msg too; a silent/empty guard output blocks (shared contract); receipts and thread-ctl stay unscreened', async () => {
+  const P = mkProject({ authorize: [P1, P2] }); sifStub(P);
+  const w = await mkWorker(P);
+  const th = { tid: 'a'.repeat(64), v: 1 };
+  try {
+    P.ib.outboxPut({ id: 'c1'.repeat(16), kind: 'thread-msg', to: P2.hex, convId: 'a'.repeat(64), msgId: 'e'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(64), text: 'EVIL tm', thread: th }) });
+    await w.pump();
+    assert.equal(P.ib.outboxList((o) => o.id === 'c1'.repeat(16))[0].state, 'held');
+    assert.equal(P.ib.outboxList((o) => o.id === 'c1'.repeat(16))[0].lastError, 'content_guard_quarantine');
+    assert.equal(P.sent().length, 0);
+    // a guard that prints nothing (exit 0) is no longer a pass
+    writeFileSync(join(P.hooks, 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\nexit 0\n', { mode: 0o755 });
+    P.ib.outboxPut({ id: 'c2'.repeat(16), kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'y', text: 'fine' }) });
+    P.ib.outboxPut({ id: 'c3'.repeat(16), kind: 'receipt', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id: 'z', stage: 'received' }) });
+    await w.pump();
+    assert.equal(P.ib.outboxList((o) => o.id === 'c2'.repeat(16))[0].state, 'held', 'empty guard output blocks a reply');
+    assert.equal(P.ib.outboxList((o) => o.id === 'c3'.repeat(16))[0].state, 'sent', 'receipts are not screened');
+  } finally { w.stop(); }
+});
+
 await t('16. outbox claim: worker and a racing second sender send each record exactly once; a crashed sender\'s stale claim is reclaimed', async () => {
   const P = mkProject({ authorize: [P1] });
   const ids = [];
