@@ -103,7 +103,7 @@ systemctl --user list-units 'unicity-a2a-*' 2>/dev/null          # systemd units
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"
 node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ" | head -20    # current state (DEGRADED is normal before the upgrade). A clone older than the durable-intake work has no doctor: skip it.
 ```
-Write down: which supervisors exist (systemd units, a `supervise` loop, the host bridge, Claude sessions in `$PROJ`), whether the daemon and worker run, whether `a2a-wake.json` exists (and its `harness`), and the other projects whose daemons use this clone.
+Lines that name **another project's** daemon belong to that project: leave them alone until you upgrade it (the host **bridge** is the exception: it supervises every registered project, see step 2). Write down: which supervisors exist (systemd units, a `supervise` loop, the host bridge, Claude sessions in `$PROJ`), whether the daemon and worker run, whether `a2a-wake.json` exists (and its `harness`), and the other projects whose daemons use this clone.
 On a host where the clone serves **several projects**, upgrade them one after another with steps 1–6, never in parallel.
 
 ### 1. Snapshot (the only way to undo a mistake exactly)

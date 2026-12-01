@@ -407,6 +407,11 @@ await t('doctor: thread feature disabled -> no thread section', () => {
   const d = P.doctor(); assert.equal(d.rep.threads, undefined);
 });
 
+await t('doctor reports which framework release this clone is (package.json version, optional git revision)', () => {
+  const d = JSON.parse(spawnSync('node', [join(REPO, 'lib/a2a-doctor.mjs'), '--project', mkProject().project, '--json'], { encoding: 'utf-8', timeout: 60000 }).stdout || '{}');
+  assert.match(d.version.release, /^\d+\.\d+\.\d+$/); assert.equal(d.version.release, JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf-8')).version);
+});
+
 // ---------------------------------------------------------------- daemon backfill marker
 await t('consumeBackfillRequest: takes marker atomically, validates since, rate-limits, never throws', () => {
   const root = join(TMP, 'bf'); mkdirSync(join(root, 'threads'), { recursive: true });
