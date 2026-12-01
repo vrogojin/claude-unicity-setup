@@ -849,5 +849,51 @@ await t('23. holdUnauthorized marks the manifest recipient `held` (falls back to
   }
 });
 
+// ---------------------------------------------------------------------------------------------------- round 12
+await t('R12-1. a pending plain-msg the guard blocks is held by the worker pump, never sent (plain-msg is a guarded kind)', async () => {
+  const P = mkProject({ authorize: [P1] }); sifStub(P);
+  const w = await mkWorker(P);
+  try {
+    const id = 'f1'.repeat(16);
+    P.ib.outboxPut({ id, kind: 'plain-msg', to: P1.hex, convId: id, msgId: id, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id, text: 'EVIL plain' }) });
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'content_guard_quarantine');
+  } finally { w.stop(); }
+});
+
+await t('R12-2. registry READ failure holds a thread record as registry_unavailable (re-armable); a readable registry that lacks the peer stays recipient_not_authorized', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const w = await mkWorker(P);
+  try {
+    const th = { tid: 'a'.repeat(64), v: 1 }; const id = 'f2'.repeat(16); const regf = join(P.project, '.claude/agent/agent-registry.json'); const good = readFileSync(regf, 'utf-8');
+    P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: th.tid, msgId: 'e'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(64), text: 'hello', thread: th }) });
+    writeFileSync(regf, '{ this is not json');
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'registry_unavailable');
+    writeFileSync(regf, good);
+    const id2 = 'f3'.repeat(16); const P9 = mkKey('9');
+    P.ib.outboxPut({ id: id2, kind: 'thread-msg', to: P9.hex, convId: th.tid, msgId: 'd'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'd'.repeat(64), text: 'hello', thread: th }) });
+    await w.pump();
+    assert.equal(obOf(P, id2).state, 'held'); assert.equal(obOf(P, id2).lastError, 'recipient_not_authorized');
+  } finally { w.stop(); }
+});
+
+await t('R12-3. 30 queued records against a hanging guard do not freeze the event loop or another peer\'s wake', async () => {
+  const P = mkProject({ authorize: [P1, P2] });
+  writeFileSync(join(P.hooks, 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\nsleep 9\necho \'{"decision":"pass"}\'\n', { mode: 0o755 });
+  const w = await mkWorker(P);
+  let pumpP; let max = 0; let last = Date.now(); const iv = setInterval(() => { const n = Date.now(); max = Math.max(max, n - last); last = n; }, 25);
+  try {
+    for (let i = 0; i < 30; i++) { const id = (i.toString(16).padStart(2, '0')).repeat(16); P.ib.outboxPut({ id, kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id, text: `r${i}` }) }); }
+    pumpP = w.pump(); await sleep(150);
+    const g = genesis(P2, [SELFX, P2.hex], [SELFX], { text: 'CHALLENGE:other-peer', topic: 'T2' });
+    const id = recvT(P, P2, g);
+    const t0 = Date.now(); let ok = false;
+    while (Date.now() - t0 < 4000) { await w.drain(); if (P.ib.get(id).stages.finished) { ok = true; break; } await sleep(60); }
+    assert.ok(ok, 'the second peer\'s message was woken and finished while the guard hung');
+    assert.ok(max < 500, `event loop stalled ${max} ms`);
+  } finally { clearInterval(iv); w.stop(); if (pumpP) await pumpP.catch(() => {}); }
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
