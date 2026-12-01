@@ -57,8 +57,8 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   while its lease is valid, and an award enrols its winner only while the awarding coordinator's lease is valid (teams created before this
   release count their legacy roster and task assignees). A lease claim, result or progress from a not-yet-member is held (50 events, 5 per
   sender, 7 days; a dissolved team holds nothing) and replayed on the same membership rule after re-checking that the sender is still
-  authorized in our registry with the verb's capability, so a denied or revoked sender is dropped. Broadcast verbs go only to roster peers
-  authorized in our own registry (a registry failure sends nothing and is retryable); directed and coordinator-bound sends are unchanged.
+  authorized in our registry with the verb's capability, so a denied or revoked sender is dropped. Only canonical-key roster tokens are adopted. An award from a coordinator whose lease lapsed is not applied for a third party. Broadcast verbs go only to roster peers
+  authorized by exact key in our own registry (a registry that fails `registry-ok` sends nothing and is retryable; one failing recipient no longer fails a broadcast another recipient got); directed and coordinator-bound sends are unchanged.
   Takeover by a member after expiry works but is manual (`claim-coord`); the new coordinator accepts results for its predecessor's awards.
   Team events are deduplicated by (sender key, envelope id). Progress/result are accepted only from the task's assignee. Bids must be plain
   numbers 0..1000000 (a bad score used to count as 0) and auto-award considers members only; awarding a non-member needs
@@ -68,7 +68,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   slice of the pending list (`AR_PENDING_RESERVE`, `AR_PENDING_RESERVE_MIN_AGE`) reduces, but does not eliminate, the chance that a flood displaces a genuine
   new contact. The commands work from any shell (the project is derived from the registry location).
 * Thread limits check authorization from one registry snapshot per 10 s (a hostile author count no longer stalls the worker; a large
-  registry or a failing refresh keeps the last good snapshot for up to 10 minutes), and the 30-day thread window counts our receipt time,
+  registry or a failing refresh keeps the last good snapshot for up to 10 minutes), the thread send check fails closed on a registry read failure, and the 30-day thread window counts our receipt time,
   not the sender's signed timestamp.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);

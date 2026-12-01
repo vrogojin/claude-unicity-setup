@@ -157,6 +157,22 @@ _tc_is_member() {  # <team> <npub>
     ([.coordinatorNpub // ""] + (.memberNpubs // []) + ((.members // []) | map(.npub? // empty | select(type=="string")))) | index($n) != null' >/dev/null 2>&1 && return 0
   team_tasks "$1" 2>/dev/null | jq -e --arg n "$2" '[.[] | select((.assigneeNpub // "") == $n)] | length > 0' >/dev/null 2>&1
 }
+# Roster tokens that may be resolved through the registry: ONLY canonical keys (lowercase bech32 npub1... or 64-hex). `status` also
+# resolves names / 8+-hex prefixes, so a coordinator-announced token like "carol" must never count as an authorized peer.
+_tc_key_tok() { [[ "${1:-}" =~ ^npub1[02-9ac-hj-np-z]{58}$ ]] || [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]]; }
+# Registry usable? `agent-registry.sh registry-ok` exits 5 when the file is unreadable/corrupt or node cannot decode keys. Any other
+# status (0, or non-zero from an older registry that lacks the subcommand) counts as usable (back-compat).
+_tc_registry_unavailable() {
+  [ -f "$TC_REGISTRY" ] || return 0
+  local rc; bash "$TC_REGISTRY" registry-ok >/dev/null 2>&1; rc=$?
+  [ "$rc" = 5 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]
+}
+# Exact-key authorization lookup (no name/prefix resolution): 0 = an AUTHORIZED registry entry for exactly that key.
+_tc_key_authorized() {
+  _tc_key_tok "${1:-}" || return 1
+  local o; o="$(bash "$TC_REGISTRY" get-authorized "$1" 2>/dev/null)" || return 1
+  [ -n "$o" ] && [ "$o" != '{}' ]
+}
 # The member list a coordinator announces (heartbeat / award / snapshot): coordinator + memberNpubs + legacy roster + ourselves.
 # Bounded; only safe identity tokens.
 _tc_member_list() {  # <team> -> JSON array
@@ -726,13 +742,14 @@ team_emit() {
         # EGRESS: the roster can contain keys a remote coordinator announced. Only peers AUTHORIZED in OUR registry receive a broadcast,
         # so a remote coordinator cannot direct our knowledge/claims/results to arbitrary third parties. An unavailable registry =
         # nothing sent (non-zero, retry-able), never an unfiltered broadcast.
-        local _st _skipped=0
+        local _skipped=0 _bad=0
+        if _tc_registry_unavailable; then echo "ERROR(team_emit): registry unavailable — '$kind' broadcast NOT sent (retry)" >&2; return 3; fi
         while IFS= read -r n; do
           [ -n "$n" ] && [ "$n" != "$_me" ] || continue
-          _st="$(bash "$TC_REGISTRY" status "$n" 2>/dev/null)" || _st=""
-          if [ -z "$_st" ]; then echo "ERROR(team_emit): registry unavailable — '$kind' broadcast NOT sent (retry)" >&2; return 3; fi
-          if [ "$_st" = authorized ]; then recips+=("$n"); else _skipped=$((_skipped+1)); fi
+          if ! _tc_key_tok "$n"; then _bad=$((_bad+1)); continue; fi
+          if _tc_key_authorized "$n"; then recips+=("$n"); else _skipped=$((_skipped+1)); fi
         done < <(_tc_member_list "$id" | jq -r '.[]')
+        [ "$_bad" -gt 0 ] && echo "team_emit: $_bad roster token(s) are not keys — skipped for $kind" >&2
         [ "$_skipped" -gt 0 ] && echo "team_emit: $_skipped roster member(s) not authorized in this registry — skipped for $kind" >&2;;
     esac
   fi
@@ -764,7 +781,7 @@ team_emit() {
       [ "$dec" = "quarantine" ] && { echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); continue; }
     fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
-      printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"
+      printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     # SECURITY: pipe the envelope via STDIN, never argv, so a body is never exposed on
     # `ps` / /proc/<pid>/cmdline during the send window (matches rc_emit).
     elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
@@ -773,7 +790,8 @@ team_emit() {
       printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1))
     fi
   done
-  [ "$fail" -gt 0 ] && return 1
+  # One failing recipient must not fail the whole broadcast while others got it: rc 0 when at least one send went out.
+  if [ "$fail" -gt 0 ]; then [ "$sent" -gt 0 ] && return 0; return 1; fi
   return 0
 }
 _tc_sphere_helper() {
@@ -869,6 +887,7 @@ _tc_hold_event() {
 # Is the sender of a held entry STILL authorized with the capability its verb needs?  0 yes · 1 no (drop) · 2 registry unavailable (keep).
 _tc_held_authz() {  # <key-or-npub> <capability>
   [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+  _tc_registry_unavailable && return 2
   local st; st="$(bash "$TC_REGISTRY" status "$1" 2>/dev/null)" || return 2
   [ -n "$st" ] || return 2
   [ "$st" = authorized ] || return 1
@@ -925,7 +944,12 @@ _tc_adopt_announced() {  # <team> <env> <sender>
   _tc_is_coord "$team" "$from" || return 0
   [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ] || return 0
   local n mems=()
-  while IFS= read -r n; do [ -n "$n" ] && mems+=("$n"); done < <(jq -r '.payload.members // [] | if type=="array" then .[0:200][] else empty end | select(type=="string")' <<<"$env" 2>/dev/null)
+  local bad=0
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    if _tc_key_tok "$n"; then mems+=("$n"); else bad=$((bad+1)); fi
+  done < <(jq -r '.payload.members // [] | if type=="array" then .[0:200][] else empty end | select(type=="string")' <<<"$env" 2>/dev/null)
+  [ "$bad" -gt 0 ] && echo "team: $bad announced roster token(s) on team $team are not keys — dropped" >&2
   [ "${#mems[@]}" -gt 0 ] && { _tc_member_add "$team" "${mems[@]}" || return 1; }
   return 0
 }
@@ -1146,7 +1170,10 @@ team_ingest_award() {  # worker side: accept an award for us (epoch-fenced; coor
   _tc_adopt_announced "$team" "$env" "$from" || return 1
   # ...but only while that coordinator's lease is CURRENTLY valid: a lapsed coordinator's award still records the task mirror, it can
   # no longer enrol third parties as members.
-  if [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ]; then _tc_member_add "$team" "$assignee" || return 1; fi
+  # An award from a coordinator whose lease has LAPSED is not applied for a third party at all: the assignee field makes
+  # _tc_is_member count the winner as a member, so recording it would enrol anyone the lapsed coordinator names.
+  if [ "$(team_lease_status "$team" | awk '{print $1}')" = "valid" ]; then _tc_member_add "$team" "$assignee" || return 1
+  elif [ "$assignee" != "$me" ]; then echo "AWARD ignored: coordinator lease not valid (no enrolment)"; return 0; fi
   ep="$(jq -r '.payload.lease.epoch // .epoch // 1' <<<"$env")"; _tc_uint "$ep" || ep=1
   if [ "$assignee" != "$me" ]; then
     _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded-other" | .assigneeNpub=$assignee) else . end' \

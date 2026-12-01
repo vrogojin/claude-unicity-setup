@@ -734,5 +734,67 @@ printf '%s' "[{\"skey\":\"$(tcf _tc_sender_token "$ID_BOB"):b-res\",\"from\":\"$
 I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"kb.publish",team:"r9i",id:"kb-9i",lamport:7,payload:{fact:"f"}}')" >/dev/null
 chk "r9i: an assignee-only member's held result replays (same predicate as the hold check)" '[ "$(tc tasks r9i | jq -r ".[0].state")" = submitted ]'
 
+# ── ROUND 10: lapsed-coordinator award enrols nobody via the task mirror; registry-unavailable handling; roster tokens must be keys ──
+echo "── r10 award mirror / registry-ok / roster tokens / partial broadcast ──"
+# 1. the reviewer's repro: the award from a coordinator whose lease lapsed must not make the winner a member (task assignee counted)
+tc join --team r10a --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r10a",task:"t1",epoch:1,id:"cfp1",lamport:1,payload:{subject:"s"}}')" >/dev/null
+expire r10a
+I "$ID_ALICE" "$(jq -nc --arg c "$N_DAN" '{a2a:"1",kind:"task.award",team:"r10a",task:"t1",epoch:1,id:"aw1",lamport:2,payload:{assigneeNpub:$c,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
+chk "r10a: a lapsed coordinator's award leaves its winner NOT a member (task mirror carries no assignee)" '! tcf _tc_is_member r10a "$N_DAN" && [ "$(tc tasks r10a | jq -r "[.[]|select((.assigneeNpub // \"\")==\"$N_DAN\")]|length")" = 0 ]'
+EXPR10="$(tcf _tc_iso_plus_hours 2)"
+I "$ID_DAN" "$(jq -nc --arg x "$EXPR10" --arg h "$N_DAN" '{a2a:"1",kind:"coord.lease",team:"r10a",epoch:2,id:"dclaim",lamport:4,payload:{holderNpub:$h,epoch:2,expiresAt:$x}}')" >/dev/null
+chk "r10a: ...so that winner cannot claim the lapsed lease at epoch 2" '[ "$(tc get r10a | jq -r .coordinatorNpub)" = "$N_ALICE" ]'
+# the legit flow is unchanged: an award under a VALID lease records the mirror and enrols the winner
+tc join --team r10b --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc '{a2a:"1",kind:"task.cfp",team:"r10b",task:"t1",epoch:1,id:"cfp1",lamport:1,payload:{subject:"s"}}')" >/dev/null
+I "$ID_ALICE" "$(jq -nc --arg c "$N_DAN" '{a2a:"1",kind:"task.award",team:"r10b",task:"t1",epoch:1,id:"aw1",lamport:2,payload:{assigneeNpub:$c,lease:{epoch:1,expiresAt:"2099-01-01T00:00:00Z"}}}')" >/dev/null
+chk "r10b: an award under a valid lease still enrols the winner and mirrors the task" 'tcf _tc_is_member r10b "$N_DAN" && [ "$(tc tasks r10b | jq -r ".[0].assigneeNpub")" = "$N_DAN" ]'
+
+# 2. registry-ok: an unavailable registry keeps held entries and fails the broadcast retry-ably (status ALWAYS exits 0)
+STUBREG="$TMP/stubreg.sh"
+cat > "$STUBREG" <<EOS
+#!/bin/bash
+case "\$1" in
+  registry-ok) [ -e "$TMP/stub-bad" ] && exit 5; exit 0;;
+  *) exec bash "$HOOKS/agent-registry.sh" "\$@";;
+esac
+EOS
+tc create r10c g >/dev/null; tc add-member --team r10c --npub "$N_CAROL" >/dev/null
+touch "$TMP/stub-bad"
+OUT10="$(bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; team_emit r10c "{\"kind\":\"kb.publish\",\"team\":\"r10c\",\"payload\":{}}"' _ "$TC" "$STUBREG" 2>&1)"; RC10=$?
+chk "r10c: registry-ok failing => broadcast not sent, rc 3 (retryable)" '[ "$RC10" = 3 ] && ! grep -q "DRY-RUN send" <<<"$OUT10"'
+bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; _tc_held_authz "$3" knowledge-share' _ "$TC" "$STUBREG" "$ID_CAROL"; HRC=$?
+chk "r10c: _tc_held_authz returns 2 (keep the held entry) when the registry is unavailable" '[ "$HRC" = 2 ]'
+rm -f "$TMP/stub-bad"
+OUT10="$(bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; team_emit r10c "{\"kind\":\"kb.publish\",\"team\":\"r10c\",\"payload\":{}}"' _ "$TC" "$STUBREG" 2>&1)"; RC10=$?
+chk "r10c: registry healthy again => the broadcast goes out" '[ "$RC10" = 0 ] && grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT10"'
+# a held entry survives a registry hiccup during replay
+tc create r10h g >/dev/null; T10="$(tc task-add --team r10h --subject w | tail -1)"
+jq --arg b "$N_BOB" '.[0].state="awarded" | .[0].assigneeNpub=$b' "$(tdir r10h)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r10h)/tasks.json"
+printf '%s' "[{\"skey\":\"$(tcf _tc_sender_token "$ID_BOB"):b-res\",\"from\":\"$N_BOB\",\"fp\":\"$ID_BOB\",\"ts\":$(date -u +%s),\"env\":{\"a2a\":\"1\",\"kind\":\"task.result\",\"team\":\"r10h\",\"task\":\"$T10\",\"epoch\":1,\"id\":\"b-res\",\"lamport\":9,\"payload\":{\"summary\":\"x\"}}}]" > "$(tdir r10h)/held.json"
+touch "$TMP/stub-bad"
+bash -c '. "$1" >/dev/null 2>&1; TC_REGISTRY="$2"; team=r10h; _tc_team_locked r10h _tc_reeval_held' _ "$TC" "$STUBREG" >/dev/null 2>&1
+chk "r10h: a held event is KEPT (not dropped) while the registry is unavailable" '[ "$(jq length "$(tdir r10h)/held.json")" = 1 ]'
+rm -f "$TMP/stub-bad"
+
+# 3. roster tokens must be keys: a name / hex prefix announced by a coordinator is never an authorized recipient
+bash "$RGS" set-name "$ID_CAROL" carol >/dev/null 2>&1 || true
+tc create r10d g >/dev/null; tc add-member --team r10d --npub carol >/dev/null; tc add-member --team r10d --npub 22222222 >/dev/null; tc add-member --team r10d --npub "$N_CAROL" >/dev/null
+OUT10="$(tcf team_emit r10d '{"kind":"kb.publish","team":"r10d","payload":{}}' 2>&1)"; RC10=$?
+chk "r10d: name / hex-prefix roster tokens receive nothing; the real key does; rc 0" '[ "$RC10" = 0 ] && grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT10" && ! grep -q "send → carol" <<<"$OUT10" && ! grep -q "send → 22222222" <<<"$OUT10"'
+# adoption drops non-key tokens
+tc join --team r10e --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 1 >/dev/null 2>&1
+I "$ID_ALICE" "$(jq -nc --arg x "$EXPR10" --arg h "$N_ALICE" --arg c "$N_CAROL" '{a2a:"1",kind:"coord.lease",team:"r10e",epoch:1,id:"hb",lamport:3,payload:{holderNpub:$h,epoch:1,expiresAt:$x,members:["carol","22222222",$c]}}')" >/dev/null
+chk "r10e: announced roster keeps keys, drops name / prefix tokens" 'tc get r10e | jq -e --arg c "$N_CAROL" "(.memberNpubs|index(\$c)!=null) and (.memberNpubs|index(\"carol\")==null) and (.memberNpubs|index(\"22222222\")==null)" >/dev/null'
+# 4. one failing recipient does not fail the broadcast when another got it
+FH="$TMP/fh/lib/sphere-helper.mjs"; mkdir -p "$TMP/fh/lib"
+printf 'const t=process.argv[3]; if (process.env.FAIL_TO && process.env.FAIL_TO.split(",").includes(t)) process.exit(1); process.exit(0);\n' > "$FH"
+tc create r10f g >/dev/null; tc add-member --team r10f --npub "$N_CAROL" >/dev/null; tc add-member --team r10f --npub "$N_ALICE" >/dev/null
+OUT10="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE" tcf team_emit r10f '{"kind":"kb.publish","team":"r10f","payload":{}}' 2>&1)"; RC10=$?
+chk "r10f: a failing recipient is logged but a delivered one makes the broadcast rc 0" '[ "$RC10" = 0 ] && grep -q "sent → $N_CAROL" <<<"$OUT10" && grep -q "FAILED send → $N_ALICE" <<<"$OUT10"'
+OUT10="$(TEAM_DRY_RUN=0 TEAM_SPHERE_HELPER="$FH" FAIL_TO="$N_ALICE,$N_CAROL" tcf team_emit r10f '{"kind":"kb.publish","team":"r10f","payload":{}}' 2>&1)"; RC10=$?
+chk "r10f: every recipient failing => rc 1" '[ "$RC10" = 1 ]'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi

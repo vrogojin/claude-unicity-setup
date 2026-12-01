@@ -141,7 +141,7 @@ AGENT_REGISTRY_FILE="$(_ar_registry_path)"
 _ar_project_root() {
   if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then printf '%s' "$CLAUDE_PROJECT_DIR"; return 0; fi
   local d p
-  d="$(cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd -P || true)"
+  d="$(cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd || true)"   # LOGICAL path (no -P): a symlinked .claude/agent must not move the root to the link target
   if [ -n "$d" ] && [ "$(basename "$d")" = agent ]; then
     p="$(dirname "$d")"
     if [ "$(basename "$p")" = .claude ]; then dirname "$p"; return 0; fi
@@ -545,6 +545,18 @@ _ar_cli() {
   case "$cmd" in
     path) printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
     ensure) _ar_ensure && printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
+    registry-ok)
+      # exit 0 + "ok": registry absent (= empty registry) or readable, valid JSON of the expected shape AND node available.
+      # exit 5 + reason (keywords only, no content) otherwise: callers treat non-zero as "retry later", never as "empty".
+      local rf="$AGENT_REGISTRY_FILE"
+      command -v node >/dev/null 2>&1 || { echo "registry-unavailable: node missing"; return 5; }
+      if [ -e "$rf" ] || [ -L "$rf" ]; then
+        [ -f "$rf" ] && [ -r "$rf" ] || { echo "registry-unavailable: unreadable"; return 5; }
+        jq -e '(type=="object") and ((.agents // null)|type=="object")' "$rf" >/dev/null 2>&1 \
+          || { echo "registry-unavailable: corrupt or wrong shape"; return 5; }
+      fi
+      echo ok
+      ;;
     caps) printf '%s\n' "$AGENT_CAPABILITIES" ;;
     caps-destructive) printf '%s\n' "$AGENT_CAPS_DESTRUCTIVE" ;;
 
@@ -875,6 +887,8 @@ Usage: agent-registry.sh <command> [args]
 
   path                                   Print resolved registry file path
   ensure                                 Create empty default-deny registry if missing
+  registry-ok                            exit 0 + "ok" if the registry is absent (empty) or valid and node is available;
+                                         exit 5 + reason if unreadable/corrupt/node missing (callers: non-zero = retry later)
   caps                                   List the capability enum
   caps-destructive                       List capabilities that still need owner-confirm
   get <query>                            Print the matching entry (pubkey|npub|name|hex-prefix)

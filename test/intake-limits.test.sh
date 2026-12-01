@@ -322,6 +322,44 @@ term9 authorize "$H9" chat --owner >/dev/null 2>"$TMP/auth9.err"
 chk "9: terminal authorize re-queued the held record (received) and said so" '[ "$(inbox state "$(hex 7005)")" = received ] && grep -q "re-queued 1 held" "$TMP/auth9.err"'
 chk "9: doctor fix text carries a CLAUDE_PROJECT_DIR prefix / --project so it works from any shell" 'printf "%s" "$DOC" | jq -e "[.degraded[] | select(.code == \"pending_cap_held\")][0].fix | contains(\"CLAUDE_PROJECT_DIR=\")" >/dev/null'
 
+# ───────────── 10. symlinked .claude/agent + no CLAUDE_PROJECT_DIR: root must stay the LOGICAL project (not the link target's parent) ─────────────
+echo; echo "── 10. held/requeue-held with a symlinked .claude/agent dir (CLAUDE_PROJECT_DIR unset) ──"
+mk_project sym
+mkdir -p "$TMP/sym/target"; mv "$P/.claude/agent" "$TMP/sym/target/agent"; ln -s "$TMP/sym/target/agent" "$P/.claude/agent"
+export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"
+jq --arg h "$REPO/lib/sphere-helper.mjs" '.transport.helper_path = $h' "$P/.claude/agent/config.json" > "$P/.claude/agent/config.json.n" && mv "$P/.claude/agent/config.json.n" "$P/.claude/agent/config.json"
+inbox() { node "$REPO/lib/a2a-inbox.mjs" "$@" --project "$P"; }
+export AR_MAX_PENDING=1
+send10() { jq -nc --arg id "$1" --arg pk "$2" --arg b "$3" '{id:$id,pubkey:$pk,content:$b,type:"dm"}' > "$TMP/in10.json"; inbox put < "$TMP/in10.json" >/dev/null; bash "$HK/on-dm.sh" < "$TMP/in10.json" 2>>"$TMP/err10.txt"; }
+send10 "$(hex 9000)" "$(hex 901)" "first"; send10 "$(hex 9001)" "$(hex 902)" "second"
+H10="$(hex 902)"
+term10() { ( cd "$TMP" && env -u CLAUDE_PROJECT_DIR -u AGENT_REGISTRY_FILE -u TEAM_SPHERE_HELPER -u A2A_INBOX_CLI AGENT_REGISTRY_FILE="$P/.claude/agent/agent-registry.json" bash "$HK/agent-registry.sh" "$@" ); }
+chk "10: before: the second sender's record is held (review)" '[ "$(inbox state "$(hex 9001)")" = review ]'
+chk "10: terminal 'held' lists the sender through the symlinked agent dir" 'term10 held | jq -e --arg k "$H10" "any(.[]; .pubkey == \$k)" >/dev/null'
+term10 authorize "$H10" chat --owner >/dev/null 2>"$TMP/auth10.err"
+chk "10: authorize re-queued the held record (received)" '[ "$(inbox state "$(hex 9001)")" = received ] && grep -q "re-queued 1 held" "$TMP/auth10.err"'
+unset AR_MAX_PENDING
+
+# ───────────── 11. registry-ok ─────────────
+echo; echo "── 11. registry-ok: absent = ok; corrupt/unreadable/node-missing = exit 5 ──"
+mk_project rok
+RO() { bash "$HK/agent-registry.sh" registry-ok; }
+OUT="$(RO)"; RC=$?
+chk "11: absent registry -> exit 0, ok" '[ "$RC" = 0 ] && [ "$OUT" = ok ]'
+bash "$HK/agent-registry.sh" ensure >/dev/null; OUT="$(RO)"; RC=$?
+chk "11: fresh valid registry -> exit 0, ok" '[ "$RC" = 0 ] && [ "$OUT" = ok ]'
+printf '{"version":1,"agents":{"ab' > "$AGENT_REGISTRY_FILE"; OUT="$(RO)"; RC=$?
+chk "11: truncated JSON -> exit 5 with a reason" '[ "$RC" = 5 ] && grep -q registry-unavailable <<< "$OUT"'
+printf '[1,2]' > "$AGENT_REGISTRY_FILE"; OUT="$(RO)"; RC=$?
+chk "11: wrong shape -> exit 5" '[ "$RC" = 5 ]'
+rm -f "$AGENT_REGISTRY_FILE"; mkdir "$AGENT_REGISTRY_FILE"; OUT="$(RO)"; RC=$?
+chk "11: registry path is a directory (unreadable) -> exit 5" '[ "$RC" = 5 ]'
+rmdir "$AGENT_REGISTRY_FILE"; bash "$HK/agent-registry.sh" ensure >/dev/null
+JQB="$(command -v jq)"; NB="$TMP/rok/nonode"; mkdir -p "$NB"; ln -s "$JQB" "$NB/jq"; ln -s "$(command -v bash)" "$NB/bash"; for t in dirname basename date cat rm mkdir chmod ln mv; do ln -s "$(command -v $t)" "$NB/$t" 2>/dev/null; done
+OUT="$(PATH="$NB" "$NB/bash" "$HK/agent-registry.sh" registry-ok)"; RC=$?
+chk "11: node missing -> exit 5" '[ "$RC" = 5 ] && grep -q "node missing" <<< "$OUT"'
+unset TEAM_SPHERE_HELPER
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi
 exit "$FAIL"

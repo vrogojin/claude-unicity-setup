@@ -172,11 +172,17 @@ Coordinator legitimacy is a **lease**, not a title:
   peer that is not yet a member is **held** and re-evaluated when the roster grows, not marked seen (rules below). The
   new coordinator accepts results for awards of the old coordinator from the assignee if it knows it as a member. Still manual:
   re-CFP of tasks whose award it cannot confirm, and re-inviting peers it never heard of.
-- **Roster adoption**: a roster is adopted only from the current coordinator while its lease is unexpired. An award adds its
-  assignee as a member only if the awarding coordinator's lease is **currently valid** (a lapsed coordinator's award still records
-  the task mirror but enrols nobody); the award itself must also pass the coordinator check.
+- **Roster adoption**: a roster is adopted only from the current coordinator while its lease is unexpired. An award from
+  a coordinator whose lease is **not currently valid** is not applied for a third party at all: no membership and no task mirror
+  (the assignee field would itself count as membership, so recording it would enrol the winner). Awards under a valid lease enrol
+  the winner and mirror the task; awards to ourselves are always recorded. The award must also pass the coordinator check.
+  Announced roster tokens must be canonical keys (lowercase `npub1...` or 64-hex); names and hex prefixes are dropped at adoption
+  (counts logged). Broadcasts (`team_emit`) go only to roster keys that are AUTHORIZED in our registry by exact key; if the
+  registry is unavailable (`agent-registry.sh registry-ok` exits 5, or the script is missing) nothing is sent and the call returns 3
+  (retry). One failing recipient is logged and does not fail the broadcast while another one received it.
 - **Held events** (`held.json`): a `task.progress`, `task.result` or `coord.lease` from a sender that is not yet a member is held
-  with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender can only displace its own older entries), 7 days
+  with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender displaces only its own older entries for the per-sender cap; once the 50-entry total cap is full of
+  OTHER senders' entries, a new entry still evicts the oldest overall, so a flood from many senders can displace anyone's entries), 7 days
   maximum age; drops are logged as counts only. A dissolved team neither holds nor replays. Replay uses the **same membership
   predicate** as the hold check (coordinator, `memberNpubs`, legacy roster, task assignees, ourselves) and **re-checks our
   registry first**: the sender's key must still be `authorized` with the capability its verb needs (`team-coordinate` for
