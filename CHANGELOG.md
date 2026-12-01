@@ -70,6 +70,23 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 * Thread limits check authorization from one registry snapshot per 10 s (a hostile author count no longer stalls the worker; a large
   registry or a failing refresh keeps the last good snapshot for up to 10 minutes), the thread send check fails closed on a registry read failure, and the 30-day thread window counts our receipt time,
   not the sender's signed timestamp.
+* **Security: the outbound content guard fails closed, everywhere.** `team_emit`, `a2a.sh dm` and `rc_emit` piped the guard into
+  `jq … || echo pass`; under `pipefail` a quarantine verdict (exit 10) became "quarantine\npass" and the flagged message was SENT. One
+  rule now applies to every sender: a send is allowed only when the guard exits 0 and prints exactly one `{"decision":"pass"}` line (a
+  crash, empty/multi-line/malformed output or a quarantine blocks; a missing guard blocks only when SIF is enabled and required; a
+  disabled or unconfigured guard still passes, so fresh installs are unchanged). **Thread sends (`a2a-send --new-thread/--thread`,
+  CLI resend, worker `thread-msg`) and plain `a2a-send` were never screened and now are**; a blocked message is held as
+  `content_guard_quarantine` (visible in `a2a-doctor`, never silently dropped). The guard itself no longer treats an HTTP error, an empty
+  or verdict-less body as "clean" (an error goes through `sif.required`), keeps its request/token/response files in a private 0700
+  directory removed on every exit path (the request, which holds the full body, used to be world-readable), and sends the bearer token
+  in a curl config file so it works with any curl (older curl silently dropped the `-H @file` header and failed open).
+* **Security: ticket secrets stay off process argv** (v1 issue/redeem payloads, the self-test, remote-coord envelopes use the
+  environment); redeem with `--ticket-file`. `ticket.sh` works without GNU `sha256sum`/`basenc` (stock macOS).
+* **Team coordination (round 11):** target-bearing verbs (`task.award`, `task.result_accept/reject`) exit 4 when the named target was not
+  reached, even if other members received them; `get-authorized` selects and returns from one registry read and returns only
+  `authorized` entries; registry READ errors are distinct from negative answers (exit 5, `status --strict`), so broadcasts return 3 and
+  held events are kept; snapshot and award roster adoption takes canonical keys only. Thread registry snapshots are age-capped (10 min)
+  on every access, and a registry read failure holds a send as `registry_unavailable` (re-armed by `a2a-thread.sh resend`).
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).

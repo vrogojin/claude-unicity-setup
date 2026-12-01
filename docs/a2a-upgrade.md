@@ -343,13 +343,18 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 
 The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; it is safe to keep.
 
+**SIF guard users (`sif.required=true`):** the guard now treats any non-2xx reply, empty body or verdict-less body as a guard error. A
+misconfigured or unauthenticated guard endpoint therefore quarantines messages (inbound and outbound) instead of silently passing them.
+After upgrading run `printf 'x' | bash .claude/hooks/sif-guard.sh check --direction outbound` and confirm a clean `pass`. Thread sends and plain
+`a2a-send` are now screened too.
+
 ## Release verification (1.1.0)
 
 What was run before this release, and what was **not**:
 
 | Check | Result |
 |---|---|
-| Hermetic suites (42 local: thread, worker, bridge, daemon, inbox, race, shell hooks, sustained-rate, end-to-end conversation soak) | all pass; Ubuntu CI green on every merge; the emulated macOS CI (bash 3.2, strict BSD-like userland, symlinked `TMPDIR`, non-root) passes all steps (re-run after the last fix round; see the release notes of the tag) |
+| Hermetic suites (44 local: thread, worker, bridge, daemon, inbox, race, shell hooks, sustained-rate, end-to-end conversation soak) | all pass; Ubuntu CI green on every merge; the emulated macOS CI (bash 3.2, strict BSD-like userland, symlinked `TMPDIR`, non-root) passes all steps (re-run after the last fix round; see the release notes of the tag) |
 | Interactive bridge, **live** (real relay process, real helper turns, disposable idle Claude session; claude 2.1.322) | prompting receiver 8/8 exchanges and bypass receiver 6/6, correlated, no duplicate replies |
 | Headless worker, **live** (`test/a2a-live.mjs`: real claude + real codex-cli 0.163.0, private relay, throwaway identities) | gate passed (10 exchanges + a burst of 3) |
 | Thread protocol over a **real relay** (`test/a2a-thread-transport.test.mjs`) | 10/10 scenarios: 3 parties, loss and recovery from the author and from a third participant, unreceipted resend, duplicate and replay, forged participant, size limit, lost-forever with GAP, restart mid-hold, unauthorized recovery |
