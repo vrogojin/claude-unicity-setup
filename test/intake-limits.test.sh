@@ -1,0 +1,158 @@
+#!/bin/bash
+# intake-limits.test.sh — hermetic regression tests for the SIZE CLIFFS of the legacy intake hooks.
+# Root cause fixed: large data was handed to `jq` as ONE command-line argument (Linux limit: 128 KB per
+# argument -> E2BIG, rc 70). Covers:
+#   1. on-dm.sh / on-group-message.sh with a 60 KB body of control characters / of quotes
+#   2. classify-inbound.sh pending surface: 300 pending senders with 38 KB intros (exit 0, intros capped, failure = non-zero)
+#   3. stamp apply scales with the backlog (700 stamps, > 128 KB of stamps, id-less legacy message too)
+#   4. unclassified backlog cap (CLASSIFY_MAX_UNCLASSIFIED) -> oldest stamped `overflow`, evictable; bounded run time
+#   5. agent-comms-check.sh with a > 128 KB poll: merged, deduped, nothing unclassified dropped, classifier failure propagates
+#   6. test/lib/fake-helper.mjs does not write a stray ./undefined
+# No network, no identities, no model. Run:  bash test/intake-limits.test.sh
+set -uo pipefail
+
+FAIL=0
+pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=1; }
+chk()  { if eval "$2"; then pass "$1"; else fail "$1 — [$2]"; fi; }
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/intake-limits.XXXXXX")"
+STATE_DIRS=""
+cleanup() { rm -rf "$TMP"; [ -n "$STATE_DIRS" ] && rm -rf $STATE_DIRS; }
+trap cleanup EXIT
+
+hex() { printf '%064x' "$1"; }
+SELF="$(printf 'b%.0s' $(seq 1 64))"
+STRANGER="$(printf 'd%.0s' $(seq 1 64))"
+
+# mk_project <name> → P, HK, SD, MSGFILE; hermetic copy of the hooks, fake identity, empty registry
+mk_project() {
+  local n="$1"
+  P="$TMP/$n/project"; mkdir -p "$P/.claude/agent"
+  cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
+  printf '{"public_key":"02%s","npub":"npub1selfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}' "$SELF" > "$P/.claude/agent/identity.json"
+  printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":""}' > "$P/.claude/agent/config.json"
+  HK="$P/.claude/hooks"
+  SD="$(. "$HK/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR")"
+  rm -rf "$SD"; mkdir -p "$SD"; STATE_DIRS="$STATE_DIRS $SD"
+  MSGFILE="$SD/agent-messages.json"
+  export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-registry.json"
+  unset A2A_LOCK_TIMEOUT AGENT_MESSAGES_MAX CLASSIFY_MAX_UNCLASSIFIED CLASSIFY_BUDGET_S TEAM_SPHERE_HELPER
+}
+now_s() { date +%s; }
+
+echo "=============================================================="
+echo " INTAKE SIZE LIMITS (hermetic)"
+echo "=============================================================="
+
+# ───────────── 1. 60 KB bodies through the intake hooks ─────────────
+echo; echo "── 1. on-dm.sh / on-group-message.sh: 60 KB control-char / 70 KB quote bodies ──"
+mk_project one
+head -c 60000 /dev/zero | tr '\0' '\001' > "$TMP/ctl.txt"
+head -c 70000 /dev/zero | tr '\0' '"'    > "$TMP/quote.txt"   # 140 KB once escaped
+n=1
+for kind in dm group; do
+  for b in ctl quote; do
+    id="$(hex $n)"; n=$((n+1)); want=60000; [ "$b" = quote ] && want=70000
+    jq -Rs --arg id "$id" --arg pk "$STRANGER" '{id:$id, pubkey:$pk, content:., created_at:1767225600, tags:[["h","grp1"]]}' "$TMP/$b.txt" > "$TMP/in.json"
+    if [ "$kind" = dm ]; then bash "$HK/on-dm.sh" < "$TMP/in.json" 2>"$TMP/err.txt"; else bash "$HK/on-group-message.sh" < "$TMP/in.json" 2>"$TMP/err.txt"; fi
+    rc=$?
+    chk "$kind/$b: exit 0 (was rc 70, Argument list too long)" '[ "$rc" = 0 ]'
+    chk "$kind/$b: stored intact" '[ "$(jq -r --arg id "$id" "[.messages[] | select(.id == \$id)][0].body | length" "$MSGFILE")" = $want ]'
+    chk "$kind/$b: classified" '[ "$(jq -r --arg id "$id" "[.messages[] | select(.id == \$id)][0].authz.classified" "$MSGFILE")" = true ]'
+  done
+done
+chk "all 4 messages present, none duplicated" '[ "$(jq ".messages | length" "$MSGFILE")" = 4 ]'
+
+# ───────────── 2. pending surface ─────────────
+echo; echo "── 2. pending surface: 300 pending senders, 38 KB intros ──"
+mk_project two
+jq -n --arg intro "$(head -c 38000 /dev/zero | tr '\0' 'x')" '
+  {version:1, updated_at:"", agents: ([range(0;300)] | map({key:(. + 1 | tostring | ("0" * (64 - length)) + .), value:{pubkey:(. + 1 | tostring | ("0" * (64 - length)) + .), npub:"", unicityName:("n" + tostring), status:"pending", capabilities:[], firstSeen:"2026-01-01T00:00:00Z", intro:$intro, firstContact:"dm", note:""}}) | from_entries)}' > "$AGENT_REGISTRY_FILE"
+printf '{"unread":false,"unread_count":0,"priority_count":0,"messages":[{"type":"dm","from":"%s","from_name":"","body":"hello","timestamp":"2026-01-01T00:00:00Z","priority":false,"read":false,"id":"%s"}]}' "$STRANGER" "$(hex 9)" > "$MSGFILE"
+bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err.txt"; rc=$?
+PS="$SD/agent-authz-pending.json"
+chk "classifier exits 0" '[ "$rc" = 0 ]'
+chk "surface written with all 301 pending (300 + new sender)" '[ "$(jq .count "$PS")" = 301 ]'
+chk "every intro capped at 2000 characters" '[ "$(jq "[.pending[].intro | length] | max" "$PS")" -le 2000 ]'
+# a surface that cannot be built is a NON-ZERO exit, never swallowed (nothing unclassified: the early-exit path)
+printf '{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}' > "$MSGFILE"
+printf 'not json' > "$AGENT_REGISTRY_FILE"
+bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err.txt"; rc=$?
+chk "a surface failure is a non-zero exit (was swallowed, exit 0)" '[ "$rc" != 0 ]'
+
+# ───────────── 3. stamp apply scales (> 128 KB of stamps) ─────────────
+echo; echo "── 3. stamp apply: 700 messages (> 128 KB of stamps) incl. id-less legacy ──"
+mk_project three
+jq -n --arg self "$SELF" '{unread:true,unread_count:700,priority_count:0,messages:([range(0;700)] | map({type:"dm",from:$self,from_name:"",body:("m" + tostring),timestamp:"2026-01-01T00:00:00Z",priority:false,read:false} + (if . < 698 then {id:((. + 1000) | tostring | ("a" * (64 - length)) + .)} else {} end)))}' > "$MSGFILE"
+t0="$(now_s)"; CLASSIFY_BUDGET_S=300 bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err.txt"; rc=$?; t1="$(now_s)"
+chk "classifier exits 0" '[ "$rc" = 0 ]'
+chk "all 700 stamped (698 by id, 2 id-less by content key)" '[ "$(jq "[.messages[] | select(.authz == null)] | length" "$MSGFILE")" = 0 ]'
+chk "role self on the id-less legacy messages" '[ "$(jq -r "[.messages[] | select((.id // \"\") == \"\") | .authz.role] | unique | join(\",\")" "$MSGFILE")" = self ]'
+echo "  (classify of 700 messages took $((t1 - t0)) s)"
+
+# ───────────── 4. unclassified backlog cap + bounded run time ─────────────
+echo; echo "── 4. backlog cap: oldest unclassified become overflow; run time bounded ──"
+mk_project four
+BIG="$(head -c 20000 /dev/zero | tr '\0' 'y')"
+jq -n --arg b "$BIG" --arg from "$STRANGER" '{unread:true,unread_count:600,priority_count:0,messages:([range(0;600)] | map({type:"dm",from:$from,from_name:"",body:$b,timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:((. + 1) | tostring | ("c" * (64 - length)) + .)}))}' > "$MSGFILE"
+jq -nc --arg id "$(hex 77)" --arg pk "$STRANGER" '{id:$id, pubkey:$pk, content:"newest", created_at:1767225600}' > "$TMP/in.json"
+t0="$(now_s)"
+AGENT_MESSAGES_MAX=5000 CLASSIFY_MAX_UNCLASSIFIED=100 CLASSIFY_BUDGET_S=1 bash "$HK/on-dm.sh" < "$TMP/in.json" 2>"$TMP/err.txt"; rc=$?
+t1="$(now_s)"
+chk "hook exit 0 with a 600 x 20 KB backlog" '[ "$rc" = 0 ]'
+chk "oldest 501 unclassified were stamped overflow (601 - cap 100)" '[ "$(jq "[.messages[] | select(.authz.status == \"overflow\")] | length" "$MSGFILE")" = 501 ]'
+chk "overflow stamps hit the OLDEST first (indices 0..500), the rest untouched" '[ "$(jq -r "[.messages[0:501][] | .authz.status] | unique | join(\",\")" "$MSGFILE")" = overflow ] && [ "$(jq -r "[.messages[501:][] | .authz.status // \"none\"] | map(select(. == \"overflow\")) | length" "$MSGFILE")" = 0 ]'
+chk "the newest message is not overflowed" '[ "$(jq -r --arg id "$(hex 77)" "[.messages[] | select(.id == \$id)][0].authz.status // \"none\"" "$MSGFILE")" != overflow ]'
+chk "log line mentions the cap, no message body" 'grep -q "backlog cap" "$TMP/err.txt" && ! grep -q yyyyyyyy "$TMP/err.txt"'
+chk "hook run bounded (< 40 s)" '[ $((t1 - t0)) -lt 40 ]'
+echo "  (on-dm.sh over a 600 x 20 KB backlog took $((t1 - t0)) s)"
+# overflowed messages are evictable by the normal retention
+jq -nc --arg id "$(hex 78)" --arg pk "$STRANGER" '{id:$id, pubkey:$pk, content:"newer", created_at:1767225601}' > "$TMP/in.json"
+AGENT_MESSAGES_MAX=200 CLASSIFY_MAX_UNCLASSIFIED=100 CLASSIFY_BUDGET_S=1 bash "$HK/on-dm.sh" < "$TMP/in.json" 2>/dev/null
+chk "retention then evicts the classified/overflow ones down to the cap" '[ "$(jq ".messages | length" "$MSGFILE")" -le 200 ] && [ "$(jq "[.messages[] | select(.authz == null)] | length" "$MSGFILE")" -le 101 ]'
+
+# ───────────── 5. agent-comms-check.sh with a > 128 KB poll ─────────────
+echo; echo "── 5. agent-comms-check.sh: > 128 KB poll ──"
+mk_project five
+cat > "$P/stub-helper.mjs" <<'JS'
+import { readFileSync } from 'node:fs';
+if (process.argv[2] === 'check-messages') process.stdout.write(readFileSync(process.env.STUB_POLL, 'utf-8'));
+JS
+export TEAM_SPHERE_HELPER="$P/stub-helper.mjs" STUB_POLL="$TMP/poll.json"
+jq -n --arg b "$(head -c 20000 /dev/zero | tr '\0' 'z')" --arg from "$STRANGER" '{messages:([range(0;10)] | map({type:"dm",from:$from,body:$b,timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:((. + 1) | tostring | ("e" * (64 - length)) + .)})), complete:true}' > "$STUB_POLL"
+chk "the poll really exceeds 128 KB" '[ "$(wc -c < "$STUB_POLL")" -gt 131072 ]'
+run_check() { rm -f "$SD/agent-comms-last-poll"; echo '{}' | bash "$HK/agent-comms-check.sh" 2>"$TMP/err.txt"; }
+run_check; rc=$?
+chk "exit 0 (was rc 70, cursor rolled back)" '[ "$rc" = 0 ]'
+chk "all 10 messages merged and classified" '[ "$(jq ".messages | length" "$MSGFILE")" = 10 ] && [ "$(jq "[.messages[] | select(.authz == null)] | length" "$MSGFILE")" = 0 ]'
+chk "last-OK cursor advanced (not rolled back)" '[ "$(cat "$SD/agent-comms-last-ok")" -ge "$(( $(now_s) - 30 ))" ]'
+run_check; rc=$?
+chk "re-polling the same events does not duplicate (dedup by id)" '[ "$rc" = 0 ] && [ "$(jq ".messages | length" "$MSGFILE")" = 10 ]'
+# unclassified messages are never dropped by the trim: classifier replaced by a no-op, 600 > cap 500
+mk_project five_b
+export TEAM_SPHERE_HELPER="$P/stub-helper.mjs"; cp "$TMP/five/project/stub-helper.mjs" "$P/stub-helper.mjs"
+printf '#!/bin/bash\nexit 0\n' > "$HK/classify-inbound.sh"
+jq -n --arg from "$STRANGER" '{messages:([range(0;600)] | map({type:"dm",from:$from,body:"x",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:((. + 1) | tostring | ("f" * (64 - length)) + .)})), complete:true}' > "$STUB_POLL"
+CLASSIFY_MAX_UNCLASSIFIED=1000 run_check; rc=$?
+chk "600 unclassified kept although the retention cap is 500" '[ "$rc" = 0 ] && [ "$(jq ".messages | length" "$MSGFILE")" = 600 ]'
+# classifier failure propagates and holds the cursor back
+printf '#!/bin/bash\nexit 3\n' > "$HK/classify-inbound.sh"
+echo 1700000000 > "$SD/agent-comms-last-ok"
+jq -n --arg from "$STRANGER" '{messages:[{type:"dm",from:$from,body:"y",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:"'"$(hex 99)"'"}], complete:true}' > "$STUB_POLL"
+run_check; rc=$?
+chk "classifier failure -> non-zero exit (was || true)" '[ "$rc" = 3 ]'
+chk "classifier failure -> cursor not advanced" '[ "$(cat "$SD/agent-comms-last-ok")" -lt 1700000000 ] || [ "$(cat "$SD/agent-comms-last-ok")" -le "$(( $(now_s) - 86400 + 60 ))" ]'
+
+# ───────────── 6. fake-helper writes no stray ./undefined ─────────────
+echo; echo "── 6. test/lib/fake-helper.mjs without FAKE_HELPER_COUNT ──"
+mkdir -p "$TMP/cwd"
+( cd "$TMP/cwd" && echo '{"kind":"x"}' | env -u FAKE_HELPER_COUNT FAKE_HELPER_LOG="$TMP/fh.log" node "$REPO/test/lib/fake-helper.mjs" send-dm abc >/dev/null )
+chk "no ./undefined file created" '[ ! -e "$TMP/cwd/undefined" ] && [ -z "$(ls -A "$TMP/cwd")" ]'
+( cd "$TMP/cwd" && echo '{"kind":"x"}' | FAKE_HELPER_COUNT="$TMP/cnt" FAKE_HELPER_LOG="$TMP/fh.log" node "$REPO/test/lib/fake-helper.mjs" send-dm abc >/dev/null )
+chk "counter still works when the variable is set" '[ "$(cat "$TMP/cnt")" = 1 ]'
+
+echo
+if [ "$FAIL" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi
+exit "$FAIL"

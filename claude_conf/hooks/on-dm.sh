@@ -63,12 +63,12 @@ elif [ -n "$OWNER_NPUB" ] && [ "$SENDER" = "$OWNER_NPUB" ]; then
   IS_PRIORITY=true
 fi
 
-# Build message entry
-NEW_MSG=$(jq -n \
+# Build the message entry. The body is extracted by jq FROM THE MESSAGE ON STDIN, never passed as an argv value (a body of control
+# characters is 6x larger once JSON-escaped and a single argv string over 128 KB fails with E2BIG).
+NEW_MSG=$(printf '%s' "$MSG_JSON" | jq -c \
   --arg type "dm" \
   --arg from "$SENDER" \
   --arg from_name "$FROM_NAME" \
-  --arg body "$BODY" \
   --arg timestamp "$TIMESTAMP" \
   --argjson priority "$IS_PRIORITY" \
   --arg id "$MSG_ID" --arg to "$MSG_TO" --arg corr "$MSG_CORR" \
@@ -76,17 +76,18 @@ NEW_MSG=$(jq -n \
     type: $type,
     from: $from,
     from_name: $from_name,
-    body: $body,
+    body: (.content // .body // "" | if type == "string" then . else tostring end),
     timestamp: $timestamp,
     priority: $priority,
     read: false
   } + (if $id != "" then {id: $id} else {} end)
     + (if $to != "" then {to: $to} else {} end)
-    + (if $corr != "" then {correlation: $corr} else {} end)')
+    + (if $corr != "" then {correlation: $corr} else {} end)') || { echo "on-dm.sh: cannot build the message entry (jq error) — exiting non-zero so the daemon retries" >&2; exit 70; }
 
 # Cap retained history to the newest N (default 500) so the shared state file can't grow
 # unbounded — see agent-comms-check.sh for the leak this prevents (AGENT_MESSAGES_MAX overrides).
 CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
+UCAP="${CLASSIFY_MAX_UNCLASSIFIED:-500}"; case "$UCAP" in ''|*[!0-9]*) UCAP=500 ;; esac; [ "$UCAP" -ge 1 ] || UCAP=500
 
 # Append to state file (create if missing), atomically and under a lock — several DMs
 # can arrive close together and each spawns its own on-dm.sh, so an unlocked
@@ -107,48 +108,59 @@ LOCK="$STATE_FILE.lock"
 append_message() {
   _pflock "$LOCK" "${A2A_LOCK_TIMEOUT:-5}" || { echo "on-dm.sh: lock timeout on $STATE_FILE — NOT persisted, exiting non-zero so the daemon retries" >&2; return 75; }
 
-  # Read CURRENT fresh, now that we hold the lock. A file that fails to parse is moved ASIDE
-  # (never truncated/overwritten in place): jq on invalid input yields empty stdout, and writing
-  # that back used to blank the whole state file. The corrupt copy is kept for forensics.
-  if [ -f "$STATE_FILE" ] && CURRENT=$(cat "$STATE_FILE") && jq -e . >/dev/null 2>&1 <<<"$CURRENT"; then
+  # Everything below works on FILES, never on argv: the message and the state file can be far larger than the kernel's 128 KB
+  # per-argument limit (a 25 KB body of control characters is ~150 KB once JSON-escaped), and E2BIG used to make the hook fail forever.
+  local SRC="$STATE_FILE" DEFF="" MSGF="$STATE_FILE.msg.$$" TMP="$STATE_FILE.tmp.$$" info DUP NUNC OVER=0
+  trap 'rm -f "$MSGF" "$TMP" "$DEFF" 2>/dev/null' RETURN
+  # A file that fails to parse is moved ASIDE (never truncated/overwritten in place); the corrupt copy is kept for forensics.
+  if [ -f "$STATE_FILE" ] && jq -e . "$STATE_FILE" >/dev/null 2>&1; then
     :
   else
     if [ -f "$STATE_FILE" ]; then
       mv "$STATE_FILE" "$STATE_FILE.corrupt.$(date +%s).$$" 2>/dev/null || true
       echo "on-dm.sh: $STATE_FILE was invalid JSON — preserved as $STATE_FILE.corrupt.* and starting a fresh file" >&2
     fi
-    CURRENT="$DEFAULT_STATE"
+    DEFF="$STATE_FILE.def.$$"; printf '%s' "$DEFAULT_STATE" > "$DEFF" || return 74
+    SRC="$DEFF"
+  fi
+  printf '%s' "$NEW_MSG" > "$MSGF" || return 74
+
+  # Idempotent by canonical id: a hook retry (or a live/replay redelivery of the same event) must not append a second copy.
+  # Messages WITHOUT an id (legacy callers) are always appended. One pass also counts the unclassified backlog.
+  info=$(jq -r --arg id "$MSG_ID" '[((($id != "") and any(.messages[]?; .id == $id))), ([.messages[]? | select(.authz == null)] | length)] | @tsv' "$SRC" 2>/dev/null) || info=""
+  [ -n "$info" ] || { echo "on-dm.sh: cannot inspect $STATE_FILE (jq error) — exiting non-zero so the daemon retries" >&2; return 70; }
+  DUP="${info%%[[:space:]]*}"; NUNC="${info##*[[:space:]]}"
+  [ "$DUP" = true ] && return 0
+  case "$NUNC" in ''|*[!0-9]*) NUNC=0 ;; esac
+  if [ $(( NUNC + 1 )) -gt "$UCAP" ]; then
+    OVER=$(( NUNC + 1 - UCAP ))
+    echo "on-dm.sh: unclassified backlog cap ($UCAP) exceeded — stamping the $OVER oldest as overflow (they remain in the durable spool)" >&2
   fi
 
-  # Idempotent by canonical id: a hook retry (or a live/replay redelivery of the same event) must
-  # not append a second copy. Messages WITHOUT an id (legacy callers) are always appended.
-  if [ -n "$MSG_ID" ] && jq -e --arg id "$MSG_ID" 'any(.messages[]?; .id == $id)' >/dev/null 2>&1 <<<"$CURRENT"; then
-    return 0
-  fi
-
-  # Cap retained history to the newest N, but evict ONLY already-classified messages, oldest
-  # first. The old `.[-$cap:]` could drop a still-unclassified (never-acted-on) message during a
-  # burst — silent loss. Unclassified messages are never evicted.
-  UPDATED=$(jq \
-    --argjson msg "$NEW_MSG" \
+  if jq \
+    --slurpfile msg "$MSGF" \
     --argjson is_priority "$IS_PRIORITY" \
     --argjson cap "$CAP" \
-    '.messages += [$msg] |
+    --argjson over "$OVER" \
+    '.messages += [$msg[0]] |
      .unread = true |
      .unread_count = (.unread_count + 1) |
      .priority_count = (if $is_priority then .priority_count + 1 else .priority_count end) |
+     (if $over > 0 then
+        (reduce range(0; (.messages | length)) as $i ({n: 0, m: .messages};
+           if (.n < $over) and (.m[$i].authz == null)
+           then .n += 1 | .m[$i].authz = {role:"agent", status:"overflow", classified:true, reason:"state-file backlog cap"}
+           else . end) | .m) as $stamped
+        | .messages = $stamped
+      else . end) |
      .messages |= (
        if length <= $cap then . else
          (length - $cap) as $drop
          | (reduce .[] as $m ({out: [], dropped: 0};
              if (.dropped < $drop) and ($m.authz != null) then .dropped += 1 else .out += [$m] end) | .out)
        end)' \
-    <<<"$CURRENT") || UPDATED=""
-
-  # Only ever replace the file with something jq actually produced.
-  if [ -n "$UPDATED" ] && jq -e . >/dev/null 2>&1 <<<"$UPDATED"; then
-    TMP="$STATE_FILE.tmp.$$"
-    echo "$UPDATED" > "$TMP" && mv "$TMP" "$STATE_FILE" || { rm -f "$TMP"; echo "on-dm.sh: could not write $STATE_FILE" >&2; return 74; }
+    "$SRC" > "$TMP" 2>/dev/null && jq -e . "$TMP" >/dev/null 2>&1; then
+    mv "$TMP" "$STATE_FILE" 2>/dev/null || { echo "on-dm.sh: could not write $STATE_FILE" >&2; return 74; }
   else
     echo "on-dm.sh: failed to build updated state (jq error) — $STATE_FILE untouched, exiting non-zero so the daemon retries" >&2
     return 70

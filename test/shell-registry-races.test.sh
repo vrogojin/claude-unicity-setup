@@ -188,6 +188,64 @@ chk "disable exits 3 when the worker will not stop" '[ "$RCH" = 3 ]'
 chk "enabled is restored to true (state consistent with the retry message)" '[ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ] && grep -q "restored enabled=true" "$TMP/h.err"'
 kill -9 "$WPID" 2>/dev/null
 
+echo "── I. registry: npub resolves by DECODED KEY only; peer-claimed npub/name/intro hygiene ──"
+mk_project i
+RG="$HK/agent-registry.sh"
+b32() { node -e '
+const CH="qpzry9x8gf2tvdw0s3jn54khce6mua7l",G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+const pm=v=>{let c=1;for(const x of v){const b=c>>>25;c=((c&0x1ffffff)<<5)^x;for(let i=0;i<5;i++)if((b>>i)&1)c^=G[i];}return c>>>0;};
+const hx=process.argv[1],by=[...Buffer.from(hx,"hex")];let acc=0,bits=0;const d=[];
+for(const b of by){acc=(acc<<8)|b;bits+=8;while(bits>=5){bits-=5;d.push((acc>>bits)&31);}}if(bits)d.push((acc<<(5-bits))&31);
+const hrp=[3,3,3,3,0,14,16,21,2];const m=pm(hrp.concat(d,[0,0,0,0,0,0]))^1;
+const cs=[];for(let i=0;i<6;i++)cs.push((m>>(5*(5-i)))&31);
+console.log("npub1"+d.concat(cs).map(i=>CH[i]).join(""));' "$1"; }
+VICTIM="$(printf '1%.0s' $(seq 1 64))"; ATTACKER="$(printf '2%.0s' $(seq 1 64))"
+VNPUB="$(b32 "$VICTIM")"
+chk "test npub encoder produces a decodable npub" '[ "$(CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/ri.json" bash "$RG" authorize "$VNPUB" chat --owner | jq -r .pubkey)" = "$VICTIM" ]'
+export AGENT_REGISTRY_FILE="$P/.claude/agent/ri2.json"; export CLAUDE_PROJECT_DIR="$P"
+bash "$RG" upsert-pending --pubkey "$ATTACKER" --name erin --npub "$VNPUB" --intro hi >/dev/null
+OUTI="$(bash "$RG" authorize "$VNPUB" chat --owner 2>&1)"
+chk "attacker entry does not keep the victim's npub (npub not decoding to its own key is dropped)" '[ "$(jq -r --arg k "$ATTACKER" ".agents[\$k].npub" "$AGENT_REGISTRY_FILE")" = "" ]'
+chk "authorize <victim npub> grants the VICTIM key, never the attacker" '[ "$(jq -r --arg k "$VICTIM" ".agents[\$k].status" "$AGENT_REGISTRY_FILE")" = authorized ] && [ "$(jq -r --arg k "$ATTACKER" ".agents[\$k].status" "$AGENT_REGISTRY_FILE")" = pending ]'
+# a legacy registry whose stored npub text was already poisoned must not resolve either
+jq --arg k "$ATTACKER" --arg n "$(b32 "$(printf '3%.0s' $(seq 1 64))")" '.agents[$k].npub=$n' "$AGENT_REGISTRY_FILE" > "$AGENT_REGISTRY_FILE.x" && mv "$AGENT_REGISTRY_FILE.x" "$AGENT_REGISTRY_FILE"
+chk "a poisoned stored npub is never matched as a query" '[ "$(bash "$RG" status "$(jq -r --arg k "$ATTACKER" ".agents[\$k].npub" "$AGENT_REGISTRY_FILE")")" = unknown ]'
+chk "a non-decodable npub matches nothing" '! bash "$RG" authorize npub1notvalidatall chat --owner >/dev/null 2>&1'
+# own npub is kept
+export AGENT_REGISTRY_FILE="$P/.claude/agent/ri3.json"
+bash "$RG" upsert-pending --pubkey "$VICTIM" --name v --npub "$VNPUB" >/dev/null
+chk "an npub that decodes to the entry's own key is stored" '[ "$(jq -r --arg k "$VICTIM" ".agents[\$k].npub" "$AGENT_REGISTRY_FILE")" = "$VNPUB" ]'
+bash "$RG" upsert-peer --npub "$VNPUB" --pubkey "$ATTACKER" >/dev/null
+chk "upsert-peer drops an npub that does not match the given pubkey" '[ "$(jq -r --arg k "$ATTACKER" ".agents[\$k].npub" "$AGENT_REGISTRY_FILE")" = "" ]'
+# name ambiguity
+export AGENT_REGISTRY_FILE="$P/.claude/agent/ri4.json"
+bash "$RG" upsert-pending --pubkey "$VICTIM" --name erin >/dev/null; bash "$RG" upsert-pending --pubkey "$ATTACKER" --name erin >/dev/null
+bash "$RG" authorize erin chat --owner >/dev/null 2>"$TMP/i.err"; RCN=$?
+chk "authorize <name> refuses when two entries claim the name" '[ "$RCN" != 0 ] && grep -q ambiguous "$TMP/i.err" && [ "$(bash "$RG" status "$VICTIM")" = pending ]'
+# hygiene
+export AGENT_REGISTRY_FILE="$P/.claude/agent/ri5.json"
+BIG="$(head -c 40000 /dev/zero | tr '\0' 'x')"; LONGNAME="$(head -c 400 /dev/zero | tr '\0' 'n')$(printf '\001\033')tail"
+bash "$RG" upsert-pending --pubkey "$ATTACKER" --name "$LONGNAME" --intro "$BIG" >/dev/null
+chk "intro capped at 2000 chars" '[ "$(jq -r --arg k "$ATTACKER" ".agents[\$k].intro|length" "$AGENT_REGISTRY_FILE")" = 2000 ]'
+chk "name capped at 120 chars, control chars stripped" '[ "$(jq -r --arg k "$ATTACKER" ".agents[\$k].unicityName|length" "$AGENT_REGISTRY_FILE")" = 120 ] && ! jq -r --arg k "$ATTACKER" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE" | grep -q "[[:cntrl:]]"'
+bash "$RG" upsert-pending --pubkey "$VICTIM" --name "$(printf 'a\001b')" --intro "$(printf 'l1\nl2\001')" >/dev/null
+chk "control chars stripped from a short name, newline kept in intro" '[ "$(jq -r --arg k "$VICTIM" ".agents[\$k].unicityName" "$AGENT_REGISTRY_FILE")" = ab ] && [ "$(jq -r --arg k "$VICTIM" ".agents[\$k].intro|length" "$AGENT_REGISTRY_FILE")" = 5 ]'
+unset AGENT_REGISTRY_FILE CLAUDE_PROJECT_DIR
+
+echo "── J. a2a-wake enable refuses undedicated workspaces ──"
+mk_project j
+mkdir -p "$P/.claude/agent/a2a" "$TMP/j/ok" "$TMP/j/otherproj/.claude/agent" "$TMP/j/otherproj/sub" "$TMP/j/holder/proj2/.claude/agent"
+echo '{}' > "$TMP/j/otherproj/.claude/agent/identity.json"; echo '{}' > "$TMP/j/holder/proj2/.claude/agent/identity.json"
+BIN="$TMP/j/bin"; mkdir -p "$BIN"; printf '#!/bin/sh\nexit 0\n' > "$BIN/claude"; chmod +x "$BIN/claude"
+enable_ws() { PATH="$BIN:$PATH" CLAUDE_PROJECT_DIR="$P" TEAM_SPHERE_HELPER="$L/sphere-helper.mjs" bash "$HK/a2a-wake.sh" enable --harness claude --workspace "$1" --no-services 2>&1; }
+for W in / "$HOME" "$P" "$TMP/j/project/.claude" "$TMP/j" "$TMP/j/otherproj" "$TMP/j/otherproj/sub" "$TMP/j/holder/proj2"; do
+  OUTJ="$(enable_ws "$W")"; RCJ=$?
+  chk "enable refuses workspace $W" '[ "$RCJ" != 0 ] && grep -q "workspace rule" <<< "$OUTJ"'
+done
+chk "no wake config was written by the refused attempts" '[ ! -f "$P/.claude/agent/a2a-wake.json" ]'
+OUTJ="$(enable_ws "$TMP/j/ok" | head -3)"
+chk "a dedicated empty directory is accepted" '[ -f "$P/.claude/agent/a2a-wake.json" ] && grep -q "wrote" <<< "$OUTJ"'
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS: shell-registry-races"; else echo "FAILED: shell-registry-races"; fi
 exit "$FAIL"

@@ -612,7 +612,7 @@ fi
 # daemon.json / agent-registry.json, but a stray (git-ignored, untracked) local copy there would silently overwrite the project's live peer
 # authorizations / identity. Snapshot the project's runtime state files before the copy and put them back after it; a state file that did NOT
 # exist in the project is removed again if the copy brought one in (it is runtime-generated, never framework-owned).
-AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json"
+AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json a2a-wake.json"
 AGENT_STATE_SNAP=""
 if [ "$DRY_RUN" != "true" ]; then
   AGENT_STATE_SNAP="$(mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP"

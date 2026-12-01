@@ -226,8 +226,9 @@ check "jq -e '.subscriptions.groups | map(select(type==\"object\")) | any(.id ==
 echo "== T9: a STRAY agent state file in the source tree never overwrites the project's live registry/identity =="
 # setup.sh refuses to run from an installer under /tmp or $TMPDIR, so this copy lives next to the repo (removed on exit)
 SRC9="$REPO/.setup-stray-test.$$"; mkdir -p "$SRC9"; trap 'rm -rf "$SBX" "$SRC9"' EXIT; cp "$REPO/setup.sh" "$SRC9/"; cp -r "$REPO/claude_conf" "$SRC9/claude_conf"; ln -s "$REPO/lib" "$SRC9/lib"; [ -e "$REPO/node_modules" ] && ln -s "$REPO/node_modules" "$SRC9/node_modules"
-for f in agent-registry.json identity.json config.json daemon.json; do echo '{"STRAY":"must-never-reach-a-project"}' > "$SRC9/claude_conf/agent/$f"; done
+for f in agent-registry.json identity.json config.json daemon.json a2a-wake.json; do echo '{"STRAY":"must-never-reach-a-project"}' > "$SRC9/claude_conf/agent/$f"; done
 P9="$SBX/proj9"; seed_configured "$P9"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"/home/real/ws"}' > "$P9/.claude/agent/a2a-wake.json"; WAKE9="$(cat "$P9/.claude/agent/a2a-wake.json")"
 echo '{"version":1,"updated_at":"2026-12-01T00:00:00Z","agents":{"abc":{"status":"authorized","capabilities":["chat"]}}}' > "$P9/.claude/agent/agent-registry.json"
 BEFORE9="$(cd "$P9/.claude/agent" && sha256sum identity.json agent-registry.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json)"
 OUT9="$(bash "$SRC9/setup.sh" "$P9" --yes </dev/null 2>&1)"; RC9=$?
@@ -236,8 +237,10 @@ check "[ $RC9 -eq 0 ]" "setup with a stray source state file exits 0"
 check "[ \"\$BEFORE9\" = \"\$AFTER9\" ]" "identity.json and agent-registry.json are byte-identical after the upgrade"
 check "! grep -q STRAY '$P9/.claude/agent/agent-registry.json' '$P9/.claude/agent/identity.json' '$P9/.claude/agent/config.json' '$P9/.claude/agent/daemon.json'" "no stray content reached any state file"
 check "grep -q 'restored agent-registry.json' <<< \"\$OUT9\"" "the restore is announced (so the stray source file gets noticed)"
+check "[ \"\$(cat '$P9/.claude/agent/a2a-wake.json')\" = \"\$WAKE9\" ]" "a project's a2a-wake.json is byte-identical (the stray source one never replaces it)"
 P9B="$SBX/proj9b"; mkdir -p "$P9B/.git"; OUT9B="$(bash "$SRC9/setup.sh" "$P9B" --yes </dev/null 2>&1)"
 check "[ ! -f '$P9B/.claude/agent/agent-registry.json' ] || ! grep -q STRAY '$P9B/.claude/agent/agent-registry.json'" "a project with NO registry does not get the stray one either"
+check "[ ! -f '$P9B/.claude/agent/a2a-wake.json' ]" "a project with NO a2a-wake.json does not get the stray one"
 
 echo ""
 echo "== setup-idempotency: $PASS passed, $FAIL failed =="

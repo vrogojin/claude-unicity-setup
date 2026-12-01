@@ -41,7 +41,7 @@ function mkProject({ thread = { enabled: true }, authorize = [P1, P2] } = {}) {
   writeFileSync(join(project, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1'] } }));
   const stub = join(base, 'signing-stub.mjs');
   writeFileSync(stub, `console.log(JSON.stringify({ public_key_x: '${SELF}', private_key_hex: '${SELF_PRIV}' }));\n`);
-  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: false, harness: 'claude', workspace: base, thread }));
+  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: false, harness: 'claude', workspace: (mkdirSync(join(base, 'ws'), { recursive: true }), join(base, 'ws')), thread }));
   const env = { ...process.env, CLAUDE_PROJECT_DIR: project, AGENT_REGISTRY_FILE: join(project, '.claude/agent/agent-registry.json'), TEAM_SPHERE_HELPER: join(HERE, 'lib/fake-helper.mjs'),
     A2A_THREAD_SIGNING_HELPER: stub, FAKE_HELPER_LOG: join(base, 'sent.jsonl'), FAKE_HELPER_COUNT: join(base, 'sent.count'), FAKE_HELPER_FAIL_FIRST: '0' };
   const reg = (...a) => execFileSync('bash', [join(project, '.claude/hooks/agent-registry.sh'), ...a], { encoding: 'utf-8', env });
@@ -363,7 +363,7 @@ await t('wrapper a2a-thread.sh: syntax, usage exit 2, list via real CLI', () => 
 // ---------------------------------------------------------------- doctor
 await t('doctor: thread section, degraded codes, queue_stalled ignores thread-held records', () => {
   const P = mkProject({ thread: { enabled: true } });
-  writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: true, harness: 'claude', workspace: P.base, thread: { enabled: true }, claude: {} }));
+  writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: true, harness: 'claude', workspace: (mkdirSync(join(P.base, 'ws'), { recursive: true }), join(P.base, 'ws')), thread: { enabled: true }, claude: {} }));
   // no threads dir content yet -> no thread section noise
   let d = P.doctor(); assert.ok(!d.rep.threads || d.rep.threads.threads === 0);
   // a pending recipient older than 5 min + a restricted thread (participant revoked afterwards)
@@ -374,7 +374,7 @@ await t('doctor: thread section, degraded codes, queue_stalled ignores thread-he
   const f = JSON.parse(flaky.send(['--new-thread', '--topic', 'F', '--to', 'peer-1', '--text', 'x']).stdout);
   const mf = join(inboxRootFor(flaky.project), 'threads', f.tid, 'out', `${f.mid}.json`);
   const man = JSON.parse(readFileSync(mf, 'utf-8')); for (const s of Object.values(man.state)) s.since = Date.now() - 10 * 60 * 1000; writeFileSync(mf, JSON.stringify(man));
-  writeFileSync(join(flaky.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: true, harness: 'claude', workspace: flaky.base, thread: { enabled: true }, claude: {} }));
+  writeFileSync(join(flaky.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: true, harness: 'claude', workspace: (mkdirSync(join(flaky.base, 'ws'), { recursive: true }), join(flaky.base, 'ws')), thread: { enabled: true }, claude: {} }));
   const fd = flaky.doctor();
   const code = (rep, c) => (rep.status ? (rep.degraded || []) : []).concat(rep.down || []).find((x) => x.code === c);
   assert.ok(fd.rep.threads, JSON.stringify(Object.keys(fd.rep))); assert.equal(fd.rep.threads.pendingRecipients, 1); assert.equal(fd.rep.threads.threads, 1);

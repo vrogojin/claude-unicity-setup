@@ -53,6 +53,9 @@ what the procedure below does about it, and what to do if it happens anyway.
 | R14 | **A dead lock holder's reused pid** (same boot) can keep a lock or lease for up to an hour; a hung-but-alive lock holder blocks until killed or the one-hour bound; the bridge lease renewal is still wall-clock based; macOS-only paths (`ps` start token, boot id) are covered by tests but not by a real macOS CI run. | very low / low | documented in `a2a-concurrency-audit.md` ("Residual risks") | `rm` the stale lock only after confirming no process of that identity runs; otherwise wait |
 | R15 | **Coreutils differences**: on uutils coreutils (Ubuntu 25.10+) `mkdir` is not exclusive; the shell locks no longer use it. A host whose project directory sits on a filesystem **without hard links** (some FUSE/vboxsf mounts) uses a slower exclusive-create fallback. | low / low | built in; `A2A_FORCE_NO_LINK=1` exercises the fallback | none |
 | R16 | **Disk and permissions**: the spool, `.prev` generations and thread stores grow (retention redacts old bodies hourly); state files are 0600 and dirs 0700 — a backup copied elsewhere keeps the modes only if you use `cp -p`/`cp -a`. | low / low | retention is built in; the snapshot uses `cp -a` | prune old snapshots yourself |
+| R17 | **The merge re-adds template permissions you deliberately removed.** `settings.local.json` permissions are a UNION of yours and the template's: nothing you added is dropped, but a template entry you had removed (for example `Bash(make:*)`, `WebSearch`) comes back. | certain if you removed any / medium | step 5d lists anything dropped; review the file after the upgrade (rule 2: never widen permissions) | remove the entries again and keep a note: the union merge re-adds them on the next upgrade |
+| R18 | **Spool growth under hostile traffic.** Message bodies in the `review` (unauthorized sender) and `failed` states are never redacted, each body is stored twice (`body` and `raw`), and spool records are not deleted by retention. 10 000 messages of 2 KB measured about 67 MB. | low / low (disk) | the legacy state file is capped (unclassified backlog overflow); the spool is the durable source of truth | prune the spool of `review` records you have dealt with, with your own policy; never delete records that are not terminal |
+| R19 | **A woken Codex turn is sandboxed for writes, not necessarily for reads.** The headless Codex adapter uses `workspace-write`; a turn talked into reading files outside its workspace (for example another project's `identity.json`) could put them in its reply, which is sent automatically. Argued from the sandbox model, **not verified here**. | low / high if it happens | the workspace validator refuses `/`, `$HOME`, the project and any directory that is or sits inside a project; keep the content guard (SIF) on for hosts that run Codex workers; use a dedicated empty workspace | report it; rotate the identity if a secret leaked |
 
 ## Recovery if something was changed or lost
 
@@ -128,7 +131,8 @@ Undo: nothing to undo (read-only on the project). Delete the snapshot when you n
 Anything that supervises these processes restarts them **within seconds, on the old code**, so stop the supervisors first. Do only the lines that apply to what step 0 found:
 
 ```bash
-# a. the host bridge supervises the daemon AND worker of every registered project:
+# a. the host bridge supervises the daemon AND worker of EVERY registered project (this stops all of them). Upgrade every registered project in
+#    the same maintenance window (steps 1-5 for each) and start the bridge once at step 6, otherwise the others run new code with old hooks:
 bash "$PROJ/.claude/hooks/a2a-bridge.sh" stop            # or: systemctl --user stop unicity-a2a-bridge.service
 # b. systemd units of THIS project (Restart=always):
 systemctl --user stop "unicity-a2a-worker-$KEY.service" "unicity-a2a-daemon-$KEY.service"
@@ -141,10 +145,13 @@ Then stop the daemon itself, **checking first that the pid in the pidfile really
 ```bash
 PID=$(head -1 "$STATE_DIR/sphere-daemon.pid" 2>/dev/null)
 if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-  ps -p "$PID" -o args= | grep -q 'sphere-daemon.mjs' || { echo "STOP: pid $PID is not a sphere-daemon — do NOT run stop; report it"; }
-  node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"
-  n=0; while kill -0 "$PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done      # an old build returns before the process has exited
-  kill -0 "$PID" 2>/dev/null && echo "STOP: daemon $PID still running after 30 s — report it (do not kill it by hand)"
+  if ps -p "$PID" -o args= | grep -q 'sphere-daemon.mjs'; then
+    node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"
+    n=0; while kill -0 "$PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done      # an old build returns before the process has exited
+    kill -0 "$PID" 2>/dev/null && echo "STOP: daemon $PID still running after 30 s — report it (do not kill it by hand)"
+  else
+    echo "STOP: pid $PID is not a sphere-daemon — stop was NOT run; do not continue, report it"
+  fi
 fi
 ps -eo pid,args | grep -E '[o]n-dm.sh|[o]n-group-message.sh|[c]lassify-inbound.sh' ; echo "(nothing above = no hook is mid-flight)"
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"        # must say it is not running
@@ -156,7 +163,8 @@ Undo: start the same things again (step 6) — nothing was changed.
 
 ```bash
 git -C "$CLONE" rev-parse --short HEAD                    # the revision you are leaving (for the rollback and your report)
-git -C "$CLONE" checkout main && git -C "$CLONE" pull --ff-only
+git -C "$CLONE" fetch --tags && git -C "$CLONE" checkout main && git -C "$CLONE" pull --ff-only
+node -p "'framework ' + require('$CLONE/package.json').version"   # expect 1.1.0 or later (this document describes the 1.1.0 procedure); the release is also tagged v1.1.0
 git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf      # still MUST print nothing
 git -C "$CLONE" log --oneline -1
 # dependencies: setup.sh installs the SDK only when it is missing, not when versions change
@@ -200,7 +208,7 @@ for f in .claude/hooks/*.sh; do bash -n "$f" || echo "SYNTAX ERROR $f"; done
 
 # 5d. your own settings survived (the template's values win on a conflict; setup also rewrites CLAUDE_NOTIFY_URL and TEAM_SPHERE_HELPER)
 diff <(jq -S .env "$SNAP/settings.json") <(jq -S .env .claude/settings.json)                       # only template-owned keys may differ
-diff <(jq -S .permissions "$SNAP/settings.local.json" 2>/dev/null) <(jq -S .permissions .claude/settings.local.json 2>/dev/null)   # additions only
+jq -n --slurpfile a "$SNAP/settings.local.json" --slurpfile b .claude/settings.local.json '($a[0].permissions // {}) as $o | ($b[0].permissions // {}) as $n | [$o | to_entries[] | select(.value | type == "array") | {list: .key, dropped: (.value - ($n[.key] // []))} | select(.dropped | length > 0)]'   # must print [] : nothing you had was dropped (ordering differences are ignored)
 [ -f "$SNAP/.mcp.json" ] && diff <(jq -S . "$SNAP/.mcp.json") <(jq -S . .mcp.json)                 # only the serena entry may change
 ```
 If any check fails: **stop, do not start anything**, go to Recovery.

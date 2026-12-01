@@ -85,6 +85,23 @@ case "${1:-}" in
     case "$H" in claude|codex) ;; *) err "--harness claude|codex required"; exit 2;; esac
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
+    # Workspace rules (mirrors lib/a2a-worker.mjs workspaceRuleViolation): dedicated directory only.
+    _w="$(cd -P -- "$WS" 2>/dev/null && pwd -P)" || { err "workspace not accessible: $WS"; exit 2; }
+    _p="$(cd -P -- "$PROJECT" 2>/dev/null && pwd -P || echo "$PROJECT")"
+    _h="$(cd -P -- "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
+    [ "$_w" != "/" ] || { err "workspace rule: the filesystem root is not a dedicated workspace"; exit 2; }
+    [ "$_w" != "$_h" ] || { err "workspace rule: the home directory is not a dedicated workspace"; exit 2; }
+    case "$_p/" in "$_w"/*|"$_w//"*) err "workspace rule: the workspace must not be the project directory or an ancestor of it"; exit 2;; esac
+    _d="$_w"
+    while :; do
+      if [ -f "$_d/.claude/agent/identity.json" ]; then
+        if [ "$_d" = "$_w" ]; then err "workspace rule: the workspace must not be (or contain) another project (it holds .claude/agent/identity.json)"
+        else err "workspace rule: the workspace must not be inside another project's tree ($_d holds .claude/agent/identity.json)"; fi
+        exit 2
+      fi
+      [ "$_d" = "/" ] && break
+      _d="$(dirname "$_d")"
+    done
     command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
     write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }

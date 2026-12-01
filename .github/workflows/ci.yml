@@ -63,7 +63,12 @@ jobs:
             test/a2a-thread-classifier.test.sh \
             test/a2a-dm-body-file.test.sh \
             test/shell-registry-races.test.sh \
-            test/coord-races.test.sh; do
+            test/coord-races.test.sh \
+            test/intake-limits.test.sh \
+            test/setup-idempotency.test.sh \
+            test/a2a-daemon-lifecycle.test.sh \
+            test/team-coordination.test.sh \
+            test/onboarding-ticket.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done

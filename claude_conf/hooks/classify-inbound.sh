@@ -118,16 +118,22 @@ now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 # of truth). Called at the end of every run so /authorize-agent + /deny-agent take
 # effect immediately (the pending entry disappears from the Stop gate).
 rebuild_pending_surface() {
-  local items count tmp
-  items="$(bash "$REGISTRY" list pending 2>/dev/null || echo '[]')"
-  [ -n "$items" ] || items='[]'
-  tmp="$PENDING_FILE.tmp.$$"
-  if jq -n --argjson items "$items" --arg now "$(now_iso)" \
-       '{count: ($items|length), pending: $items, updated_at: $now}' > "$tmp" 2>/dev/null; then
-    mv "$tmp" "$PENDING_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-  else
-    rm -f "$tmp" 2>/dev/null || true
+  # The pending list (full registry entries, intros up to the registry's cap) can exceed 128 KB with a few hundred unknown senders; it
+  # must NEVER be an argv value (E2BIG). It travels through files, each stored intro is capped at 2000 characters, and a failure to
+  # publish the surface is a real error (non-zero return): swallowing it hid every new contact request from the Stop gate.
+  local itmp tmp
+  itmp="$PENDING_FILE.items.$$"; tmp="$PENDING_FILE.tmp.$$"
+  if ! bash "$REGISTRY" list pending > "$itmp" 2>/dev/null; then
+    rm -f "$itmp" "$tmp" 2>/dev/null; echo "classify-inbound: cannot list the pending registry entries — surface NOT updated" >&2; return 1
   fi
+  [ -s "$itmp" ] || echo '[]' > "$itmp"
+  if jq --arg now "$(now_iso)" '{count: length, pending: map(.intro = ((.intro // "") | tostring | .[0:2000])), updated_at: $now}' "$itmp" > "$tmp" 2>/dev/null \
+     && mv "$tmp" "$PENDING_FILE" 2>/dev/null; then
+    rm -f "$itmp" 2>/dev/null; return 0
+  fi
+  rm -f "$itmp" "$tmp" 2>/dev/null
+  echo "classify-inbound: could not write the pending-authorization surface $PENDING_FILE" >&2
+  return 1
 }
 
 # Create-once publication of a COMPLETE temp file: `ln` fails with EEXIST when a racing producer already published (and a consumer may
@@ -262,13 +268,13 @@ is_coord_verb() {  # kind
 
 # Nothing to scan yet — still refresh the surface (reflects registry edits) and exit.
 if [ ! -f "$STATE_FILE" ]; then
-  rebuild_pending_surface
+  rebuild_pending_surface || exit 74
   exit 0
 fi
 
 UNCLASSIFIED="$(jq '[.messages[]? | select(.authz == null)] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
 if ! [ "$UNCLASSIFIED" -gt 0 ] 2>/dev/null; then
-  rebuild_pending_surface
+  rebuild_pending_surface || exit 74
   exit 0
 fi
 
@@ -613,16 +619,17 @@ if [ -s "$STAMPS_FILE" ]; then
     _pflock "$LOCK" 5 2>/dev/null || { echo "classify-inbound: lock timeout on $STATE_FILE — stamps NOT applied" >&2; exit 75; }
     if [ -f "$STATE_FILE" ]; then
       TMP="$STATE_FILE.tmp.$$"
+      # O(messages + stamps): index the stamps ONCE by message id (id-less legacy messages use a composite content key), then look each
+      # unclassified message up by key. The first stamp for a key wins, as before.
       if jq --slurpfile stamps "$STAMPS_FILE" '
-        .messages |= map(
-          . as $m
-          | if ($m.authz != null) then $m
+        ($stamps | reduce .[] as $s ({};
+            (if (($s.id // "") != "") then "i:" + $s.id else ["c", $s.from, $s.ts, $s.body] | tojson end) as $k
+            | if has($k) then . else . + {($k): $s.authz} end)) as $idx
+        | .messages |= map(
+            if (.authz != null) then .
             else
-              ([ $stamps[]
-                 | select(if (.id // "") != "" then .id == ($m.id // "")
-                          else (.from == $m.from and .ts == $m.timestamp and .body == $m.body) end)
-                 | .authz ] | first) as $a
-              | if $a then ($m + {authz:$a}) else $m end
+              (if ((.id // "") != "") then "i:" + .id else ["c", .from, .timestamp, .body] | tojson end) as $k
+              | if ($idx | has($k)) then (. + {authz: $idx[$k]}) else . end
             end)
       ' "$STATE_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$STATE_FILE" 2>/dev/null; then
         :
@@ -635,5 +642,5 @@ if [ -s "$STAMPS_FILE" ]; then
   ) 9>"$LOCK" || { SRC=$?; RC=$SRC; }
 fi
 
-rebuild_pending_surface
+rebuild_pending_surface || { [ "$RC" -ne 0 ] || RC=74; }
 exit "$RC"

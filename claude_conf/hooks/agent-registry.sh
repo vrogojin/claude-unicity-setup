@@ -209,12 +209,16 @@ _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argume
 _ar_resolve_key() {
   local q="$1"
   [ -n "$q" ] || return 1
+  # An npub query is resolved by the KEY it decodes to — NEVER by the stored npub text,
+  # which a peer controls (envelope fromNpub): matching it let a stranger be authorized
+  # under a teammate's npub. A non-decodable npub matches nothing.
+  case "$q" in
+    npub1*) q="$(_ar_npub_to_hex "$q" 2>/dev/null || true)"; [ -n "$q" ] || return 1;;
+  esac
   { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" '
     .agents as $a
     | ($q | ascii_downcase) as $ql
-    | ( [ $a | keys[] | select(. == $q) ]
-        + [ $a | to_entries[] | select(.value.npub == $q) | .key ]
-      ) as $idmatch
+    | ( [ $a | keys[] | select(. == $q) ] ) as $idmatch
     | if ($idmatch | length) > 0 then ($idmatch | first)
       else
         ( [ $a | to_entries[]
@@ -230,6 +234,15 @@ _ar_resolve_key() {
           end
       end
   ' 2>/dev/null | head -1
+}
+
+# _ar_npub_matches <npub> <pubkeyhex> : echo the npub iff it decodes to that key, else empty.
+_ar_npub_matches() {
+  local n="${1:-}" pk="${2:-}" h=""
+  [ -n "$n" ] && [ -n "$pk" ] || return 0
+  h="$(_ar_npub_to_hex "$n" 2>/dev/null || true)"
+  if [ -n "$h" ] && [ "$h" = "$(printf '%s' "$pk" | tr 'A-F' 'a-f')" ]; then printf '%s' "$n"; fi
+  return 0
 }
 
 # --- Public helpers (for sourcing hooks) -----------------------------------------
@@ -469,8 +482,12 @@ _ar_cli() {
         esac
       done
       [ -n "$pubkey" ] || { echo "ERR: --pubkey required" >&2; return 1; }
+      # Only keep an npub that decodes to THIS entry's own key (the field is peer-claimed).
+      npub="$(_ar_npub_matches "$npub" "$pubkey")"
       _ar_write '
-        .updated_at=$now
+        ($name | explode | map(select(. > 31 and . != 127)) | implode | .[0:120]) as $name
+        | ($intro | explode | map(select(. == 9 or . == 10 or (. > 31 and . != 127))) | implode | .[0:2000]) as $intro
+        | .updated_at=$now
         | .agents[$k] =
           ( (.agents[$k] // {
               pubkey:$k, npub:$npub, unicityName:$name, status:"pending",
@@ -610,6 +627,7 @@ _ar_cli() {
       fi
       # Key by pubkey hex when known (derived or given), else fall back to the npub string.
       local key="${pubkey:-$npub}"
+      if [ -n "$pubkey" ]; then npub="$(_ar_npub_matches "$npub" "$pubkey")"; fi
       [ -n "$key" ] || { echo "ERR: --npub or --pubkey required" >&2; return 1; }
       _ar_write '
         .updated_at=$now
@@ -642,6 +660,9 @@ Usage: agent-registry.sh <command> [args]
   upsert-pending --pubkey <hex> [--npub --name --intro --type --group]
   upsert-peer  --npub <npub> [--name --pubkey]
   authorize <query> [cap,cap,...] [--note <text>] [--owner]
+                                         <query> = npub (resolved by decoded key), pubkey hex
+                                         (PREFERRED, unambiguous), or name (refused if >1 entry
+                                         claims it)
                                          --owner = owner-explicit (the ONLY thing that
                                          un-denies a denied peer; auto paths omit it)
   deny <query> [--note <text>]

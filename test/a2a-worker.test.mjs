@@ -391,6 +391,21 @@ console.log('\n── permissions cannot be widened by config ──');
   ]) { const P = mkProject({ wake }); await t(`config refused: ${label}`, () => { const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), re); }); }
 }
 
+console.log('\n── workspace rules (config validation) ──');
+{
+  const { homedir } = await import('node:os');
+  const P0 = mkProject();
+  const other = join(P0.base, 'otherproj'); mkdirSync(join(other, '.claude', 'agent'), { recursive: true }); writeFileSync(join(other, '.claude/agent/identity.json'), '{}'); mkdirSync(join(other, 'sub'));
+  for (const [label, ws0] of [['filesystem root', '/'], ['home directory', homedir()], ['the project itself', P0.project], ['an ancestor of the project', 'ANCESTOR'],
+    ['another project', other], ['inside another project tree', join(other, 'sub')]]) {
+    await t(`config refused: workspace is ${label}`, () => { let ws = ws0;
+      const P = mkProject(); if (ws === 'ANCESTOR') ws = P.base; else if (ws === P0.project) ws = P.project; writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(P.project, '.claude/agent/a2a-wake.json'), 'utf-8')), workspace: ws })); const lc = loadWakeConfig(P.project);
+      assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), /workspace rule/);
+    });
+  }
+  await t('a dedicated empty directory is still accepted', () => { const P = mkProject(); assert.equal(loadWakeConfig(P.project).ok, true); });
+}
+
 console.log('\n── doctor (read-only) ──');
 {
   const P = mkProject(); P.ctl({}); queue(P, 1, env('d1', 'CHALLENGE:SECRETBODY')); queue(P, 2, env('d2', 'second')); P.ib.stage(hex(2), 'ambiguous', { reason: 'test' });

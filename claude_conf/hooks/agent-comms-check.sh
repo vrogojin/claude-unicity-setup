@@ -132,36 +132,73 @@ CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
 # under it; an unlocked rewrite here could erase a message the daemon appended in between. On lock timeout nothing is written and the
 # last-OK floor is rolled back so the next poll re-fetches this window.
 . "$HOOK_DIR/pflock.sh" 2>/dev/null || true
-NEW_MSGS="$(echo "$POLL_RESULT" | jq -c '.messages')"
+# The poll result can be far larger than the kernel's 128 KB per-ARGUMENT limit (about 7 DMs of 20 KB): it travels through files
+# (--slurpfile), never as an argv value. Dedup is by canonical id (as on-dm.sh); trimming evicts ONLY classified messages.
+UCAP="${CLASSIFY_MAX_UNCLASSIFIED:-500}"; case "$UCAP" in ''|*[!0-9]*) UCAP=500 ;; esac; [ "$UCAP" -ge 1 ] || UCAP=500
 MERGE_LOCK="$STATE_FILE.lock"
+POLLF="$STATE_FILE.poll.$$"
+printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f "$POLLF"; echo "agent-comms-check: cannot read the poll result" >&2; exit 70; }
 (
+  trap 'rm -f "$POLLF" "$STATE_FILE.tmp.$$" "$STATE_FILE.def.$$" 2>/dev/null' EXIT
   _pflock "$MERGE_LOCK" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-comms-check: lock timeout on $STATE_FILE — poll NOT merged" >&2; exit 75; }
+  SRC="$STATE_FILE"
   if [ -f "$STATE_FILE" ]; then
-    CURRENT=$(cat "$STATE_FILE")
-    echo "$CURRENT" | jq -e . >/dev/null 2>&1 || { echo "agent-comms-check: $STATE_FILE is not valid JSON — poll NOT merged" >&2; exit 70; }
+    jq -e . "$STATE_FILE" >/dev/null 2>&1 || { echo "agent-comms-check: $STATE_FILE is not valid JSON — poll NOT merged" >&2; exit 70; }
   else
-    CURRENT='{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}'
+    SRC="$STATE_FILE.def.$$"; printf '%s' '{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}' > "$SRC" || exit 74
   fi
-  # Merge: append new messages, update counts, then trim to the newest CAP.
-  MERGED=$(echo "$CURRENT" | jq \
-    --argjson new_msgs "$NEW_MSGS" \
-    --argjson cap "$CAP" \
-    '.messages += $new_msgs |
-     .unread = true |
-     .unread_count = (.unread_count + ($new_msgs | length)) |
-     .priority_count = (.priority_count + ($new_msgs | map(select(.priority == true)) | length)) |
-     .messages |= .[-$cap:]') || exit 70
-  echo "$MERGED" > "$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.tmp.$$"; exit 74; }
+  # Merge: append the messages whose id is not already present, update the counts, stamp the OLDEST unclassified beyond the backlog
+  # cap as overflow (they stay in the durable spool), then trim to the newest CAP evicting classified messages only.
+  jq \
+    --slurpfile new "$POLLF" \
+    --argjson cap "$CAP" --argjson ucap "$UCAP" \
+    '($new[0] // []) as $nm
+     | (.messages | map(.id // "") | map(select(. != "")) | reduce .[] as $i ({}; .[$i] = true)) as $have
+     | (reduce $nm[] as $m ({seen: $have, out: []};
+          if (($m.id // "") != "") then
+            (if .seen[$m.id] then . else .seen[$m.id] = true | .out += [$m] end)
+          else .out += [$m] end) | .out) as $fresh
+     | .messages += $fresh
+     | .unread = ((.unread) or (($fresh | length) > 0))
+     | .unread_count = (.unread_count + ($fresh | length))
+     | .priority_count = (.priority_count + ($fresh | map(select(.priority == true)) | length))
+     | ([.messages[] | select(.authz == null)] | length) as $nunc
+     | (if $nunc > $ucap then ($nunc - $ucap) else 0 end) as $over
+     | (if $over > 0 then
+          (reduce range(0; (.messages | length)) as $i ({n: 0, m: .messages};
+             if (.n < $over) and (.m[$i].authz == null)
+             then .n += 1 | .m[$i].authz = {role:"agent", status:"overflow", classified:true, reason:"state-file backlog cap"}
+             else . end) | .m) as $st
+          | .messages = $st
+        else . end)
+     | .messages |= (
+         if length <= $cap then . else
+           (length - $cap) as $drop
+           | (reduce .[] as $m ({out: [], dropped: 0};
+               if (.dropped < $drop) and ($m.authz != null) then .dropped += 1 else .out += [$m] end) | .out)
+         end)' "$SRC" > "$STATE_FILE.tmp.$$" 2>/dev/null || exit 70
+  mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || exit 74
 ) 9>"$MERGE_LOCK" || {
   MRC=$?
+  rm -f "$POLLF" 2>/dev/null
   # roll the lookback floor back so the un-merged window is polled again
-  [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null || true
+  [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
   exit "$MRC"
 }
+rm -f "$POLLF" 2>/dev/null
 
 # --- Route newly-merged messages through the authorization classifier (DEFAULT-DENY) ---
+# Its failure propagates (non-zero) and the lookback floor is rolled back, so the next poll retries; a failed classify must never be
+# reported as success. Unclassified messages stay `authz == null` and are picked up by the next classifier run either way.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
-  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
+  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+    CRC=$?
+    echo "agent-comms-check: classify-inbound.sh failed (exit $CRC): $(head -c 300 "$STATE_DIR/classify.stderr.$$" 2>/dev/null | tr '\n' ' ')" >&2
+    rm -f "$STATE_DIR/classify.stderr.$$"
+    [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
+    exit "$CRC"
+  }
+  rm -f "$STATE_DIR/classify.stderr.$$"
 fi
 
 # --- Notify ---
