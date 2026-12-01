@@ -13,7 +13,7 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
     flock -w "$to" 9            # real flock on the inherited fd 9
     return
   fi
-  local d="${lf}.d" hp deadline nap=0.05
+  local d="${lf}.d" hp hp2 deadline nap=0.05
   # Use a sub-second nap where the platform's sleep supports it (BSD/GNU do — and the
   # mkdir path only runs where flock is absent, i.e. macOS/BSD); fall back to 1s on a
   # strict POSIX sleep. Coarse 1s naps would throttle throughput to ~1 acquire/sec and
@@ -24,7 +24,15 @@ _pflock() {  # _pflock <lockfile> [timeout_s]  — call inside a `( … ) 9>"$lo
     # Steal a stale lock whose recorded holder PID is gone (crash-safe).
     if [ -f "$d/pid" ]; then
       hp="$(cat "$d/pid" 2>/dev/null || true)"
-      if [ -n "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then rm -rf "$d" 2>/dev/null || true; continue; fi
+      if [ -n "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then
+        # Confirm after a pause that it is STILL the same dead holder's lock. A holder that is exiting removes its dir (trap) before its pid
+        # disappears, so a contender can see "dead pid" for a lock that a third process has just re-acquired; removing it then would break
+        # mutual exclusion. A fresh holder either has no pid file yet or a different pid by the time we look again.
+        sleep "$nap"
+        hp2="$(cat "$d/pid" 2>/dev/null || true)"
+        if [ "$hp2" = "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then rm -rf "$d" 2>/dev/null || true; fi
+        continue
+      fi
     fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
     sleep "$nap"
