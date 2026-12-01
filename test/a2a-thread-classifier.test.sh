@@ -100,6 +100,22 @@ printf '{"version":1,"enabled":true,"harness":"claude","thread":{"enabled":false
 deliver 23 "$CHATONLY" "$(mkM)"
 chk "thread.enabled=false -> merge ignored" '[ "$(state 23)" = loop_suppressed ]'
 
+printf '{"version":1,"enabled":true,"harness":"claude","thread":{"enabled":true}}' > "$P/.claude/agent/a2a-wake.json"
+echo; echo "── 4. a merge NEVER becomes a legacy work item ──"
+NOCHAT="$(printf 'e%.0s' $(seq 1 64))"
+authorize "$NOCHAT" "read-status"
+deliver 31 "$NOCHAT" "$(mkM)"
+chk "merge from a sender WITHOUT chat -> loop_suppressed {ignored}, not queued, no work item" '[ "$(state 31)" = loop_suppressed ] && [ "$(verdict 31 .verdict.ignored)" = true ] && [ ! -f "$WI/$(hex 31).json" ]'
+deliver 32 "$MERGER" "$(tenv a2a.thread.merge review-merge-pr - | jq -c '.text=""')"
+chk "merge carrying a destructive thread.skill -> ignored, no work item" '[ "$(state 32)" = loop_suppressed ] && [ ! -f "$WI/$(hex 32).json" ]'
+printf '{"version":1,"enabled":true,"harness":"claude","peers":["%s"],"thread":{"enabled":true}}' "$STATUSPEER" > "$P/.claude/agent/a2a-wake.json"
+deliver 33 "$CHATONLY" "$(mkM)"
+chk "merge from a sender outside the .peers allowlist -> ignored, no work item" '[ "$(state 33)" = loop_suppressed ] && [ ! -f "$WI/$(hex 33).json" ]'
+deliver 34 "$STATUSPEER" "$(mkM)"
+chk "merge from an allowlisted chat peer is still queued for the thread service" '[ "$(state 34)" = queued ] && [ "$(verdict 34 .verdict.kind)" = a2a.thread.merge ]'
+deliver 35 "$CHATONLY" "$(tenv a2a.message - -)"
+chk "(control) an ordinary message from the same non-allowlisted peer still takes the legacy work-item path" '[ -f "$WI/$(hex 35).json" ]'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"

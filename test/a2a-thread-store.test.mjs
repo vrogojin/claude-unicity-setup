@@ -25,6 +25,10 @@ if (process.argv[2] === '--child') {
     const f = join(root, 'counter.txt');
     for (let i = 0; i < 30; i++) s.withThreadLock(TID, () => writeFileSync(f, String(Number(readFileSync(f, 'utf-8')) + 1)), { timeoutMs: 30000 });
     console.log('done');
+  } else if (mode === 'rebuild2') {            // another process: drop every message, add 5 new ones, rebuild (replaces index.lines: new inode)
+    for (const f of readdirSync(join(root, 'threads', TID, 'msgs'))) rmSync(join(root, 'threads', TID, 'msgs', f));
+    for (let i = 100; i < 105; i++) s.putMessage(mk(H(i), { ts: i }), 'raw', prov);
+    console.log(s.rebuildIndex());
   } else if (mode === 'loop') {
     for (let i = 1; ; i++) { const mid = H(i + Number(arg) * 100000); s.putMessage(mk(mid, { ts: i, text: 'y'.repeat(5000) }), 'raw', prov); if (i % 50 === 0) s.markRecipient(TID, hex('f'), B, 'failed'); }
   }
@@ -337,6 +341,54 @@ t('FIX16a put cost is O(1): appending to the index never rewrites it (1,500 mess
   assert.equal(readFileSync(join(root, 'threads', 'index.lines'), 'utf-8').split('\n').length - 1, 1500);
   assert.equal(new ThreadStore(root).findMessage(H(1234)).tid, TID);
   rmSync(root, { recursive: true, force: true });
+});
+
+
+// ---------------- second review pass ----------------
+t('FIX7 index offset across a rebuild by ANOTHER process: inode change => full reload (old: only the tail past the stale offset was read)', async () => {
+  const { root, s } = fresh();
+  s.putMessage(mk(H(1)), 'raw', prov); s.putMessage(mk(H(2)), 'raw', prov);
+  assert.equal(s._indexSync().map.size, 2);
+  const ino0 = statSync(join(root, 'threads', 'index.lines')).ino;
+  assert.equal(await run('rebuild2', root), '5');
+  assert.notEqual(statSync(join(root, 'threads', 'index.lines')).ino, ino0, 'the file was replaced');
+  const ix = s._indexSync();
+  const lines = readFileSync(join(root, 'threads', 'index.lines'), 'utf-8').trim().split('\n').map((l) => l.split(' ')[0]);
+  assert.equal(lines.length, 5);
+  for (const mid of lines) assert.equal(ix.map.get(mid), TID, `indexed ${mid.slice(-3)} straight from the new file`);
+  assert.equal(ix.map.has(H(1)), false, 'stale entries of the replaced file are gone');
+  rmSync(root, { recursive: true, force: true });
+});
+
+t('FIX6 recipient state `held`: accepted, counts as DONE for pending/redact, re-armable by an explicit resend, listed by heldRecipients()', () => {
+  const { s } = fresh(); const DAY = 86400000; const now = 1.7e12; const s2 = new ThreadStore(s.a2aRoot, { now: () => now }); const old = { ...prov, receivedAt: now - 60 * DAY };
+  const json = JSON.stringify({ a2a: 1, receipts: true });
+  s2.putMessage(mk(hex('1'), { ts: now }), json, old); s2.putOutManifest(TID, hex('1'), { recipients: [B], json, createdAt: now - 60 * DAY });
+  assert.equal(s2.pendingRecipients().length, 1);
+  const r = s2.markRecipient(TID, hex('1'), B, 'held', { lastError: 'recipient_not_authorized' });
+  assert.equal(r.state, 'held'); assert.equal(r.attempts, 0, 'a hold is not a send attempt');
+  assert.deepEqual(s2.pendingRecipients(), [], 'held is done for pendingRecipients');
+  assert.deepEqual(s2.heldRecipients(), [{ tid: TID, mid: hex('1'), recipient: B }]);
+  assert.equal(s2.redactOld(30), 1, 'held no longer blocks retention (old: failed non-final blocked forever)');
+  // re-arm (what an explicit CLI resend does once authorized again)
+  const s3 = new ThreadStore(s.a2aRoot, { now: () => now }); s3.putMessage(mk(hex('2'), { ts: now }), json, old); s3.putOutManifest(TID, hex('2'), { recipients: [B], json, createdAt: now });
+  s3.markRecipient(TID, hex('2'), B, 'held'); assert.equal(s3.pendingRecipients().length, 0);
+  s3.markRecipient(TID, hex('2'), B, 'pending'); assert.equal(s3.pendingRecipients().length, 1, 'held -> pending re-arms');
+  assert.throws(() => s3.markRecipient(TID, hex('2'), B, 'bogus'), (e) => e.code === 'bad_arg');
+});
+
+t('FIX5 abortManifest: aborted manifests are never outstanding/retained-blocking; refused once a recipient reached a relay; discardMessage', () => {
+  const { s } = fresh(); const json = JSON.stringify({ a2a: 1 });
+  s.putMessage(mk(hex('1')), json, prov); s.putOutManifest(TID, hex('1'), { recipients: [B], json });
+  assert.equal(s.pendingRecipients().length, 1);
+  assert.equal(s.abortManifest(TID, hex('1'), 'enospc'), true); assert.equal(s.abortManifest(TID, hex('1')), true, 'idempotent');
+  assert.equal(s.getOutManifest(TID, hex('1')).aborted > 0, true);
+  assert.deepEqual(s.pendingRecipients(), []); assert.deepEqual(s.outstandingManifests(), []);
+  assert.throws(() => s.markRecipient(TID, hex('1'), B, 'relay_accepted'), (e) => e.code === 'aborted');
+  s.putOutManifest(TID, hex('2'), { recipients: [B], json }); s.markRecipient(TID, hex('2'), B, 'relay_accepted');
+  assert.equal(s.abortManifest(TID, hex('2')), false, 'a message that reached a relay is real: cannot be aborted');
+  assert.equal(s.abortManifest(TID, hex('3')), false, 'no manifest');
+  assert.equal(s.discardMessage(TID, hex('1')), true); assert.equal(s.hasMessage(TID, hex('1')), false); assert.equal(s.discardMessage(TID, hex('1')), false);
 });
 
 for (const [name, fn] of tests) {

@@ -18,7 +18,7 @@ import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
-import { openThreadRuntime, sendOutboxIds, outboxIdFor } from '../lib/a2a-thread-runtime.mjs';
+import { openThreadRuntime, sendOutboxIds, outboxIdFor, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-thread-worker-'));
@@ -175,7 +175,7 @@ await t('2. enabled: genesis addressed to us => one turn, THREAD CONTEXT (safe t
 });
 
 // ---------------------------------------------------------------------------------------------------- 3
-await t('3. child before parent => held without spinning, then both delivered in causal order', async () => {
+await t('3. child before parent => held without spinning; when the parent arrives it is superseded (context) and the head wakes once', async () => {
   const P = mkProject();
   const g = genesis(P1, [SELFX, P1.hex], [SELFX], { text: 'FIRST-MSG-G' });
   const c = child(P1, g.tid, [g.mid], [SELFX], { text: 'SECOND-MSG-C' });
@@ -192,11 +192,12 @@ await t('3. child before parent => held without spinning, then both delivered in
     assert.equal(P.invokes(), 0);
     // the parent arrives
     const gid = recvT(P, P1, g);
-    assert.ok(await until(w, () => stateOf(P, gid) === 'replied' && stateOf(P, cid) === 'replied'), `both replied (c: ${stateOf(P, cid)} ${JSON.stringify(P.ib.get(cid).threadFlags)})`);
-    const ps = P.prompts(); assert.equal(ps.length, 2);
-    assert.ok(ps[0].includes('FIRST-MSG-G') && ps[1].includes('SECOND-MSG-C'), 'causal order: parent first');
-    assert.ok(!ps[1].includes('GAP:'), 'no gap notice: the parent really arrived');
-    assert.equal(replies(P).length, 2);
+    // Supersession: the parent (addressed to us) has a queued addressed descendant, so it becomes context and the NEWEST head wakes once.
+    assert.ok(await until(w, () => stateOf(P, gid) === 'context_only' && stateOf(P, cid) === 'replied'), `parent context_only, child replied (g: ${stateOf(P, gid)}, c: ${stateOf(P, cid)} ${JSON.stringify(P.ib.get(cid).threadFlags)})`);
+    const ps = P.prompts(); assert.equal(ps.length, 1, 'one wake for the two addressed messages');
+    assert.ok(ps[0].includes('SECOND-MSG-C') && ps[0].includes('FIRST-MSG-G'), 'the head wakes and carries the superseded parent as context');
+    assert.ok(!ps[0].includes('GAP:'), 'no gap notice: the parent really arrived');
+    assert.equal(replies(P).length, 1);
   } finally { w.stop(); }
 });
 
@@ -511,8 +512,8 @@ await t('14. send-time authorization: a recipient revoked after queueing never r
   const o = P.ib.outboxList()[0];
   assert.equal(o.state, 'held'); assert.equal(o.lastError, 'recipient_not_authorized'); assert.equal(o.attempts, 0);
   const st = P.store.getOutManifest(made.tid, made.mid).state[P1.hex].state;
-  assert.equal(st, 'failed', 'manifest recipient marked failed (outstanding, not final)');
-  assert.ok(P.store.pendingRecipients().some((p) => p.mid === made.mid && p.recipient === P1.hex));
+  assert.ok(['held', 'failed'].includes(st), `manifest recipient marked held (failed on a store that predates the state): ${st}`);
+  if (st === 'failed') assert.ok(P.store.pendingRecipients().some((p) => p.mid === made.mid && p.recipient === P1.hex));
 });
 
 await t('14b. send-time authorization: legacy (non-thread) outbox kinds are unaffected', async () => {
@@ -657,6 +658,110 @@ await t('19. thread tick cost stays small with a 3,000-record spool (cached scan
     assert.ok(ticks < 100, `5 idle ticks cost ${ticks} ms (the control sweep is skipped between the 10 s windows)`);
     const t1 = Date.now(); const q = w.scanInbox((r) => r.state === 'queued'); assert.equal(q.length, 0); assert.ok(Date.now() - t1 < Math.max(150, naive * 0.6));
   } finally { w.stop(); }
+});
+
+// ---------------------------------------------------------------------------------------------------- 20 (merge handling)
+function stageRaw(P, from, bodyObj, verdict) {
+  const id = sha(`raw${++seq}`);
+  P.ib.put({ id, type: 'dm', from: from.hex, to: SELFX, body: typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, skill: '', inReplyTo: '', noReply: false, ...verdict } });
+  return id;
+}
+await t('20. a merge-kind record that is not admitted as thread context is context_only - NEVER dispatched to a model', async () => {
+  for (const [label, opts, body] of [
+    ['no thread header (plain envelope)', {}, { a2a: 1, kind: 'a2a.thread.merge', id: 'm1', text: '' }],
+    ['garbage thread header', {}, { a2a: 1, kind: 'a2a.thread.merge', id: 'm2', text: '', thread: { v: 1, tid: 'zz' } }],
+    ['threads disabled in the worker', { enableThreads: false }, { a2a: 1, kind: 'a2a.thread.merge', id: 'm3', text: '' }],
+  ]) {
+    const P = mkProject(opts);
+    const id = stageRaw(P, P1, body, { kind: 'a2a.thread.merge' });
+    const w = await mkWorker(P);
+    try {
+      assert.ok(await until(w, () => ['context_only', 'skipped'].includes(stateOf(P, id)), 6000), `${label}: merge => context_only/skipped (got ${stateOf(P, id)})`);
+      assert.equal(P.invokes(), 0, `${label}: the model was never woken`);
+      assert.equal(replies(P).length, 0, `${label}: nothing was answered`);
+    } finally { w.stop(); }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------- 21 (claim expiry vs slow relays)
+const mkOb = (P, id) => P.ib.outboxPut({ id, kind: 'receipt', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id, stage: 'received' }) });
+const obOf = (P, id) => P.ib.outboxList((o) => o.id === id)[0];
+await t('21a. claim heartbeat: touchClaim refreshes ONLY our live claim, so a slow multi-relay send is not reclaimed at CLAIM_STALE_MS', async () => {
+  const P = mkProject({ authorize: [P1] }); const id = 'a1'.repeat(16); mkOb(P, id);
+  const mine = claimOutbox(P.ib, id); assert.ok(mine);
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - (CLAIM_STALE_MS - 5000); return x; });            // 115 s into a slow send
+  assert.equal(touchClaim(P.ib, id, 'not-my-token'), false, 'a foreign token cannot refresh');
+  assert.equal(touchClaim(P.ib, id, mine.claimToken), true);
+  const later = () => Date.now() + 30000;                                                                      // 30 s later: 145 s after the claim, 30 s after the heartbeat
+  assert.equal(claimOutbox(P.ib, id, { now: later }), null, 'heartbeat kept the claim fresh: a second sender cannot take it');
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - (CLAIM_STALE_MS + 10000); return x; });           // control: a genuinely crashed sender's claim is still reclaimable
+  assert.ok(claimOutbox(P.ib, id), 'a truly stale claim is still reclaimed');
+});
+await t('21b. relaySend heartbeats before EVERY relay attempt (3 slow relays) and the worker send() does too', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const slow = join(P.base, 'slow-helper.mjs');
+  writeFileSync(slow, `import { readFileSync } from 'node:fs'; readFileSync(0); await new Promise((r) => setTimeout(r, 250)); console.log(JSON.stringify({ status: 'unconfirmed', relay_confirmed: false })); process.exit(2);`);
+  let beats = 0;
+  const r = await relaySend({ helper: slow, identityFile: 'x', relays: ['r1', 'r2', 'r3'], to: P1.hex, body: '{}', onHeartbeat: () => { beats++; } });
+  assert.equal(r.ok, false); assert.equal(beats, 3, 'one heartbeat per relay attempt');
+  const id = 'a2'.repeat(16); mkOb(P, id); const o = claimOutbox(P.ib, id);
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - 100000; return x; });
+  const w = await mkWorker(P); w.helper = slow; w.relays = ['r1', 'r2'];
+  try { const res = await w.send(o); assert.equal(res.ok, false); } finally { w.stop(); }
+  assert.ok(Date.now() - obOf(P, id).sendingAt < 5000, 'worker send() refreshed sendingAt during the send');
+});
+await t('21c. a stale finaliser cannot revert a delivered record: the losing sender never flips sent -> pending', async () => {
+  const P = mkProject({ authorize: [P1] }); const id = 'a3'.repeat(16); mkOb(P, id);
+  const A = claimOutbox(P.ib, id); assert.ok(A);
+  let releaseA; const gate = new Promise((r) => { releaseA = r; });
+  const pA = sendOutboxRecord({ inbox: P.ib, store: P.store, o: A, helper: 'h', identityFile: 'x', relays: ['r'], send: async () => { await gate; return { ok: false, error: 'slow_relay_timeout' }; } });
+  await sleep(20);
+  P.ib.outboxUpdate(id, (x) => { x.sendingAt = Date.now() - CLAIM_STALE_MS - 1000; return x; });               // A's claim expired ...
+  const B = claimOutbox(P.ib, id); assert.ok(B && B.claimToken !== A.claimToken, '... and B took it over');
+  const rB = await sendOutboxRecord({ inbox: P.ib, store: P.store, o: B, helper: 'h', identityFile: 'x', relays: ['r'], send: async () => ({ ok: true, eventId: 'e'.repeat(64) }) });
+  assert.equal(rB.relayAccepted, true); assert.equal(obOf(P, id).state, 'sent');
+  releaseA(); const rA = await pA;
+  assert.equal(obOf(P, id).state, 'sent', 'A (failed, lost claim) did not revert sent -> pending');
+  assert.equal(rA.lostClaim, true);
+  // and the worker pump path: finalizeOutbox is token-conditional
+  assert.equal(finalizeOutbox(P.ib, id, A.claimToken, (x) => { x.state = 'pending'; return x; }), false);
+  assert.equal(obOf(P, id).state, 'sent');
+});
+
+// ---------------------------------------------------------------------------------------------------- 22 (control-scan coalescing)
+await t('22. 1,000 rapid inbox events cause <= 3 thread-control scans (coalesced), and the scan cache key includes the inode', async () => {
+  const P = mkProject({ authorize: [P1], thread: { controlSweepSec: 3600 } });
+  const w = await mkWorker(P);
+  try {
+    await w.tcchain; await sleep(50);
+    let scans = 0; const orig = w.scanInbox.bind(w); w.scanInbox = (f) => { scans++; return orig(f); };
+    for (let i = 0; i < 1000; i++) w.threadControl();
+    await w.tcchain; await sleep(60); await w.tcchain;
+    assert.ok(scans >= 1 && scans <= 3, `${scans} control scans for 1,000 events`);
+    // inode in the cache key: replace a record with different content of identical size and (forced) identical mtime
+    const id = sha('inode1'); const f = join(P.ib.dirs.inbox, `${id}.json`);
+    const rec = (st) => JSON.stringify({ v: 1, id, type: 'dm', from: P1.hex, to: SELFX, body: '{}', receivedAt: new Date().toISOString(), state: st, stages: {}, events: [], attempts: {} });
+    writeFileSync(f, rec('queued')); const { utimesSync, renameSync } = await import('node:fs'); utimesSync(f, 1700000000, 1700000000);
+    assert.equal(w.scanInbox((r) => r.id === id)[0].state, 'queued');
+    writeFileSync(f + '.n', rec('replied')); utimesSync(f + '.n', 1700000000, 1700000000); renameSync(f + '.n', f);   // same size, same mtime, NEW inode
+    assert.equal(w.scanInbox((r) => r.id === id)[0].state, 'replied', 'a same-size/same-mtime rename-replace is re-read');
+  } finally { w.stop(); }
+});
+
+// ---------------------------------------------------------------------------------------------------- 23 (held recipient state)
+await t('23. holdUnauthorized marks the manifest recipient `held` (falls back to non-final `failed` only on a store without the state)', async () => {
+  const { holdUnauthorized } = await import('../lib/a2a-thread-runtime.mjs');
+  const mk = (accept) => { const calls = []; return { calls, markRecipient: (tid, mid, to, st) => { calls.push(st); if (!accept.includes(st)) { const e = new Error(`bad recipient state: ${st}`); e.code = 'bad_arg'; throw e; } } }; };
+  const P = mkProject({ authorize: [P1] });
+  const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'ab'.repeat(32), text: 'x', thread: { tid: 'cd'.repeat(32) } });
+  for (const [accept, expectLast] of [[['held', 'failed'], 'held'], [['failed'], 'failed']]) {
+    const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
+    const o = claimOutbox(P.ib, id); const st = mk(accept);
+    holdUnauthorized({ inbox: P.ib, store: st, o });
+    assert.equal(st.calls[0], 'held', 'held is tried first'); assert.equal(st.calls[st.calls.length - 1], expectLast);
+    assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
+  }
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

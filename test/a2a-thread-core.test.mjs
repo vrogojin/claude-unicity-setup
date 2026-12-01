@@ -11,8 +11,10 @@ import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 let failed = 0;
+const asyncTests = [];
 const t = (name, fn) => {
-  try { fn(); console.log('PASS', name); } catch (e) { failed++; console.log('FAIL', name, '\n   ', e && e.stack ? e.stack.split('\n').slice(0, 14).join('\n    ') : e); }
+  const bad = (e) => { failed++; console.log('FAIL', name, '\n   ', e && e.stack ? e.stack.split('\n').slice(0, 14).join('\n    ') : e); };
+  try { const r = fn(); if (r && typeof r.then === 'function') asyncTests.push(r.then(() => console.log('PASS', name), bad)); else console.log('PASS', name); } catch (e) { bad(e); }
 };
 function mulberry32(a) { return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let x = Math.imul(a ^ (a >>> 15), 1 | a); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; }; }
 
@@ -284,24 +286,48 @@ t('validateControl: sync / batch accept and reject', () => {
 
 
 // A12: batches carry envelope OBJECTS and may exceed MAX_ENVELOPE_BYTES (one maximum envelope must always fit one batch)
-t('limits: batch ceiling 60000 (< NIP-44 65535), envelope stays 40000; a ~40 KB envelope fits a batch', () => {
-  assert.equal(LIMITS.MAX_ENVELOPE_BYTES, 40000); assert.equal(LIMITS.MAX_BATCH_BYTES, 60000);
-  let n = 0; let big = null;
-  for (let c = 4000; c < 6000; c += 40) {                      // control chars cost 6 bytes each once JSON-escaped
-    try { big = buildMessage({ privHex: sk('alice'), kind: 'a2a.message', tid: G.tid, parents: [G.mid], to: [B], ts: TS + 5, text: 'x'.repeat(16000 - c) + '\u0001'.repeat(c) }); n = c; } catch { break; }
-  }
-  assert.ok(big && Buffer.byteLength(big.json) > 39000 && Buffer.byteLength(big.json) <= 40000, `envelope ${big && Buffer.byteLength(big.json)} B`);
-  const asObj = { a2a: 1, kind: 'a2a.thread.batch', rid: 'abcdefgh12', tid: G.tid, messages: [big.envelope], part: 1, of: 1 };
-  const bytes = Buffer.byteLength(JSON.stringify(asObj));
-  assert.ok(bytes > 39000 && bytes < 41000, `object entry adds no escaping overhead (${bytes})`);
-  const vo = validateControl(JSON.stringify(asObj), { transportSender: A }); assert.ok(vo.ok, vo.reason);
-  assert.ok(validateEnvelope(vo.ctl.messages[0]).ok, 'the object entry re-validates as an envelope');
-  const asStr = { ...asObj, messages: [big.json] };            // the OLD shape (JSON string entries) double-escapes and blows the ceiling
-  assert.ok(Buffer.byteLength(JSON.stringify(asStr)) > bytes + 1000);
-  assert.ok(validateControl(JSON.stringify({ ...asObj, messages: [big.envelope, G.envelope] }), { transportSender: A }).ok, 'two entries (~40.9 KB) still parse');
-  assert.equal(validateControl(JSON.stringify({ ...asObj, messages: [big.envelope, big.envelope] }), { transportSender: A }).ok, false, 'over 60000 is too_large');
-  assert.equal(strictParse('x'.repeat(40001)).reason, 'too_large', 'envelope parse ceiling unchanged');
-  void n;
+// Limits are derived from the REAL NIP-17 ceiling (measured with the SDK: wrap iff bytes(JSON.stringify(body)) <= 40684; see fixtures/nip17-wrap.mjs).
+const { realWrap, analyticWraps, RUMOR_OVERHEAD, PADDED_CLIFF } = await import('./fixtures/nip17-wrap.mjs');
+const wireOf = (s) => Buffer.byteLength(JSON.stringify(s));
+const largest = (mk) => { let lo = 0; let hi = 20000; let best = null; while (lo <= hi) { const m = (lo + hi) >> 1; let b = null; try { b = mk(m); } catch { b = null; } if (b) { best = b; lo = m + 1; } else hi = m - 1; } return best; };
+const mkEnv = (text) => buildMessage({ privHex: sk('alice'), kind: 'a2a.message', tid: G.tid, parents: [G.mid], to: [B], ts: TS + 5, text });
+t('limits: constants pinned and derived from the measured NIP-17 ceiling (hermetic analytic bound)', () => {
+  assert.equal(LIMITS.MAX_ENVELOPE_BYTES, 30000); assert.equal(LIMITS.MAX_BATCH_BYTES, 34000);
+  assert.equal(LIMITS.NIP17_MEASURED_WIRE, 40684); assert.equal(PADDED_CLIFF - RUMOR_OVERHEAD, 40684, 'analytic cliff == measured cliff');
+  assert.ok(LIMITS.MAX_ENVELOPE_WIRE + 2000 < LIMITS.NIP17_MEASURED_WIRE && LIMITS.MAX_BATCH_WIRE + 2000 < LIMITS.NIP17_MEASURED_WIRE, '>= 2 KB margin');
+  assert.ok(LIMITS.MAX_ENVELOPE_BYTES < LIMITS.MAX_BATCH_BYTES, 'one maximum envelope fits one batch');
+  assert.ok(analyticWraps(LIMITS.MAX_ENVELOPE_WIRE) && analyticWraps(LIMITS.MAX_BATCH_WIRE) && analyticWraps(40684) && !analyticWraps(40685), 'model: cliff exactly at 40684');
+  assert.ok(!analyticWraps(wireOf('x'.repeat(44200))), 'the reviewer\'s 44.2 KB body does not wrap');
+});
+t('limits: the LARGEST legal envelopes and batches really NIP-17-wrap (real SDK when importable, else SKIP)', async () => {
+  const multi = largest((n) => mkEnv('é'.repeat(n)));                       // max raw bytes (2-byte chars)
+  const quotes = largest((n) => mkEnv('"'.repeat(n)));                      // max wire bytes (quotes/backslashes double under escaping)
+  const ctl = largest((n) => mkEnv('\u0001'.repeat(n)));                    // control chars: 6 B raw each
+  assert.ok(Buffer.byteLength(multi.json) > 29000 && Buffer.byteLength(multi.json) <= LIMITS.MAX_ENVELOPE_BYTES, `multi ${Buffer.byteLength(multi.json)}`);
+  assert.ok(wireOf(quotes.json) > 36000 && wireOf(quotes.json) <= LIMITS.MAX_ENVELOPE_WIRE, `quotes wire ${wireOf(quotes.json)}`);
+  assert.throws(() => mkEnv('"'.repeat(quotes.envelope.text.length + 1)), (e) => e.code === 'too_large');
+  for (const e of [multi, quotes, ctl]) assert.ok(analyticWraps(wireOf(e.json)), 'analytic bound');
+  // a maximum batch: as many max-size objects as fit (raw AND wire), built exactly like the server packs them
+  const batchOf = (envs) => { const o = { a2a: 1, kind: 'a2a.thread.batch', rid: 'x'.repeat(32), tid: G.tid, messages: envs, part: 5, of: 5, cursor: 'c'.repeat(64) }; return JSON.stringify(o); };
+  const ok1 = (envs) => { const b = batchOf(envs); return Buffer.byteLength(b) <= LIMITS.MAX_BATCH_BYTES && wireOf(b) <= LIMITS.MAX_BATCH_WIRE; };
+  assert.ok(ok1([multi.envelope]) && ok1([quotes.envelope]), 'one maximum envelope always fits one batch');
+  const fill = (e) => { const envs = []; while (ok1([...envs, e.envelope])) envs.push(e.envelope); return envs; };
+  const bodies = [batchOf([multi.envelope]), batchOf([quotes.envelope]), batchOf(fill(multi)), batchOf(fill(quotes)), batchOf(fill(ctl))];
+  for (const b of bodies) assert.ok(analyticWraps(wireOf(b)), 'analytic bound (batch)');
+  assert.ok(validateControl(bodies[2], { transportSender: A }).ok, 'the largest legal batch parses');
+  const first = await realWrap('x');
+  if (!first) { console.log('  SKIP real NIP-17 wrap: @unicitylabs/nostr-js-sdk not importable (analytic bound asserted above)'); return; }
+  for (const e of [multi, quotes, ctl]) { const r = await realWrap(e.json); assert.ok(r.ok, `real wrap of max envelope (${Buffer.byteLength(e.json)} B raw / ${wireOf(e.json)} wire): ${r.error}`); }
+  for (const b of bodies) { const r = await realWrap(b); assert.ok(r.ok, `real wrap of max batch (${Buffer.byteLength(b)} B raw / ${wireOf(b)} wire): ${r.error}`); }
+  const over = await realWrap('x'.repeat(44200 - 2)); assert.equal(over.ok, false, 'sanity: the SDK really rejects a 44.2 KB body');
+  assert.ok(/too long|65535/i.test(over.error), over.error);
+});
+t('limits: batch/control parse ceilings follow MAX_BATCH_BYTES; envelope parse ceiling is MAX_ENVELOPE_BYTES', () => {
+  const asObj = { a2a: 1, kind: 'a2a.thread.batch', rid: 'abcdefgh12', tid: G.tid, messages: [G.envelope], part: 1, of: 1 };
+  assert.ok(validateControl(JSON.stringify(asObj), { transportSender: A }).ok);
+  assert.equal(validateControl(JSON.stringify({ ...asObj, messages: Array(40).fill(G.envelope) }), { transportSender: A }).reason, 'too_large', 'over MAX_BATCH_BYTES is too_large');
+  assert.equal(strictParse('x'.repeat(LIMITS.MAX_ENVELOPE_BYTES + 1)).reason, 'too_large');
+  assert.equal(strictParse(JSON.stringify('x'.repeat(LIMITS.MAX_ENVELOPE_BYTES - 2))).ok, true);
 });
 
 // ------------------------------------------------------------ synthetic messages for graph tests
@@ -499,5 +525,6 @@ t('PROPERTY: >=200 random DAGs: order-independent store, causal topo, prefix-clo
   assert.ok(dags >= 200 && withGaps > 20 && noGenesis > 5 && maxSize >= 20, JSON.stringify({ dags, withGaps, noGenesis, maxSize }));
 });
 
+await Promise.all(asyncTests);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

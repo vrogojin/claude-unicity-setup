@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Hermetic tests for lib/a2a-thread-service.mjs: real core + store + Inbox + crypto, injected clock, fake registry.
 // A tiny `driver` (recv/step/drain) simulates the daemon + classifier + worker around the service.
-import { mkdtempSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { readdirSync as ls } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -147,7 +147,7 @@ t('reordered arrival: hold, then deliver in causal order via release()', () => {
   const i1 = recv(A, X.hex, m1); assert.equal(step(A, i1).action, 'hold');
   const ig = recv(A, X.hex, g);
   const log = drain(A).filter((l) => l.r.action !== 'hold');   // g delivers, release() chains m1 then m2 (an early re-hold of m1 is allowed)
-  assert.deepEqual(log.map((l) => l.r.action), ['deliver', 'deliver', 'deliver']);
+  assert.deepEqual(log.map((l) => l.r.action), ['context', 'context', 'deliver'], 'g and m1 are superseded by the queued m2');
   assert.deepEqual(log.map((l) => l.env), [g.mid, m1.mid, m2.mid]);
   assert.equal(A.inbox.get(i2).state, 'dispatched');
   // release() reports how many held children it cleared
@@ -196,7 +196,7 @@ t('late arrival of the lost parent: addressed => deliver, already answered => co
   }
 });
 
-t('backlog: 70 messages from one author arrive fully inverted, all delivered in causal order, no cap trips', () => {
+t('backlog: 70 messages from one author arrive fully inverted: all processed in causal order, the 69 superseded ones are context, only the newest wakes, no cap trips', () => {
   const { A, X } = pair();
   const g = genesis(X, [A.hex, X.hex], [A.hex]);
   recvStep(A, X.hex, g);
@@ -206,14 +206,15 @@ t('backlog: 70 messages from one author arrive fully inverted, all delivered in 
   for (const m of [...chain].reverse()) {
     const id = recv(A, X.hex, m); const r = step(A, id);
     assert.ok(!r.flags.some((f) => f.startsWith('gap_')), `cap tripped: ${r.flags}`);
-    assert.equal(r.action, m === chain[0] ? 'deliver' : 'hold', `${r.action} ${r.flags}`);
-    if (r.action === 'deliver') order.push(m.mid);
+    assert.equal(r.action, m === chain[0] ? 'context' : 'hold', `${r.action} ${r.flags}`);   // m1 is superseded by its queued descendants
+    if (r.action !== 'hold') order.push(m.mid);
   }
   assert.equal(A.store.listMessages(g.mid).length, 71);
   const log2 = drain(A).filter((l) => l.r.action !== 'hold');            // m1's delivery released m2, which released m3, ...
   assert.equal(log2.length, 69);
   assert.deepEqual([...order, ...log2.map((l) => l.env)], chain.map((m) => m.mid));
-  assert.ok(log2.every((l) => l.r.action === 'deliver' && !l.r.flags.length));
+  assert.deepEqual(log2.map((l) => l.r.action), [...Array(68).fill('context'), 'deliver'], 'only the newest addressed head wakes the model');
+  assert.ok(log2.slice(0, 68).every((l) => l.r.flags.includes('superseded')) && !log2[68].r.flags.length);
   assert.equal(A.inbox.list((r) => r.state === 'queued').length, 0);
 });
 
@@ -334,7 +335,7 @@ function bigThread(A, X, n, textLen) {
   return { g, mids };
 }
 
-t('processControl SYNC: served to an authorized participant (oldest-first, <=60000 B/batch, paginated); silent otherwise', () => {
+t('processControl SYNC: served to an authorized participant (oldest-first, <=34000 B/batch, paginated); silent otherwise', () => {
   const { A, X, clk } = pair();
   const { g, mids } = bigThread(A, X, 90, 3000);
   const seen = []; let guard = 0; let cursor;
@@ -345,7 +346,7 @@ t('processControl SYNC: served to an authorized participant (oldest-first, <=600
     if (!o.out.length) break;
     assert.ok(o.out.length <= 5);
     for (const [i, d] of o.out.entries()) {
-      assert.ok(Buffer.byteLength(d.body) <= 60000, 'batch too large');
+      assert.ok(Buffer.byteLength(d.body) <= LIMITS.MAX_BATCH_BYTES, 'batch too large');
       const b = JSON.parse(d.body); assert.equal(b.kind, 'a2a.thread.batch'); assert.equal(b.part, i + 1); assert.equal(b.of, o.out.length); assert.equal(d.to, X.hex); assert.equal(d.kind, 'thread-ctl');
       for (const raw of b.messages) seen.push(validateEnvelope(raw).msg.mid);
       cursor = b.cursor;
@@ -402,7 +403,7 @@ t('processControl BATCH: verified entries are injected as thread-recovery spool 
   // the injected records flow through the (simulated) classifier and the gate
   for (const m of [m1, m2]) { A.inbox.stage(m.mid, 'classified'); A.inbox.stage(m.mid, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); }
   const log = drain(A);
-  assert.deepEqual(log.map((l) => [l.env, l.r.action]), [[m1.mid, 'deliver'], [m2.mid, 'deliver']]);
+  assert.deepEqual(log.map((l) => [l.env, l.r.action]), [[m1.mid, 'context'], [m2.mid, 'deliver']]);   // m1 superseded by its queued descendant m2
   // idempotent: the same batch again injects nothing
   assert.equal(A.svc.processControl(solicited(A, Y.hex, batch)).ingested, 0);
   // from a non-participant / unauthorized sender: dropped
@@ -681,9 +682,9 @@ t('stats(), listThreads(), threadView()', () => {
 
 
 // ================================================================ review fixes (Astra + Opus): regression tests
-const mkBig = (peer, tid, parents, to, targetBytes = 39950) => {         // an envelope of ~targetBytes (control chars cost 6 B each)
+const mkBig = (peer, tid, parents, to, targetBytes = LIMITS.MAX_ENVELOPE_BYTES - 50) => {         // an envelope of ~targetBytes (control chars cost 6 B each)
   let best = null;
-  for (let c = 4000; c < 6000; c += 20) {
+  for (let c = 0; c < 4000; c += 20) {
     try { const b = buildMessage({ privHex: peer.priv, ts: T0 + (seq++) * 10, kind: 'a2a.message', tid, parents, to, text: 'x'.repeat(16000 - c) + '\u0001'.repeat(c) }); if (Buffer.byteLength(b.json) <= targetBytes) best = b; else break; } catch { break; }
   }
   return best;
@@ -698,7 +699,7 @@ t('FIX1 createMessage: parents never include stored-but-queued/held foreign mess
   const post = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'operator post' });
   const parents = validateEnvelope(post.json, { transportSender: A.hex }).msg.parents;
   assert.deepEqual(parents, [g.mid], 'the held child is not a parent yet');
-  assert.equal(recvStep(A, X.hex, P).action, 'deliver');
+  assert.equal(recvStep(A, X.hex, P).action, 'context', 'P is superseded by its queued, addressed child');
   const log = drain(A);
   assert.deepEqual(log.map((l) => [l.env, l.r.action]), [[m1.mid, 'deliver']], 'the child is still woken (old: context/catch_up)');
 });
@@ -719,7 +720,7 @@ t('FIX2 catch-up never demotes an addressed head; first admit persisted; held ti
   const t0 = clk2.t;
   assert.equal(step(A2, idc).action, 'hold');
   clk2.t += 95 * 1000;
-  assert.equal(step(A2, idp).action, 'deliver');
+  assert.equal(step(A2, idp).action, 'context');                           // superseded by the queued child c2 (never by age)
   clk2.t += 6 * 1000;                                                      // > catchUpSec since the child was first admitted
   const rc = step(A2, idc); assert.equal(rc.action, 'deliver'); assert.ok(!rc.flags.includes('catch_up'));
   assert.equal(A2.inbox.get(idc).threadFirstAdmitAt, t0, 'first admit is stable across passes');
@@ -782,7 +783,7 @@ t('FIX4 canSendTo requires the chat capability: send, reply, serve, ingest, reco
 });
 
 t('FIX5 creation is recoverable: crash between each of the four writes, then heal() repairs (idempotent)', () => {
-  const crash = (A, match) => { A.store._beforeRename = (p) => { if (p.includes(match)) throw new Error(`crash at ${match}`); }; };
+  const crash = (A, match) => { A.store._beforeRename = (p) => { if (p.includes(match)) throw Object.assign(new Error(`crash at ${match}`), { crash: true }); }; };   // crash:true = the process died here (no in-process abort runs)
   const settle = (A) => { A.store._beforeRename = () => {}; };
   // (1) crash before the manifest exists => nothing half-made, nothing to heal, caller may retry
   { const { A, X } = pair(); crash(A, '/out/'); assert.throws(() => A.svc.createMessage({ to: [X.hex], text: 'a' }), /crash/); settle(A);
@@ -799,7 +800,7 @@ t('FIX5 creation is recoverable: crash between each of the four writes, then hea
   // (3) crash on the 2nd outbox record => heal adds only the missing ones
   { const { A, X } = pair(); const Y = mkPeer('Y'); const Z = mkPeer('Z'); A.reg.set.add(Y.hex); A.reg.set.add(Z.hex);
     for (const p of [X, Y, Z]) A.store.setPeer(p.hex, { capable: true });
-    const orig = A.inbox.outboxPut.bind(A.inbox); let n = 0; A.inbox.outboxPut = (r) => { if (++n === 2) throw new Error('crash at outbox 2'); return orig(r); };
+    const orig = A.inbox.outboxPut.bind(A.inbox); let n = 0; A.inbox.outboxPut = (r) => { if (++n === 2) throw Object.assign(new Error('crash at outbox 2'), { crash: true }); return orig(r); };
     assert.throws(() => A.svc.createMessage({ to: [X.hex], participants: [Y.hex, Z.hex], text: 'c' }), /crash/);
     A.inbox.outboxPut = orig; assert.equal(outboxBy(A).length, 1);
     assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 2, pins: 0 }); assert.equal(outboxBy(A).length, 3);
@@ -823,7 +824,7 @@ t('FIX5 creation is recoverable: crash between each of the four writes, then hea
 
 t('FIX5b tick() heals on its first run and then at most every 5 minutes', () => {
   const { A, X, clk } = pair(); A.store.setPeer(X.hex, { capable: true });
-  A.store._beforeRename = (p) => { if (p.includes('/msgs/')) throw new Error('crash'); };
+  A.store._beforeRename = (p) => { if (p.includes('/msgs/')) throw Object.assign(new Error('crash'), { crash: true }); };
   assert.throws(() => A.svc.createMessage({ to: [X.hex], text: 'z' }), /crash/); A.store._beforeRename = () => {};
   const r = A.svc.tick(); assert.deepEqual(r.healed, { messages: 1, outbox: 1, pins: 0 });
   assert.equal(outboxBy(A).length, 1);
@@ -885,7 +886,7 @@ t('FIX8 `re` ancestry is enforced: bad => invalid, unknown => flagged re_unverif
 
 t('FIX9 pagination preserves the causal closure: continuation carries the current unresolved placeholders (15-chain, pages of 10)', () => {
   const clk = { t: Date.now() }; const X = mkPeer('X');
-  const S = mkAgent('S', clk, { authorized: [X.hex], cfg: { batchMaxBytes: 35000 } });
+  const S = mkAgent('S', clk, { authorized: [X.hex], cfg: { batchMaxBytes: LIMITS.MAX_BATCH_BYTES } });
   const A = mkAgent('A', clk, { authorized: [X.hex, S.hex] }); S.reg.set.add(A.hex);
   const parts = [A.hex, S.hex, X.hex];
   const g = genesis(X, parts, [A.hex, S.hex]); const chain = [g]; let prev = g.mid;
@@ -916,27 +917,29 @@ t('FIX10 the unverified cap never rejects the genesis that resolves them', () =>
   const res = kids.map((k) => recvStep(A, X.hex, k));
   assert.equal(res.filter((r) => r.action === 'hold').length, 32); assert.equal(res.filter((r) => r.action === 'skip').length, 8);
   const rg = recvStep(A, X.hex, g);
-  assert.equal(rg.action, 'deliver', 'genesis is exempt from the unverified cap'); assert.ok(A.store.hasThread(g.mid));
+  assert.equal(rg.action, 'context', 'genesis is accepted past the unverified cap (and superseded by its 32 queued addressed descendants)'); assert.ok(rg.flags.includes('superseded')); assert.ok(A.store.hasThread(g.mid));
   assert.equal(A.store.listMessages(g.mid).length, 33);
 });
 
-t('FIX11 a 39.9 KB envelope is served (as an object, not a doubly-escaped string) and re-ingested', () => {
+t('FIX11 a ~29.95 KB (maximum) envelope is served (as an object, not a doubly-escaped string) and re-ingested', async () => {
   const clk = { t: Date.now() }; const X = mkPeer('X');
   const S = mkAgent('S', clk, { authorized: [X.hex] }); const A = mkAgent('A', clk, { authorized: [X.hex, S.hex] }); S.reg.set.add(A.hex);
   const g = genesis(X, [A.hex, S.hex, X.hex], [A.hex, S.hex]); recvStep(S, X.hex, g);
   const big = mkBig(X, g.mid, [g.mid], [A.hex, S.hex]); const sz = Buffer.byteLength(big.json);
-  assert.ok(sz > 39000 && sz <= 40000, `big envelope ${sz}`);
+  assert.ok(sz > 29000 && sz <= LIMITS.MAX_ENVELOPE_BYTES, `big envelope ${sz}`);
   assert.equal(recvStep(S, X.hex, big).action, 'deliver');
   clk.t += 11000;
   const so = S.svc.processControl(ctlRec(A.hex, syncBody(g.mid)));
   assert.equal(so.reason, 'served'); assert.equal(so.unservable, 0);
   const bodies = so.out.map((d) => JSON.parse(d.body)); const all = bodies.flatMap((b) => b.messages);
   assert.ok(all.every((e) => typeof e === 'object'), 'entries are envelope objects');
-  assert.ok(so.out.every((d) => Buffer.byteLength(d.body) <= LIMITS.MAX_BATCH_BYTES));
+  assert.ok(so.out.every((d) => Buffer.byteLength(d.body) <= LIMITS.MAX_BATCH_BYTES && Buffer.byteLength(JSON.stringify(d.body)) <= LIMITS.MAX_BATCH_WIRE));
+  { const { realWrap } = await import('./fixtures/nip17-wrap.mjs');       // against the REAL measured ceiling (SKIP when the SDK is absent)
+    for (const d of so.out) { const r = await realWrap(d.body); if (!r) { console.log('  SKIP real NIP-17 wrap (SDK absent)'); break; } assert.ok(r.ok, `served batch must really wrap: ${r.error}`); } }
   let ing = 0; for (const d of so.out) ing += A.svc.processControl(solicited(A, S.hex, JSON.parse(d.body))).ingested;
   assert.equal(ing, 2); assert.equal(A.inbox.get(big.mid).body, JSON.stringify(JSON.parse(big.json)));
   // an entry that can never fit is REPORTED, not silently dropped
-  S.svc.cfg.batchMaxBytes = 30000; clk.t += 11000;
+  S.svc.cfg.batchMaxBytes = 25000; clk.t += 11000;
   const so2 = S.svc.processControl(ctlRec(A.hex, syncBody(g.mid)));
   assert.equal(so2.unservable, 1); assert.ok(S.logs.some((l) => l.includes('cannot fit a batch'))); assert.equal(S.svc._counters.unservable, 1);
 });
@@ -1028,6 +1031,161 @@ t('FIX18 signed thread.skill must equal the classifier verdict skill (fail close
   assert.equal(step(A, recv(A, X.hex, g3, { verdictSkill: 'echo' })).action, 'deliver');
   const g4 = genesis(X, [A.hex, X.hex], [A.hex], { topic: 'four' });
   assert.equal(step(A, recv(A, X.hex, g4, { verdictSkill: 'anything' })).action, 'deliver', 'no signed skill => nothing to compare');
+});
+
+// ================================================================ second review pass (delta review of aec8507)
+t('FIX20a recovery of a long thread: a 5-part response converges with ONE follow-up per round (was: one per part)', () => {
+  const clk = { t: Date.now() }; const X = mkPeer('X');
+  const S = mkAgent('S', clk, { authorized: [X.hex] });
+  const A = mkAgent('A', clk, { authorized: [X.hex, S.hex], cfg: { maxBatchEntriesPerCall: 16 } }); S.reg.set.add(A.hex);
+  const parts = [A.hex, S.hex, X.hex];
+  const g = genesis(X, parts, [A.hex, S.hex]); const chain = [g]; let prev = g.mid;
+  for (let i = 0; i < 160; i++) { const m = child(X, g.mid, [prev], [A.hex, S.hex], { text: `${i}`.padEnd(900, 'x') }); chain.push(m); prev = m.mid; }
+  for (const m of chain) recvStep(S, X.hex, m);
+  assert.equal(S.store.listMessages(g.mid).length, 161);
+  A.store.setPeer(S.hex, { capable: true }); A.store.setPeer(X.hex, { capable: true });
+  recvStep(A, X.hex, g); assert.equal(recvStep(A, X.hex, chain.at(-1)).action, 'hold');   // A knows the genesis (so the participant S is askable)
+  A.store.setPeer(X.hex, { capable: false });                              // X is offline for us: the responder is S
+  const seen = new Set(); const perRound = []; let multiPart = 0;
+  for (let round = 0; round < 30 && A.store.listMessages(g.mid).length < 161; round++) {
+    clk.t += 60000; A.svc.tick();
+    let n = 0;
+    for (const o of outboxBy(A, 'thread-ctl')) {
+      if (seen.has(o.id) || o.to !== S.hex) continue; seen.add(o.id); n++;      // requests to the responder S (the one rate-limited per (requester, tid))
+      const so = S.svc.processControl(ctlRec(A.hex, JSON.parse(o.body)));
+      if (so.out.length >= 4) multiPart++;
+      for (const d of so.out) A.svc.processControl(ctlRec(S.hex, d.body));
+    }
+    perRound.push(n); classify(A); drain(A);
+  }
+  assert.equal(A.store.listMessages(g.mid).length, 161, `converged (follow-ups per round: ${perRound})`);
+  assert.ok(multiPart >= 1, 'the response really had >= 4 parts');
+  assert.ok(Math.max(...perRound) <= 1, `at most one follow-up per round: ${perRound}`);
+  assert.equal(A.svc.threadView(g.mid).placeholders.filter((p) => !p.lostAt && !p.arrivedAt).length, 0);
+});
+
+t('FIX20b entries dropped by the per-peer verification budget are deferred and re-requested (cursor does not skip them)', () => {
+  const { A, X } = pair({ verifyPerPeerPerMin: 10 }); const Y = mkPeer('Y'); A.reg.set.add(Y.hex);
+  const g = genesis(X, [A.hex, X.hex, Y.hex], [A.hex]); recvStep(A, X.hex, g); A.store.setPeer(Y.hex, { capable: true });
+  const fresh = []; for (let i = 0; i < 25; i++) fresh.push(child(X, g.mid, [g.mid], [A.hex], { text: `th${i}` }));
+  const o = A.svc.processControl(solicited(A, Y.hex, { a2a: 1, kind: 'a2a.thread.batch', rid: 'rid00002000', tid: g.mid, messages: fresh.map((m) => m.json), part: 1, of: 1 }));
+  assert.equal(o.ingested, 10); assert.equal(o.deferred, 15);
+  assert.equal(A.svc._cont.length, 1, 'a follow-up is scheduled for the throttled rest');
+  assert.equal(A.svc._cont[0].cursor, fresh[9].mid, 'cursor = last entry handled BEFORE the first dropped one');
+});
+
+t('FIX20c follow-up budget is a TIME WINDOW that resets on progress (was: a 20-per-lifetime counter)', () => {
+  { const { A, X, clk } = pair({ maxBatchEntriesPerCall: 1 }); const Y = mkPeer('Y'); A.reg.set.add(Y.hex);
+    const g = genesis(X, [A.hex, X.hex, Y.hex], [A.hex]); recvStep(A, X.hex, g); A.store.setPeer(Y.hex, { capable: true });
+    let queued = 0;
+    for (let i = 0; i < 30; i++) {                                           // every call makes progress (1 new entry stored, 1 deferred)
+      const two = [child(X, g.mid, [g.mid], [A.hex], { text: `pa${i}` }).json, child(X, g.mid, [g.mid], [A.hex], { text: `pb${i}` }).json];
+      A.svc.processControl(solicited(A, Y.hex, { a2a: 1, kind: 'a2a.thread.batch', rid: `rid${String(3000 + i).padStart(8, '0')}`, tid: g.mid, messages: two, part: 1, of: 1 }));
+      queued += A.svc._cont.length; clk.t += 12000; A.svc.tick();
+    }
+    assert.equal(queued, 30, 'progress keeps the continuation alive past 20 rounds'); }
+  { const { A, X, clk } = pair({ verifyPerPeerPerMin: 0 }); const Y = mkPeer('Y'); A.reg.set.add(Y.hex);   // never any progress
+    const g = genesis(X, [A.hex, X.hex, Y.hex], [A.hex]); recvStep(A, X.hex, g); A.store.setPeer(Y.hex, { capable: true });
+    const run = (n, base) => { let q = 0; for (let i = 0; i < n; i++) {
+      const m = child(X, g.mid, [g.mid], [A.hex], { text: `np${base + i}` }).json;
+      A.svc.processControl(solicited(A, Y.hex, { a2a: 1, kind: 'a2a.thread.batch', rid: `rid${String(4000 + base + i).padStart(8, '0')}`, tid: g.mid, messages: [m], part: 1, of: 1 }));
+      q += A.svc._cont.length; clk.t += 12000; A.svc.tick(); } return q; };
+    assert.equal(run(30, 0), 20, 'without progress the window caps follow-ups at 20');
+    clk.t += 601000;
+    assert.ok(run(3, 100) >= 3, 'the window expires: follow-ups resume'); }
+});
+
+t('FIX2d wake storm after downtime: a chain of 5 addressed messages queued during an outage wakes the model ONCE (newest), the other 4 are context_only+superseded', () => {
+  const { A, X, clk } = pair({ catchUpSec: 100, gapTimeoutSec: 20 });
+  const g = genesis(X, [A.hex, X.hex], [A.hex]); recvStep(A, X.hex, g);
+  const chain = []; let prev = g.mid; for (let i = 0; i < 5; i++) { const m = child(X, g.mid, [prev], [A.hex], { text: `down${i}` }); chain.push(m); prev = m.mid; }
+  const ids = chain.map((m) => recv(A, X.hex, m));                         // all queued while the worker was down
+  clk.t += 3 * 3600 * 1000;                                                // hours later: age is NOT a criterion
+  const log = drain(A);
+  const delivered = log.filter((l) => l.r.action === 'deliver'); const ctx = log.filter((l) => l.r.action === 'context');
+  assert.equal(delivered.length, 1, 'exactly one wake'); assert.equal(delivered[0].env, chain[4].mid, 'the newest addressed head');
+  assert.equal(ctx.length, 4); assert.ok(ctx.every((l) => l.r.flags.includes('superseded') && !l.r.flags.includes('catch_up')));
+  assert.deepEqual(ids.map((id) => A.inbox.get(id).state), ['context_only', 'context_only', 'context_only', 'context_only', 'dispatched']);
+  const pc = A.svc.promptContext(A.inbox.get(ids[4]));
+  assert.deepEqual(pc.recent.map((r) => r.mid8), [g.mid, ...chain.slice(0, 4).map((m) => m.mid)].map(hex8), 'the prompt of the newest carries the earlier messages as context');
+});
+
+t('FIX2e two independent branches queued during downtime wake twice (one per head); a non-addressed descendant never supersedes', () => {
+  const { A, X } = pair();
+  const g = genesis(X, [A.hex, X.hex], [A.hex]); recvStep(A, X.hex, g);
+  const a1 = child(X, g.mid, [g.mid], [A.hex], { text: 'a1' }); const a2 = child(X, g.mid, [a1.mid], [A.hex], { text: 'a2' });
+  const b1 = child(X, g.mid, [g.mid], [A.hex], { text: 'b1' }); const b2 = child(X, g.mid, [b1.mid], [A.hex], { text: 'b2' });
+  for (const m of [a1, b1, a2, b2]) recv(A, X.hex, m);
+  const log = drain(A);
+  assert.deepEqual(log.filter((l) => l.r.action === 'deliver').map((l) => l.env).sort(), [a2.mid, b2.mid].sort(), 'one wake per branch head');
+  assert.deepEqual(log.filter((l) => l.r.action === 'context').map((l) => l.env).sort(), [a1.mid, b1.mid].sort());
+  // a descendant NOT addressed to us never supersedes an addressed ancestor
+  const c1 = child(X, g.mid, [g.mid], [A.hex], { text: 'c1' }); const c2 = child(X, g.mid, [c1.mid], [], { text: 'c2 not for A' });
+  recv(A, X.hex, c1); recv(A, X.hex, c2);
+  const log2 = drain(A);
+  assert.equal(log2.find((l) => l.env === c1.mid).r.action, 'deliver'); assert.equal(log2.find((l) => l.env === c2.mid).r.action, 'context');
+});
+
+t('FIX21 heal() is cheap: 3,000 healthy manifests => each call < 100 ms, zero signature validations; a broken one is still repaired', () => {
+  const { A, X } = pair(); A.store.setPeer(X.hex, { capable: true });
+  const tid = sha256hex('heal-bulk-thread'); const N = 3000; const dir = (d) => join(A.store.threadsDir, tid, d);
+  mkdirSync(dir('msgs'), { recursive: true }); mkdirSync(dir('out'), { recursive: true });
+  writeFileSync(join(A.store.threadsDir, tid, 'thread.json'), JSON.stringify({ tid, topic: 'bulk', participants: [A.hex, X.hex], author: A.hex, ts: 1 }));
+  for (let i = 0; i < N; i++) {
+    const mid = sha256hex(`bulk${i}`); const done = i % 2 === 0;
+    writeFileSync(join(dir('msgs'), `${mid}.json`), JSON.stringify({ v: 1, msg: { mid, tid, author: A.hex }, raw: '{}', prov: {} }));
+    writeFileSync(join(dir('out'), `${mid}.json`), JSON.stringify({ v: 1, tid, mid, recipients: [X.hex], json: '{"a2a":1,"receipts":true}', createdAt: 1, state: { [X.hex]: { state: done ? 'receipted' : 'pending', since: 1, attempts: 0 } } }));
+    if (!done) writeFileSync(join(A.inbox.dirs.outbox, `${sha256hex(`${mid}|${X.hex}`).slice(0, 32)}.json`), JSON.stringify({ id: 'x', state: 'pending' }));
+  }
+  let worst = 0; let rounds = 0; const total = { messages: 0, outbox: 0, pins: 0 };
+  for (;;) {
+    const t0 = process.hrtime.bigint(); const r = A.svc.heal(); const ms = Number(process.hrtime.bigint() - t0) / 1e6; worst = Math.max(worst, ms); rounds++;
+    for (const k of Object.keys(total)) total[k] += r[k];
+    if (r.done || rounds > 200) break;
+  }
+  assert.ok(worst < 100, `a heal call took ${worst.toFixed(1)} ms`); assert.deepEqual(total, { messages: 0, outbox: 0, pins: 0 });
+  assert.equal(A.svc._counters.healValidated, 0, 'healthy manifests never reach validateEnvelope / signature verification');
+  // a genuinely broken own message is still repaired (and only that one is validated)
+  const made = A.svc.createMessage({ to: [X.hex], text: 'will break' });
+  rmSync(A.store._msgPath(made.tid, made.mid)); for (const id of made.outboxIds) rmSync(join(A.inbox.dirs.outbox, `${id}.json`));
+  let rep = { messages: 0, outbox: 0 }; for (let i = 0; i < 200; i++) { const r = A.svc.heal(); rep.messages += r.messages; rep.outbox += r.outbox; if (r.done) break; }
+  assert.deepEqual(rep, { messages: 1, outbox: 1 }); assert.equal(A.svc._counters.healValidated, 1);
+  assert.ok(A.store.hasMessage(made.tid, made.mid)); assert.equal(outboxBy(A).filter((o) => o.msgId === made.mid).length, 1);
+});
+
+t('FIX22 an in-process failure after the manifest write ABORTS the manifest: heal() never resurrects a message the user was told failed (a real crash still heals)', () => {
+  // (a) ordinary exception at the message write
+  { const { A, X } = pair(); A.store.setPeer(X.hex, { capable: true });
+    const orig = A.store.putMessage.bind(A.store); A.store.putMessage = () => { throw Object.assign(new Error('no space left'), { code: 'ENOSPC' }); };
+    assert.throws(() => A.svc.createMessage({ to: [X.hex], text: 'fails' }), /no space/); A.store.putMessage = orig;
+    const man = A.store.listOutManifests()[0]; assert.ok(man && man.aborted > 0, 'manifest marked aborted');
+    assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 0, pins: 0 }); assert.equal(outboxBy(A).length, 0); assert.equal(A.store.hasMessage(man.tid, man.mid), false);
+    assert.equal(A.svc.tick().healed, undefined);
+    const r2 = A.svc.createMessage({ to: [X.hex], text: 'user retried' }); assert.equal(outboxBy(A).length, 1, 'the retry is the ONLY message that goes out'); assert.notEqual(r2.mid, man.mid); }
+  // (b) ordinary exception at the 2nd outbox record: the 1st outbox record is held (never claimed), nothing is resurrected
+  { const { A, X } = pair(); const Y = mkPeer('Y'); A.reg.set.add(Y.hex); for (const p of [X, Y]) A.store.setPeer(p.hex, { capable: true });
+    const orig = A.inbox.outboxPut.bind(A.inbox); let n = 0; A.inbox.outboxPut = (r) => { if (++n === 2) throw new Error('disk full'); return orig(r); };
+    assert.throws(() => A.svc.createMessage({ to: [X.hex], participants: [Y.hex], text: 'c' }), /disk full/); A.inbox.outboxPut = orig;
+    assert.ok(outboxBy(A).every((o) => o.state === 'held' && o.lastError === 'message_aborted'), JSON.stringify(outboxBy(A).map((o) => [o.state, o.lastError])));
+    assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 0, pins: 0 }); assert.deepEqual(A.store.pendingRecipients(), []); }
+  // (c) merge manifests created in the same call are aborted too
+  { const { A, X } = pair(); A.store.setPeer(X.hex, { capable: true });
+    const g = genesis(X, [A.hex, X.hex], [A.hex]); recvStep(A, X.hex, g);
+    for (let i = 0; i < 17; i++) recvStep(A, X.hex, child(X, g.mid, [g.mid], [A.hex], { text: `h${i}` }));
+    const orig = A.store.budgetOk.bind(A.store); let n = 0; A.store.budgetOk = (...a) => { if (++n === 2) return { ok: false, reason: 'total' }; return orig(...a); };   // merge passes, the message itself fails
+    assert.throws(() => A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'needs a merge' }), (e) => e.code === 'budget_exceeded'); A.store.budgetOk = orig;
+    const mans = A.store.listOutManifests(); assert.ok(mans.length >= 1 && mans.every((m) => m.aborted > 0), `merge manifests aborted (${mans.length})`);
+    assert.ok(outboxBy(A).every((o) => o.state === 'held')); assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 0, pins: 0 });
+    for (const m of mans) assert.equal(A.store.hasMessage(g.mid, m.mid), false, 'aborted merge is not in the DAG'); }
+});
+
+t('FIX23 recipient state `held`: heal does not recreate its outbox, stats().heldRecipients counts it', () => {
+  const { A, X } = pair(); A.store.setPeer(X.hex, { capable: true });
+  const made = A.svc.createMessage({ to: [X.hex], text: 'to be held' });
+  A.store.markRecipient(made.tid, made.mid, X.hex, 'held', { lastError: 'recipient_not_authorized' });
+  rmSync(join(A.inbox.dirs.outbox, `${made.outboxIds[0]}.json`));
+  assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 0, pins: 0 }, 'held is done: not resurrected');
+  assert.equal(outboxBy(A).length, 0); assert.equal(A.svc.stats().heldRecipients, 1); assert.equal(A.svc.stats().pendingRecipients, 0);
 });
 
 // ---------------------------------------------------------------- runner

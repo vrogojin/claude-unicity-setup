@@ -496,11 +496,16 @@ while IFS= read -r MSG <&3; do
                 # No spool record (message came via the polling fallback) → nowhere durable for the
                 # worker to find it: hand it to the legacy work item instead of stamping it into a void.
                 [ "$LEDGER_ABSENT" = "1" ] && WAKE=0
+              elif [ "$WAKE_KIND" = "a2a.thread.merge" ]; then
+                # A merge carries no text and is only meaningful to the thread service: an ineligible sender (peer allowlist, missing
+                # capability, destructive thread.skill) must NEVER turn it into an (empty) legacy work item. Ignore it.
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
               else
                 WAKE=0   # not eligible → legacy work item below
               fi
             fi
-            if [ "$WAKE" != "1" ] && [ "$WAKE" != "2" ]; then
+            if [ "$WAKE" != "1" ] && [ "$WAKE" != "2" ] && [ "$ENV_KIND" != "a2a.thread.merge" ]; then
               enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL" "$MSGID" || CLS_FAIL=1
             fi
           fi

@@ -11,7 +11,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
-import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
+import { buildMessage, validateEnvelope, LIMITS } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 import { openThreadRuntime, readThreadConfig, npubToHex, outboxIdFor } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
@@ -243,7 +243,7 @@ await t('send-time authorization: CLI resend never transmits to a recipient revo
   assert.equal(rj.resent[0].relayAccepted, false); assert.equal(rj.resent[0].error, 'recipient_not_authorized');
   assert.equal(P.sent().length, 1, 'nothing more was transmitted');
   const o = P.ib.outboxList()[0]; assert.equal(o.state, 'held'); assert.equal(o.lastError, 'recipient_not_authorized');
-  assert.equal(P.store.getOutManifest(out.tid, out.mid).state[P1].state, 'failed');
+  assert.ok(['held', 'failed'].includes(P.store.getOutManifest(out.tid, out.mid).state[P1].state), 'manifest recipient held (failed on a store without the state)');
   const again = await cli(P, 'resend', '--json'); assert.equal(again.code, 2); assert.equal(P.sent().length, 1);
   P.reg('authorize', P1, 'chat', '--owner');                                // owner re-authorizes: the held record can now be re-sent
   const ok = await cli(P, 'resend', '--json'); assert.equal(ok.code, 0, ok.err + ok.out);
@@ -406,6 +406,48 @@ await t('consumeBackfillRequest: takes marker atomically, validates since, rate-
   writeFileSync(marker, '{not json'); assert.equal(consumeBackfillRequest({ a2aRoot: root, now: later, state: { lastAt: 0 } }), null); assert.ok(!existsSync(marker));
   put({ since: later / 1000 - 8 * 86400 + 60 }); assert.ok(consumeBackfillRequest({ a2aRoot: root, now: later, state: { lastAt: 0 } }));   // inside the 8-day window
   assert.equal(consumeBackfillRequest({ a2aRoot: join(TMP, 'does-not-exist'), now, state: { lastAt: 0 } }), null);
+});
+
+// ---- size limits: derived from the REAL NIP-17 double-wrap ceiling, not a bare number comparison ----
+// A body is JSON-escaped into the rumor, NIP-44-padded, base64'd into the seal (x4/3), then NIP-44 encrypted AGAIN into the gift wrap
+// whose plaintext must stay <= 65535. Measured with the SDK: wrap succeeds iff wireBytes(body) <= 40684 (fixtures/nip17-wrap.mjs).
+// So 65535 / ~1.33 (+ padding steps) leaves ~40 KB of usable body; the envelope limit (30000 B) and the batch limit (34000 B) keep a margin.
+const { realWrap, analyticWraps } = await import('./fixtures/nip17-wrap.mjs');
+const wraps = async (body) => { const r = await realWrap(body); return r ? r.ok : analyticWraps(Buffer.byteLength(JSON.stringify(body)) - 2); };   // SDK when installed, analytic model otherwise
+await t('size limits (CLI): limits sit below the measured NIP-17 ceiling; what the CLI accepts always wraps, what it refuses would not (or breaks the margin)', async () => {
+  assert.equal(LIMITS.MAX_ENVELOPE_BYTES, 30000); assert.equal(LIMITS.MAX_BATCH_BYTES, 34000);
+  const send = (text) => { const P = mkProject({ authorize: [P1] }); P.store.setPeer(P1, { capable: true }); const r = P.send(['--new-thread', '--topic', 'Size', '--to', 'peer-1'], text); return { P, r }; };
+  // (a) maximum-length ASCII text: ~17 KB envelope, accepted, and the bytes that went to the relay really wrap
+  { const { P, r } = send('a'.repeat(16000)); assert.equal(r.status, 0, r.stderr + r.stdout);
+    const body = P.sent()[0].body; assert.ok(Buffer.byteLength(body) <= LIMITS.MAX_ENVELOPE_BYTES); assert.equal(await wraps(body), true, 'accepted body wraps'); }
+  // (b) 9,000 CJK chars (3 B each = 27 KB text, ~28.5 KB envelope) is still inside the 30,000 B limit and wraps
+  { const { P, r } = send('字'.repeat(9000)); assert.equal(r.status, 0, r.stderr + r.stdout);
+    const body = P.sent()[0].body; assert.ok(Buffer.byteLength(body) <= LIMITS.MAX_ENVELOPE_BYTES && Buffer.byteLength(body) > 27000); assert.equal(await wraps(body), true); }
+  // (c) 16,000 CJK chars (48 KB text) is refused by the CLI, and that body could NOT have been wrapped (48 KB > the 40,684 B measured cliff)
+  { const text = '字'.repeat(16000); const { P, r } = send(text); assert.notEqual(r.status, 0); assert.match(r.stderr + r.stdout, /too_large/); assert.equal(P.sent().length, 0, 'nothing reached the relay');
+    assert.equal(await wraps(JSON.stringify({ a2a: 1, text })), false, 'the refused size genuinely exceeds the real wrap ceiling'); }
+  // (d) the refusal fires BEFORE the ceiling: a 10,500-CJK-char envelope (~33 KB) would still wrap (< 40,684) but is refused to keep the margin
+  { const text = '字'.repeat(10500); const { P, r } = send(text); assert.notEqual(r.status, 0); assert.match(r.stderr + r.stdout, /too_large/);
+    assert.equal(await wraps(JSON.stringify({ a2a: 1, text })), true, 'still wrappable: the limit deliberately keeps a >= 2 KB margin below the cliff'); assert.equal(P.sent().length, 0); }
+});
+
+await t('held re-arm (CLI): resend leaves a held recipient untouched (no claim, no send) until canSendTo(to) is true, then re-arms it; found via its outbox record even when the store no longer lists it', async () => {
+  const P = mkProject({ authorize: [P1] }); P.store.setPeer(P1, { capable: true });
+  P.env.FAKE_HELPER_FAIL_FIRST = '1';
+  const r = P.send(['--new-thread', '--topic', 'Held', '--to', 'peer-1', '--text', 'held then back']); assert.equal(r.status, 2);
+  const out = JSON.parse(r.stdout); const id = P.ib.outboxList()[0].id;
+  P.env.FAKE_HELPER_FAIL_FIRST = '0';
+  // simulate the held state the store reports as DONE: outbox held + the recipient not listed as pending by the store
+  P.ib.outboxUpdate(id, (x) => { x.state = 'held'; x.lastError = 'recipient_not_authorized'; return x; });
+  let allowed = false; const calls = [];
+  const sender = async (a) => { calls.push(a.to); return { ok: true, eventId: 'e'.repeat(64) }; };
+  const run = async () => { const saved = { ...process.env }; Object.assign(process.env, P.env); const o = []; try { const code = await runCli(['resend', '--project', P.project, '--json'], { out: (x) => o.push(x), err: () => {}, canSendTo: () => allowed, send: sender }); return { code, out: o.join('\n') }; } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); } };
+  const before = JSON.stringify(P.ib.outboxList()[0]);
+  const a1 = await run(); assert.equal(a1.code, 2); assert.equal(JSON.parse(a1.out).resent[0].error, 'recipient_not_authorized');
+  assert.equal(calls.length, 0, 'never sent while unauthorized'); assert.equal(JSON.stringify(P.ib.outboxList()[0]), before, 'not even claimed: record byte-identical');
+  allowed = true;
+  const a2 = await run(); assert.equal(a2.code, 0, a2.out); assert.equal(calls.length, 1); assert.equal(P.ib.outboxList()[0].state, 'sent');
+  assert.equal(P.store.getOutManifest(out.tid, out.mid).state[P1].state, 'relay_accepted');
 });
 
 console.log(failed ? `\n${failed} FAILED` : `\nall passed${skipped ? ` (${skipped} skipped)` : ''}`);

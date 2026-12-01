@@ -127,6 +127,13 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 5. **Use it**: `node <clone>/lib/a2a-send.mjs --project . --new-thread --topic <T> --to <a,b> --text-file <f>` (see `a2a-threads.md`
    section 7.2). A multi-party thread needs every participant to be thread-capable; the peer must have sent a valid thread header
    first, or run `bash .claude/hooks/a2a-thread.sh peer <peer> --capable` if you know it already runs this version.
+   **Size limits (new):** one thread envelope is at most **30 000 bytes** and one sync-batch DM at most **34 000 bytes**. These are
+   deliberately far below NIP-44's 65 535: a thread DM is NIP-17 gift-wrapped (encrypted twice, with about 1.33x base64 inflation plus
+   padding), and a measured body of 39 KB wraps while 44 KB does not. Longer text must be split into several messages; an upgrade
+   from a build with the old 40 000 / 60 000 values needs no migration (the old limits only produced undeliverable messages).
+   **Catch-up after downtime:** when several messages addressed to you are queued, only the **newest addressed head** wakes the
+   model (once); the earlier ones become context in its prompt (`superseded`). Message age never demotes a message.
+   A thread merge message (`a2a.thread.merge`) is protocol bookkeeping: it never wakes a model and never becomes a work item.
 6. **Legacy peers are unaffected.** A peer that does not know threads keeps exchanging ordinary messages with you; thread
    control messages (`a2a.thread.sync`, `a2a.thread.batch`) are never sent to a peer not marked thread-capable. A two-party
    thread can start with a legacy peer (it ignores the extra header and answers as a plain message; that answer is not part of
@@ -171,7 +178,7 @@ The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; i
 | `thread_ignored_peers` | a peer sent repeated invalid thread data and is ignored for 1 h | `bash .claude/hooks/a2a-thread.sh verify <tid>`; check the sender |
 | `thread_stats_unavailable` | the thread stores could not be read | check `.claude/agent/a2a/threads` and the `thread` config |
 | `thread_signing_unavailable` / `thread_runtime_failed` (worker status) | no signing key (cannot create or answer thread messages) / thread layer failed to start (thread gating off) | make `sphere-helper signing-key` work for the identity; read the worker log |
-| outbox record `held` with `lastError: recipient_not_authorized` | a thread recipient was revoked (or lost `chat`) after the message was queued; nothing was sent | `/authorize-agent <name> chat` then `bash .claude/hooks/a2a-thread.sh resend` (a record held by the outbound content guard is not re-armed) |
+| outbox record `held` with `lastError: recipient_not_authorized` | a thread recipient was revoked (or lost `chat`) after the message was queued; nothing was sent | `/authorize-agent <name> chat` then `bash .claude/hooks/a2a-thread.sh resend` (re-arms it only once the recipient is authorized with `chat` again; the manifest recipient is `held`, which counts as done for retention; a record held by the outbound content guard is not re-armed) |
 | CLI exit codes of `a2a-thread.sh` | 0 ok, 2 usage/refusal or resend left a recipient undelivered, 3 not found, 4 `verify` found problems | read the printed reason |
 
 Wake only ever fires for **authorized, opted-in direct messages** — never group chatter, never unknown or denied peers, never the destructive capabilities (`rebuild-reload-service`, `review-merge-pr`), which stay on the owner-confirmed path.
