@@ -49,6 +49,7 @@ t('rule 1 is per prompt shape: thread = answer is sent for you, legacy = plain r
   const th = buildPrompt({ ...base, threadRules: true, thread: tinfo() }); assert.match(th, /sent for you as a signed reply pinned to it: do not also send it yourself/);
   const lg = buildPrompt({ ...base, threadRules: true, legacy: true }); assert.match(lg, /sent for you as a plain reply[^.]*: do not open a thread to answer it/);
   const rp = buildPrompt({ ...base, kind: 'a2a.reply', threadRules: true, thread: tinfo() }); assert.match(rp, /This reply is terminal/); assert.doesNotMatch(rp, /reply command above/);
+  const bad = buildPrompt({ ...base, threadRules: true, thread: { flags: ['thread_invalid:bad_ts'] } }); assert.match(bad, /sent for you as a plain reply/); assert.doesNotMatch(bad, /signed reply pinned/);
   for (const p of [th, lg, rp]) assert.doesNotMatch(p, /reply command above/);
 });
 t('a peer that has used threads before is asked to resend, not told it is "not upgraded"', () => {

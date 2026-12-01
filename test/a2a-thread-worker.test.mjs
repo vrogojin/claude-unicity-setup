@@ -213,6 +213,7 @@ await t('2c. a thread header the gate rejects (bad signature) is NOT called lega
       P.ib.stage(rid, 'classified'); P.ib.stage(rid, 'queued', { verdict: { wake: true, kind: 'a2a.reply', skill: '', inReplyTo: `o${tag}`.padEnd(32, '0'), noReply: true } });
       return rid;
     };
+    P.store.putThreadMeta('f'.repeat(64), { topic: 'x', participants: [SELFX, P1.hex].sort(), author: P1.hex, ts: 1000 });   // a real stored thread id
     const r1 = mkReply('c-plain-convo', 'a'); const r2 = mkReply('f'.repeat(64), 'b');
     assert.ok(await until(w, () => P.prompts().length >= 3), 'both replies delivered');
     const p1 = P.prompts().find((x) => x.includes('PLAINREPLY-a')); const p2 = P.prompts().find((x) => x.includes('PLAINREPLY-b'));

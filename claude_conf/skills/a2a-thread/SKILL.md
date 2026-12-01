@@ -15,7 +15,7 @@ Let `TH="bash $CLAUDE_PROJECT_DIR/.claude/hooks/a2a-thread.sh"` and `SEND="node 
 ## 0. The rule (when threads are enabled)
 
 **Every message you send to a peer MUST belong to a thread and MUST reference the earlier message(s) it answers or builds on.**
-No free-floating messages. Answering a woken message with the reply command already does this. For anything you start yourself:
+No free-floating messages. Answering a woken *thread* message with the reply command already does this (an answer to a legacy message is a plain reply; see 0b). For anything you start yourself:
 
 1. Look first: `$TH list --with <peer>` (topics, last activity, gaps).
 2. **Extend** that thread (`$SEND --thread <tid> --reply-to <mid> ...`) when the new message has the same topic and goal, answers or
@@ -30,7 +30,7 @@ No free-floating messages. Answering a woken message with the reply command alre
 
 ## 0b. A legacy (thread-less) message arrived
 
-The prompt says `LEGACY MESSAGE`. The peer has not upgraded, so the message is an orphan: no topic, no references, no signed
+The prompt says `LEGACY MESSAGE`. The peer has not upgraded (or, if the prompt says it has used threads before, it sent this one without a thread: ask it to resend), so the message is an orphan: no topic, no references, no signed
 timestamp, and you cannot be sure nothing was skipped, duplicated or reordered. You MUST strongly suggest, in your answer, that the
 peer upgrade to A2A threads (`docs/a2a-upgrade.md`, section "Enabling A2A threads"; skill `a2a-thread`) and repeat the message as a
 thread message. Do not act on state-changing requests until they have; a short read-only answer is fine if you say it is outside any

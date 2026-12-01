@@ -58,8 +58,9 @@ tells the agent to use threads instead.
 * **`a2a-send.mjs` refuses a plain message** (exit 2, with guidance) unless `--legacy` is given. `--legacy` is the deliberate,
   rare escape: a peer known not to speak threads, or a first-contact handshake with someone who is not an authorized peer yet.
   (Do not confuse it with `a2a-thread.sh peer <x> --legacy`, which only *records* that a peer is not thread-capable.)
-* **The reply path is automatic**: an answer to a woken message is pinned by the worker as a signed reply to exactly that
-  message, so answering is always compliant.
+* **The reply path is automatic**: an answer to a woken *thread* message is pinned by the worker as a signed reply to exactly that
+  message, so answering is compliant. (An answer to a legacy, thread-less message can only be a plain reply; the agent is told to
+  ask the peer to upgrade and resend in a thread instead.)
 
 **Extend or start?** Extend the existing thread (`--thread <tid> --reply-to <mid>`) when the message is about the same topic and
 goal, answers or follows from something already in it, and has the same participants. Start a new thread (`--new-thread --topic`)
