@@ -136,6 +136,18 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   `decision`; shell: canonical compact form), `guardEnabled` (sif enabled AND (required OR script present)), lock/claim staleness constants
   (`liveHolderStaleMs` 5 min, claim 120 s / 1 h), the heal retry description, the suite count (45 `test/*.test.*` files + 1 hook test), and a
   `guard_unavailable` troubleshooting row.
+* **Round 18:** the outbound guard marks a `pass` whose JSON status is `error-failopen` as `failopen:true` and the thread serve path never
+  caches it. A missing guard script with `sif.required` (`guard_missing_required`) is now an outage (`unavailable:true`): deferred, then a
+  re-armable `guard_unavailable` hold, never a content quarantine or terminal `review`. New `a2a-thread.sh resend <outbox-id-or-msg-id>`
+  re-arms an exhausted `guard_unavailable` hold on a plain reply or message (compare-and-set; exit 2 other state, 3 unknown id; hex prefix of
+  at least 6). Every hold increments `holdGen` on the outbox record and `release --reviewed` refuses if it changed since the re-screen. Lock
+  owner and lease records carry the PID namespace (`pidns`); a holder in a foreign namespace is judged like a cross-host one (30 s wall plus 2 s
+  monotonic), old records keep host-only behaviour; the outbox send claim (`claimPid`) still uses host and boot only (residual). The lock
+  timeout error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`); a hung live same-host holder is never
+  stolen by a short-lived CLI, so the operator inspects or kills the named pid. **Protocol note:** when the first 1280 closure entries a
+  responder examines yield nothing servable but the closure continues, it sends a cursor-only batch (`messages: []` with a continuation
+  cursor, reason `served_cursor_only`); `messages: []` is valid only with a cursor, and a peer built before this change rejects it as
+  `bad_messages` and does not advance (acceptable: unreleased).
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).

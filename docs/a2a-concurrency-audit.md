@@ -45,7 +45,9 @@ holder's update (Astra round-13 review, HIGH; *demonstrated* by `test/a2a-worker
 | same host, **gone**: pid dead, zombie, previous boot id, or (Linux) a live pid whose `/proc/<pid>/stat` start time differs from the `st` recorded in the owner (a **reused pid**) | at once (no clock involved) |
 | same host, **live** (pid alive, same boot, start time matches or unknown) | only after this process has watched the same owner token for `liveHolderStaleMs` (default 300000, the old `hardStaleMs`) of **monotonic** time. No wall-clock rule applies; `absoluteStaleMs` is ignored |
 | **ownerless** dir (holder died between `mkdir` and its owner write) | wall age >= `ownerlessMs` (2 s) AND 2 s of monotonic observation of that same incarnation (inode + mtime). The count starts the first time the process sees it and is kept across `withLock` calls, so a caller with a 250 ms timeout builds it up over repeated calls. A new incarnation starts a new count |
-| **another host** | unchanged: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation |
+| **another host**, or the same host in a **different PID namespace** (round 18) | unchanged: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation |
+
+Round 18: lock owner and lease records carry `pidns` (Linux `readlink /proc/self/ns/pid`; `A2A_PIDNS_OVERRIDE` overrides it for tests, empty = unknown). `sameLocal(rec)` (`lib/a2a-inbox.mjs`) is true only for the same host AND the same namespace; a record without `pidns` (older build, or no `/proc`) keeps the host-only rule. Hostname plus boot id do not prove a shared PID namespace: two containers can both have a pid N with different start times, so pid liveness and `st` checks across namespaces would be meaningless. Leases (`acquireLease`, `leaseState`) use the same `sameLocal`. The `lock timeout` error text now names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`).
 
 A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is removed after 5 s of wall age AND 5 s of monotonic observation of
 that same guard (it was wall age only before). Leases use the same gone-holder test (`holderGone`: dead / zombie / other boot / reused pid)
@@ -54,6 +56,8 @@ and record `st` too. Tests: `test/a2a-core-races.test.mjs` §6, `test/a2a-inbox-
 ## Residual risks (documented, not fixed)
 
 * Pid reuse on the SAME boot is detected only where `/proc` exists (Linux). Elsewhere (macOS), and for owner records written before round 15 (no `st`), a dead holder whose pid now belongs to an unrelated live process keeps a lock until a long-lived process (worker, daemon, bridge) has watched it for 5 min, or until that process exits. Short CLI callers time out (fail closed, retried) in the meantime. Leases: until `expires` + max(3 x ttl, 5 min) passes.
+* `claimPid` in `lib/a2a-thread-runtime.mjs` (the outbox send claim) still reasons on host and boot only; it does not use the PID namespace (round 18 changed lock owner and lease records, not claims). A pid from another container on the same host/boot could look live (kept up to `CLAIM_HARD_MS`) or dead.
+* A hung LIVE same-host lock holder is never stolen by a fresh short-lived CLI (it cannot accumulate the 5 min observation); the timeout error names the holder pid, host, namespace and age so the operator can inspect or kill it.
 * The old and a new bridge can both run for up to 8 s after a lease steal (until the old one's next renewal); bridge lease renewal is still wall-clock based.
 * Codex and the session adapter have no process proof at reconcile (they rely on `thread/read` and the delivery record).
 * A thread send already on the wire cannot be recalled by an abort; the manifest stamp is refused instead.
