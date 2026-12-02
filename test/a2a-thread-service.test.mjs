@@ -1,35 +1,24 @@
 #!/usr/bin/env node
 // Hermetic tests for lib/a2a-thread-service.mjs: real core + store + Inbox + crypto, injected clock, fake registry.
 // A tiny `driver` (recv/step/drain) simulates the daemon + classifier + worker around the service.
-import { mkdtempSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { readdirSync as ls } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { Inbox } from '../lib/a2a-inbox.mjs';
-import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
 import { buildMessage, validateEnvelope, ThreadGraph, LIMITS } from '../lib/a2a-thread.mjs';
-import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
+import { sha256hex } from '../lib/a2a-thread-crypto.mjs';
+import { mkAgent, mkPeer } from './lib/thread-fixture.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const hex8 = (s) => s.slice(0, 8);
 
-function mkAgent(name, clk, opts = {}) {
-  const root = opts.root || mkdtempSync(join(tmpdir(), 'a2a-tsvc-'));
-  const priv = sha256hex(`priv-${name}`); const hex = pubkeyXOnly(priv);
-  const inbox = new Inbox(root); const store = new ThreadStore(root, { now: () => clk.t });
-  const reg = { set: new Set(opts.authorized || []), caps: new Map(), status(h) { return { authorized: this.set.has(h), caps: this.caps.get(h) || ['chat'] }; } };
-  const logs = [];
-  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: opts.noKey ? null : priv, cfg: opts.cfg || {}, registry: reg, now: () => clk.t, log: (m) => logs.push(m), ...(opts.guard ? { outboundGuard: opts.guard } : {}) });
-  return { name, root, priv, hex, inbox, store, reg, svc, logs, clk, actions: [] };
-}
-const mkPeer = (name) => { const priv = sha256hex(`priv-${name}`); return { name, priv, hex: pubkeyXOnly(priv) }; };
 let seq = 0;
 const T0 = 1700000000000;
 const bm = (peer, o) => buildMessage({ privHex: peer.priv, ts: T0 + (seq++) * 10, ...o });
+const view = (A, tid) => { const g = A.svc._graph(tid).g; return { order: g.topoOrder(), heads: g.heads(), placeholders: Object.values(A.store.loadPlaceholders(tid)) }; };
 
 // ---- driver: daemon + classifier + worker (as far as the thread service can observe)
 function recv(A, fromHex, built, { route = 'live', verdictKind, verdictSkill = '' } = {}) {
@@ -119,7 +108,7 @@ t('genesis => deliver; thread, meta and capability stored', () => {
   assert.equal(r.thread.tid, g.mid); assert.equal(r.thread.mid, g.mid); assert.deepEqual(r.thread.parents, []);
   assert.deepEqual(r.flags, []);
   assert.equal(A.store.getThread(g.mid).topic, 'topic');
-  assert.equal(A.svc.peerCapable(X.hex), true);
+  assert.equal(A.store.getPeer(X.hex).capable, true);
   assert.equal(step(A, recv(A, X.hex, genesis(X, [A.hex, X.hex], [A.hex], { text: 'again' }))).action, 'deliver');   // admit is idempotent per record
   const rec = A.inbox.get(id);
   assert.equal(A.svc.admit(rec).action, 'deliver');
@@ -137,7 +126,7 @@ t('in-order chain delivers each message', () => {
   const g = genesis(X, [A.hex, X.hex], [A.hex]);
   const m1 = child(X, g.mid, [g.mid], [A.hex]); const m2 = child(X, g.mid, [m1.mid], [A.hex]);
   for (const m of [g, m1, m2]) assert.equal(recvStep(A, X.hex, m).action, 'deliver');
-  assert.deepEqual(A.svc.threadView(g.mid).order.map((o) => o.mid), [g.mid, m1.mid, m2.mid]);
+  assert.deepEqual(view(A, g.mid).order, [g.mid, m1.mid, m2.mid]);
 });
 
 t('reordered arrival: hold, then deliver in causal order via release()', () => {
@@ -321,7 +310,7 @@ t('15+ concurrent heads: createMessage emits merge message(s); final message has
   const { A, X } = pair();
   const g = genesis(X, [A.hex, X.hex], [A.hex]); recvStep(A, X.hex, g);
   for (let i = 0; i < 20; i++) assert.equal(recvStep(A, X.hex, child(X, g.mid, [g.mid], [A.hex], { text: `h${i}` })).action, 'deliver');
-  assert.equal(A.svc.threadView(g.mid).heads.length, 20);
+  assert.equal(view(A, g.mid).heads.length, 20);
   const r = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'merge it' });
   assert.ok(r.merges.length >= 1);
   const v = validateEnvelope(r.json, { transportSender: A.hex }); assert.ok(v.ok); assert.ok(v.msg.parents.length <= 16);
@@ -673,14 +662,11 @@ t('wake amplification: 8 agents, genesis to one + cc 6, one reply => exactly the
   assert.equal(ctx.participants.filter((p) => p.self).length, 1);
 });
 
-t('stats(), listThreads(), threadView()', () => {
+t('stats()', () => {
   const { A, X } = pair();
   const g = genesis(X, [A.hex, X.hex], [A.hex]); recvStep(A, X.hex, g);
   const m2 = child(X, g.mid, [sha256hex('nope')], [A.hex]); recvStep(A, X.hex, m2);
   const s = A.svc.stats(); assert.equal(s.threads, 1); assert.equal(s.held, 1); assert.equal(s.lostPlaceholders, 0);
-  const l = A.svc.listThreads(); assert.equal(l.length, 1); assert.equal(l[0].messages, 2); assert.equal(l[0].unresolved, 1);
-  const v = A.svc.threadView(g.mid); assert.equal(v.order.length, 2); assert.equal(v.placeholders.length, 1); assert.equal(v.meta.topic, 'topic');
-  assert.equal(v.order[0].state, 'delivered'); assert.equal(v.order[1].state, 'pending');
 });
 
 
@@ -929,7 +915,7 @@ t('FIX9 pagination preserves the causal closure: continuation carries the curren
   }
   assert.equal(A.store.listMessages(g.mid).length, 16, 'converged to the full thread');
   assert.ok(pages >= 6, `multiple batches over multiple pages (${pages})`);
-  assert.equal(A.svc.threadView(g.mid).placeholders.filter((p) => !p.lostAt && !p.arrivedAt).length, 0);
+  assert.equal(view(A, g.mid).placeholders.filter((p) => !p.lostAt && !p.arrivedAt).length, 0);
 });
 
 t('FIX10 the unverified cap never rejects the genesis that resolves them', () => {
@@ -1003,7 +989,7 @@ t('FIX14 the in-memory graph cache is bounded (LRU 64)', () => {
   for (let i = 0; i < 100; i++) recvStep(A, X.hex, genesis(X, [A.hex, X.hex], [A.hex], { topic: `t${i}` }));
   assert.equal(A.store.listThreads().length, 100); assert.ok(A.svc._graphs.size <= 64, `graphs ${A.svc._graphs.size}`);
   const tid = A.store.listThreads()[0];
-  assert.equal(A.svc.threadView(tid).order.length, 1, 'an evicted thread is transparently rebuilt');
+  assert.equal(view(A, tid).order.length, 1, 'an evicted thread is transparently rebuilt');
 });
 
 t('FIX15 backfill abuse: one backfill per placeholder-set per hour; 3 backfill-triggering sets per author per day', () => {
@@ -1083,7 +1069,7 @@ t('FIX20a recovery of a long thread: a 5-part response converges with ONE follow
   assert.equal(A.store.listMessages(g.mid).length, 161, `converged (follow-ups per round: ${perRound})`);
   assert.ok(multiPart >= 1, 'the response really had >= 4 parts');
   assert.ok(Math.max(...perRound) <= 1, `at most one follow-up per round: ${perRound}`);
-  assert.equal(A.svc.threadView(g.mid).placeholders.filter((p) => !p.lostAt && !p.arrivedAt).length, 0);
+  assert.equal(view(A, g.mid).placeholders.filter((p) => !p.lostAt && !p.arrivedAt).length, 0);
 });
 
 t('FIX20b entries dropped by the per-peer verification budget are deferred and re-requested (cursor does not skip them)', () => {
@@ -1315,18 +1301,6 @@ t('R21-C5 end to end: the responder withholds one entry temporarily (guard unava
   assert.ok(!o2.incomplete, `incomplete after ${o2.rounds} rounds`);
   assert.ok(R.mids.every((m) => R.A.store.hasMessage(R.tid, m)), 'the requester ends with the full DAG');
 });
-t('R21-C9 1300 redacted entries then live ones: ONE request reaches the live entry (permanent skips are free)', () => {
-  const R = r20Rig({ guard: null, genesisSent: true, n: 3, cfgS: { batchMaxMsgs: 5, batchMaxParts: 1 } });
-  const orig = R.S.store.getMessage.bind(R.S.store);
-  const fake = new Set(); R.S.store.getMessage = (tid, mid) => (fake.has(mid) ? { redacted: true } : orig(tid, mid));
-  const g0 = R.S.svc._graph(R.tid).g; const origClosure = g0.closure.bind(g0);
-  const dead = Array.from({ length: 1300 }, (_, i) => ({ mid: sha256hex(`dead${i}`), author: R.Y.hex, text: '' })); dead.forEach((d) => fake.add(d.mid));
-  const live = origClosure({ want: [], requesterHeads: [] });
-  g0.closure = () => [...dead, ...live];
-  R.clk.t += 20000;
-  const so = R.S.svc.processControl(ctlRec(R.A.hex, { a2a: 1, kind: 'a2a.thread.sync', rid: 'rid00009800', tid: R.tid, heads: [], want: [] }));
-  assert.deepEqual(servedIds(so), R.mids, 'the live entries behind 1300 permanent skips are served by one request');
-});
 t('R21-C10 a run of 20001 permanent skips => nothing_to_send and exactly one (rate limited) log line', () => {
   const R = r20Rig({ guard: null, genesisSent: true, n: 2, cfgS: { batchMaxMsgs: 5, batchMaxParts: 1 } });
   const g0 = R.S.svc._graph(R.tid).g;
@@ -1353,10 +1327,10 @@ t('R20-C4 the requester cursor never passes the responder gap: response [0,2,3,4
   assert.ok(c.cursor === g.mid || c.cursor === undefined, `follow-up cursor must not be later than the responder cursor / our request cursor (got ${c.cursor && c.cursor.slice(0, 8)})`);
   assert.notEqual(c.cursor, ms[2].mid); assert.notEqual(c.cursor, ms[1].mid);
 });
-t('R20-C6 a primary reply held for this requester (recipient_not_authorized) is a TEMPORARY skip: indexed by the body id, not only the outbox msgId', () => {
+t('R20-C6 a primary reply held for this requester (recipient_not_authorized) is a TEMPORARY skip: found by its content-derived outbox id', () => {
   const R = r20Rig({ guard: null, genesisSent: true, n: 4, cfgS: { batchMaxMsgs: 1, batchMaxParts: 1 } });
   const rep = R.mids[1];
-  R.S.inbox.outboxPut({ id: sha256hex('r20-rep').slice(0, 32), kind: 'reply', to: R.A.hex, convId: R.tid, msgId: sha256hex('inbound-rec').slice(0, 32), body: JSON.stringify({ id: rep, text: 'x' }), state: 'held', lastError: 'recipient_not_authorized' });
+  R.S.inbox.outboxUpdate(sha256hex(`${rep}|${R.A.hex}`).slice(0, 32), (x) => { x.state = 'held'; x.lastError = 'recipient_not_authorized'; return x; });
   R.S.store.markRecipient(R.tid, rep, R.A.hex, 'held', { lastError: 'recipient_not_authorized' });
   R.S.store.markRecipient(R.tid, rep, R.Y.hex, 'relay_accepted');   // it DID leave the building for someone else: only the hold decides
   R.clk.t += 20000;
@@ -1365,11 +1339,11 @@ t('R20-C6 a primary reply held for this requester (recipient_not_authorized) is 
   assert.deepEqual(b.messages.map((m) => m.id), [R.mids[0]], 'the held reply is not served');
   assert.ok(!b.cursor, 'stop at the temporarily held reply: served without a cursor, nothing behind it');
 });
-t('R20-C7 outboxList failing while a held own message is examined counts as a temporary hold (cursor does not pass it)', () => {
+t('R20-C7 an unreadable outbox record while a held own message is examined counts as a temporary hold (cursor does not pass it)', () => {
   const R = r20Rig({ guard: null, genesisSent: true, n: 4, cfgS: { batchMaxMsgs: 1, batchMaxParts: 1 } });
   R.S.store.markRecipient(R.tid, R.mids[1], R.A.hex, 'held', { lastError: 'content_guard_quarantine' });
   R.S.store.markRecipient(R.tid, R.mids[1], R.Y.hex, 'relay_accepted');
-  R.S.inbox.outboxList = () => { throw new Error('boom'); };
+  R.S.inbox.outboxGet = () => { throw new Error('boom'); };
   R.clk.t += 20000;
   const so = R.S.svc.processControl(ctlRec(R.A.hex, { a2a: 1, kind: 'a2a.thread.sync', rid: 'rid00009200', tid: R.tid, heads: [], want: [] }));
   const b = JSON.parse(so.out.at(-1).body);

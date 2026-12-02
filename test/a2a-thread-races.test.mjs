@@ -7,23 +7,13 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { Inbox } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
-import { ThreadService } from '../lib/a2a-thread-service.mjs';
 import { claimOutbox, finalizeOutbox } from '../lib/a2a-thread-runtime.mjs';
 import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
-import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
+import { sha256hex } from '../lib/a2a-thread-crypto.mjs';
+import { mkAgent as fixtureAgent, mkPeer } from './lib/thread-fixture.mjs';
 
-function mkAgent(name, clk, opts = {}) {
-  const root = opts.root || mkdtempSync(join(tmpdir(), 'a2a-trace-'));
-  const priv = sha256hex(`priv-${name}`); const hex = pubkeyXOnly(priv);
-  const inbox = new Inbox(root); const store = new ThreadStore(root, { now: () => clk.t });
-  const reg = { set: new Set(opts.authorized || []), caps: new Map(), status(h) { return { authorized: this.set.has(h), caps: this.caps.get(h) || ['chat'] }; } };
-  const logs = [];
-  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: opts.cfg || {}, registry: reg, now: () => clk.t, log: (m) => logs.push(m) });
-  return { name, root, priv, hex, inbox, store, reg, svc, logs, clk };
-}
-const mkPeer = (name) => { const priv = sha256hex(`priv-${name}`); return { name, priv, hex: pubkeyXOnly(priv) }; };
+const mkAgent = (name, clk, opts = {}) => fixtureAgent(name, clk, { prefix: 'a2a-trace-', ...opts });
 let seq = 0; const T0 = 1700000000000;
 const bm = (peer, o) => buildMessage({ privHex: peer.priv, ts: T0 + (seq++) * 10, ...o });
 const outboxBy = (A) => A.inbox.outboxList();

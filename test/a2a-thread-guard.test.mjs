@@ -12,9 +12,9 @@ import { holdContentGuard, holdUnauthorized, claimOutbox, touchClaim, rearmAfter
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
+import { mkPeer } from './lib/thread-fixture.mjs';
 
 const SECRET = 'SECRET-PAYLOAD';
-const mkPeer = (n) => { const priv = sha256hex(`priv-${n}`); return { priv, hex: pubkeyXOnly(priv) }; };
 let seq = 0;
 function mk(guard, opts = {}) {
   const clk = { t: Date.now() }; const B = mkPeer('B'); const C = mkPeer('C');

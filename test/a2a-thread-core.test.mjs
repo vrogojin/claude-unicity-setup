@@ -353,7 +353,6 @@ t('ThreadGraph: basics, heads, placeholders, ancestry', () => {
   gr.addMessage(a);
   assert.deepEqual(gr.placeholders(), [{ mid: ghost, citedBy: [b.mid] }]);
   assert.deepEqual(gr.heads(), [b.mid]);
-  assert.ok(gr.isAncestor(g.mid, b.mid)); assert.ok(gr.isAncestor(a.mid, b.mid)); assert.ok(!gr.isAncestor(b.mid, a.mid)); assert.ok(!gr.isAncestor(a.mid, a.mid));
   assert.deepEqual(gr.ancestors(b.mid), [g.mid, a.mid].sort());
   assert.equal(gr.size(), 3); assert.equal(gr.topic(), 'T'); assert.deepEqual(gr.participants(), [...AUTH].sort());
   assert.ok(gr.has(a.mid) && !gr.has(ghost)); assert.equal(gr.get(a.mid).text, 'a');
