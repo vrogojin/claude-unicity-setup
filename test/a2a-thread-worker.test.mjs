@@ -835,18 +835,16 @@ await t('22. 1,000 rapid inbox events cause <= 3 thread-control scans (coalesced
 });
 
 // ---------------------------------------------------------------------------------------------------- 23 (held recipient state)
-await t('23. holdUnauthorized marks the manifest recipient `held` (falls back to non-final `failed` only on a store without the state)', async () => {
+await t('23. holdUnauthorized marks the manifest recipient `held`', async () => {
   const { holdUnauthorized } = await import('../lib/a2a-thread-runtime.mjs');
-  const mk = (accept) => { const calls = []; return { calls, markRecipient: (tid, mid, to, st) => { calls.push(st); if (!accept.includes(st)) { const e = new Error(`bad recipient state: ${st}`); e.code = 'bad_arg'; throw e; } } }; };
+  const calls = []; const st = { markRecipient: (tid, mid, to, state) => { calls.push(state); } };
   const P = mkProject({ authorize: [P1] });
   const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'ab'.repeat(32), text: 'x', thread: { tid: 'cd'.repeat(32) } });
-  for (const [accept, expectLast] of [[['held', 'failed'], 'held'], [['failed'], 'failed']]) {
-    const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
-    const o = claimOutbox(P.ib, id); const st = mk(accept);
-    holdUnauthorized({ inbox: P.ib, store: st, o });
-    assert.equal(st.calls[0], 'held', 'held is tried first'); assert.equal(st.calls[st.calls.length - 1], expectLast);
-    assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
-  }
+  const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
+  const o = claimOutbox(P.ib, id);
+  holdUnauthorized({ inbox: P.ib, store: st, o });
+  assert.deepEqual(calls, ['held']);
+  assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
 });
 
 // ---------------------------------------------------------------------------------------------------- round 12
@@ -941,7 +939,7 @@ await t('R14-3. stampReplied gives up after a bounded number of failures (single
     const logs = []; w.log = (m) => logs.push(String(m));
     const mid = hex(44); P.ib.put({ id: mid, type: 'dm', from: P1.hex, to: SELFX, body: '{}' });
     const orig = w.ib.stage; w.ib.stage = () => { throw new Error('record corrupt'); };
-    let calls = 0; w.stampReplied(mid, {}); while (w.unstamped?.has(mid) && calls++ < 100) { if (w.stampMeta?.get(mid)) w.stampMeta.get(mid).next = 0; await w.pump(); }
+    let calls = 0; w.stampReplied(mid, {}); while (w.unstamped?.has(mid) && calls++ < 100) { if (w.unstamped.get(mid)) w.unstamped.get(mid).next = 0; await w.pump(); }
     assert.ok(calls < 40, `gave up after a bounded number of pumps (${calls})`);
     w.ib.stage = orig;
     assert.equal(w.unstamped?.has(mid) || false, false, 'given up');

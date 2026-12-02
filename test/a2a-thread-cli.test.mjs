@@ -243,7 +243,7 @@ await t('a record owned by another LIVE sender is reported queued (exit 0), not 
   const P = mkProject(); const id = 'd'.repeat(32);
   P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
   assert.ok(claimOutbox(P.ib, id));                                            // the worker pump got there first and is sending
-  const rt = { inbox: P.ib, store: { markRecipient() {} }, project: null, noAuthCheck: true };
+  const rt = { inbox: P.ib, store: { markRecipient() {} }, project: null };
   const r = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: () => true, send: async () => { throw new Error('must not send'); } });
   assert.equal(r.length, 1); assert.equal(r[0].relayAccepted, false); assert.equal(r[0].queued, true); assert.ok(!r[0].error, 'not an error');
   P.ib.outboxUpdate(id, (x) => { x.state = 'failed'; return x; });
@@ -481,7 +481,7 @@ await t('plain send is refused when threads are enabled (exit 2, guidance), allo
   const P = mkProject();
   const r = P.send(['--to', P1, '--text', 'hello']);
   assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /every message must belong to a thread/); assert.match(r.stderr, /--reply-to/); assert.match(r.stderr, /--legacy/);
-  assert.equal(P.sent().length, 0, 'nothing reached the transport'); assert.equal(P.ib.outboundList ? P.ib.outboundList().length : 0, 0);
+  assert.equal(P.sent().length, 0, 'nothing reached the transport'); assert.equal(readdirSync(P.ib.dirs.outbound).length, 0);
   const l = P.send(['--to', P1, '--legacy', '--text', 'hello legacy']);
   assert.equal(l.status, 0, l.stderr); assert.equal(P.sent().length, 1);
   const off = mkProject({ thread: { enabled: false } });

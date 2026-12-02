@@ -270,13 +270,7 @@ await t('a dead same-host holder is reclaimed immediately regardless of the reco
   writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: deadPid(), host: hostname(), t: Date.now() + 86400000, token: 'gone' }));
   let ran = false; ib.withLock('rec-dead', () => { ran = true; }, { timeoutMs: 2000 }); assert.equal(ran, true);
 });
-await t('a holder watched unchanged for hardStaleMs of MONOTONIC time is reclaimed even though its wall age looks fresh', () => {
-  const ib = new Inbox(join(TMP, 'lk3')); const dir = join(ib.dirs.locks, 'rec-wedged.lock'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'wedged' }));
-  let ran = false; ib.withLock('rec-wedged', () => { ran = true; }, { timeoutMs: 3000, hardStaleMs: 300 }); assert.equal(ran, true);
-});
-
-await t('liveHolderStaleMs: a LIVE holder watched unchanged for that long (monotonic) is reclaimed; hardStaleMs stays an alias', () => {
+await t('liveHolderStaleMs: a LIVE holder watched unchanged for that long (monotonic) is reclaimed', () => {
   const ib = new Inbox(join(TMP, 'lk3b')); const dir = join(ib.dirs.locks, 'rec-wedged2.lock'); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'wedged2' }));
   const t0 = performance.now(); let ran = false; ib.withLock('rec-wedged2', () => { ran = true; }, { timeoutMs: 3000, liveHolderStaleMs: 400 });
