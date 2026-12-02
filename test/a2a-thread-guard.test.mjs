@@ -16,14 +16,14 @@ import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 const SECRET = 'SECRET-PAYLOAD';
 const mkPeer = (n) => { const priv = sha256hex(`priv-${n}`); return { priv, hex: pubkeyXOnly(priv) }; };
 let seq = 0;
-function mk(guard) {
+function mk(guard, opts = {}) {
   const clk = { t: Date.now() }; const B = mkPeer('B'); const C = mkPeer('C');
   const root = mkdtempSync(join(tmpdir(), 'a2a-tguard-'));
   const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
   const inbox = new Inbox(root); const store = new ThreadStore(root, { now: () => clk.t });
   const reg = { status: (h) => ({ authorized: [B.hex, C.hex].includes(h), caps: ['chat'] }) };
   const logs = [];
-  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: reg, now: () => clk.t, log: (m) => logs.push(m), outboundGuard: guard });
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: opts.cfg || {}, registry: reg, now: () => clk.t, log: (m) => logs.push(m), outboundGuard: guard, ...(opts.guardEnabled ? { guardEnabled: opts.guardEnabled } : {}) });
   for (const p of [B, C]) store.setPeer(p.hex, { capable: true });
   const made = svc.createMessage({ topic: 't', to: [B.hex, C.hex], text: SECRET });
   return { clk, A: { hex, inbox, store, svc, logs, root }, B, C, made };
@@ -131,6 +131,40 @@ t('H2 breaker disabled: one serve call is bounded by the per-call budget (2 expi
     assert.equal(served(r), 0); assert.ok(el < 3 * DL, `serve call took ${el} ms with 8 entries (limit ${3 * DL})`);
     assert.ok(X.A.logs.some((l) => /omitted \(gap\)/.test(l)), X.A.logs.join('\n')); assert.ok(!X.A.logs.join('\n').includes(SECRET));
   } finally { delete process.env.A2A_GUARD_BREAKER_SEC; }
+});
+
+// ---- round 14: bounded serve screening ----
+function mkN(n, guard, opts) {
+  const X = mk(guard, opts); const mids = [X.made.mid];
+  for (let i = 1; i < n; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
+  for (const m of mids) { X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted'); X.A.store.markRecipient(X.made.tid, m, X.C.hex, 'relay_accepted'); }
+  return X;
+}
+t('R14-1 guard not enabled: zero guard calls, serve completes quickly', () => {
+  let calls = 0; const X = mkN(60, () => { calls++; return { allow: true, reason: 'pass' }; }, { guardEnabled: () => false });
+  const t0 = Date.now(); const r = sync(X, X.B); assert.equal(calls, 0); assert.equal(served(r), 60); assert.ok(Date.now() - t0 < 2000);
+});
+t('R14-2 only entries that fit the batch are screened (capacity 2 parts x 4 msgs)', () => {
+  let calls = 0; const X = mkN(40, () => { calls++; return { allow: true, reason: 'pass' }; }, { cfg: { batchMaxMsgs: 4, batchMaxParts: 2 } });
+  const r = sync(X, X.B); assert.equal(served(r), 8); assert.ok(calls <= 8, `screened ${calls}`);
+});
+t('R14-3 verdict cache: repeated syncs do not grow the call count; quarantine stays omitted', () => {
+  let calls = 0; let X;
+  X = mkN(6, ({ to, text }) => { calls++; return text.includes('m3') ? { allow: false, reason: 'quarantine' } : { allow: true, reason: 'pass' }; });
+  assert.equal(served(sync(X, X.B)), 5); const c1 = calls; assert.ok(c1 >= 6);
+  assert.equal(served(sync(X, X.B)), 5); assert.equal(calls, c1, 'cached');
+});
+t('R14-4 unavailable/expired verdicts are not cached', () => {
+  let calls = 0; const X = mkN(2, () => { calls++; return { allow: false, reason: 'guard_unavailable', unavailable: true }; });
+  sync(X, X.B); const c1 = calls; sync(X, X.B); assert.ok(calls > c1);
+});
+t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget; cooldown blocks an immediate repeat', () => {
+  let calls = 0; let X;
+  X = mkN(12, () => { calls++; X.clk.t += 400; return { allow: true, reason: 'pass' }; });
+  const r = sync(X, X.B); assert.equal(calls, 4); assert.equal(served(r), 4);
+  assert.ok(X.A.logs.some((l) => /omitted \(gap\)/.test(l)));
+  const r2 = sync(X, X.B); assert.equal(calls, 4, 'cooldown: no new guard call'); assert.equal(served(r2), 4, 'cached verdicts still served');
+  X.clk.t += 31000; sync(X, X.B); assert.ok(calls > 4, 'cooldown over');
 });
 
 let failed = 0;
