@@ -167,6 +167,41 @@ t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget; cooldow
   X.clk.t += 31000; sync(X, X.B); assert.ok(calls > 4, 'cooldown over');
 });
 
+// ---- round 15: release --reviewed is ordered against a concurrent re-quarantine ----
+t('R15-2 release then immediate re-quarantine (fault point after the outbox update): outbox AND manifest stay held', async () => {
+  const X = mk(null);
+  const project = cliProject(X); const root = inboxRootFor(project);
+  const inbox = new Inbox(root); const store = new ThreadStore(root);
+  const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: { status: () => ({ authorized: true, caps: ['chat'] }) }, now: () => Date.now() });
+  store.setPeer(X.C.hex, { capable: true });
+  const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
+  const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
+  holdContentGuard({ inbox, store, o });
+  const errs = [];
+  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => ({ allow: true }),
+    afterOutboxRelease: () => { const cur = inbox.outboxGet(o.id); assert.equal(cur.state, 'pending'); holdContentGuard({ inbox, store, o: cur }); } });
+  assert.equal(rc, 0);
+  assert.equal(inbox.outboxGet(o.id).state, 'held');
+  assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'held', 'the newer manifest hold must survive the release');
+});
+t('R15-2b release CAS: record re-held before the CLI update -> nothing released, manifest untouched', async () => {
+  const X = mk(null);
+  const project = cliProject(X); const root = inboxRootFor(project);
+  const inbox = new Inbox(root); const store = new ThreadStore(root);
+  const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: { status: () => ({ authorized: true, caps: ['chat'] }) }, now: () => Date.now() });
+  store.setPeer(X.C.hex, { capable: true });
+  const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
+  const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
+  holdContentGuard({ inbox, store, o });
+  const errs = [];
+  // the guard re-screen is the pause point: the record is released+requarantined by someone else meanwhile (state sent)
+  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => { inbox.outboxUpdate(o.id, (x) => { x.state = 'sent'; return x; }); return { allow: true }; } });
+  assert.equal(rc, 2); assert.ok(errs.some((e) => /nothing released/.test(e)));
+  assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'held');
+});
+
 let failed = 0;
 for (const [name, fn] of tests) { try { await fn(); console.log(`PASS ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n  ${(e && e.stack) || e}`); } }
 console.log(failed ? `${failed} FAILED` : 'ALL PASSED'); process.exit(failed ? 1 : 0);

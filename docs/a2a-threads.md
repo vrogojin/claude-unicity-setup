@@ -950,3 +950,13 @@ Where the code and `a2a-threads-design.md` differ, the code wins.
 | Resend for messages that never get a receipt | resend when no receipt arrives | replies and merges are sent with `receipts:false`, and so are `--no-receipts` messages. A `relay_accepted` recipient of such a message is **done** (no receipt will ever come): it is not resent and is not counted in `thread_pending_recipients` |
 | Recipient capability at send | recipients must be "thread-capable at send time" | only a new thread with more than two participants checks capability; a reply into an existing thread checks authorization only (resend and sync still skip non-capable peers) |
 | CI | test suites listed | `.github/workflows/ci.yml` runs every thread suite including `test/a2a-thread-worker.test.mjs` and the shell test `test/a2a-thread-classifier.test.sh` |
+
+### Round 15 notes
+
+- Heal keeps a small bounded retry set (`_healRetry`, 1 s backoff, 60 tries) of reply pins whose repair failed transiently (e.g. the thread-lock
+  attempt timed out on an old ownerless lock that needs ~2 s of observation to be reclaimed). A pin in the set is retried regardless of its mtime
+  and of `_healSince`, so it never ages out of later passes unrepaired.
+- `a2a-thread release <id> --reviewed` re-arms the manifest recipient (`held` -> `pending`) INSIDE the outbox record lock, in the same
+  compare-and-set as the record, so it is totally ordered against the worker's `applyHold`. A concurrent re-quarantine either runs after both
+  writes (and re-holds both) or makes the CAS refuse ("a newer hold was applied ... nothing released").
+- The worker pump re-checks `stopped` / lease validity right after the (async) guard verdict: a stopped worker never holds, claims or sends.

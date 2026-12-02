@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Hermetic tests for lib/a2a-thread-service.mjs: real core + store + Inbox + crypto, injected clock, fake registry.
 // A tiny `driver` (recv/step/drain) simulates the daemon + classifier + worker around the service.
-import { mkdtempSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { readdirSync as ls } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -823,6 +823,25 @@ t('FIX5 creation is recoverable: crash between each of the four writes, then hea
     assert.equal(obs.find((o) => o.kind === 'reply').msgId, rec.id); assert.equal(obs.find((o) => o.kind === 'reply').to, X.hex);
     const again = A.svc.prepareReply(rec, 'different text'); assert.equal(again.mid, pin.mid); assert.equal(outboxBy(A).length, 2, 'the retry adds nothing');
     assert.deepEqual(A.svc.heal(), { messages: 0, outbox: 0, pins: 0 }); }
+});
+
+t('R15-1 heal: an old reply pin whose thread lock was an ownerless (unreclaimable-for-2s) lock is retried and finally repaired', async () => {
+  const crash = (A, match) => { A.store._beforeRename = (p) => { if (p.includes(match)) throw Object.assign(new Error(`crash at ${match}`), { crash: true }); }; };
+  const settle = (A) => { A.store._beforeRename = () => {}; };
+  const { A, X } = pair(); const Y = mkPeer('Y'); A.reg.set.add(Y.hex);
+  const g = genesis(X, [A.hex, X.hex, Y.hex], [A.hex, Y.hex]); recvStep(A, X.hex, g);
+  const rec = A.inbox.get(A.inbox.list(() => true)[0].id);
+  crash(A, '/out/'); assert.throws(() => A.svc.prepareReply(rec, 'reply'), /crash/); settle(A);
+  const pin = A.store.getReplyPin(g.mid, g.mid); assert.ok(pin && pin.json); assert.equal(A.store.getOutManifest(g.mid, pin.mid), null);
+  // an old ownerless thread lock (a holder killed between mkdir and the owner write)
+  const lockDir = join(A.inbox.dirs.locks, `thread-${g.mid}.lock`); mkdirSync(lockDir, { recursive: true }); const old = new Date(Date.now() - 3600000); utimesSync(lockDir, old, old);
+  let r = A.svc.heal(); assert.equal(r.pins, 0, 'first pass: the lock attempt times out');
+  while (!r.done) r = A.svc.heal();
+  const pinFile = join(A.store.threadsDir, g.mid, 'replies', `${g.mid}.json`); utimesSync(pinFile, old, old);   // the pin is now "old": a later pass skips it by mtime unless retried
+  let repaired = 0; const t0 = Date.now();
+  while (Date.now() - t0 < 12000 && !A.store.getOutManifest(g.mid, pin.mid)) { let x = A.svc.heal(); while (!x.done) x = A.svc.heal(); repaired += x.pins; await new Promise((res) => setTimeout(res, 300)); }
+  assert.ok(A.store.getOutManifest(g.mid, pin.mid), 'the pin was eventually repaired'); assert.equal(repaired, 1);
+  assert.equal(outboxBy(A).length, 2);
 });
 
 t('FIX5b tick() heals on its first run and then at most every 5 minutes', () => {

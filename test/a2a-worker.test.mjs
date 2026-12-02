@@ -511,5 +511,20 @@ await t('check-workspace CLI (the one implementation used by a2a-wake.sh enable)
   } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; rmSync(base, { recursive: true, force: true }); }
 });
 
+console.log('\n-- round 15: a stopped worker never sends after an async guard --');
+await t('stop() while the (passing) guard is pending: transport never invoked, record stays pending', async () => {
+  const P = mkProject(); P.ctl({});
+  const oid = 'cd'.repeat(16); const tid = 'c'.repeat(64); const mid = 'd'.repeat(64);
+  P.ib.outboxPut({ id: oid, kind: 'thread-msg', to: PEER, convId: tid, msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: mid, text: 'hello peer' }) });
+  const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+  let release; const gate = new Promise((r) => { release = r; });
+  w.sifVerdict = async () => { await gate; return { allow: true, reason: 'pass' }; };
+  let sends = 0; const origSend = w.send.bind(w); w.send = (o) => { sends++; return origSend(o); };
+  const pumping = w.pump(); await sleep(100);
+  w.stop(); release(); await pumping; await sleep(50);
+  assert.equal(sends, 0, 'a stopped worker must never send'); assert.equal(P.sent().length, 0);
+  const r = P.ib.outboxList((o) => o.id === oid)[0]; assert.equal(r.state, 'pending', 'record untouched'); assert.ok(!r.claimToken);
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
