@@ -102,9 +102,12 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   is identical with and without GNU `basenc`; the documented `redeem --ticket-file` snippet is fixed.
 * **Fixed a lost-reply race (found by the end-to-end soak under load):** `Inbox.withLock` judged a lock stale by the clock alone, so a live
   holder's lock could be stolen (after a forward clock jump, or any skew between processes), and a late no-op write then overwrote a
-  reply's `replied` stamp, leaving the record in `reply_queued` although the reply had been sent. A clock-based stale verdict now also
-  requires that the lock's owner was observed unchanged for 2 s on the monotonic timer (a dead pid or a previous boot still frees it
-  immediately), and the worker keeps and retries a failed `replied` stamp instead of discarding it.
+  reply's `replied` stamp, leaving the record in `reply_queued` although the reply had been sent. **Lock staleness rule (final):** a lock held by
+  a live process on the same host and boot is never taken on clock evidence; it is reclaimed only after 5 minutes of unchanged monotonic
+  observation (`liveHolderStaleMs`). A dead, zombie, previous-boot or (on Linux, via the recorded process start time) reused-pid holder is
+  reclaimed at once; an ownerless lock after 2 s of observation of that same lock directory (counted across calls); another host's lock after
+  30 s of wall age plus 2 s of observation. A failed steal re-check backs off instead of spinning, and the worker keeps and retries a failed
+  `replied` stamp instead of discarding it.
 * **Outbound guard circuit breaker:** after a guard deadline expiry or spawn failure further checks short-circuit for 30 s
   (`A2A_GUARD_BREAKER_SEC`, 0 disables; `sif.required` => re-armable hold `guard_unavailable`, otherwise fail-open with one warning per
   window; one half-open probe afterwards). A thread recovery serve call tolerates at most 2 guard deadline expirations and omits the
@@ -119,6 +122,13 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   (the closure walk is bounded), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
   wall-time budget, and a requester that exhausts it is served only cached verdicts for 30 s. Team: `rejectedOwnerNpub` is honoured only while
   the task is in `todo`/`rejected` and is cleared by a new award, a cfp, or a snapshot that assigns the task.
+* **Round 15:** the guard-answer check in the shell paths (`a2a.sh`, team and remote coordination) also requires the single line to equal its own
+  compact re-serialization, so duplicate keys with nested values are blocked (guards must print compact one-line JSON, as `sif-guard.sh` does); an
+  empty verdict string is a guard error; the stale sif-guard directory sweep works with a symlinked `TMPDIR`; a hex-addressed target no longer
+  makes a successful team delivery return exit 4. The thread heal pass keeps reply pins whose repair failed transiently in a bounded retry set;
+  `a2a-thread.sh release --reviewed` re-arms the manifest recipient inside the outbox record lock as a compare-and-set (a concurrent
+  re-quarantine can no longer be overwritten); a stopped worker, or one that lost its lease, never holds, claims or sends after an asynchronous
+  guard verdict.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).
