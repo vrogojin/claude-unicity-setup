@@ -1384,6 +1384,10 @@ t('R26-N1/N5 an unreadable record, or NO record for the requester while no recip
   assert.deepEqual(servedIds(sync(R1, 'rid00026100')), [R1.mids[0], R1.mids[2], R1.mids[3]], 'corrupt unheld record: skipped for good');
   const R2 = mk(); writeFileSync(join(R2.S.inbox.dirs.outbox, `${idOf(R2, R2.A.hex)}.json`), '5');
   assert.deepEqual(servedIds(sync(R2, 'rid00026101')), [R2.mids[0], R2.mids[2], R2.mids[3]], 'non-object record: skipped for good');
+  for (const [i, bad] of ['[]', '{}', '{"state":5}', '{"state":"bogus"}'].entries()) {
+    const Rb = mk(); writeFileSync(join(Rb.S.inbox.dirs.outbox, `${idOf(Rb, Rb.A.hex)}.json`), bad);
+    assert.deepEqual(servedIds(sync(Rb, `rid0002610${5 + i}`)), [Rb.mids[0], Rb.mids[2], Rb.mids[3]], `valid JSON but no known state (${bad}): skipped for good`);
+  }
   const R3 = mk(); rmSync(join(R3.S.inbox.dirs.outbox, `${idOf(R3, R3.A.hex)}.json`));
   R3.S.inbox.outboxUpdate(idOf(R3, R3.Y.hex), (x) => { x.state = 'failed'; return x; });
   assert.deepEqual(servedIds(sync(R3, 'rid00026102')), [R3.mids[0], R3.mids[2], R3.mids[3]], 'no record for the requester, nobody in flight: permanent skip');
