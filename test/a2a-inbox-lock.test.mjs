@@ -45,9 +45,18 @@ await t('crashed holder (dead pid, this host) + 8 contenders x 12 rounds: exactl
     assert.deepEqual(r.codes, Array(8).fill(0), `round ${i}`); assert.equal(r.overlaps, 0, `overlap in round ${i}`); assert.equal(r.count, 8, `lost update in round ${i}`);
   }
 });
-await t('wedged holder (live pid, lock older than the absolute bound of 1 h) is stolen exactly once under contention', async () => {
-  const r = await round('expired', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 2 * 3600000, token: 'old' })); });
+// A LIVE same-host holder is never taken on wall age (round 15): the old "older than 1 h" steal is gone. A dead holder whose pid was REUSED
+// by a live process on the same boot is recognised by its recorded process start (Linux /proc) and stolen exactly once under contention.
+if (process.platform === 'linux') await t('reused pid (live pid, different process start, same boot) is stolen exactly once under contention', async () => {
+  const r = await round('reused', (dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), st: 'lx:1', t: Date.now(), token: 'old' })); });
   assert.deepEqual(r.codes, Array(8).fill(0)); assert.equal(r.overlaps, 0); assert.equal(r.count, 8);
+});
+await t('live same-host holder with a 2 h old owner time is NOT stolen by contenders (they time out; the lock stays)', async () => {
+  const ib = new Inbox(join(TMP, 'liveold')); const dir = join(ib.dirs.locks, 'rec-y.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now() - 2 * 3600000, token: 'live' }));
+  const CH = `import { Inbox } from ${JSON.stringify(INBOX)}; try { new Inbox(process.argv[1]).withLock('rec-y', () => { process.exit(7); }, { timeoutMs: 2600 }); } catch { process.exit(3); }`;
+  const codes = await Promise.all(Array.from({ length: 3 }, () => new Promise((res) => spawn(process.execPath, ['--input-type=module', '-e', CH, join(TMP, 'liveold')], { stdio: 'ignore' }).on('exit', res))));
+  assert.deepEqual(codes, [3, 3, 3], 'every contender timed out'); assert.equal(JSON.parse(readFileSync(join(dir, 'owner'), 'utf-8')).token, 'live');
 });
 await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer) is recovered', async () => {
   const r = await round('ownerless', (dir) => { mkdirSync(dir, { recursive: true }); const old = new Date(Date.now() - 120000); utimesSync(dir, old, old); }, 4);

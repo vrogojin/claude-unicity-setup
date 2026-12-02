@@ -276,6 +276,62 @@ await t('a holder watched unchanged for hardStaleMs of MONOTONIC time is reclaim
   let ran = false; ib.withLock('rec-wedged', () => { ran = true; }, { timeoutMs: 3000, hardStaleMs: 300 }); assert.equal(ran, true);
 });
 
+await t('liveHolderStaleMs: a LIVE holder watched unchanged for that long (monotonic) is reclaimed; hardStaleMs stays an alias', () => {
+  const ib = new Inbox(join(TMP, 'lk3b')); const dir = join(ib.dirs.locks, 'rec-wedged2.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'wedged2' }));
+  const t0 = performance.now(); let ran = false; ib.withLock('rec-wedged2', () => { ran = true; }, { timeoutMs: 3000, liveHolderStaleMs: 400 });
+  assert.equal(ran, true); assert.ok(performance.now() - t0 >= 350, 'not before the observation window');
+});
+// Round 15 (Astra round-13 HIGH): round 13 still stole a live same-host holder after 2 s of an unchanged token once its wall age passed
+// absoluteStaleMs (1 h). A live holder (pid alive, same boot, same process start) is now never reclaimed on clock evidence at all.
+const withSkewSync = (ms, fn) => { const real = Date.now; Date.now = () => real() + ms; try { return fn(); } finally { Date.now = real; } };
+await t('a LIVE same-host holder whose owner time is 2 h old (or our clock 2 h ahead) is NOT stolen after 2 s of observation', () => {
+  const ib = new Inbox(join(TMP, 'lk4'));
+  const plant = (name, t) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), t, token: `live-${name}` })); return dir; };
+  const d1 = plant('rec-old', Date.now() - 2 * 3600000); let ran = false;
+  assert.throws(() => ib.withLock('rec-old', () => { ran = true; }, { timeoutMs: 3000 }), /lock timeout/); assert.equal(ran, false); assert.ok(existsSync(d1));
+  const d2 = plant('rec-skew', Date.now());
+  assert.throws(() => withSkewSync(2 * 3600000, () => ib.withLock('rec-skew', () => { ran = true; }, { timeoutMs: 3000 })), /lock timeout/); assert.equal(ran, false); assert.ok(existsSync(d2));
+  // observation accumulated across calls still does not reach the 5-min live-holder window
+  assert.throws(() => ib.withLock('rec-old', () => { ran = true; }, { timeoutMs: 300 }), /lock timeout/); assert.equal(ran, false);
+});
+if (process.platform === 'linux') {
+  await t('pid reuse on the SAME boot: an owner whose recorded process start differs from the live pid\'s is dead → reclaimed at once', () => {
+    const ib = new Inbox(join(TMP, 'lk5')); const dir = join(ib.dirs.locks, 'rec-reused.lock'); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), st: 'lx:1', t: Date.now(), token: 'reused' }));
+    const t0 = performance.now(); let ran = false; ib.withLock('rec-reused', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran && performance.now() - t0 < 1000, 'reclaimed immediately');
+    let rec = null; ib.withLock('rec-own-st', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'rec-own-st.lock', 'owner'), 'utf-8')); });
+    assert.match(String(rec.st), /^lx:\d+$/, 'the owner records its process start');
+    const d2 = join(ib.dirs.locks, 'rec-same-st.lock'); mkdirSync(d2, { recursive: true });
+    writeFileSync(join(d2, 'owner'), JSON.stringify({ ...rec, token: 'same-st' }));
+    assert.throws(() => ib.withLock('rec-same-st', () => {}, { timeoutMs: 300 }), /lock timeout/, 'a matching process start is a live holder');
+  });
+}
+await t('an OWNERLESS old lock is reclaimed by a caller using 250 ms timeouts over successive calls (observation persists, counted from first sight)', () => {
+  const ib = new Inbox(join(TMP, 'lk6')); const dir = join(ib.dirs.locks, 'thread-x.lock'); mkdirSync(dir, { recursive: true });
+  const old = new Date(Date.now() - 3600000); utimesSync(dir, old, old);
+  const t0 = performance.now(); let ran = false; let calls = 0;
+  while (!ran && calls < 40) { calls++; try { ib.withLock('thread-x', () => { ran = true; }, { timeoutMs: 250 }); } catch (e) { if (!/lock timeout/.test(e.message)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } }
+  const dt = performance.now() - t0; assert.ok(ran, `never reclaimed after ${calls} calls`); assert.ok(dt >= 1800 && dt < 6000, `reclaimed after ${Math.round(dt)} ms (want ~2 s)`);
+});
+await t('ownerless observation does not carry over to a NEW ownerless incarnation of the same lock (another holder mid-acquire)', () => {
+  const ib = new Inbox(join(TMP, 'lk7')); const dir = join(ib.dirs.locks, 'rec-inc.lock'); mkdirSync(dir, { recursive: true });
+  // our clock 2 h ahead: every wall-clock check passes, only the monotonic observation of THIS incarnation protects it
+  withSkewSync(2 * 3600000, () => assert.throws(() => ib.withLock('rec-inc', () => {}, { timeoutMs: 1500 }), /lock timeout/, 'observed for 1.5 s'));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);                       // first sight is now > 2 s ago
+  rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });   // released; a NEW holder is between mkdir and its owner write
+  let ran = false;
+  assert.throws(() => withSkewSync(2 * 3600000, () => ib.withLock('rec-inc', () => { ran = true; }, { timeoutMs: 500 })), /lock timeout/, 'the fresh incarnation was stolen at once (observation carried over)');
+  assert.equal(ran, false);
+});
+await t('cross-host holder: unchanged rule — wall age >= staleMs (30 s) plus ~2 s of observation; a younger one is respected', () => {
+  const ib = new Inbox(join(TMP, 'lk8'));
+  const plant = (name, age) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 1, host: 'some-other-host.invalid', t: Date.now() - age, token: `x-${name}` })); return dir; };
+  plant('xh-old', 60000); let t0 = performance.now(); let ran = false; ib.withLock('xh-old', () => { ran = true; }, { timeoutMs: 6000 });
+  const dt = performance.now() - t0; assert.ok(ran && dt >= 1800 && dt < 5000, `old cross-host lock reclaimed after ${Math.round(dt)} ms`);
+  plant('xh-young', 10000); ran = false; assert.throws(() => ib.withLock('xh-young', () => { ran = true; }, { timeoutMs: 2500 }), /lock timeout/); assert.equal(ran, false);
+});
+
 console.log('\n── 7. an admit error never dispatches a thread message ungated ──');
 await t('admit throws / returns the thread_error fallback → held with backoff (queued, not dispatched); a definitive verdict proceeds', async () => {
   const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ad1', 'hello'));

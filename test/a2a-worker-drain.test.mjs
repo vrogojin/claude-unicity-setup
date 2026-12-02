@@ -56,14 +56,17 @@ console.log(' A2A WORKER DRAIN: replied stamp never lost (hermetic)');
 console.log('==============================================================');
 
 console.log('\n── 1. Inbox.withLock: a clock disagreement never steals a LIVE holder\'s lock ──');
-for (const [label, skew] of [['in-process clock 2 h AHEAD of the holder (soak virtual clock / forward clock step)', 2 * 3600000], ['in-process clock 10 min ahead', 600000]]) {
+// Hold durations of 3 s and 6 s: longer than the 2 s observation window of round 13, which stole a live holder's lock after 2 s of an
+// unchanged owner token once the wall clock disagreed by more than an hour (Astra round-13 review, HIGH). A live same-host holder is now
+// only reclaimed after liveHolderStaleMs (5 min) of monotonic observation, far above any critical section.
+for (const [label, skew, holdMs] of [['in-process clock 2 h AHEAD of the holder (soak virtual clock / forward clock step), 3 s hold', 2 * 3600000, 3000], ['in-process clock 2 h ahead, 6 s hold', 2 * 3600000, 6000], ['in-process clock 10 min ahead, 3 s hold', 600000, 3000]]) {
   await t(`${label}: the waiter runs only after the holder released`, async () => {
-    const root = join(TMP, `skew${skew}`); const ib = new Inbox(root); const id = hex(1);
+    const root = join(TMP, `skew${skew}-${holdMs}`); const ib = new Inbox(root); const id = hex(1);
     ib.put({ id, type: 'dm', from: PEER, to: SELF, body: 'x', wrap_created_at: 1 }, { route: 'live' });
-    const h = holder(root, id, 1500, `skew${skew}`);
+    const h = holder(root, id, holdMs, `skew${skew}-${holdMs}`);
     assert.ok(await until(() => existsSync(h.ready), 10000), 'child took the lock');
     let overlapped = null;
-    await withSkew(skew, () => ib.withLock(`rec-${id}`, () => { overlapped = !existsSync(h.done); }, { timeoutMs: 8000 }));
+    await withSkew(skew, () => ib.withLock(`rec-${id}`, () => { overlapped = !existsSync(h.done); }, { timeoutMs: holdMs + 6000 }));
     const ex = await h.exit; assert.equal(ex.code, 0, ex.err);
     assert.equal(overlapped, false, 'the waiter entered the critical section while the live holder was still inside it (lock stolen)');
   });
@@ -72,7 +75,7 @@ await t('lost-update reproduction: replied stamped while a live child holds a no
   const root = join(TMP, 'lost'); const ib = new Inbox(root); const id = hex(2);
   ib.put({ id, type: 'dm', from: PEER, to: SELF, body: 'x', wrap_created_at: 1 }, { route: 'live' });
   for (const s of ['classified', 'queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued']) ib.stage(id, s);
-  const h = holder(root, id, 1500, 'lost');
+  const h = holder(root, id, 3000, 'lost');   // 3 s: past round 13's 2 s observation window (stage() waits up to its default 5 s)
   assert.ok(await until(() => existsSync(h.ready), 10000), 'child took the lock');
   await withSkew(2 * 3600000, () => ib.stage(id, 'replied', { replyId: 'r' }));
   const ex = await h.exit; assert.equal(ex.code, 0, ex.err);

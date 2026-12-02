@@ -33,15 +33,35 @@ Every finding that was open after PR #79 was fixed with a regression test (new s
 | Coordination | fail-closed locks; initializers under the lock; no-replace queues; dedup + apply + seen-mark in one locked transaction (an event is seen only after its writes succeeded; poison events park after 5 attempts via `event-fail`); epoch fencing under the team lock, only the holder renews a lease; bash-only lease date arithmetic (no `date -d`) |
 | Operations | `a2a-wake.sh disable` waits for the worker and restores `enabled` on failure; `daemon-session.sh` never starts unlocked and no longer leaks its lock fd to the daemon |
 
+## Lock staleness rule (`Inbox.withLock`, release round 15)
+
+A clock is never evidence against a live holder. Round 13 required 2 s of monotonic observation of an unchanged owner token on top of
+the wall-clock verdict, but 2 s of an unchanged token does not show that the holder stopped running. With wall-clock skew above
+`absoluteStaleMs` (1 h), a live critical section longer than 2 s was still stolen and the old holder's later write overwrote the new
+holder's update (Astra round-13 review, HIGH; *demonstrated* by `test/a2a-worker-drain.test.mjs` with 3 s / 6 s holders). The current rule:
+
+| Holder seen in `owner` | Reclaimed when |
+|---|---|
+| same host, **gone**: pid dead, zombie, previous boot id, or (Linux) a live pid whose `/proc/<pid>/stat` start time differs from the `st` recorded in the owner (a **reused pid**) | at once (no clock involved) |
+| same host, **live** (pid alive, same boot, start time matches or unknown) | only after this process has watched the same owner token for `liveHolderStaleMs` (default 300000, the old `hardStaleMs`) of **monotonic** time. No wall-clock rule applies; `absoluteStaleMs` is ignored |
+| **ownerless** dir (holder died between `mkdir` and its owner write) | wall age >= `ownerlessMs` (2 s) AND 2 s of monotonic observation of that same incarnation (inode + mtime). The count starts the first time the process sees it and is kept across `withLock` calls, so a caller with a 250 ms timeout builds it up over repeated calls. A new incarnation starts a new count |
+| **another host** | unchanged: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation |
+
+A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is removed after 5 s of wall age AND 5 s of monotonic observation of
+that same guard (it was wall age only before). Leases use the same gone-holder test (`holderGone`: dead / zombie / other boot / reused pid)
+and record `st` too. Tests: `test/a2a-core-races.test.mjs` §6, `test/a2a-inbox-lock.test.mjs`, `test/a2a-worker-drain.test.mjs` §1.
+
 ## Residual risks (documented, not fixed)
 
-* A dead holder whose pid was reused by an unrelated live process on the SAME boot keeps a lock/lease for up to an hour (the boot id covers reboots).
+* Pid reuse on the SAME boot is detected only where `/proc` exists (Linux). Elsewhere (macOS), and for owner records written before round 15 (no `st`), a dead holder whose pid now belongs to an unrelated live process keeps a lock until a long-lived process (worker, daemon, bridge) has watched it for 5 min, or until that process exits. Short CLI callers time out (fail closed, retried) in the meantime. Leases: until `expires` + max(3 x ttl, 5 min) passes.
 * The old and a new bridge can both run for up to 8 s after a lease steal (until the old one's next renewal); bridge lease renewal is still wall-clock based.
 * Codex and the session adapter have no process proof at reconcile (they rely on `thread/read` and the delivery record).
 * A thread send already on the wire cannot be recalled by an abort; the manifest stamp is refused instead.
 * The macOS boot-id and `ps` start-token paths are covered by code reading and forced-fallback tests only (no real macOS run).
 * Coordination handlers are idempotent but a crash between apply and seen can re-apply non-terminal fields (bids, progress).
-* Hung-but-alive same-host lock/lease holders block their session until killed or the one-hour bound.
+* Hung-but-alive same-host lock holders block contenders until killed, or until a long-lived contender has watched them for 5 min (`liveHolderStaleMs`). A short-lived CLI never builds up 5 min, so it times out and fails closed. A process stopped (SIGSTOP / heavy swap) inside a critical section for more than 5 min while a long-lived contender watches can still be overtaken.
+* Ownerless reclaim has a narrow check-then-rename window. A holder stuck for more than 2 s between `mkdir` and its owner write that writes the owner exactly between the stealer's re-check and its `rename` keeps running after its dir was moved away. This needs a >2 s stall at that exact instruction.
+* `ThreadService.heal()` (not in this file): a pass that hits a lock timeout still moves `_healSince` forward, so later passes skip that old pin by mtime and never retry its lock. The lock side now builds up the observation across calls, but heal has to retry for that to help (Astra round 13 MEDIUM #4, still open in `lib/a2a-thread-service.mjs`).
 
 ## Checked and found sound (with the invariant)
 
