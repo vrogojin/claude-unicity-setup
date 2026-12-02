@@ -282,4 +282,18 @@ await t('R14: guardEnabled: disabled / enabled / missing script / env override',
   } finally { if (keep.e === undefined) delete process.env.SIF_ENABLED; else process.env.SIF_ENABLED = keep.e; }
 });
 
+// ---- round 18 ----
+await t('R18-F3 error-failopen pass carries failopen:true; a clean pass does not', () => {
+  const d = mkProject('pass'); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), `#!/bin/bash\ncat >/dev/null\necho '{"decision":"pass","status":"error-failopen"}'\n`, { mode: 0o755 });
+  const r = chk(d); assert.equal(r.allow, true); assert.equal(r.failopen, true);
+  assert.equal(chk(mkProject('pass')).failopen, undefined);
+});
+await t('R18-F4 missing required guard is an outage (unavailable:true), not a content verdict', () => {
+  const r = chk(mkProject(null, { enabled: true, required: true }));
+  assert.equal(r.allow, false); assert.equal(r.reason, 'guard_missing_required'); assert.equal(r.unavailable, true);
+  const d = mkProject(null, { enabled: true, required: true }); const hl = join(d, 'helper.log'); const p = plain(d, hl);
+  assert.equal(p.status, 2); assert.ok(!existsSync(hl));
+  const ob = new Inbox(inboxRootFor(d)).outboxList(); assert.equal(ob[0].lastError, 'guard_unavailable');
+});
+
 process.exit(fail);

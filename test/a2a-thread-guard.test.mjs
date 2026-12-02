@@ -197,9 +197,46 @@ t('R15-2b release CAS: record re-held before the CLI update -> nothing released,
   holdContentGuard({ inbox, store, o });
   const errs = [];
   // the guard re-screen is the pause point: the record is released+requarantined by someone else meanwhile (state sent)
-  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => { inbox.outboxUpdate(o.id, (x) => { x.state = 'sent'; return x; }); return { allow: true }; } });
+  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => { inbox.outboxUpdate(o.id, (x) => { x.state = 'pending'; delete x.lastError; return x; }); holdContentGuard({ inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
   assert.equal(rc, 2); assert.ok(errs.some((e) => /nothing released/.test(e)));
+  assert.equal(inbox.outboxGet(o.id).state, 'held'); assert.ok(inbox.outboxGet(o.id).holdGen > (o.holdGen || 0), 'new hold generation');
   assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'held');
+});
+t('R18-F9 second release + re-quarantine during screening: the first release must not clear the newer hold', async () => {
+  const X = mk(null);
+  const project = cliProject(X); const root = inboxRootFor(project);
+  const inbox = new Inbox(root); const store = new ThreadStore(root);
+  const priv = sha256hex('priv-A'); const hex = pubkeyXOnly(priv);
+  const svc = new ThreadService({ a2aRoot: root, inbox, store, selfHex: hex, privHex: priv, cfg: {}, registry: { status: () => ({ authorized: true, caps: ['chat'] }) }, now: () => Date.now() });
+  store.setPeer(X.C.hex, { capable: true });
+  svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
+  const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
+  holdContentGuard({ inbox, store, o });
+  const gen1 = inbox.outboxGet(o.id).holdGen; assert.ok(gen1 >= 1);
+  const errs = [];
+  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => {
+    // a second operator releases, then the worker re-quarantines, all while the first screen is pending
+    inbox.outboxUpdate(o.id, (x) => { x.state = 'pending'; delete x.lastError; return x; });
+    holdContentGuard({ inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
+  assert.equal(rc, 2); const cur = inbox.outboxGet(o.id);
+  assert.equal(cur.state, 'held'); assert.equal(cur.lastError, 'content_guard_quarantine'); assert.equal(cur.holdGen, gen1 + 1);
+});
+t('R18-F7 plain reply held as guard_unavailable is re-armed by `resend <id>` (CAS, attempts kept)', async () => {
+  const X = mk(null);
+  const project = cliProject(X); const root = inboxRootFor(project); const inbox = new Inbox(root);
+  const id = sha256hex('plain-r1').slice(0, 32);
+  inbox.outboxPut({ id, kind: 'reply', to: X.C.hex, convId: 'c', msgId: sha256hex('m1'), body: JSON.stringify({ text: 'hi' }), state: 'held', lastError: 'guard_unavailable', attempts: 2, guardDeferrals: 7 });
+  const errs = [];
+  assert.equal(await runCli(['resend', id.slice(0, 12), '--project', project], { out() {}, err: (s) => errs.push(s) }), 0);
+  const r = inbox.outboxGet(id);
+  assert.equal(r.state, 'pending'); assert.equal(r.attempts, 2); assert.equal(r.guardDeferrals, undefined); assert.ok(r.nextAttemptAt <= Date.now());
+  // second call: no longer held -> refused, nothing changed
+  assert.equal(await runCli(['resend', id, '--project', project], { out() {}, err() {} }), 2);
+  // a content quarantine is never re-armed by resend
+  const id2 = sha256hex('plain-r2').slice(0, 32);
+  inbox.outboxPut({ id: id2, kind: 'reply', to: X.C.hex, convId: 'c', msgId: sha256hex('m2'), body: '{}', state: 'held', lastError: 'content_guard_quarantine' });
+  assert.equal(await runCli(['resend', id2, '--project', project], { out() {}, err() {} }), 2);
+  assert.equal(inbox.outboxGet(id2).state, 'held');
 });
 
 let failed = 0;
