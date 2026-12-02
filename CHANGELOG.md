@@ -100,6 +100,16 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   to the network; `get-authorized`/`has-cap` validate and query one registry snapshot (read error, empty file, directory, broken symlink,
   invalid JSON => exit 5). Stray sif-guard private directories left by a killed process are swept after 60 minutes. Ticket base64url decoding
   is identical with and without GNU `basenc`; the documented `redeem --ticket-file` snippet is fixed.
+* **Fixed a lost-reply race (found by the end-to-end soak under load):** `Inbox.withLock` judged a lock stale by the clock alone, so a live
+  holder's lock could be stolen (after a forward clock jump, or any skew between processes), and a late no-op write then overwrote a
+  reply's `replied` stamp, leaving the record in `reply_queued` although the reply had been sent. A clock-based stale verdict now also
+  requires that the lock's owner was observed unchanged for 2 s on the monotonic timer (a dead pid or a previous boot still frees it
+  immediately), and the worker keeps and retries a failed `replied` stamp instead of discarding it.
+* **Outbound guard circuit breaker:** after a guard deadline expiry or spawn failure further checks short-circuit for 30 s
+  (`A2A_GUARD_BREAKER_SEC`, 0 disables; `sif.required` => re-armable hold `guard_unavailable`, otherwise fail-open with one warning per
+  window; one half-open probe afterwards). A thread recovery serve call tolerates at most 2 guard deadline expirations and omits the
+  rest; the synchronous check kills the guard's whole process group. A plain `a2a-send` blocked by a guard outage is held as
+  `guard_unavailable` (send again later), not as a content quarantine.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).

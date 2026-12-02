@@ -175,6 +175,12 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const spawnCountStub = (d) => `#!/bin/bash\necho x >> "${join(d, 'spawns.log')}"\ncat >/dev/null\nsleep 60\n`;
 const spawns = (d) => (existsSync(join(d, 'spawns.log')) ? readFileSync(join(d, 'spawns.log'), 'utf-8').split('\n').filter(Boolean).length : 0);
 const lock = (sif) => { const d = hangProject(sif); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), spawnCountStub(d), { mode: 0o755 }); return d; };
+await t('plain a2a-send: a guard OUTAGE with sif.required is held as guard_unavailable (re-sendable), not content_guard_quarantine', () => {
+  const d = lock({ enabled: true, required: true, timeout_ms: 500 }); const hl = join(d, 'helper.log'); const r = plain(d, hl);
+  const ob = new Inbox(inboxRootFor(d)).outboxList();
+  assert.equal(r.status, 2); assert.ok(!existsSync(hl), 'helper must not run'); assert.match(r.stderr, /guard_unavailable/); assert.match(r.stderr, /send the message again later/);
+  assert.equal(ob.length, 1); assert.equal(ob[0].state, 'held'); assert.equal(ob[0].lastError, 'guard_unavailable');
+});
 await t('breaker: a deadline expiry opens it; required => immediate guard_unavailable without spawning (sync + async)', async () => {
   resetGuardBreaker(); delete process.env.A2A_GUARD_BREAKER_SEC;
   const d = lock({ enabled: true, required: true });
