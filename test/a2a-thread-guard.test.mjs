@@ -300,11 +300,19 @@ t('R19-T1 a temporary skip (slow guard budget) never advances the cursor beyond 
   const o2 = reqSync(X, X.B, 2, b1.cursor); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
   assert.ok(got.includes(mids[1]), 'the skipped entry is served by the follow-up');
 });
-t('R19-T1b a temporary skip as the very first entry yields no cursor', () => {
-  let X; X = mk(() => ({ allow: false, reason: 'x', unavailable: true }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
-  X.A.store.markRecipient(X.made.tid, X.made.mid, X.B.hex, 'relay_accepted');
-  const o = reqSync(X, X.B, 1);
-  assert.equal(o.reason, 'nothing_to_send'); assert.equal(o.out.length, 0);
+t('R19-T1b / R20 a temporary skip as the very first entry of a TRUNCATED answer still yields a continuation cursor (last packed entry), and the rest is reached', () => {
+  let X; X = mk(({ text }) => (/SECRET/.test(text) ? { allow: false, reason: 'x', unavailable: true } : { allow: true, reason: 'pass' }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
+  const mids = [X.made.mid];
+  for (let i = 1; i < 5; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
+  for (const m of mids) X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted');
+  let cursor; const got = [];
+  for (let r = 0; r < 8; r++) {
+    const o = reqSync(X, X.B, r + 1, cursor); if (!o.out.length) break;
+    const b = JSON.parse(o.out.at(-1).body); got.push(...b.messages.map((m) => m.id));
+    if (!b.cursor) break; cursor = b.cursor;
+    assert.ok(mids.includes(cursor));
+  }
+  assert.deepEqual(got, mids.slice(1), 'all later messages are served in bounded steps although the genesis stays unavailable');
 });
 t('R19-T2 an empty-messages batch (cursor-only) is rejected as bad_messages', async () => {
   const { validateControl } = await import('../lib/a2a-thread.mjs');
