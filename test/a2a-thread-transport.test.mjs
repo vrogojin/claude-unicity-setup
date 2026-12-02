@@ -53,7 +53,9 @@ const relay = spawn('node', [join(HERE, 'lib/mini-relay.mjs'), '--port', String(
 const dropLists = new Map(); let dropSeq = 0;
 // Atomic (tmp + rename): the relay re-reads the file on EVERY event, and a torn read (truncated by a plain writeFileSync) means "drop nothing".
 const writeDrop = () => { writeFileSync(`${DROP}.tmp`, JSON.stringify({ dropTo: [...dropLists.values()].flat(), hidden: true })); renameSync(`${DROP}.tmp`, DROP); };
-const relayLog = () => { try { return readFileSync(RELAY_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+// Per-line tolerant: the relay appends concurrently, so the last line may be torn; one unparsable line must not hide every other entry
+// (it used to make the whole log read as empty => `dropped(B).length 0 !== 1`).
+const relayLog = () => { let txt = ''; try { txt = readFileSync(RELAY_LOG, 'utf-8'); } catch { return []; } const out = []; for (const l of txt.split('\n')) { if (!l) continue; try { out.push(JSON.parse(l)); } catch { /* torn trailing line */ } } return out; };
 const dropped = (hex) => relayLog().filter((e) => e.ev === 'DROPPED' && e.p.includes(hex));
 writeDrop();
 
@@ -113,6 +115,7 @@ const answerFor = (tok) => `ANSWER-${sha(tok).slice(0, 8)}`;
 const ibOf = (ag) => new Inbox(ag.root);
 const tsOf = (ag) => new ThreadStore(ag.root);
 const stateOf = (ag, author, mid) => ledgerStateOf(ibOf(ag), author.hex, mid);
+const OPAQUE = ['skipped', 'denied', 'quarantined', 'review', 'loop_suppressed'];
 const DELIVERED = ['dispatched', 'started', 'finished', 'reply_queued', 'replied', 'ambiguous', 'needs_approval'];
 const msgsOf = (ag, tid) => { try { return tsOf(ag).listMessages(tid).map((r) => r.msg); } catch { return []; } };
 const hasMsg = (ag, tid, mid) => msgsOf(ag, tid).some((m) => m.mid === mid);
@@ -204,8 +207,9 @@ t('3. recovery from a THIRD participant while the author is offline (C serves A\
   try {
     const { tid } = await genesisToB(W);
     const t1 = tok('m1'); const t2 = tok('m2');
-    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); W.drop();
-    assert.equal(m1.status, 0); assert.equal(dropped(W.B.hex).length, 1);
+    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1));
+    assert.equal(m1.status, 0); await until('relay logged the drop for B', () => dropped(W.B.hex).length >= 1); W.drop();   // keep dropping until the relay LOGGED it (no race with the sender's publish)
+    assert.equal(dropped(W.B.hex).length, 1);
     await until('C holds m1 (context)', () => hasMsg(W.C, tid, m1.j.mid));
     await stopAgent(W.A, 'SIGKILL');                                     // the author is gone
     const m2 = post(W.C, tid, [W.B], txt('second', t2));
@@ -226,8 +230,9 @@ t('4. all initial deliveries lost: the unreceipted resend re-sends IDENTICAL byt
   const W = await world({ thread: { receiptWaitSec: 3, gapTimeoutSec: 40 } });
   try {
     const g = tok('g');
-    W.drop(W.B.hex); const r = newThread(W.A, 'lost-initial', [W.B], [W.C], txt('genesis', g)); W.drop();
+    W.drop(W.B.hex); const r = newThread(W.A, 'lost-initial', [W.B], [W.C], txt('genesis', g));
     assert.equal(r.status, 0, JSON.stringify(r)); const { tid, mid } = r.j;
+    await until('relay logged the drop for B', () => dropped(W.B.hex).length >= 1); W.drop();
     assert.equal(dropped(W.B.hex).length, 1, 'the genesis was dropped for B');
     assert.equal(turns(W.B).length, 0);
     await until('B received the resend and answered', () => stateOf(W.B, W.A, mid) === 'replied', 90000);
@@ -249,8 +254,9 @@ t('5. lost forever: after gapTimeout B delivers m2 ONCE with the GAP notice; a l
   try {
     const { tid } = await genesisToB(W);
     const t1 = tok('m1'); const t2 = tok('m2');
-    W.drop(W.B.hex, W.C.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); W.drop();
-    assert.equal(m1.status, 0); assert.equal(dropped(W.B.hex).length, 1); assert.equal(dropped(W.C.hex).length, 1, 'C lost m1 too');
+    W.drop(W.B.hex, W.C.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1));
+    assert.equal(m1.status, 0); await until('relay logged the drop for B and C', () => dropped(W.B.hex).length >= 1 && dropped(W.C.hex).length >= 1); W.drop();   // keep dropping until the relay LOGGED it (no race with the sender's publish)
+    assert.equal(dropped(W.B.hex).length, 1); assert.equal(dropped(W.C.hex).length, 1, 'C lost m1 too');
     const m2 = post(W.A, tid, [W.B], txt('second', t2)); assert.equal(m2.status, 0);
     await stopAgent(W.A, 'SIGKILL');                                      // author permanently down
     await until('B delivered m2 after the gap deadline', () => turnsWith(W.B, t2).length >= 1, 60000);
@@ -325,8 +331,9 @@ t('8. unauthorized recovery: a revoked author\'s m1 forwarded by an authorized p
   try {
     const { tid } = await genesisToB(W);
     const t1 = tok('m1'); const t2 = tok('m2');
-    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); W.drop();
-    assert.equal(m1.status, 0); assert.equal(dropped(W.B.hex).length, 1);
+    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1));
+    assert.equal(m1.status, 0); await until('relay logged the drop for B', () => dropped(W.B.hex).length >= 1); W.drop();   // keep dropping until the relay LOGGED it (no race with the sender's publish)
+    assert.equal(dropped(W.B.hex).length, 1);
     await until('C holds m1', () => hasMsg(W.C, tid, m1.j.mid));
     const toA = () => ibOf(W.B).outboxList((o) => o.to === W.A.hex).length; const toABefore = toA();
     reg(W.B, 'deny', W.A.hex);                                           // revoke A on B after m1 was lost
@@ -334,8 +341,8 @@ t('8. unauthorized recovery: a revoked author\'s m1 forwarded by an authorized p
     await sleep(11000);                                                  // the worker's registry view is cached for 10 s
     const m2 = post(W.C, tid, [W.B], txt('second', t2)); assert.equal(m2.status, 0, JSON.stringify(m2));
     await until('B delivered m2', () => turnsWith(W.B, t2).length >= 1, 90000);
-    await until('m1 arrived through recovery and was classified (not delivered)', () => { const s = stateOf(W.B, W.A, m1.j.mid); return s && !DELIVERED.includes(s) ? s : null; }, 60000);
-    const s1 = stateOf(W.B, W.A, m1.j.mid); assert.ok(['skipped', 'denied', 'quarantined', 'review', 'loop_suppressed'].includes(s1), `opaque ledger state, got ${s1}`);
+    await until('m1 arrived through recovery and was classified (not delivered)', () => { const s = stateOf(W.B, W.A, m1.j.mid); return OPAQUE.includes(s) ? s : null; }, 60000);   // wait for the FINAL classification (`received` is a transient state)
+    const s1 = stateOf(W.B, W.A, m1.j.mid); assert.ok(OPAQUE.includes(s1), `opaque ledger state, got ${s1}`);
     assert.equal(turnsWith(W.B, t1).length, 0, 'revoked author\'s message never woke the harness');
     assert.equal(turnsWith(W.B, t2).length, 1);
     await sleep(8000);

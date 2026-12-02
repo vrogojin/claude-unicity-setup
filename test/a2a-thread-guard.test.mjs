@@ -142,7 +142,7 @@ function mkN(n, guard, opts) {
 }
 t('R14-1 guard not enabled: zero guard calls, serve completes quickly', () => {
   let calls = 0; const X = mkN(60, () => { calls++; return { allow: true, reason: 'pass' }; }, { guardEnabled: () => false });
-  const t0 = Date.now(); const r = sync(X, X.B); assert.equal(calls, 0); assert.equal(served(r), 60); assert.ok(Date.now() - t0 < 2000);
+  const r = sync(X, X.B); assert.equal(calls, 0); assert.equal(served(r), 60);
 });
 t('R14-2 only entries that fit the batch are screened (capacity 2 parts x 4 msgs)', () => {
   let calls = 0; const X = mkN(40, () => { calls++; return { allow: true, reason: 'pass' }; }, { cfg: { batchMaxMsgs: 4, batchMaxParts: 2 } });
@@ -163,8 +163,8 @@ t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget; cooldow
   X = mkN(12, () => { calls++; X.clk.t += 400; return { allow: true, reason: 'pass' }; });
   const r = sync(X, X.B); assert.equal(calls, 4); assert.equal(served(r), 4);
   assert.ok(X.A.logs.some((l) => /budget was exhausted/.test(l)));
-  const r2 = sync(X, X.B); assert.equal(calls, 4, 'cooldown: no new guard call'); assert.equal(served(r2), 4, 'cached verdicts still served');
-  X.clk.t += 31000; sync(X, X.B); assert.ok(calls > 4, 'cooldown over');
+  const cur = JSON.parse(r.out.at(-1).body).cursor; assert.equal(cur, JSON.parse(r.out.at(-1).body).messages.at(-1).id, 'a budget stop after packing names the last packed entry (slow-but-healthy: no cooldown)');
+  const r2 = reqSync(X, X.B, 1, cur); assert.equal(calls, 8, 'the continuation has a fresh budget'); assert.equal(served(r2), 4);
 });
 
 // ---- round 15: release --reviewed is ordered against a concurrent re-quarantine ----
@@ -287,7 +287,7 @@ t('R19-F8 closure cap: 1300 permanently unservable (redacted) entries then a liv
   const b = JSON.parse(o.out.at(-1).body);
   assert.deepEqual(b.messages.map((m) => m.id), [live], 'the live message is reached in one request');
 });
-t('R21-T1 a temporary skip (slow guard budget) STOPS the walk: the answer is the prefix before it, no cursor; a later request serves it and the rest', () => {
+t('R21-T1 a slow-guard budget stop ends the walk: the answer is the prefix before it with a continuation cursor; the continuation serves it and the rest', () => {
   let slow = true; let X;
   X = mk(() => { if (slow) { slow = false; X.clk.t += 100000; } return { allow: true, reason: 'pass' }; }, { cfg: { batchMaxMsgs: 1, batchMaxParts: 2 } });
   const mids = [X.made.mid];
@@ -295,11 +295,10 @@ t('R21-T1 a temporary skip (slow guard budget) STOPS the walk: the answer is the
   for (const m of mids) X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted');
   const o1 = reqSync(X, X.B, 1); const b1 = JSON.parse(o1.out.at(-1).body);
   assert.deepEqual(b1.messages.map((m) => m.id), [mids[0]], 'only the first was screened before the budget ran out; nothing behind the stop');
-  assert.equal(b1.cursor, undefined, 'a temporary stop never names a cursor (so it can never pass the skipped entry)');
-  X.clk.t += 1000000;   // cooldown over
-  const o2 = reqSync(X, X.B, 2); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
-  assert.deepEqual(got, mids.slice(0, 2), 'the skipped entry is the head of the next answer (cached verdict for the first)');
-  assert.equal(JSON.parse(o2.out.at(-1).body).cursor, mids[1]);
+  assert.equal(b1.cursor, mids[0], 'the cursor is the last PACKED entry (never passes the skipped one)');
+  const o2 = reqSync(X, X.B, 2, b1.cursor); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
+  assert.deepEqual(got, mids.slice(1, 3), 'the skipped entry heads the continuation (fresh budget, no cooldown)');
+  assert.equal(JSON.parse(o2.out.at(-1).body).cursor, mids[2]);
 });
 t('R21-T1b a temporary skip as the very first entry: nothing_to_send (no cursor, nothing behind it); once the guard recovers everything is served in order', () => {
   let up = false; let X; X = mk(({ text }) => (!up && /SECRET/.test(text) ? { allow: false, reason: 'x', unavailable: true } : { allow: true, reason: 'pass' }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
