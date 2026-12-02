@@ -135,4 +135,53 @@ for (const fails of [1, 3]) {
   });
 }
 
+
+console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral, never an endless guard-spawn loop; a live holder is never touched ──');
+{
+  const { hostname } = await import('node:os'); const { resetGuardBreaker } = await import('../lib/a2a-outbound-guard.mjs');
+  const { outboxClaimable, outboxDueAt, CLAIM_STALE_MS, CLAIM_HARD_MS } = await import('../lib/a2a-thread-runtime.mjs');
+  const oid = (c) => c.repeat(32); const body = JSON.stringify({ a2a: 1, kind: 'a2a.thread.msg', id: 'e'.repeat(64), text: 'hello', thread: { tid: 'f'.repeat(64) } });
+  function guardProject(tag) {
+    const P = mkProject(tag); const sl = join(P.project, '.claude', 'agent', 'spawns.log');
+    writeFileSync(join(P.project, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1'] }, sif: { enabled: true, required: true, breaker_sec: 30 } }));
+    writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), `#!/bin/bash\ncat >/dev/null\necho x >> "${sl}"\necho '{"status":"error-failclosed","decision":"quarantine","reasons":["guard-unreachable"]}'\nexit 10\n`, { mode: 0o755 });
+    return { ...P, spawns: () => (existsSync(sl) ? readFileSync(sl, 'utf-8').trim().split('\n').filter(Boolean).length : 0) };
+  }
+  await t('predicate: pending due / stale sending (dead holder, other host, live holder only after CLAIM_HARD_MS); due time matches', () => {
+    const now = Date.now(); const base = { kind: 'thread-msg' };
+    assert.equal(outboxClaimable({ ...base, state: 'pending', nextAttemptAt: now - 1 }, now), true);
+    assert.equal(outboxClaimable({ ...base, state: 'pending', nextAttemptAt: now + 5000 }, now), false);
+    const other = { ...base, state: 'sending', claimHost: 'elsewhere', claimPid: 1, sendingAt: now - CLAIM_STALE_MS - 1000 };
+    assert.equal(outboxClaimable(other, now), true); assert.equal(outboxClaimable({ ...other, sendingAt: now - 1000 }, now), false);
+    const live = { ...base, state: 'sending', claimHost: hostname(), claimPid: process.pid, sendingAt: now - CLAIM_STALE_MS - 1000 };
+    assert.equal(outboxClaimable(live, now), false, 'a live same-host holder is not reclaimable at CLAIM_STALE_MS');
+    assert.equal(outboxClaimable({ ...live, sendingAt: now - CLAIM_HARD_MS - 1000 }, now), true);
+    assert.ok(outboxDueAt(live) >= live.sendingAt + CLAIM_HARD_MS, 'scheduler waits for the hard limit for a live holder');
+    assert.ok(outboxDueAt(other) < live.sendingAt + CLAIM_HARD_MS);
+  });
+  await t('stale sending record (dead sender) + guard outage: ONE spawn per breaker window, deferral counted, then a re-armable guard_unavailable hold', async () => {
+    resetGuardBreaker(); const P = guardProject('guardout1'); const id = oid('1');
+    P.ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'f'.repeat(64), msgId: 'e'.repeat(64), body, state: 'sending', sendingAt: Date.now() - CLAIM_STALE_MS - 5000, claimToken: 'dead', claimPid: 4242, claimHost: 'otherhost', claimBoot: 'old' });
+    const lc = loadWakeConfig(P.project); assert.ok(lc.ok, String(lc.errors)); const wl = []; const w = new Worker({ project: P.project, cfg: lc.cfg, log: (m) => wl.push(m) });
+    await w.start(); await w.drain(); w.kickOutbox();
+    assert.ok(await until(() => (P.ib.outboxGet(id).guardDeferrals || 0) >= 1, 8000), JSON.stringify(P.ib.outboxGet(id)) + wl.join('|') + ' spawns=' + P.spawns());
+    let r = P.ib.outboxGet(id); assert.equal(r.state, 'pending'); assert.equal(r.guardDeferrals, 1); assert.equal(r.lastError, 'guard_unavailable'); assert.ok(!r.claimToken && !r.sendingAt && !r.claimPid);
+    assert.ok(r.nextAttemptAt > Date.now() + 20000, 'deferred by (at least) the breaker window');
+    w.kickOutbox(); w.kickOutbox(); await sleep(800); assert.equal(P.spawns(), 1, 'kicks inside the window never respawn the guard'); assert.equal(P.ib.outboxGet(id).guardDeferrals, 1);
+    P.ib.outboxUpdate(id, (x) => { x.guardDeferrals = lc.cfg.maxGuardDeferrals; x.nextAttemptAt = 0; return x; });   // budget exhausted: the next outage verdict holds it
+    w.kickOutbox(); assert.ok(await until(() => P.ib.outboxGet(id).state === 'held', 8000), JSON.stringify(P.ib.outboxGet(id)));
+    r = P.ib.outboxGet(id); w.stop(); assert.equal(r.lastError, 'guard_unavailable'); assert.equal(P.spawns(), 2);
+    const { claimOutbox } = await import('../lib/a2a-thread-runtime.mjs');
+    const c = claimOutbox(P.ib, id, { states: ['held'] }); assert.ok(c, 're-armable'); assert.equal(c.guardDeferrals, undefined, 're-arm resets the deferral budget');
+  });
+  await t('a LIVE same-host holder\'s sending record is never touched, never screened', async () => {
+    resetGuardBreaker(); const P = guardProject('guardout2'); const id = oid('2');
+    const rec = { id, kind: 'thread-msg', to: PEER, convId: 'f'.repeat(64), msgId: 'e'.repeat(64), body, state: 'sending', sendingAt: Date.now() - 600000, claimToken: 'live', claimPid: process.pid, claimHost: hostname() };
+    P.ib.outboxPut(rec);
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    await w.start(); await w.drain(); w.kickOutbox(); await sleep(800); w.stop();
+    const r = P.ib.outboxGet(id); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, 'live'); assert.ok(!r.guardDeferrals); assert.equal(P.spawns(), 0);
+  });
+}
+
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

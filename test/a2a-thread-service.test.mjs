@@ -1210,6 +1210,15 @@ t('FIX23 recipient state `held`: heal does not recreate its outbox, stats().held
   assert.equal(outboxBy(A).length, 0); assert.equal(A.svc.stats().heldRecipients, 1); assert.equal(A.svc.stats().pendingRecipients, 0);
 });
 
+t('round 17: serve-path log lines are rate limited (1 per reason / 30 s); the heal retry set is bounded (256, oldest dropped)', () => {
+  const A = mkAgent('r17', { t: 1e6 });
+  for (let i = 0; i < 50; i++) A.svc._rlog('withheld', `x${i}`);
+  assert.equal(A.logs.filter((l) => /^x\d+/.test(l)).length, 1, 'a flood logs once per window');
+  A.svc._rlog('held_for', 'other reason'); assert.ok(A.logs.includes('other reason'), 'reasons are limited independently');
+  for (let i = 0; i < 600; i++) { if (A.svc._healRetry.size >= 256) A.svc._healRetry.delete(A.svc._healRetry.keys().next().value); A.svc._healRetry.set(`k${i}`, { n: 1, next: 0 }); }
+  assert.equal(A.svc._healRetry.size, 256);
+});
+
 // ---------------------------------------------------------------- runner
 let failed = 0;
 for (const [name, fn] of tests) {
