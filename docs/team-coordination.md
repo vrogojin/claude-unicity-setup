@@ -297,6 +297,6 @@ full command list.
 | `$STATE_DIR/agent-team-events/<id>.json` | inbound team-event queue (drained by `/team-work`) |
 | `test/team-coordination.test.sh` | hermetic E2E proof (cfp→bid→award→result→accept, default-deny, epoch fence, dedup, member side, knowledge cards) |
 
-### Outbound guard output contract (round 15)
+### Outbound guard output contract
 
 The egress guard must print exactly ONE line of compact JSON (as `sif-guard.sh` does with `jq -c`) whose `.decision` is `pass`. The captured line must also equal its own `jq -c` re-serialization: this rejects duplicate keys at any depth (jq keeps the last one), and pretty-printed or otherwise non-canonical (valid) output is blocked. Target comparisons in `team_emit` are made on canonical identity keys (npub vs hex), so a hex target matches the same peer listed as npub in the roster.

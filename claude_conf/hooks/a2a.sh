@@ -284,30 +284,10 @@ a2a_ingest() {  # ingest-redeem|ingest-grant|ingest-deny  --from H --body J
 # dm — send a plain human DM (SIF egress-guarded, optional first-contact intro). Body via
 # STDIN to the helper (never argv — mirrors rc_emit's secret-safe send).
 # ══════════════════════════════════════════════════════════════════════════════════════
-# Shared-contract verdict parser: 0 only if the guard exited 0 and stdout is exactly one JSON line with .decision=="pass".
-_a2a_sif_pass() {  # <exit-code> <stdout>
-  [ "$1" = 0 ] || return 1
-  local out="$2"
-  [ -n "$out" ] || return 1
-  case "$out" in *$'\n'*) return 1;; esac
-  # The WHOLE output must be exactly one JSON document (jq -s: a trailing `{`, a second document or any garbage fails the parse) and jq's own
-  # exit status is checked: a `pass` document followed by junk used to be accepted because only jq's stdout was compared.
-  printf '%s' "$out" | jq -e -s 'length==1 and (.[0]|type=="object") and .[0].decision=="pass"' >/dev/null 2>&1 || return 1
-  # CANONICAL FORM (no tokenizer): the line must equal its own compact re-serialization. jq collapses duplicate keys (last wins), so a
-  # duplicate-key object at any depth/value type ({"decision":{"a":1},"decision":"pass"}) differs and is blocked. The guard must print
-  # compact one-line JSON (sif-guard.sh does: jq -c); pretty-printed output is blocked.
-  [ "$(printf '%s' "$out" | jq -c . 2>/dev/null)" = "$out" ]
-}
-# Is the sif guard configured enabled AND required? Same sources as sif-guard.sh (env > config.json). Used only when the guard script is missing.
-_a2a_sif_enabled_required() {
-  local cf="${CLAUDE_PROJECT_DIR:-}" en="${SIF_ENABLED:-}" rq="${SIF_REQUIRED:-}"
-  if [ -n "$cf" ] && [ -f "$cf/.claude/agent/config.json" ]; then cf="$cf/.claude/agent/config.json"; else cf="$A2A_HOOK_DIR/../agent/config.json"; fi
-  if [ -f "$cf" ]; then
-    [ -n "$en" ] || en="$(jq -r '.sif.enabled // empty' "$cf" 2>/dev/null)"
-    [ -n "$rq" ] || rq="$(jq -r '.sif.required // empty' "$cf" 2>/dev/null)"
-  fi
-  case "$en" in true|1|yes) ;; *) return 1;; esac
-  case "$rq" in true|1|yes) return 0;; *) return 1;; esac
+# Config read when the guard script is missing: the project's, else the hook tree's own (team-coord.sh defaults to the team identity dir).
+_a2a_sif_cfg() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ -f "$CLAUDE_PROJECT_DIR/.claude/agent/config.json" ]; then printf '%s' "$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
+  else printf '%s' "$A2A_HOOK_DIR/../agent/config.json"; fi
 }
 
 a2a_dm() {
@@ -315,7 +295,7 @@ a2a_dm() {
   while [ $# -gt 0 ]; do case "$1" in
     --no-intro)  intro=0; shift;;
     --body-file) body_file="${2:-}"; shift; [ $# -gt 0 ] && shift;;
-    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -). It used to be stored as a literal word.
+    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -).
     -) if [ -z "$to" ]; then to="$1"; else dash=1; fi; shift;;
     *) if [ -z "$to" ]; then to="$1"; else words+=("$1"); fi; shift;; esac; done
   if [ "$dash" = 1 ]; then
@@ -346,16 +326,8 @@ a2a_dm() {
   if [ "$intro" = "1" ] && [ -z "$known" ]; then
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
-  # Egress content-guard. SHARED CONTRACT: send ONLY IF the guard exits 0 AND its whole stdout is exactly ONE line of JSON with
-  # .decision == "pass". Anything else (non-zero exit, empty/multi-line/unparseable output, other decision, crash) blocks.
-  # Guard script missing: allowed only when sif is not enabled+required.
-  if [ -f "$A2A_SIF" ]; then
-    local sifout sifrc
-    sifout="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null)"; sifrc=$?
-    _a2a_sif_pass "$sifrc" "$sifout" || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
-  elif _a2a_sif_enabled_required; then
-    _a2a_err "outbound blocked: content-guard is enabled+required but $A2A_SIF is missing — NOT sent"; return 1
-  fi
+  # Egress content-guard: the ONE shared contract (team-coord.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
+  _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
   local id; id="$(_a2a_identity)"
   local sres sev sconf
   if sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)"; then

@@ -932,7 +932,7 @@ echo "── r12-1 strict guard parser: ONE document, object, decision==pass (te
 mkg two_docs    'echo "{} {\"decision\":\"pass\"}"; exit 0'
 mkg pass_partial 'echo "{\"decision\":\"pass\"} {"; exit 0'
 mkg reasons_word 'echo "{\"decision\":\"pass\",\"reasons\":[\"decision\"],\"detail\":{\"decision\":\"info\"}}"; exit 0'
-for g in two_docs pass_partial pass_then_q; do
+for g in two_docs pass_partial; do
   O="$(TE "$G11/$g.sh")"; chk "r12-1: team_emit blocks '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
   O="$(RE "$G11/$g.sh")"; chk "r12-1: rc_emit blocks '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
 done

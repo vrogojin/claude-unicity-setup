@@ -43,9 +43,8 @@ TC_SIF="$TC_HOOK_DIR/sif-guard.sh"
 now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 
 # --- Portable UTC timestamp arithmetic (pure bash 3.2 integer math; no GNU `date -d`) --------
-# BSD/macOS `date` has no -d, so a `date -d` parse used to yield epoch 0 (= "expired") and
-# creation fell back to "now": a live coordinator could be displaced. These helpers use only
-# integer arithmetic (days-from-civil), so GNU, BSD and busybox behave identically.
+# BSD/macOS `date` has no -d (a failed parse would read as epoch 0 = "expired" and could displace a live coordinator), so only
+# integer arithmetic (days-from-civil) is used: GNU, BSD and busybox behave identically.
 _tc_days_from_civil() {  # y m d -> days since 1970-01-01
   local y=$((10#$1)) m=$((10#$2)) d=$((10#$3)) era yoe doy doe
   [ "$m" -le 2 ] && y=$((y-1))
@@ -193,10 +192,10 @@ _tc_is_self() {  # <token> — 0 iff it names OUR identity in any canonical form
 # exits 0 AND its whole stdout is exactly ONE line of JSON whose .decision is the string "pass". Non-zero exit, empty / multi-line /
 # unparseable / contradictory output, or any other decision blocks. A MISSING guard script allows the send only when SIF is not
 # enabled+required (env SIF_ENABLED/SIF_REQUIRED, else .sif.* of the agent config); enabled+required blocks.
-# Usage: _tc_sif_outbound_allows <guard-script> <principal> <envelope-json>     0 = allowed, 1 = blocked
+# Usage: _tc_sif_outbound_allows <guard-script> <principal> <envelope-json> [<config.json>]     0 = allowed, 1 = blocked
 _tc_in_list() { local x="$1"; shift; local y; for y in "$@"; do [ "$y" = "$x" ] && return 0; done; return 1; }
 _tc_sif_required_enabled() {
-  local en="${SIF_ENABLED:-}" rq="${SIF_REQUIRED:-}" cfg; cfg="$(_tc_agent_dir)/config.json"
+  local en="${SIF_ENABLED:-}" rq="${SIF_REQUIRED:-}" cfg="${1:-}"; [ -n "$cfg" ] || cfg="$(_tc_agent_dir)/config.json"
   if [ -f "$cfg" ]; then
     [ -n "$en" ] || en="$(jq -r '.sif.enabled // empty' "$cfg" 2>/dev/null)"
     [ -n "$rq" ] || rq="$(jq -r '.sif.required // empty' "$cfg" 2>/dev/null)"
@@ -205,8 +204,8 @@ _tc_sif_required_enabled() {
   case "$rq" in true|1|yes) return 0;; *) return 1;; esac
 }
 _tc_sif_outbound_allows() {
-  local guard="$1" principal="$2" body="$3"
-  if [ ! -f "$guard" ]; then _tc_sif_required_enabled && return 1; return 0; fi
+  local guard="$1" principal="$2" body="$3" cfg="${4:-}"
+  if [ ! -f "$guard" ]; then _tc_sif_required_enabled "$cfg" && return 1; return 0; fi
   local out grc
   out="$(printf '%s' "$body" | bash "$guard" check --direction outbound --principal "$principal" --source agent-comms 2>/dev/null)"; grc=$?
   [ "$grc" = 0 ] || return 1
@@ -594,8 +593,7 @@ team_award() {  # <teamId> <taskId> [--winner-npub N] [--ttl-hours H]  → sets 
   local winner="" ttl="4"
   while [ $# -gt 0 ]; do case "$1" in --winner-npub) winner="$2"; shift 2;; --ttl-hours) ttl="$2"; shift 2;; *) shift;; esac; done
   local exp; exp="$(_tc_iso_plus_hours "$ttl")" || { echo "ERR: bad ttl-hours '$ttl'" >&2; return 1; }
-  # Epoch read + award write are ONE transaction under the team lock: a concurrent lease adoption
-  # (epoch bump) can no longer slip between the read and the write.
+  # Epoch read + award write are ONE transaction under the team lock (a concurrent epoch bump cannot slip between them).
   local epoch; epoch="$(_tc_team_locked "$id" _tc_award_locked "$id" "$tid" "$winner" "$exp")" || return 1
   winner="${epoch#* }"; epoch="${epoch%% *}"
   _tc_member_add "$id" "$winner" || return 1   # awarding acknowledges the winner as a member (it will report results)

@@ -59,6 +59,7 @@ Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_
 ## Repository Structure
 
 ```
+AGENTS.md                      # Index for coding agents: module map, where to start, invariants pointer, what NOT to do
 setup.sh                       # Interactive setup: deploy config, create identity, join group
 #                                (use `--serena-only <repo>` to re-apply just the Serena MCP config)
 lib/

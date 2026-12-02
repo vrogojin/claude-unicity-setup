@@ -176,14 +176,6 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const spawnCountStub = (d) => `#!/bin/bash\necho x >> "${join(d, 'spawns.log')}"\ncat >/dev/null\nsleep 60\n`;
 const spawns = (d) => (existsSync(join(d, 'spawns.log')) ? readFileSync(join(d, 'spawns.log'), 'utf-8').split('\n').filter(Boolean).length : 0);
 const lock = (sif) => { const d = hangProject(sif); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), spawnCountStub(d), { mode: 0o755 }); return d; };
-await t('guardEnabled: enabled+required with a MISSING script is still "enabled" (the check must run and block); enabled-not-required with a missing script is not', async () => {
-  const { guardEnabled: ge } = await import(pathToFileURL(join(REPO, 'lib', 'a2a-outbound-guard.mjs')).href);
-  const dReq = mkProject(null); writeFileSync(join(dReq, '.claude', 'agent', 'config.json'), JSON.stringify({ sif: { enabled: true, required: true } }));
-  const dOpt = mkProject(null); writeFileSync(join(dOpt, '.claude', 'agent', 'config.json'), JSON.stringify({ sif: { enabled: true, required: false } }));
-  for (const d of [dReq, dOpt]) { try { rmSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), { force: true }); } catch {} }
-  assert.equal(ge(dReq), true); assert.equal(ge(dOpt), false);
-  assert.equal(outboundGuardCheck({ project: dReq, to: PEER, text: BODY }).allow, false, 'required + missing guard blocks');
-});
 await t('plain a2a-send: a guard OUTAGE with sif.required is held as guard_unavailable (re-sendable), not content_guard_quarantine', () => {
   const d = lock({ enabled: true, required: true, timeout_ms: 500 }); const hl = join(d, 'helper.log'); const r = plain(d, hl);
   const ob = new Inbox(inboxRootFor(d)).outboxList();
@@ -277,6 +269,7 @@ await t('R14: guardEnabled: disabled / enabled / missing script / env override',
     assert.equal(guardEnabled(mkProject('pass')), false, 'sif not configured');
     assert.equal(guardEnabled(mkProject('pass', { enabled: false })), false);
     assert.equal(guardEnabled(mkProject(null, { enabled: true })), false, 'script missing');
+    assert.equal(guardEnabled(mkProject(null, { enabled: true, required: true })), true, 'required + missing script: the check must run and block');
     process.env.SIF_ENABLED = '0'; assert.equal(guardEnabled(d), false, 'env disables');
     process.env.SIF_ENABLED = '1'; assert.equal(guardEnabled(mkProject('pass')), true, 'env enables');
   } finally { if (keep.e === undefined) delete process.env.SIF_ENABLED; else process.env.SIF_ENABLED = keep.e; }

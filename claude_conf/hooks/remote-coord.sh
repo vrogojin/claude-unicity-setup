@@ -111,10 +111,8 @@ _rc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 # write with a non-zero return — callers MUST honor it and NOT mark the driving event as
 # seen, so a write lost to contention is retried, never silently dropped. We never fall
 # through to an unlocked read-modify-write. `_pflock` guarantees mutual exclusion even
-# where flock(1) is absent (macOS) via an exclusive-create lock file (bash noclobber) — so this path no longer
-# hard-refuses on a missing flock binary (which used to block coordinated writes on Mac).
-# A missing file is initialized UNDER the lock (tmp + rename, existence re-checked), never by an
-# unlocked reader/writer: a slow initializer can no longer erase an entry another writer committed.
+# where flock(1) is absent (macOS) via an exclusive-create lock file (bash noclobber).
+# A missing file is initialized UNDER the lock (tmp + rename, existence re-checked), never by an unlocked reader/writer.
 _rc_write_i() {  # _rc_write_i <init-json> <file> <filter> [jq-args...]
   local init="$1"; shift
   local f="$1"; shift
@@ -942,9 +940,8 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
     echo "REJECTED: payload of $plen bytes exceeds ${COORD_MAX_PAYLOAD_BYTES:-100000} — verb dropped" >&2
     return 0
   fi
-  # ONE transaction under the coord lock: dedup check + state application + seen-mark. Two
-  # consumers of the same event are serialized (the loser sees DUP), so a replay can no longer
-  # restore state an operator closed in between. (Locals above are read via dynamic scope.)
+  # ONE transaction under the coord lock: dedup check + state application + seen-mark; two consumers of one event are serialized
+  # (the loser sees DUP). (Locals above are read via dynamic scope.)
   _rc_coord_locked _rc_ingest_locked
 }
 
