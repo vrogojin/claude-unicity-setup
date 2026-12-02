@@ -42,7 +42,7 @@ Every item has a regression test. Two independent race audits plus review passes
   permanently and stages `review`. `a2a-thread.sh resend <outbox-id|msg-id>` re-arms a `guard_unavailable` hold; `a2a-doctor` has a
   `guard_outage` row. A `pass` with `status:"error-failopen"` is allowed but never cached.
 * **Deadline and breaker.** The node deadline is `max(sif.timeout_ms, 4000) + 2000` ms and follows `sif.required` on expiry; the worker
-  checks asynchronously and yields between records, so a slow guard no longer freezes wake handling; the synchronous check kills the guard's
+  checks asynchronously and yields between records, so a slow guard does not stall the worker pump; thread recovery serving runs the synchronous check, bounded per requester by the guard budget; the synchronous check kills the guard's
   whole process group. After an expiry or spawn failure the breaker short-circuits checks for 30 s (`A2A_GUARD_BREAKER_SEC`, 0 disables) with
   one half-open probe.
 * **The guard script itself:** an HTTP error, an empty or verdict-less body is an error (through `sif.required`), never "clean"; the request,
@@ -54,9 +54,9 @@ Every item has a regression test. Two independent race audits plus review passes
 **Thread recovery** (algorithm: [`docs/a2a-threads.md`](docs/a2a-threads.md) section 6 step 2; wire format unchanged, an empty batch is `bad_messages`)
 
 * Serving is strict-prefix: permanent skips are passed over (20000 consecutive ones end the answer, logged), the first temporary skip ends it,
-  and a `cursor` appears only on an answer truncated by batch capacity, naming the last packed entry. Nothing is screened when the guard would
-  not run; clean verdicts are cached 10 minutes per (message, requester); a serve call has a 1500 ms guard budget and then the requester is
-  served cached verdicts only for 30 s; serve log lines are rate-limited. Recovery batches are screened per requester.
+  and a `cursor` appears only on an answer truncated by batch capacity or by the guard budget after at least one packed entry, naming the last packed entry. A terminally failed own message that never left the building, a corrupt outbox record and an unreadable manifest are permanent skips. Nothing is screened when the guard would
+  not run; clean verdicts are cached 10 minutes per (message, requester); a serve call has a 1500 ms guard budget; when it runs out with nothing packed (or the guard expires) the requester is
+  served cached verdicts only for 30 s and gets `nothing_to_send`; serve log lines are rate-limited. Recovery batches are screened per requester.
 * Thread limits check authorization from one registry snapshot per 10 s (a hostile author count no longer stalls the worker; a failing refresh
   keeps the last good snapshot up to 10 minutes); the thread send check fails closed on a registry read failure and holds the record as
   `registry_unavailable` (re-armed by `resend`); the 30-day thread window counts our receipt time. The heal pass keeps a bounded retry set for
@@ -74,8 +74,8 @@ Every item has a regression test. Two independent race audits plus review passes
   holder's lock could be stolen and a late no-op write overwrote a reply's `replied` stamp. A clock is now never evidence against a live
   holder (reclaim only after 5 minutes of the process's own monotonic observation); a dead, zombie or reused-pid holder is reclaimed at once.
   Owner and lease records carry the PID namespace; **another boot id, namespace or host is never proof of death** (wall age plus own
-  observation for locks, wall expiry for leases). The lock timeout error names the holder. Send claims expire after 120 s, or 1 h for a live
-  same-host sender. The worker keeps and retries a failed `replied` stamp (20 attempts).
+  observation for locks, wall expiry for leases). The lock timeout error names the holder. Send claims expire after 120 s (dead, zombie or reused pid, or another host/boot), or 1 h for a live
+  same-host sender; delivery is at-least-once with receiver dedup by envelope id. The worker keeps and retries a failed `replied` stamp (20 attempts).
 * **Shell locks no longer use `mkdir`**: on uutils coreutils (default on Ubuntu 25.10+) concurrent `mkdir`s of one path can all
   succeed. Where `flock(1)` is absent (macOS) the lock is an exclusive-create file made with bash noclobber (bash 3.2 safe); Linux uses `flock`.
 * Other audit fixes: claim/lease fencing, abandoned-work-only recovery, process-group cleanup, atomic dedup, thread create/abort/heal under one

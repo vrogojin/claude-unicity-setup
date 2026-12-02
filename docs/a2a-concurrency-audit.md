@@ -51,14 +51,13 @@ containers can share a hostname and state dir), so a record from another boot, n
 
 A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is removed after 5 s of wall age AND 5 s of monotonic observation of that
 same guard. The `lock timeout` error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`). The outbox send
-claim (`isStaleClaim`, `lib/a2a-thread-runtime.mjs`) follows the same principle: a claim is reclaimable after `CLAIM_STALE_MS` (120 s), or after
-`CLAIM_HARD_MS` (1 h) when its sender is a live process on this host and boot; another boot's pid proves nothing. Tests:
+claim (`outboxStale` / `claimTtlMs`, `lib/a2a-thread-runtime.mjs`) follows the same principle and the same liveness rule: the claim records `claimPid`, host, boot and, on Linux, the process start time `claimSt`; it is reclaimable after `CLAIM_STALE_MS` (120 s) when `pidGone(pid, st)` (dead, zombie or reused pid), another host or boot (a pid there proves nothing), and after `CLAIM_HARD_MS` (1 h) of silence when its sender is a live process on this host and boot (also a claim without `claimSt`, as on macOS). Holds and rearms re-check the observed claim (token and `sendingAt`) inside the record lock (`sameClaim`). Tests:
 `test/a2a-core-races.test.mjs` section 6, `test/a2a-inbox-lock.test.mjs`, `test/a2a-worker-drain.test.mjs` section 1.
 
 ## Residual risks (documented, not fixed)
 
 * Pid reuse on the SAME boot is detected only where `/proc` exists (Linux). Elsewhere (macOS), and for owner records without `st`, a dead holder whose pid now belongs to an unrelated live process keeps a lock until a long-lived process (worker, daemon, bridge) has watched it for 5 min, or until that process exits. Short CLI callers time out (fail closed, retried) in the meantime. Leases: until `expires` + max(3 x ttl, 5 min) passes.
-* The outbox send claim (`claimPid`, `lib/a2a-thread-runtime.mjs`) judges a sender by host and boot only, not the PID namespace: a pid from another container on the same host and boot could look live (claim kept up to `CLAIM_HARD_MS`) or dead.
+* The outbox send claim (`claimPid`, `lib/a2a-thread-runtime.mjs`) judges a sender by host, boot and pid only, not the PID namespace: a pid from another container on the same host and boot could look live (claim kept up to `CLAIM_HARD_MS`) or dead. Without `/proc` (macOS) there is no `claimSt`, so a reused pid also counts as live.
 * A hung LIVE same-host lock holder is never stolen by a fresh short-lived CLI (it cannot accumulate the 5 min observation); the timeout error names the holder pid, host, namespace and age so the operator can inspect or kill it.
 * The old and a new bridge can both run for up to 8 s after a lease steal (until the old one's next renewal); bridge lease renewal is still wall-clock based.
 * Codex and the session adapter have no process proof at reconcile (they rely on `thread/read` and the delivery record).

@@ -30,7 +30,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
 | `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
 | `a2a-doctor.mjs` | READ-ONLY health report (`--project`, exit 0/4/3); never writes or prints bodies | a2a-wake.md |
-| `a2a-outbound-guard.mjs` | the one outbound content-guard check (sync + async, breaker); `outboundGuardCheck[Async]`, `guardOutboxRecord`, `guardEnabled`, `GUARD_*_REASON`; used by runtime, worker, thread-cli, service (injected) | a2a-wake.md "Outbound content guard" |
+| `a2a-outbound-guard.mjs` | the one outbound content-guard check (sync + async, breaker); `outboundGuardCheck[Async]`, `guardOutboxRecord`, `guardEnabled`, `GUARD_*_REASON`; used by runtime, worker, thread-cli, a2a-send, service (injected) | a2a-wake.md "Outbound content guard" |
 | `a2a-thread.mjs` | PURE protocol: `strictParse`, `commitOf`, `midOf`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `LIMITS` | a2a-threads.md, a2a-threads-design.md |
 | `a2a-thread-crypto.mjs` | dependency-free SHA-256/BIP-340 (`schnorrSign/Verify`); used by thread, service, runtime, helper | a2a-threads.md |
 | `a2a-thread-store.mjs` | create-once fs store (`ThreadStore`): messages, manifests, reply pins, placeholders, retention | a2a-threads.md |
@@ -84,7 +84,8 @@ Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `t
 suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`.
 
 **CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists
-must stay identical (the emulation is how a macOS-only break is caught without a Mac).
+must match except for the documented difference: `ci.yml` also runs `test/a2a-conversation-soak.test.mjs --n 60` (the soak step), which `run-ci.sh` does not
+(the emulation is how a macOS-only break is caught without a Mac).
 
 ## What NOT to do
 
@@ -94,7 +95,9 @@ must stay identical (the emulation is how a macOS-only break is caught without a
   (`( set -C; : > f )`), `flock`, `pflock.sh` or `Inbox.withLock`; stealing a stale lock must be serialized.
 * Never `pkill -f <pattern>` or `killall` (it can kill your own shell); kill by PID.
 * bash 3.2 and BSD userland only: no `setsid`, `flock` assumptions, GNU-only `sed`/`date -d`/`stat -c`/`mktemp`, associative arrays, `${var^^}`.
-* Never block the event loop in the daemon or worker (sync spawn, `execSync`); keep poll/IO async. Never `eval` command text; whitelist and use `cd --`.
+* Keep the daemon's poll/IO async; never add an unbounded blocking call to the daemon or worker. The worker pump's guard (`outboundGuardCheckAsync`) is async; its registry
+  checks (`agent-registry.sh` via `execFileSync`, 15 s timeout) and `Inbox.withLock` (busy-wait with a bounded timeout) are synchronous but bounded, and thread recovery
+  serving runs the sync guard inside the per-requester budget. Never `eval` command text; whitelist and use `cd --`.
 * Never pass secrets or message-sized values through argv or `jq --arg` of big text; use stdin or a file.
 * Never put history narration ("round N", "was: ...") in code comments, docs or the changelog; state the current rule once, in its canonical document, and link to it.
 * Do not edit `claude_conf/` expecting live effect; do not run `setup.sh` against a live project without the snapshot procedure in `docs/a2a-upgrade.md`.
