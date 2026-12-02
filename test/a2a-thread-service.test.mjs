@@ -1215,8 +1215,9 @@ t('round 17: serve-path log lines are rate limited (1 per reason / 30 s); the he
   for (let i = 0; i < 50; i++) A.svc._rlog('withheld', `x${i}`);
   assert.equal(A.logs.filter((l) => /^x\d+/.test(l)).length, 1, 'a flood logs once per window');
   A.svc._rlog('held_for', 'other reason'); assert.ok(A.logs.includes('other reason'), 'reasons are limited independently');
-  for (let i = 0; i < 600; i++) { if (A.svc._healRetry.size >= 256) A.svc._healRetry.delete(A.svc._healRetry.keys().next().value); A.svc._healRetry.set(`k${i}`, { n: 1, next: 0 }); }
-  assert.equal(A.svc._healRetry.size, 256);
+  for (let i = 0; i < 600; i++) A.svc._retryPut(`k${i}`, 1);   // the production insertion path used by heal()
+  assert.equal(A.svc._healRetry.size, 256); assert.ok(!A.svc._healRetry.has('k0') && A.svc._healRetry.has('k599'), 'oldest evicted, newest kept');
+  A.svc._retryPut('k599', 2); assert.equal(A.svc._healRetry.size, 256, 'refreshing an existing key never evicts');
 });
 
 // ---------------------------------------------------------------- runner

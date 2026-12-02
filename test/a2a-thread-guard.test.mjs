@@ -249,21 +249,43 @@ t('R18-F3b a fail-open pass is never cached (second serve re-asks the guard); a 
   mode = 'clean'; assert.equal(served(sync(X, X.B)), 1); const c2 = calls;
   assert.equal(served(sync(X, X.B)), 1); assert.equal(calls, c2, 'a clean verdict is cached');
 });
-t('R18-F8 closure cap: 1300 unservable entries then a live one are reached in bounded steps via cursor-only batches', () => {
+const reqSync = (X, who, n, cursor) => { X.clk.t += 11000; return X.A.svc.processControl({ id: sha256hex(`rq${n}${++seq}`), from: who.hex, body: JSON.stringify({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid${String(n).padStart(4, '0')}${String(++seq).padStart(8, '0')}`, tid: X.made.tid, heads: [], want: [], ...(cursor ? { cursor } : {}) }) }); };
+t('R19-F8 closure cap: 1300 permanently unservable (redacted) entries then a live one are reached by ONE honest request', () => {
   const X = mk(null);
-  let last = X.made.mid;
-  for (let i = 1; i < 1300; i++) last = X.A.svc.createMessage({ tid: X.made.tid, text: `u${i}`, to: [X.B.hex, X.C.hex] }).mid;   // never relay_accepted: own, not left the building => not served
+  const red = new Set([X.made.mid]);
+  for (let i = 1; i < 1300; i++) red.add(X.A.svc.createMessage({ tid: X.made.tid, text: `u${i}`, to: [X.B.hex, X.C.hex] }).mid);
   const live = X.A.svc.createMessage({ tid: X.made.tid, text: 'live', to: [X.B.hex, X.C.hex] }).mid;
-  X.A.store.markRecipient(X.made.tid, live, X.B.hex, 'relay_accepted'); void last;
-  let cursor; let got = 0; let steps = 0;
-  for (; steps < 6 && !got; steps++) {
-    X.clk.t += 11000;
-    const o = X.A.svc.processControl({ id: sha256hex(`f8${steps}`), from: X.B.hex, body: JSON.stringify({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid8${String(steps).padStart(7, '0')}`, tid: X.made.tid, heads: [], want: [], ...(cursor ? { cursor } : {}) }) });
-    assert.ok(o.out.length, `step ${steps} must answer`);
-    const b = JSON.parse(o.out.at(-1).body); got += b.messages.length; cursor = b.cursor;
-    if (!got) { assert.equal(b.messages.length, 0); assert.ok(cursor, 'cursor-only batch carries a continuation cursor'); }
-  }
-  assert.equal(got, 1, 'the live message was reached'); assert.ok(steps <= 3, `reached in ${steps} steps`);
+  X.A.store.markRecipient(X.made.tid, live, X.B.hex, 'relay_accepted');
+  const orig = X.A.store.getMessage.bind(X.A.store);
+  X.A.store.getMessage = (tid, mid) => { const r = orig(tid, mid); return r && red.has(mid) ? { ...r, redacted: 'x', raw: '' } : r; };
+  const o = reqSync(X, X.B, 1);
+  assert.ok(o.out.length, 'must answer');
+  const b = JSON.parse(o.out.at(-1).body);
+  assert.deepEqual(b.messages.map((m) => m.id), [live], 'the live message is reached in one request');
+});
+t('R19-T1 a temporary skip (slow guard budget) never advances the cursor beyond the skipped entry; a later request serves it', () => {
+  let slow = true; let X;
+  X = mk(() => { if (slow) { slow = false; X.clk.t += 100000; } return { allow: true, reason: 'pass' }; }, { cfg: { batchMaxMsgs: 1, batchMaxParts: 2 } });
+  const mids = [X.made.mid];
+  for (let i = 1; i < 12; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
+  for (const m of mids) X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted');
+  const o1 = reqSync(X, X.B, 1); const b1 = JSON.parse(o1.out.at(-1).body);
+  assert.deepEqual(b1.messages.map((m) => m.id), [mids[0]], 'only the first was screened before the budget ran out');
+  assert.equal(b1.cursor, mids[0], 'cursor stops before the first temporarily dropped entry');
+  X.clk.t += 1000000;   // cooldown over
+  const o2 = reqSync(X, X.B, 2, b1.cursor); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
+  assert.ok(got.includes(mids[1]), 'the skipped entry is served by the follow-up');
+});
+t('R19-T1b a temporary skip as the very first entry yields no cursor', () => {
+  let X; X = mk(() => ({ allow: false, reason: 'x', unavailable: true }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
+  X.A.store.markRecipient(X.made.tid, X.made.mid, X.B.hex, 'relay_accepted');
+  const o = reqSync(X, X.B, 1);
+  assert.equal(o.reason, 'nothing_to_send'); assert.equal(o.out.length, 0);
+});
+t('R19-T2 an empty-messages batch (cursor-only) is rejected as bad_messages', async () => {
+  const { validateControl } = await import('../lib/a2a-thread.mjs');
+  const r = validateControl(JSON.stringify({ a2a: 1, kind: 'a2a.thread.batch', rid: 'r'.repeat(16), tid: 'a'.repeat(64), messages: [], part: 1, of: 1, cursor: 'c'.repeat(64) }), { transportSender: 'b'.repeat(64) });
+  assert.equal(r.ok, false); assert.equal(r.reason, 'bad_messages');
 });
 
 let failed = 0;

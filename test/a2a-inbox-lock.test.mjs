@@ -6,7 +6,7 @@ import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { Inbox, pidNs } from '../lib/a2a-inbox.mjs';
+import { Inbox, pidNs, bootId } from '../lib/a2a-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const INBOX = join(HERE, '..', 'lib', 'a2a-inbox.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-inbox-lock-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
@@ -84,13 +84,34 @@ await t('round 18 pid namespace: a same-host owner from a DIFFERENT pidns is not
   assert.match(msg, /lock timeout: ns \(held by pid \d+ on host .* pid:\[1\], acquired \d{4}-.*age \d+s\)/);
   assert.equal(JSON.parse(readFileSync(join(dir, 'owner'), 'utf-8')).token, 'foreign-ns', 'not stolen');
 });
-await t('round 18 pidns: a foreign-pidns owner is stolen like a cross-host one (30 s wall + observation); same pidns + differing st still stolen at once', () => {
+const selfSt = () => { const f = readFileSync('/proc/self/stat', 'utf-8'); return `lx:${f.slice(f.lastIndexOf(')') + 2).split(' ')[19]}`; };
+await t('round 19 pidns: a foreign-pidns owner with a LIVE pid and matching st is stolen via the cross-host rule only (>30 s + observation); younger than 30 s is not', () => {
+  if (process.platform !== 'linux') return;
   const ib = new Inbox(join(TMP, 'pidns2')); const dir = join(ib.dirs.locks, 'ns2.lock'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), pidns: 'pid:[1]', st: 'lx:1', t: Date.now() - 60000, token: 'old-ns' }));
-  let ran = false; ib.withLock('ns2', () => { ran = true; }, { timeoutMs: 4000, observeMs: 200 }); assert.ok(ran);
-  const dir3 = join(ib.dirs.locks, 'ns3.lock'); mkdirSync(dir3, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: 'pid:[1]', st: selfSt(), t: Date.now() - 1000, token: 'young-ns' }));
+  assert.throws(() => ib.withLock('ns2', () => {}, { timeoutMs: 1500, observeMs: 200 }), /lock timeout/, 'young foreign-pidns owner (live pid) is not stolen');
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: 'pid:[1]', st: selfSt(), t: Date.now() - 60000, token: 'old-ns' }));
+  let ran = false; const t0 = Date.now(); ib.withLock('ns2', () => { ran = true; }, { timeoutMs: 8000, observeMs: 2000 }); assert.ok(ran);
+  assert.ok(Date.now() - t0 >= 1500, 'only after the observation window (cross-host rule), not at once');
+});
+await t('round 19 pidns: same pidns + differing st on a live pid is still stolen at once', () => {
+  if (process.platform !== 'linux') return;
+  const ib = new Inbox(join(TMP, 'pidns3')); const dir3 = join(ib.dirs.locks, 'ns3.lock'); mkdirSync(dir3, { recursive: true });
   writeFileSync(join(dir3, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: pidNs(), st: 'lx:1', t: Date.now(), token: 'reused' }));
-  if (process.platform === 'linux') { ran = false; ib.withLock('ns3', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'same namespace: reused pid detected'); }
+  let ran = false; ib.withLock('ns3', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'same namespace: reused pid detected');
+});
+await t('round 19 boot check precedes pidns: same host + previous boot id + foreign pidns + future expiry => lock stolen at once, lease acquirable, leaseState dead', () => {
+  if (!bootId()) return;
+  const ib = new Inbox(join(TMP, 'boot19')); const dir = join(ib.dirs.locks, 'bk.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: 'previous-boot-id', pidns: 'pid:[1]', st: selfSt(), t: Date.now() + 3600000, token: 'prev-boot' }));
+  let ran = false; const t0 = Date.now(); ib.withLock('bk', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran); assert.ok(Date.now() - t0 < 1500, 'no observation wait');
+  const lf = join(ib.dirs.leases, 'sess.lease'); mkdirSync(ib.dirs.leases, { recursive: true });
+  writeFileSync(lf, JSON.stringify({ token: 'x', gen: 3, pid: process.pid, host: hostname(), boot: 'previous-boot-id', pidns: 'pid:[1]', st: selfSt(), holder: 'h', expires: Date.now() + 3600000 }));
+  assert.equal(ib.leaseState('sess'), 'dead');
+  const l = ib.acquireLease('sess', 'me'); assert.ok(l && l.gen === 4, 'reclaimed at once');
+  // control: same boot, foreign pidns, future expiry, live pid => still held
+  writeFileSync(lf, JSON.stringify({ token: 'y', gen: 9, pid: process.pid, host: hostname(), boot: bootId(), pidns: 'pid:[1]', st: selfSt(), holder: 'h', expires: Date.now() + 3600000 }));
+  assert.equal(ib.acquireLease('sess', 'me'), null);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);
