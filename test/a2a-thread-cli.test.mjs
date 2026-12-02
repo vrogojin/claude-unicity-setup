@@ -11,11 +11,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
-import { buildMessage, validateEnvelope, LIMITS } from '../lib/a2a-thread.mjs';
+import { buildMessage, validateEnvelope, outboxIdFor, LIMITS } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
-import { openThreadRuntime, readThreadConfig, npubToHex, outboxIdFor } from '../lib/a2a-thread-runtime.mjs';
+import { openThreadRuntime, readThreadConfig, npubToHex } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { consumeBackfillRequest } from '../lib/sphere-daemon.mjs';
+const ALLOW = { check: () => ({ ok: true, reason: null }) }; const DENY = { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) };   // canSendTo test doubles (the runtime's `.check` shape)
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-thread-cli-'));
@@ -244,10 +245,10 @@ await t('a record owned by another LIVE sender is reported queued (exit 0), not 
   P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
   assert.ok(claimOutbox(P.ib, id));                                            // the worker pump got there first and is sending
   const rt = { inbox: P.ib, store: { markRecipient() {} }, project: null };
-  const r = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: () => true, send: async () => { throw new Error('must not send'); } });
+  const r = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: ALLOW, send: async () => { throw new Error('must not send'); } });
   assert.equal(r.length, 1); assert.equal(r[0].relayAccepted, false); assert.equal(r[0].queued, true); assert.ok(!r[0].error, 'not an error');
   P.ib.outboxUpdate(id, (x) => { x.state = 'failed'; return x; });
-  const r2 = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: () => true, send: async () => { throw new Error('must not send'); } });
+  const r2 = await sendOutboxIds({ rt, ids: [id], helper: 'x', identityFile: 'x', relays: [], canSendTo: ALLOW, send: async () => { throw new Error('must not send'); } });
   assert.match(r2[0].error || '', /not_claimable:failed/);
 });
 
@@ -277,12 +278,12 @@ await t('send-time authorization: sendOutboxRecord with a refusing canSendTo hol
   const P = mkProject({ authorize: [] });
   const id = 'd'.repeat(32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1, convId: 'a'.repeat(64), msgId: 'b'.repeat(64), body: '{}' });
   const o = claimOutbox(P.ib, id); let called = 0;
-  const r = await sendOutboxRecord({ inbox: P.ib, store: P.store, o, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => { called++; return { ok: true, eventId: 'e'.repeat(64) }; }, canSendTo: () => false });
+  const r = await sendOutboxRecord({ inbox: P.ib, store: P.store, o, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => { called++; return { ok: true, eventId: 'e'.repeat(64) }; }, canSendTo: DENY });
   assert.equal(called, 0); assert.equal(r.held, true); assert.equal(P.ib.outboxList()[0].state, 'held');
   // legacy kinds are not gated
   const id2 = 'e'.repeat(32); P.ib.outboxPut({ id: id2, kind: 'receipt', to: P1, convId: 'c', msgId: 'm', body: '{}' });
   const o2 = claimOutbox(P.ib, id2);
-  const r2 = await sendOutboxRecord({ inbox: P.ib, store: P.store, o: o2, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => ({ ok: true, eventId: 'e'.repeat(64) }), canSendTo: () => false });
+  const r2 = await sendOutboxRecord({ inbox: P.ib, store: P.store, o: o2, helper: 'x', identityFile: 'x', relays: ['x'], send: async () => ({ ok: true, eventId: 'e'.repeat(64) }), canSendTo: DENY });
   assert.equal(r2.relayAccepted, true);
 });
 
@@ -468,7 +469,7 @@ await t('held re-arm (CLI): resend leaves a held recipient untouched (no claim, 
   P.ib.outboxUpdate(id, (x) => { x.state = 'held'; x.lastError = 'recipient_not_authorized'; return x; });
   let allowed = false; const calls = [];
   const sender = async (a) => { calls.push(a.to); return { ok: true, eventId: 'e'.repeat(64) }; };
-  const run = async () => { const saved = { ...process.env }; Object.assign(process.env, P.env); const o = []; try { const code = await runCli(['resend', '--project', P.project, '--json'], { out: (x) => o.push(x), err: () => {}, canSendTo: () => allowed, send: sender }); return { code, out: o.join('\n') }; } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); } };
+  const run = async () => { const saved = { ...process.env }; Object.assign(process.env, P.env); const o = []; try { const code = await runCli(['resend', '--project', P.project, '--json'], { out: (x) => o.push(x), err: () => {}, canSendTo: { check: () => ({ ok: allowed, reason: 'recipient_not_authorized' }) }, send: sender }); return { code, out: o.join('\n') }; } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); } };
   const before = JSON.stringify(P.ib.outboxList()[0]);
   const a1 = await run(); assert.equal(a1.code, 2); assert.equal(JSON.parse(a1.out).resent[0].error, 'recipient_not_authorized');
   assert.equal(calls.length, 0, 'never sent while unauthorized'); assert.equal(JSON.stringify(P.ib.outboxList()[0]), before, 'not even claimed: record byte-identical');

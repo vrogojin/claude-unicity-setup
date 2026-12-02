@@ -164,7 +164,36 @@ if sent12; then ok "round15: canonical compact pass output is sent"; else bad "r
 rm -f "$HK/sif-guard.sh"
 if SIF_ENABLED=1 SIF_REQUIRED=1 sent12; then bad "contract: missing guard + enabled+required was SENT"; else ok "contract: missing guard + enabled+required => blocked"; fi
 if SIF_ENABLED=1 sent12; then ok "contract: missing guard + enabled, not required => sent"; else bad "contract: missing guard + not required blocked"; fi
-if env -u SIF_ENABLED -u SIF_REQUIRED bash -c '. /dev/null'; sent12; then ok "contract: missing guard + not configured => sent"; else bad "contract: missing guard + unconfigured blocked"; fi
+# the ambient environment says enabled+required: the case must UNSET it itself to mean "not configured"
+if (export SIF_ENABLED=1 SIF_REQUIRED=1; unset SIF_ENABLED SIF_REQUIRED; sent12); then ok "contract: missing guard + not configured => sent"; else bad "contract: missing guard + unconfigured blocked"; fi
+
+# round 24: the missing-guard rule is read from config.json (project config, then the hook tree's own), env unset; distinct block messages
+dmerr() { CAPTURE_FILE="$SBX/cap12" bash "$HK/a2a.sh" dm "$PEER" "guard test body" --no-intro 2>&1 >/dev/null; }
+cfgcase() { # <label> <expect: sent|blocked> <config-json> <project-config|tree-config>
+  rm -f "$SBX/proj/.claude/agent/config.json" "$SBX/agent/config.json"; mkdir -p "$SBX/agent"
+  if [ "$4" = project-config ]; then printf '%s' "$3" > "$SBX/proj/.claude/agent/config.json"; else printf '%s' "$3" > "$SBX/agent/config.json"; fi
+  local r=blocked; (unset SIF_ENABLED SIF_REQUIRED; [ "$4" = tree-config ] && unset CLAUDE_PROJECT_DIR; sent12) && r=sent
+  if [ "$r" = "$2" ]; then ok "config.json ($4): $1 => $r"; else bad "config.json ($4): $1 expected $2, got $r"; fi
+}
+for where in project-config tree-config; do
+  cfgcase "enabled+required, guard missing" blocked '{"sif":{"enabled":true,"required":true}}' $where
+  cfgcase "enabled, not required, guard missing" sent '{"sif":{"enabled":true}}' $where
+  cfgcase "no sif section, guard missing" sent '{}' $where
+done
+printf '%s' '{"sif":{"enabled":true,"required":true}}' > "$SBX/proj/.claude/agent/config.json"
+msg="$(unset SIF_ENABLED SIF_REQUIRED; dmerr)"
+case "$msg" in *"content guard required but not installed"*) ok "missing required guard: distinct 'required but not installed' message";; *) bad "missing-guard message was: $msg";; esac
+guard 'exit 1'; msg="$(unset SIF_ENABLED SIF_REQUIRED; dmerr)"
+case "$msg" in *"blocked by content-guard"*) ok "failing guard: 'blocked by content-guard' message";; *) bad "guard-failure message was: $msg";; esac
+rm -f "$HK/sif-guard.sh"
+# 4th-argument path of the shared function (explicit config file, project/tree config irrelevant)
+printf '%s' '{"sif":{"enabled":true,"required":true}}' > "$SBX/cfg-req.json"; printf '%s' '{"sif":{"enabled":true}}' > "$SBX/cfg-opt.json"
+if (unset SIF_ENABLED SIF_REQUIRED; . "$HK/team-coord.sh"; ! _tc_sif_outbound_allows "$SBX/none.sh" p b "$SBX/cfg-req.json" && _tc_sif_outbound_allows "$SBX/none.sh" p b "$SBX/cfg-opt.json"); then ok "4th argument: explicit config decides the missing-guard rule"; else bad "4th-argument config path"; fi
+# shared function not loaded (team-coord.sh unreadable): fails closed with its own message, nothing sent
+HK2="$SBX/hooks12b"; cp -r "$HK" "$HK2"; rm -f "$HK2/team-coord.sh"
+rm -f "$SBX/cap12"; msg="$(unset SIF_ENABLED SIF_REQUIRED; CAPTURE_FILE="$SBX/cap12" bash "$HK2/a2a.sh" dm "$PEER" "guard test body" --no-intro 2>&1 >/dev/null)"
+if [ ! -f "$SBX/cap12" ]; then ok "team-coord.sh not loaded: nothing sent"; else bad "team-coord.sh not loaded: message SENT"; fi
+case "$msg" in *"content guard unavailable (team-coord.sh not loaded)"*) ok "team-coord.sh not loaded: distinct message";; *) bad "not-loaded message was: $msg";; esac
 
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"

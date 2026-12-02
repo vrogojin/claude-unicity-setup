@@ -16,9 +16,9 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
-import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
+import { buildMessage, validateEnvelope, outboxIdFor } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
-import { openThreadRuntime, sendOutboxIds, outboxIdFor, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS, CLAIM_HARD_MS } from '../lib/a2a-thread-runtime.mjs';
+import { openThreadRuntime, sendOutboxIds, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS, CLAIM_HARD_MS } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-thread-worker-'));
@@ -835,14 +835,14 @@ await t('22. 1,000 rapid inbox events cause <= 3 thread-control scans (coalesced
 });
 
 // ---------------------------------------------------------------------------------------------------- 23 (held recipient state)
-await t('23. holdUnauthorized marks the manifest recipient `held`', async () => {
-  const { holdUnauthorized } = await import('../lib/a2a-thread-runtime.mjs');
+await t('23. holdOutbox marks the manifest recipient `held`', async () => {
+  const { holdOutbox } = await import('../lib/a2a-thread-runtime.mjs');
   const calls = []; const st = { markRecipient: (tid, mid, to, state) => { calls.push(state); } };
   const P = mkProject({ authorize: [P1] });
   const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'ab'.repeat(32), text: 'x', thread: { tid: 'cd'.repeat(32) } });
   const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
   const o = claimOutbox(P.ib, id);
-  holdUnauthorized({ inbox: P.ib, store: st, o });
+  assert.equal(holdOutbox({ inbox: P.ib, store: st, o, reason: 'recipient_not_authorized' }), 'held');
   assert.deepEqual(calls, ['held']);
   assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
 });
@@ -948,5 +948,25 @@ await t('R14-3. stampReplied gives up after a bounded number of failures (single
   } finally { w.stop(); }
 });
 
+// ---------------------------------------------------------------------------------------------------- round 24
+await t('R24-L4 relaySend: a synchronous spawn failure on one relay tries the next; credentials in a relay URL never reach the error text', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const ok = join(P.base, 'ok-helper.mjs'); writeFileSync(ok, `import { readFileSync } from 'node:fs'; readFileSync(0); console.log(JSON.stringify({ status: 'sent', relay_confirmed: true, event_id: 'e'.repeat(64) }));`);
+  const r = await relaySend({ helper: ok, identityFile: 'x', relays: ['bad\0relay', 'wss://relay.example'], to: P1.hex, body: '{}' });   // a NUL byte makes spawn() throw synchronously
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const bad = join(P.base, 'bad-helper.mjs'); writeFileSync(bad, `import { readFileSync } from 'node:fs'; readFileSync(0); console.error('connect wss://u:s3cret@relay.example failed'); process.exit(1);`);
+  const f = await relaySend({ helper: bad, identityFile: 'x', relays: ['wss://user:hunter2@relay.example/path'], to: P1.hex, body: '{}' });
+  assert.equal(f.ok, false); assert.ok(!/hunter2|s3cret|user:/.test(f.error), f.error); assert.match(f.error, /relay wss:\/\/relay\.example\/path/);
+  const f2 = await relaySend({ helper: bad, identityFile: 'x', relays: ['bad\0relay'], to: P1.hex, body: '{}' });
+  assert.equal(f2.ok, false); assert.match(f2.error, /^spawn:/);
+});
+await t('R24-L3 worker chatCheck resolves this.threads per call (never captured once)', async () => {
+  const P = mkProject({ authorize: [P1] }); const w = await mkWorker(P);
+  try {
+    w.threads = null; assert.equal(w.chatCheck(P1.hex).ok, true, 'authorized with chat, no service veto');
+    w.threads = { canSendTo: () => false }; assert.equal(w.chatCheck(P1.hex).ok, false, 'a later-installed service veto is honoured');
+    w.threads = null; assert.equal(w.chatCheck(P1.hex).ok, true);
+  } finally { w.stop(); }
+});
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

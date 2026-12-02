@@ -167,7 +167,7 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     assert.ok(await until(() => (P.ib.outboxGet(id).guardDeferrals || 0) >= 1, 8000), JSON.stringify(P.ib.outboxGet(id)) + wl.join('|') + ' spawns=' + P.spawns());
     let r = P.ib.outboxGet(id); assert.equal(r.state, 'pending'); assert.equal(r.guardDeferrals, 1); assert.equal(r.lastError, 'guard_unavailable'); assert.ok(!r.claimToken && !r.sendingAt && !r.claimPid);
     assert.ok(r.nextAttemptAt > Date.now() + 20000, 'deferred by (at least) the breaker window');
-    w.kickOutbox(); w.kickOutbox(); await sleep(800); assert.equal(P.spawns(), 1, 'kicks inside the window never respawn the guard'); assert.equal(P.ib.outboxGet(id).guardDeferrals, 1);
+    await w.pump(); await w.pump(); assert.equal(P.spawns(), 1, 'kicks inside the window never respawn the guard'); assert.equal(P.ib.outboxGet(id).guardDeferrals, 1);
     P.ib.outboxUpdate(id, (x) => { x.guardDeferrals = lc.cfg.maxGuardDeferrals; x.nextAttemptAt = 0; return x; });   // budget exhausted: the next outage verdict holds it
     w.kickOutbox(); assert.ok(await until(() => P.ib.outboxGet(id).state === 'held', 8000), JSON.stringify(P.ib.outboxGet(id)));
     r = P.ib.outboxGet(id); w.stop(); assert.equal(r.lastError, 'guard_unavailable'); assert.equal(P.spawns(), 2);
@@ -181,7 +181,7 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     P.ib.outboxPut({ id, kind: 'plain-msg', to: PEER, convId: 'c1', msgId: id, body: plainBody, state: 'held', lastError: 'guard_unavailable', attempts: 0, guardDeferrals: 5 });
     writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), PASS_GUARD, { mode: 0o755 });
     const lc = loadWakeConfig(P.project); lc.cfg.sweepMs = 300; const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
-    await w.start(); w.watch(); await w.drain(); await sleep(400);
+    await w.start(); w.watch(); await w.drain(); await w.pump();   // one COMPLETE pump pass, not a sleep
     assert.equal(P.ib.outboxGet(id).state, 'held', 'nothing sends while held');
     const { runCli } = await import('../lib/a2a-thread-cli.mjs');
     assert.equal(await runCli(['resend', id.slice(0, 12), '--project', P.project], { out() {}, err() {} }), 0);
@@ -255,12 +255,22 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     while (w.obStats.scans < 29) w.outboxScan(); assert.equal(w.obStats.parses, p1);
     w.outboxScan(); assert.equal(w.obStats.scans, 30); assert.equal(w.obStats.parses, p1 + 40, 'the 30th scan re-parses every terminal record');
   });
+  await t('R24-M4: a malformed outbox file (null, array, number, no state) never stops the pump scan or outboxList; logged once per file version', async () => {
+    resetGuardBreaker(); const P = guardProject('r24m4'); const dir = P.ib.dirs.outbox; const logs = [];
+    const good = 'c'.repeat(32);
+    writeFileSync(join(dir, `${good}.json`), JSON.stringify({ v: 1, id: good, kind: 'reply', to: PEER, convId: 'c', msgId: good, body: '{}', state: 'pending', attempts: 0, createdAt: new Date(1).toISOString() }));
+    for (const [n, c] of [['a', 'null'], ['b', '[1,2]'], ['d', '42'], ['e', '{"id":"x"}'], ['f', '{"state":7}']]) writeFileSync(join(dir, `${n.repeat(32)}.json`), c);
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: (m) => logs.push(m) });
+    for (let i = 0; i < 3; i++) assert.deepEqual(w.outboxScan().map((x) => x.id), [good]);
+    assert.equal(logs.filter((m) => /not a valid outbox record/.test(m)).length, 5, 'one line per bad file, not per scan');
+    assert.equal(P.ib.outboxList().length, 3, 'outboxList skips null / array / number files (object files stay, filterable by callers)');
+  });
   await t('a LIVE same-host holder\'s sending record is never touched, never screened', async () => {
     resetGuardBreaker(); const P = guardProject('guardout2'); const id = oid('2');
     const rec = { id, kind: 'thread-msg', to: PEER, convId: 'f'.repeat(64), msgId: 'e'.repeat(64), body, state: 'sending', sendingAt: Date.now() - 600000, claimToken: 'live', claimPid: process.pid, claimHost: hostname() };
     P.ib.outboxPut(rec);
     const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
-    await w.start(); await w.drain(); w.kickOutbox(); await sleep(800); w.stop();
+    await w.start(); await w.drain(); await w.pump(); w.stop();
     const r = P.ib.outboxGet(id); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, 'live'); assert.ok(!r.guardDeferrals); assert.equal(P.spawns(), 0);
   });
 }

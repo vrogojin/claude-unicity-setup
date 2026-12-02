@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { outboundGuardCheck, GUARD_HELD_REASON } from '../lib/a2a-outbound-guard.mjs';
 import { sendOutboxIds, openStores } from '../lib/a2a-thread-runtime.mjs';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+const ALLOW = { check: () => ({ ok: true, reason: null }) }; const DENY = { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) };   // canSendTo test doubles (the runtime's `.check` shape)
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 let fail = 0;
@@ -64,7 +65,7 @@ for (const [k, allow] of [['quarantine', false], ['crash', false], ['empty', fal
   await t(`thread send (${k}) is ${allow ? 'sent' : 'held content_guard_quarantine, never sent'}`, async () => {
     const d = mkProject(k); const id = 'a1'.repeat(16); putThreadMsg(d, id);
     const { inbox, store } = openStores(d); const send = fakeSend();
-    const [r] = await sendOutboxIds({ rt: { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') }, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true });
+    const [r] = await sendOutboxIds({ rt: { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') }, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW });
     const rec = inbox.outboxGet(id);
     if (allow) { assert.equal(r.relayAccepted, true); assert.equal(rec.state, 'sent'); assert.equal(send.calls.length, 1); }
     else { assert.equal(send.calls.length, 0); assert.equal(r.relayAccepted, false); assert.equal(r.error, GUARD_HELD_REASON); assert.equal(rec.state, 'held'); assert.equal(rec.lastError, GUARD_HELD_REASON); }
@@ -74,17 +75,17 @@ await t('thread resend: a guard-held record is not re-armed by a later resend (g
   const d = mkProject('quarantine'); const id = 'a2'.repeat(16); putThreadMsg(d, id);
   const { inbox, store } = openStores(d); const send = fakeSend();
   const rt = { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') };
-  await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true });
+  await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW });
   assert.equal(inbox.outboxGet(id).state, 'held');
   writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), `#!/bin/bash\necho ran >> "${join(d, 'guard-ran')}"\ncat >/dev/null\necho '{"decision":"pass"}'\n`, { mode: 0o755 });
-  const [r2] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true, states: ['pending', 'failed', 'held', 'sent'] });
+  const [r2] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW, states: ['pending', 'failed', 'held', 'sent'] });
   assert.equal(send.calls.length, 0, 'transport must not run'); assert.equal(r2.relayAccepted, false);
   assert.ok(!existsSync(join(d, 'guard-ran')), 'guard must not run again for a held record'); assert.equal(inbox.outboxGet(id).state, 'held');
 });
 await t('control kinds (thread-ctl, receipt) carry no model text and are not screened', async () => {
   const d = mkProject('quarantine'); const id = 'a3'.repeat(16); putThreadMsg(d, id, 'thread-ctl', 'ctl');
   const { inbox, store } = openStores(d); const send = fakeSend();
-  const [r] = await sendOutboxIds({ rt: { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') }, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true });
+  const [r] = await sendOutboxIds({ rt: { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') }, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW });
   assert.equal(r.relayAccepted, true);
 });
 
@@ -234,11 +235,11 @@ await t('thread send: guard timeout under sif.required holds as guard_unavailabl
   const { inbox, store } = openStores(d); const send = fakeSend();
   const rt = { inbox, store, project: d, hooksDir: join(d, '.claude', 'hooks') };
   const guard = (o) => outboundGuardCheck({ project: d, hooksDir: rt.hooksDir, to: o.to, text: BODY, timeoutMs: 400 });
-  const [r] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true, guard });
+  const [r] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW, guard });
   assert.equal(r.error, 'guard_unavailable'); assert.equal(send.calls.length, 0);
   const rec = inbox.outboxGet(id); assert.equal(rec.state, 'held'); assert.equal(rec.lastError, 'guard_unavailable');
   writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\necho \'{"decision":"pass"}\'\n', { mode: 0o755 }); resetGuardBreaker();
-  const [r2] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: () => true, states: ['pending', 'failed', 'held'] });
+  const [r2] = await sendOutboxIds({ rt, ids: [id], helper: 'h', identityFile: 'i', relays: ['r'], send, canSendTo: ALLOW, states: ['pending', 'failed', 'held'] });
   assert.equal(r2.relayAccepted, true, JSON.stringify(r2)); assert.equal(inbox.outboxGet(id).state, 'sent');
 });
 

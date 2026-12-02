@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
-import { holdContentGuard, holdUnauthorized, claimOutbox, touchClaim, rearmAfterHoldTimeout, outboxClaimable, holdTestSeam, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
+import { holdOutbox, claimOutbox, touchClaim, rearmAfterHoldTimeout, outboxClaimable, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
-import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
+import { outboundGuardCheck, resetGuardBreaker, GUARD_HELD_REASON } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 import { mkPeer } from './lib/thread-fixture.mjs';
 
@@ -55,8 +55,8 @@ t('G1b batch: manifest-held copy is never served to that recipient', () => {
 t('G2 holdUnauthorized cannot overwrite a content_guard_quarantine (worker paused, CLI quarantines, worker resumes)', () => {
   const X = mk(null);
   const stale = outboxFor(X, X.C);                 // the worker's snapshot (pending), taken before the CLI acts
-  holdContentGuard({ inbox: X.A.inbox, store: X.A.store, o: stale });   // CLI quarantines
-  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: stale });   // worker resumes with the stale snapshot
+  holdOutbox({ reason: GUARD_HELD_REASON, inbox: X.A.inbox, store: X.A.store, o: stale });   // CLI quarantines
+  holdOutbox({ reason: 'recipient_not_authorized', inbox: X.A.inbox, store: X.A.store, o: stale });   // worker resumes with the stale snapshot
   const cur = X.A.inbox.outboxGet(stale.id);
   assert.equal(cur.state, 'held'); assert.equal(cur.lastError, 'content_guard_quarantine');
   assert.equal(claimOutbox(X.A.inbox, stale.id, { states: ['pending', 'held'] }), null, 'quarantine is never re-armed by a claim');
@@ -66,9 +66,9 @@ t('G2b a stale hold does not touch a record another sender already claimed/sent'
   const X = mk(null);
   const stale = outboxFor(X, X.C);
   const mine = claimOutbox(X.A.inbox, stale.id); assert.ok(mine);
-  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: stale });   // stale snapshot has no claimToken of the owner
+  holdOutbox({ reason: 'recipient_not_authorized', inbox: X.A.inbox, store: X.A.store, o: stale });   // stale snapshot has no claimToken of the owner
   assert.equal(X.A.inbox.outboxGet(stale.id).state, 'sending');
-  holdUnauthorized({ inbox: X.A.inbox, store: X.A.store, o: mine });    // the owner itself may hold
+  holdOutbox({ reason: 'recipient_not_authorized', inbox: X.A.inbox, store: X.A.store, o: mine });    // the owner itself may hold
   assert.equal(X.A.inbox.outboxGet(stale.id).state, 'held');
 });
 
@@ -88,7 +88,7 @@ t('G3 release: guard still blocks -> nothing changes; guard passes -> pending + 
   store.setPeer(X.C.hex, { capable: true });
   const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
   const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
-  holdContentGuard({ inbox, store, o });
+  holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o });
   const errs = []; const outs = [];
   const run = (argv, guard) => runCli(argv, { out: (s) => outs.push(s), err: (s) => errs.push(s), guard });
   assert.equal(await run(['release', o.id, '--project', project], () => ({ allow: true })), 2, 'needs --reviewed');
@@ -177,10 +177,10 @@ t('R15-2 release then immediate re-quarantine (fault point after the outbox upda
   store.setPeer(X.C.hex, { capable: true });
   const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
   const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
-  holdContentGuard({ inbox, store, o });
+  holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o });
   const errs = [];
   const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => ({ allow: true }),
-    afterOutboxRelease: () => { const cur = inbox.outboxGet(o.id); assert.equal(cur.state, 'pending'); holdContentGuard({ inbox, store, o: cur }); } });
+    afterOutboxRelease: () => { const cur = inbox.outboxGet(o.id); assert.equal(cur.state, 'pending'); holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o: cur }); } });
   assert.equal(rc, 0);
   assert.equal(inbox.outboxGet(o.id).state, 'held');
   assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'held', 'the newer manifest hold must survive the release');
@@ -194,10 +194,10 @@ t('R15-2b release CAS: record re-held before the CLI update -> nothing released,
   store.setPeer(X.C.hex, { capable: true });
   const made = svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
   const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
-  holdContentGuard({ inbox, store, o });
+  holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o });
   const errs = [];
   // the guard re-screen is the pause point: the record is released+requarantined by someone else meanwhile (state sent)
-  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => { inbox.outboxUpdate(o.id, (x) => { x.state = 'pending'; delete x.lastError; return x; }); holdContentGuard({ inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
+  const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => { inbox.outboxUpdate(o.id, (x) => { x.state = 'pending'; delete x.lastError; return x; }); holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
   assert.equal(rc, 2); assert.ok(errs.some((e) => /nothing released/.test(e)));
   assert.equal(inbox.outboxGet(o.id).state, 'held'); assert.ok(inbox.outboxGet(o.id).holdGen > (o.holdGen || 0), 'new hold generation');
   assert.equal(store.getOutManifest(made.tid, made.mid).state[X.C.hex].state, 'held');
@@ -211,13 +211,13 @@ t('R18-F9 second release + re-quarantine during screening: the first release mus
   store.setPeer(X.C.hex, { capable: true });
   svc.createMessage({ topic: 't', to: [X.C.hex], text: SECRET });
   const o = inbox.outboxList((x) => x.kind === 'thread-msg')[0];
-  holdContentGuard({ inbox, store, o });
+  holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o });
   const gen1 = inbox.outboxGet(o.id).holdGen; assert.ok(gen1 >= 1);
   const errs = [];
   const rc = await runCli(['release', o.id, '--reviewed', '--project', project], { out() {}, err: (s) => errs.push(s), guard: () => {
     // a second operator releases, then the worker re-quarantines, all while the first screen is pending
     inbox.outboxUpdate(o.id, (x) => { x.state = 'pending'; delete x.lastError; return x; });
-    holdContentGuard({ inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
+    holdOutbox({ reason: GUARD_HELD_REASON, inbox, store, o: inbox.outboxGet(o.id) }); return { allow: true }; } });
   assert.equal(rc, 2); const cur = inbox.outboxGet(o.id);
   assert.equal(cur.state, 'held'); assert.equal(cur.lastError, 'content_guard_quarantine'); assert.equal(cur.holdGen, gen1 + 1);
 });
@@ -243,11 +243,9 @@ t('R18-F7 plain reply held as guard_unavailable is re-armed by `resend <id>` (CA
 t('R19-A2 hold + manifest markHeld run under the manifest lock: a release cannot interleave between them', () => {
   const X = mk(null); const o = outboxFor(X, X.B); const mid = X.made.mid;
   let excluded = false;
-  holdTestSeam.betweenSteps = () => {
-    // mid-hold: the manifest lock is held, so a concurrent release (which takes mf-<mid> first) cannot proceed
-    try { X.A.inbox.withLock(`mf-${mid}`, () => {}, { timeoutMs: 150 }); } catch { excluded = true; }
-  };
-  try { assert.equal(holdContentGuard({ inbox: X.A.inbox, store: X.A.store, o }), true); } finally { holdTestSeam.betweenSteps = null; }
+  // mid-hold (outbox already held, manifest step next): the manifest lock is held, so a concurrent release (which takes mf-<mid> first) cannot proceed
+  const store = { markRecipient: (...a) => { try { X.A.inbox.withLock(`mf-${mid}`, () => {}, { timeoutMs: 150 }); } catch { excluded = true; } return X.A.store.markRecipient(...a); } };
+  assert.equal(holdOutbox({ reason: GUARD_HELD_REASON, inbox: X.A.inbox, store, o }), 'held');
   assert.ok(excluded, 'mf lock held across both steps');
   assert.equal(X.A.inbox.outboxGet(o.id).state, 'held');
   assert.equal(X.A.store.getOutManifest(X.made.tid, mid).state[X.B.hex].state, 'held');
@@ -326,11 +324,11 @@ t('R20-L2 a hold that could not be applied (manifest lock timeout) re-arms the c
   const X = mk(null); const o0 = outboxFor(X, X.B); const mid = X.made.mid; const ib = X.A.inbox;
   const o = claimOutbox(ib, o0.id, { states: ['pending'] }); assert.equal(o.state, 'sending');
   let sends = 0; const logs = [];
-  holdTestSeam.lockTimeoutMs = 150;
+  const origLock = ib.withLock.bind(ib); ib.withLock = (name, fn, opts) => { if (name === `mf-${mid}`) throw new Error(`lock timeout: ${name}`); return origLock(name, fn, opts); };   // the manifest lock is busy
   try {
-    const r = await ib.withLock(`mf-${mid}`, () => sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => { sends++; return { ok: true, eventId: 'e' }; }, guard: () => ({ allow: false, reason: 'quarantine' }), log: (m) => logs.push(m) }));
+    const r = await (() => sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => { sends++; return { ok: true, eventId: 'e' }; }, guard: () => ({ allow: false, reason: 'quarantine' }), log: (m) => logs.push(m) }))();
     assert.equal(r.error, HOLD_LOCK_TIMEOUT); assert.equal(r.held, false); assert.equal(r.relayAccepted, false); assert.equal(r.retry, true);
-  } finally { holdTestSeam.lockTimeoutMs = 0; }
+  } finally { ib.withLock = origLock; }
   const cur = ib.outboxGet(o.id);
   assert.equal(cur.state, 'pending', 'claim released, not stranded in sending'); assert.equal(cur.claimToken, undefined); assert.equal(cur.holdRetries, 1);
   assert.ok(cur.nextAttemptAt > Date.now() - 60000 && cur.nextAttemptAt <= Date.now() + 5000 + 1, 'short retry time (bounded above by the retry window; no wall-clock lower bound under load)');
@@ -367,7 +365,7 @@ t('R21-L4 an outbox-record (ob-<id>) lock timeout while the manifest lock is fre
     block(true);
     const r = await sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => ({ ok: true, eventId: 'e' }), guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} });
     assert.equal(r.error, HOLD_LOCK_TIMEOUT); assert.equal(r.held, false); assert.equal(r.retry, true);
-    const res = {}; assert.equal(holdContentGuard({ inbox: ib, store: X.A.store, o, res }), false); assert.equal(res.lockTimeout, true, 'holdContentGuard reports the record-lock timeout');
+    assert.equal(holdOutbox({ reason: GUARD_HELD_REASON, inbox: ib, store: X.A.store, o }), 'lock_timeout', 'holdOutbox reports the record-lock timeout');
     const plain = { id: 'a1'.repeat(16), kind: 'reply', to: X.B.hex, convId: 'c1', msgId: 'b2'.repeat(16), body: JSON.stringify({ text: 'plain reply' }), state: 'pending' };
     block(false); ib.outboxPut(plain); const po = claimOutbox(ib, plain.id, { states: ['pending'] }); block(true);
     const r2 = await sendOutboxRecord({ inbox: ib, store: X.A.store, o: po, helper: 'x', identityFile: 'x', relays: [], send: async () => ({ ok: true, eventId: 'e' }), guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} });
@@ -392,6 +390,18 @@ t('R21-L6 a claim from ANOTHER boot id is stale only after CLAIM_STALE_MS (no in
   assert.equal(outboxClaimable(x(1000), now), false, 'fresh claim from another boot is not stolen at once');
   assert.equal(outboxClaimable(x(CLAIM_STALE_MS + 5000), now), true, 'stale after CLAIM_STALE_MS (the live-looking pid does not extend it)');
   assert.equal(outboxDueAt(x(1000)), now - 1000 + CLAIM_STALE_MS + 1);
+});
+
+t('R24-M5 a hold from a stale-claim snapshot never overwrites a sender that heartbeated meanwhile', () => {
+  const X = mk(null); const o0 = outboxFor(X, X.B); const ib = X.A.inbox;
+  const claimed = claimOutbox(ib, o0.id, { states: ['pending'] }); const snapshot = { ...claimed };   // what the pump observed
+  assert.ok(touchClaim(ib, o0.id, claimed.claimToken, () => snapshot.sendingAt + 5000), 'the live sender heartbeats');
+  assert.equal(holdOutbox({ reason: 'recipient_not_authorized', inbox: ib, store: X.A.store, o: snapshot }), 'unchanged');
+  const cur = ib.outboxGet(o0.id); assert.equal(cur.state, 'sending'); assert.equal(cur.claimToken, claimed.claimToken); assert.equal(cur.sendingAt, snapshot.sendingAt + 5000);
+  assert.equal(X.A.store.getOutManifest(X.made.tid, X.made.mid).state[X.B.hex].state, 'pending', 'the manifest is untouched too');
+  // control: the unchanged claim IS held (and every claim field is cleared)
+  assert.equal(holdOutbox({ reason: 'recipient_not_authorized', inbox: ib, store: X.A.store, o: { ...cur } }), 'held');
+  const h = ib.outboxGet(o0.id); assert.equal(h.state, 'held'); assert.ok(!h.claimToken && !h.sendingAt && !h.claimPid && !h.claimHost && !h.claimBoot && !h.claimSt);
 });
 
 let failed = 0;

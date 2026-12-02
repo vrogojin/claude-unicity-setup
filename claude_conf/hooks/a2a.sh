@@ -319,6 +319,7 @@ a2a_dm() {
     [ "${#words[@]}" -gt 0 ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
     msg="${words[*]}"
   fi
+  type _tc_sif_outbound_allows >/dev/null 2>&1 || { _a2a_err "outbound blocked: content guard unavailable (team-coord.sh not loaded) — NOT sent"; return 1; }
   local npub; npub="$(rc_resolve_target "${to#@}" 2>/dev/null)" || { _a2a_err "could not resolve '$to' to an npub (pass a raw npub for a brand-new peer)"; return 1; }
   # First-contact intro unless suppressed and unless we already know this peer.
   local known; known="$(bash "$A2A_REGISTRY" get "$npub" 2>/dev/null | jq -r '.status // ""' 2>/dev/null || echo "")"
@@ -327,7 +328,10 @@ a2a_dm() {
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
   # Egress content-guard: the ONE shared contract (team-coord.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
-  _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
+  _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || {
+    if [ -f "$A2A_SIF" ]; then _a2a_err "outbound blocked by content-guard — NOT sent"; else _a2a_err "outbound blocked: content guard required but not installed — NOT sent"; fi
+    return 1
+  }
   local id; id="$(_a2a_identity)"
   local sres sev sconf
   if sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)"; then

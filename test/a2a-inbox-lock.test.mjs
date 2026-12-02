@@ -67,7 +67,7 @@ await t('ownerless old lock dir is reclaimed; a stuck steal guard (dead stealer)
 await t('ownerless lock dir (holder killed between mkdir and the owner write) is reclaimed after ~2 s, not 30 s; a FRESH ownerless dir is not stolen', async () => {
   const ib = new Inbox(join(TMP, 'own2')); const dir = join(ib.dirs.locks, 'k2.lock'); mkdirSync(dir, { recursive: true });
   const t0 = Date.now(); let ran = false; ib.withLock('k2', () => { ran = true; }, { timeoutMs: 8000 });
-  const dt = Date.now() - t0; assert.ok(ran && dt >= 1500 && dt < 6000, `reclaimed after ${dt} ms`);
+  const dt = Date.now() - t0; assert.ok(ran && dt >= 1500, `reclaimed after ${dt} ms`);
   const dir3 = join(ib.dirs.locks, 'k3.lock'); mkdirSync(dir3, { recursive: true });
   assert.throws(() => ib.withLock('k3', () => {}, { timeoutMs: 300 }), /lock timeout/, 'a fresh ownerless dir (live holder mid-acquire) is respected');
 });

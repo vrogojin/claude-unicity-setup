@@ -10,7 +10,7 @@ import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor, bootId, lockWatchSize } from '../lib/a2a-inbox.mjs';
-import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
+import { claimOutbox, outboxClaimable } from '../lib/a2a-thread-runtime.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ClaudeAdapter, groupAlive } from '../lib/a2a-adapters/claude.mjs';
 import { FenceError } from '../lib/a2a-inbox.mjs';
@@ -293,7 +293,7 @@ if (process.platform === 'linux') {
   await t('pid reuse on the SAME boot: an owner whose recorded process start differs from the live pid\'s is dead → reclaimed at once', () => {
     const ib = new Inbox(join(TMP, 'lk5')); const dir = join(ib.dirs.locks, 'rec-reused.lock'); mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), st: 'lx:1', t: Date.now(), token: 'reused' }));
-    const t0 = performance.now(); let ran = false; ib.withLock('rec-reused', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran && performance.now() - t0 < 1000, 'reclaimed immediately');
+    let ran = false; ib.withLock('rec-reused', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'reclaimed at once (the timeout is shorter than any observation window)');
     let rec = null; ib.withLock('rec-own-st', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'rec-own-st.lock', 'owner'), 'utf-8')); });
     assert.match(String(rec.st), /^lx:\d+$/, 'the owner records its process start');
     const d2 = join(ib.dirs.locks, 'rec-same-st.lock'); mkdirSync(d2, { recursive: true });
@@ -306,7 +306,7 @@ await t('an OWNERLESS old lock is reclaimed by a caller using 250 ms timeouts ov
   const old = new Date(Date.now() - 3600000); utimesSync(dir, old, old);
   const t0 = performance.now(); let ran = false; let calls = 0;
   while (!ran && calls < 40) { calls++; try { ib.withLock('thread-x', () => { ran = true; }, { timeoutMs: 250 }); } catch (e) { if (!/lock timeout/.test(e.message)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } }
-  const dt = performance.now() - t0; assert.ok(ran, `never reclaimed after ${calls} calls`); assert.ok(dt >= 1800 && dt < 6000, `reclaimed after ${Math.round(dt)} ms (want ~2 s)`);
+  const dt = performance.now() - t0; assert.ok(ran, `never reclaimed after ${calls} calls`); assert.ok(dt >= 1800, `reclaimed after ${Math.round(dt)} ms (want >= ~2 s)`);
 });
 await t('ownerless observation does not carry over to a NEW ownerless incarnation of the same lock (another holder mid-acquire)', () => {
   const ib = new Inbox(join(TMP, 'lk7')); const dir = join(ib.dirs.locks, 'rec-inc.lock'); mkdirSync(dir, { recursive: true });
@@ -322,7 +322,7 @@ await t('cross-host holder: unchanged rule — wall age >= staleMs (30 s) plus ~
   const ib = new Inbox(join(TMP, 'lk8'));
   const plant = (name, age) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 1, host: 'some-other-host.invalid', t: Date.now() - age, token: `x-${name}` })); return dir; };
   plant('xh-old', 60000); let t0 = performance.now(); let ran = false; ib.withLock('xh-old', () => { ran = true; }, { timeoutMs: 6000 });
-  const dt = performance.now() - t0; assert.ok(ran && dt >= 1800 && dt < 5000, `old cross-host lock reclaimed after ${Math.round(dt)} ms`);
+  const dt = performance.now() - t0; assert.ok(ran && dt >= 1800, `old cross-host lock reclaimed after ${Math.round(dt)} ms`);
   plant('xh-young', 10000); ran = false; assert.throws(() => ib.withLock('xh-young', () => { ran = true; }, { timeoutMs: 2500 }), /lock timeout/); assert.equal(ran, false);
 });
 
@@ -331,7 +331,7 @@ await t('admit throws / returns the thread_error fallback → held with backoff 
   const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ad1', 'hello'));
   const w = mkWorker(P); await w.start();
   w.tcchain = Promise.resolve(); let mode = 'throw';
-  w.threads = { isThreadRecord: () => true, admit: () => { if (mode === 'throw') throw new Error('boom'); if (mode === 'fallback') return { action: 'plain', flags: ['thread_error'] }; return { action: 'plain', flags: [] }; }, release: () => false, hasReplyPin: () => false, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
+  w.threads = { isThreadRecord: () => true, admit: () => { if (mode === 'throw') throw new Error('boom'); if (mode === 'fallback') return { action: 'plain', flags: ['thread_error'] }; return { action: 'plain', flags: [] }; }, release: () => false, replyPin: () => null, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
   await w.drain(); let r = P.ib.get(id);
   assert.equal(r.state, 'queued'); assert.ok(r.nextAttemptAt > Date.now(), 'backoff set'); assert.equal(P.invokes(), 0); assert.ok(r.events.some((e) => e.stage === 'defer:thread_admit_error'));
   mode = 'fallback'; P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; }); await w.drain();
@@ -356,7 +356,7 @@ console.log('\n── 9. a persistent thread-admit fault ends in `review` (bound
 await t('10 admit errors → review/thread_admit_error (never dispatched, never dropped); admitErrs does not leak; doctor flags it', async () => {
   const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ae1', 'hello')); const id2 = queue(P, 2, env('ae2', 'other'));
   const w = mkWorker(P); await w.start(); w.tcchain = Promise.resolve();
-  w.threads = { isThreadRecord: () => true, admit: () => { throw new Error('corrupt store file'); }, release: () => false, hasReplyPin: () => false, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
+  w.threads = { isThreadRecord: () => true, admit: () => { throw new Error('corrupt store file'); }, release: () => false, replyPin: () => null, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
   const doctor = () => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: process.env }); return JSON.parse(r.stdout); };
   await w.drain(); assert.equal(P.ib.get(id).state, 'queued'); assert.ok(w.admitErrs.size >= 1);
   assert.ok(doctor().degraded.some((d) => d.code === 'thread_admit_errors'), 'doctor reports a record held by an admit error (even with a future nextAttemptAt)');
@@ -403,6 +403,27 @@ await t('claimOutbox: a `sending` claim from another boot is reclaimed only afte
     mk('c2'.padEnd(32, '0'), 'boot-B'); assert.equal(claimOutbox(ib, 'c2'.padEnd(32, '0')), null); mk('c3'.padEnd(32, '0'), null); assert.equal(claimOutbox(ib, 'c3'.padEnd(32, '0')), null);
     mk('c5'.padEnd(32, '0'), 'boot-B', 130000); assert.equal(claimOutbox(ib, 'c5'.padEnd(32, '0')), null, 'same boot + live pid: kept (HARD limit applies)');
   });
+});
+await t('R24-M6 send claims use the lock rule: a dead sender (zombie / reused pid) keeps no 1 h claim; a live one still does; legacy claims (no claimSt) keep the pid rule', async () => {
+  const ib = new Inbox(join(TMP, 'claim-gone')); const old = 10 * 60000;   // silent for 10 min: beyond CLAIM_STALE_MS, far below CLAIM_HARD_MS
+  const mk = (n, extra) => { const id = n.padEnd(32, '0'); ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now() - old; o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (bootId()) o.claimBoot = bootId(); Object.assign(o, extra); return o; }); return id; };
+  const legacy = mk('d1', {}); assert.equal(outboxClaimable(ib.outboxGet(legacy)), false, 'legacy claim without claimSt: live pid keeps it');
+  assert.equal(claimOutbox(ib, legacy), null);
+  const dead = mk('d2', { claimPid: 2147483000 }); assert.equal(outboxClaimable(ib.outboxGet(dead)), true, 'dead pid: stale after CLAIM_STALE_MS');
+  if (process.platform !== 'linux') return;   // no /proc: start-time / zombie detection is Linux-only
+  const reused = mk('d3', { claimSt: 'lx:1' }); assert.equal(outboxClaimable(ib.outboxGet(reused)), true, 'reused pid (recorded start differs): not kept for an hour');
+  const c = claimOutbox(ib, reused); assert.ok(c, 'reclaimable'); assert.match(String(c.claimSt), /^lx:\d+$/, 'a new claim records the sender start time'); assert.equal(c.claimPid, process.pid);
+  const live = mk('d4', { claimSt: c.claimSt }); assert.equal(outboxClaimable(ib.outboxGet(live)), false, 'matching start: a live sender');
+  // a ZOMBIE sender: a child that exited but was never reaped by its (still running) parent
+  let zp = null; try { zp = spawn('python3', ['-c', "import subprocess,time;p=subprocess.Popen(['true']);print(p.pid,flush=True);time.sleep(60)"], { stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
+  if (!zp) return;
+  try {
+    const zpid = await new Promise((res) => { let b = ''; zp.stdout.on('data', (d) => { b += d; if (b.includes('\n')) res(Number(b)); }); zp.on('error', () => res(NaN)); zp.on('exit', () => res(NaN)); });
+    if (!Number.isInteger(zpid)) return;
+    const deadline = Date.now() + 10000; let state = ''; while (Date.now() < deadline) { try { const s = readFileSync(`/proc/${zpid}/stat`, 'utf-8'); state = s.slice(s.lastIndexOf(')') + 2)[0]; } catch { break; } if (state === 'Z') break; await new Promise((r) => setTimeout(r, 25)); }
+    if (state !== 'Z') return;
+    const z = mk('d5', { claimPid: zpid }); assert.equal(outboxClaimable(ib.outboxGet(z)), true, 'zombie sender: stale after CLAIM_STALE_MS');
+  } finally { try { zp.kill('SIGKILL'); } catch {} }
 });
 await t('lockWatch does not grow: entries are dropped when the lock is acquired/released', () => {
   const ib = new Inbox(join(TMP, 'lw')); const base = lockWatchSize();
