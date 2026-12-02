@@ -186,7 +186,7 @@ Coordinator legitimacy is a **lease**, not a title:
   authorized recipient, `emit` exits **4** even when others received it, so `/team-work` retries instead of stalling until the lease
   expires. `reject-result` clears `assigneeNpub` (the task returns to `todo`) but records the owner in `rejectedOwnerNpub`, so re-running
   `emit "$(reject-result ...)"` after a failed send builds the same envelope with the same `targetNpub` and keeps exiting 4 until the owner
-  is reached. A target that is OUR OWN key (given as npub or as 64-hex, compared in canonical hex form) needs no send and does not force exit 4.
+  is reached. `rejectedOwnerNpub` is only a post-reject fallback: it is honoured only while the task is in `todo`/`rejected`, and is cleared by a new award, a cfp, or a snapshot that assigns the task or moves it out of `todo`, so a stale former owner is never targeted later. A target that is OUR OWN key (given as npub or as 64-hex, compared in canonical hex form) needs no send and does not force exit 4.
   `emit` exit codes: 0 delivered, 1 nothing delivered, 3 transport/registry unavailable (retry), 4 target not reached (retry).
 - **Registry read errors vs negative answers.** `agent-registry.sh get-authorized` selects and returns the entry from ONE registry
   read and only returns an entry whose `status` is `authorized` (callers re-verify). A registry that cannot be READ at lookup time

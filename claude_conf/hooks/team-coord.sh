@@ -560,7 +560,7 @@ _tc_task_patch() {  # <teamId> <taskId> <jq-expr on the task object as .> [jq-ar
 team_open_cfp() {  # <teamId> <taskId> [deadline_iso]  → marks cfp, returns cfp envelope
   local id="$1" tid="$2" dl="${3:-}"
   [ -n "$dl" ] || dl="$(_tc_iso_plus_hours 2)" || return 1
-  _tc_task_patch "$id" "$tid" '.state="cfp" | .cfpDeadline=$dl | .cfpAt=$now' --arg dl "$dl" --arg now "$(now_iso)" || return 1
+  _tc_task_patch "$id" "$tid" '.state="cfp" | del(.rejectedOwnerNpub) | .cfpDeadline=$dl | .cfpAt=$now' --arg dl "$dl" --arg now "$(now_iso)" || return 1
   team_render "$id" >/dev/null 2>&1 || true
   local task; task="$(team_tasks "$id" | jq -c --arg t "$tid" '.[] | select(.taskId==$t)')"
   local payload; payload="$(jq -c '{objective, subject, exclusiveScope, artifactType, acceptanceCriteria, effortBudget, blockedBy}' <<<"$task")"
@@ -614,15 +614,16 @@ _tc_award_locked() {  # <teamId> <taskId> <winner|""> <exp> — prints "<epoch> 
   fi
   [ -n "$winner" ] && [ "$winner" != "null" ] || { echo "ERR: no winning bid for $tid" >&2; return 1; }
   local epoch; epoch="$(team_get "$id" | jq -r '.epoch // 1')"
-  _tc_write_i '[]' "$(team_dir "$id")/tasks.json" 'map(if .taskId==$tid then (.state="awarded" | .assigneeNpub=$w | .lease={epoch:$ep, assigneeNpub:$w, expiresAt:$exp} | .awardedAt=$now) else . end)' \
+  _tc_write_i '[]' "$(team_dir "$id")/tasks.json" 'map(if .taskId==$tid then (.state="awarded" | del(.rejectedOwnerNpub) | .assigneeNpub=$w | .lease={epoch:$ep, assigneeNpub:$w, expiresAt:$exp} | .awardedAt=$now) else . end)' \
     --arg tid "$tid" --arg w "$winner" --argjson ep "$epoch" --arg exp "$exp" --arg now "$(now_iso)" || return 1
   printf '%s %s' "$epoch" "$winner"
 }
 
 # The task's current assignee (the result's owner) when it is a canonical key, else "". A reject clears .assigneeNpub but records it in
-# .rejectedOwnerNpub, so a RETRY of the reject envelope (the caller re-emits after exit 4) still names the owner as its delivery target.
+# .rejectedOwnerNpub (honoured ONLY while the task is still in the post-reject state todo/rejected; every new assignee, cfp or
+# snapshot that moves the task on clears it), so a RETRY of the reject envelope (the caller re-emits after exit 4) still names the owner as its delivery target.
 _tc_task_owner() {  # <team> <task>
-  local o; o="$(team_tasks "$1" 2>/dev/null | jq -r --arg t "$2" '[.[] | select(.taskId==$t) | (if (.assigneeNpub // "") != "" then .assigneeNpub else (.rejectedOwnerNpub // "") end)][0] // ""' 2>/dev/null)"
+  local o; o="$(team_tasks "$1" 2>/dev/null | jq -r --arg t "$2" '[.[] | select(.taskId==$t) | (if (.assigneeNpub // "") != "" then .assigneeNpub elif ((.state // "") == "todo" and (.verdict // "") == "rejected") then (.rejectedOwnerNpub // "") else "" end)][0] // ""' 2>/dev/null)"
   _tc_key_tok "$o" && printf '%s' "$o"
   return 0
 }
@@ -1249,12 +1250,12 @@ team_ingest_award() {  # worker side: accept an award for us (epoch-fenced; coor
   elif [ "$assignee" != "$me" ]; then echo "AWARD ignored: coordinator lease not valid (no enrolment)"; return 0; fi
   ep="$(jq -r '.payload.lease.epoch // .epoch // 1' <<<"$env")"; _tc_uint "$ep" || ep=1
   if [ "$assignee" != "$me" ]; then
-    _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded-other" | .assigneeNpub=$assignee) else . end' \
+    _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded-other" | del(.rejectedOwnerNpub) | .assigneeNpub=$assignee) else . end' \
       --arg assignee "$assignee" >/dev/null 2>&1 || return 1
     echo "AWARD to another member ($assignee) for $task — noted"; return 0
   fi
   local exp; exp="$(_tc_exp_clamp "$(jq -r '.payload.lease.expiresAt // "" | if type=="string" then . else "" end' <<<"$env")")"
-  _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded" | .assigneeNpub=$me | .lease={epoch:$ep, assigneeNpub:$me, expiresAt:$exp} | .awardedAt=$now) else . end' \
+  _tc_task_patch "$team" "$task" 'if (((.state // "") | IN("done","submitted")) | not) then (.state="awarded" | del(.rejectedOwnerNpub) | .assigneeNpub=$me | .lease={epoch:$ep, assigneeNpub:$me, expiresAt:$exp} | .awardedAt=$now) else . end' \
     --arg me "$me" --argjson ep "$ep" --arg exp "$exp" --arg now "$(now_iso)" || return 1
   team_render "$team" >/dev/null 2>&1 || true
   echo "AWARDED to us: $task (execute via /team-work)"
@@ -1363,7 +1364,7 @@ team_ingest_snapshot() {  # <team> <env> <sender>  anti-entropy: merge the COORD
            | if $n == null then $t
              elif ($t.state // "") == "done" then $t
              elif ($t.assigneeNpub // "") == $me or ($n.assigneeNpub // "") == $me then $t
-             else $t + $n end )
+             else ($t + $n) | (if ((.assigneeNpub // "") != "" or ((.state // "") != "todo")) then del(.rejectedOwnerNpub) else . end) end )
       + ( if length >= $max then [] else
           [ $s[] | select(.taskId as $x | ($have | index($x)) | not) | select((.assigneeNpub // "") != $me)
             | ({state:"todo", bids:[]} + .) ] | .[0:($max - length)] end )' \

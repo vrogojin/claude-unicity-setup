@@ -1010,5 +1010,28 @@ chk "r12-5: a MISSING registry file stays an empty registry => genuine miss (1)"
 O="$(AGENT_REGISTRY_FILE="$TMP/does-not-exist.json" bash "$RGS" has-cap "$ID_CAROL" task-bid 2>/dev/null)"; GRC=$?
 chk "r12-5: has-cap on a MISSING registry stays no / 1" '[ "$GRC" = 1 ] && [ "$O" = no ]'
 
+echo "── r14 rejectedOwnerNpub lifecycle (stale former owner is never targeted) ──"
+tc create r14a g >/dev/null; tc add-member --team r14a --npub "$N_CAROL" >/dev/null; tc add-member --team r14a --npub "$N_ALICE" >/dev/null
+T14="$(tc task-add --team r14a --subject w | tail -1)"
+jq --arg b "$N_ALICE" '.[0].state="submitted" | .[0].assigneeNpub=$b' "$(tdir r14a)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r14a)/tasks.json"
+tc reject-result r14a "$T14" why >/dev/null 2>&1
+chk "r14: reject records the owner" '[ "$(tc tasks r14a | jq -r ".[0].rejectedOwnerNpub")" = "$N_ALICE" ]'
+tc award r14a "$T14" --winner-npub "$N_CAROL" >/dev/null 2>&1
+chk "r14: a re-award clears rejectedOwnerNpub" '[ "$(tc tasks r14a | jq -r ".[0] | has(\"rejectedOwnerNpub\")")" = false ] && [ "$(tc tasks r14a | jq -r ".[0].assigneeNpub")" = "$N_CAROL" ]'
+E14="$(tc accept-result r14a "$T14" ok 2>/dev/null | tail -1)"
+chk "r14: accept-result after the re-award targets the NEW assignee, not the old owner" '[ "$(jq -r ".payload.targetNpub // \"\"" <<<"$E14")" = "$N_CAROL" ]'
+# stale field with an empty assignee but a task that left the reject cycle: no fallback
+tc create r14b g >/dev/null; tc add-member --team r14b --npub "$N_CAROL" >/dev/null
+T14b="$(tc task-add --team r14b --subject w | tail -1)"
+jq --arg b "$N_ALICE" '.[0].state="awarded" | .[0].assigneeNpub="" | .[0].rejectedOwnerNpub=$b' "$(tdir r14b)/tasks.json" > "$TMP/x" && cp "$TMP/x" "$(tdir r14b)/tasks.json"
+E14b="$(tc accept-result r14b "$T14b" ok 2>/dev/null | tail -1)"
+chk "r14: a stale rejectedOwnerNpub is ignored once the task left todo/rejected" '[ "$(jq -r ".payload.targetNpub // \"\"" <<<"$E14b")" = "" ]'
+# snapshot assigning the task clears it
+tc join --team r14c --goal g --coord "$N_ALICE" --epoch 1 --ttl-hours 5 >/dev/null 2>&1
+echo '[{"taskId":"tS","state":"todo","verdict":"rejected","assigneeNpub":"","rejectedOwnerNpub":"'"$N_CAROL"'"}]' > "$(tdir r14c)/tasks.json"
+SN14="$(jq -nc --arg o "$N_BOB" '{a2a:"1",kind:"team.snapshot",team:"r14c",epoch:1,id:"r14-s1",lamport:0,fromNpub:"x",payload:{tasks:[{taskId:"tS",state:"awarded",assigneeNpub:$o}]}}')"
+tc ingest "$(W "$ID_ALICE" "$SN14")" >/dev/null 2>&1
+chk "r14: a snapshot with a different assignee clears rejectedOwnerNpub" '[ "$(tc tasks r14c | jq -r ".[0].assigneeNpub")" = "$N_BOB" ] && [ "$(tc tasks r14c | jq -r ".[0] | has(\"rejectedOwnerNpub\")")" = false ]'
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; exit 1; fi
