@@ -373,37 +373,41 @@ await t('10 admit errors → review/thread_admit_error (never dispatched, never 
   const dd = doctor().degraded.find((d) => d.code === 'thread_admit_errors'); assert.ok(dd && dd.detail.some((x) => x.endsWith(':review')), JSON.stringify(dd)); w.stop();
 });
 
-console.log('\n── 10. reboot: lock / lease / outbox-claim owners from a previous boot are dead, whatever their pid is now ──');
+console.log('\n── 10. boot id: another boot is judged like another host (never proof of death by itself); the pid is only trusted on an equal boot id ──');
 const withBoot = async (v, fn) => { const o = process.env.A2A_BOOT_ID_OVERRIDE; process.env.A2A_BOOT_ID_OVERRIDE = v; try { return await fn(); } finally { if (o === undefined) delete process.env.A2A_BOOT_ID_OVERRIDE; else process.env.A2A_BOOT_ID_OVERRIDE = o; } };
 await t('bootId(): override wins, empty override = unknown, and the real value is stable', async () => {
   await withBoot('abc', () => assert.equal(bootId(), 'abc')); await withBoot('', () => assert.equal(bootId(), null));
   const a = bootId(); assert.equal(a, bootId()); if (process.platform === 'linux') assert.match(a, /^[0-9a-f-]{36}$/);
 });
-await t('Inbox.withLock: owner records the boot id; a lock whose LIVE pid is from ANOTHER boot is taken at once; same boot / no boot id still waits', async () => {
+await t('Inbox.withLock: owner records the boot id; a lock from ANOTHER boot (live pid) is NOT taken at once: only via the cross-host rule (30 s wall age + own observation); same boot / no boot id still waits', async () => {
   const ib = new Inbox(join(TMP, 'boot-lock'));
-  const plant = (name, boot) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), t: Date.now(), token: 'ghost' })); };
+  const plant = (name, boot, age = 0) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), t: Date.now() - age, token: 'ghost' })); };
   await withBoot('boot-B', () => {
-    plant('rb', 'boot-A'); const t0 = Date.now(); let ran = false; ib.withLock('rb', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran && Date.now() - t0 < 1500, 'taken immediately');
+    plant('rb', 'boot-A'); assert.throws(() => ib.withLock('rb', () => {}, { timeoutMs: 400, observeMs: 100 }), /lock timeout/, 'a young other-boot owner is not stolen');
+    plant('rb2', 'boot-A', 60000); let ran = false; const t0 = performance.now(); ib.withLock('rb2', () => { ran = true; }, { timeoutMs: 20000, observeMs: 500 }); assert.ok(ran, 'old enough: taken after the observation window'); assert.ok(performance.now() - t0 >= 400, 'not at once');
     plant('rs', 'boot-B'); assert.throws(() => ib.withLock('rs', () => {}, { timeoutMs: 300 }), /lock timeout/);
     plant('rn', null); assert.throws(() => ib.withLock('rn', () => {}, { timeoutMs: 300 }), /lock timeout/);
     let rec = null; ib.withLock('ro', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'ro.lock', 'owner'), 'utf-8')); }); assert.equal(rec.boot, 'boot-B');
   });
   await withBoot('', () => { plant('ru', 'boot-A'); assert.throws(() => ib.withLock('ru', () => {}, { timeoutMs: 300 }), /lock timeout/); });   // our own boot id unknown: pid check only (as before)
 });
-await t('lease: a holder from another boot is stolen (acquire) and reported dead (leaseState); the lease records the boot id', async () => {
+await t('lease: a holder from another boot is judged by wall expiry only (live while unexpired, reclaimable once expired); the lease records the boot id', async () => {
   const ib = new Inbox(join(TMP, 'boot-lease')); const lf = join(ib.dirs.leases, 'k.lease');
-  const plant = (boot) => { rmSync(lf, { force: true }); writeFileSync(lf, JSON.stringify({ token: 'old', gen: 3, pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), holder: 'x', expires: Date.now() + 100000 })); };
+  const plant = (boot, exp = Date.now() + 100000) => { rmSync(lf, { force: true }); writeFileSync(lf, JSON.stringify({ token: 'old', gen: 3, pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), holder: 'x', expires: exp })); };
   await withBoot('boot-B', () => {
-    plant('boot-A'); assert.equal(ib.leaseState('k'), 'dead'); const l = ib.acquireLease('k', 'new'); assert.ok(l && l.gen === 4); assert.equal(JSON.parse(readFileSync(lf, 'utf-8')).boot, 'boot-B'); assert.equal(ib.leaseState('k'), 'live');
+    plant('boot-A'); assert.equal(ib.leaseState('k'), 'live', 'unexpired other-boot lease is live'); assert.equal(ib.acquireLease('k', 'new'), null, 'not stolen');
+    plant('boot-A', Date.now() - 1000); assert.equal(ib.leaseState('k'), 'dead'); const l = ib.acquireLease('k', 'new'); assert.ok(l && l.gen === 4); assert.equal(JSON.parse(readFileSync(lf, 'utf-8')).boot, 'boot-B'); assert.equal(ib.leaseState('k'), 'live');
     plant('boot-B'); assert.equal(ib.acquireLease('k', 'n2'), null); plant(null); assert.equal(ib.leaseState('k'), 'live'); assert.equal(ib.acquireLease('k', 'n3'), null);
   });
 });
-await t('claimOutbox: a `sending` claim from another boot is reclaimed at once (no 5-min / 1-h wait); same boot / legacy claim stays owned', async () => {
+await t('claimOutbox: a `sending` claim from another boot is reclaimed only after CLAIM_STALE_MS (no instant steal, pid ignored); same boot / legacy claim with a live pid stays owned', async () => {
   const ib = new Inbox(join(TMP, 'boot-claim'));
-  const mk = (id, claimBoot) => { ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now(); o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (claimBoot) o.claimBoot = claimBoot; return o; }); };
+  const mk = (id, claimBoot, age = 0) => { ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now() - age; o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (claimBoot) o.claimBoot = claimBoot; return o; }); };
   await withBoot('boot-B', () => {
-    mk('c1'.padEnd(32, '0'), 'boot-A'); const c = claimOutbox(ib, 'c1'.padEnd(32, '0')); assert.ok(c && c.claimToken !== 'old' && c.claimBoot === 'boot-B');
+    mk('c1'.padEnd(32, '0'), 'boot-A'); assert.equal(claimOutbox(ib, 'c1'.padEnd(32, '0')), null, 'a fresh other-boot claim is not stolen');
+    mk('c4'.padEnd(32, '0'), 'boot-A', 130000); const c = claimOutbox(ib, 'c4'.padEnd(32, '0')); assert.ok(c && c.claimToken !== 'old' && c.claimBoot === 'boot-B', 'after CLAIM_STALE_MS (120 s)');
     mk('c2'.padEnd(32, '0'), 'boot-B'); assert.equal(claimOutbox(ib, 'c2'.padEnd(32, '0')), null); mk('c3'.padEnd(32, '0'), null); assert.equal(claimOutbox(ib, 'c3'.padEnd(32, '0')), null);
+    mk('c5'.padEnd(32, '0'), 'boot-B', 130000); assert.equal(claimOutbox(ib, 'c5'.padEnd(32, '0')), null, 'same boot + live pid: kept (HARD limit applies)');
   });
 });
 await t('lockWatch does not grow: entries are dropped when the lock is acquired/released', () => {

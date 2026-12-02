@@ -100,36 +100,34 @@ await t('round 19 pidns: same pidns + differing st on a live pid is still stolen
   writeFileSync(join(dir3, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: pidNs(), st: 'lx:1', t: Date.now(), token: 'reused' }));
   let ran = false; ib.withLock('ns3', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'same namespace: reused pid detected');
 });
-await t('round 20 boot proof needs the same pid namespace: previous boot + same pidns (or an old record) => reclaimed at once (lock, lease, leaseState)', () => {
+// Round 21: a boot-id difference is NEVER proof of death by itself (the pid namespace id does not prove a shared kernel). A holder on another
+// boot id (same host) is judged exactly like a cross-host holder: lock = 30 s wall age + own monotonic observation; lease = wall expiry.
+// Bounds are one-sided (lower bounds / "eventually") so a loaded host cannot flake them.
+await t('round 21 other boot id (same host, same OR foreign pidns, live pid) is NOT reclaimed at once: lock needs wall age + observation, lease needs expiry', () => {
   if (!bootId()) return;
-  for (const [tag, ns] of [['same', pidNs() ? { pidns: pidNs() } : {}], ['old', {}]]) {
-    const ib = new Inbox(join(TMP, `boot20-${tag}`)); const dir = join(ib.dirs.locks, 'bk.lock'); mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: 'previous-boot-id', ...ns, t: Date.now() + 3600000, token: 'prev-boot' }));
-    let ran = false; const t0 = Date.now(); ib.withLock('bk', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran, tag); assert.ok(Date.now() - t0 < 1500, `${tag}: no observation wait`);
+  for (const [tag, ns] of [['same', pidNs() ? { pidns: pidNs() } : {}], ['foreign', { pidns: 'pid:[1]' }]]) {
+    const ib = new Inbox(join(TMP, `boot21-${tag}`)); const dir = join(ib.dirs.locks, 'bk.lock'); mkdirSync(dir, { recursive: true });
+    const own = (tt, tok) => JSON.stringify({ pid: process.pid, host: hostname(), boot: 'previous-boot-id', ...ns, t: tt, token: tok });
+    writeFileSync(join(dir, 'owner'), own(Date.now() - 1000, 'young'));
+    assert.throws(() => ib.withLock('bk', () => {}, { timeoutMs: 700, observeMs: 100 }), /lock timeout/, `${tag}: young other-boot owner is not stolen`);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'owner'), 'utf-8')).token, 'young');
+    writeFileSync(join(dir, 'owner'), own(Date.now() - 60000, 'old'));
+    let ran = false; const t0 = performance.now();
+    ib.withLock('bk', () => { ran = true; }, { timeoutMs: 20000, observeMs: 600 });
+    assert.ok(ran, `${tag}: eventually reclaimed by the cross-host rule`);
+    assert.ok(performance.now() - t0 >= 500, `${tag}: only after our own observation window`);
     const lf = join(ib.dirs.leases, 'sess.lease'); mkdirSync(ib.dirs.leases, { recursive: true });
-    writeFileSync(lf, JSON.stringify({ token: 'x', gen: 3, pid: process.pid, host: hostname(), boot: 'previous-boot-id', ...ns, holder: 'h', expires: Date.now() + 3600000 }));
-    assert.equal(ib.leaseState('sess'), 'dead', tag);
-    const l = ib.acquireLease('sess', 'me'); assert.ok(l && l.gen === 4, `${tag}: reclaimed at once`);
+    const lease = (exp) => JSON.stringify({ token: 'y', gen: 9, pid: process.pid, host: hostname(), boot: 'previous-boot-id', ...ns, holder: 'h', expires: exp });
+    writeFileSync(lf, lease(Date.now() + 3600000));
+    assert.equal(ib.leaseState('sess'), 'live', `${tag}: unexpired lease is live`); assert.equal(ib.acquireLease('sess', 'me'), null, `${tag}: unexpired lease is held`);
+    writeFileSync(lf, lease(Date.now() - 1000));
+    assert.equal(ib.leaseState('sess'), 'dead', `${tag}: expired`); assert.ok(ib.acquireLease('sess', 'me'), `${tag}: expired lease reclaimed`);
   }
 });
-await t('round 20 boot proof: previous boot + DIFFERENT pidns + live holder is NOT stolen within 30 s (lock) / before expiry (lease); stolen via the cross-host rule after 30 s + observation', () => {
-  if (!bootId()) return;
-  const ib = new Inbox(join(TMP, 'boot20x')); const dir = join(ib.dirs.locks, 'bx.lock'); mkdirSync(dir, { recursive: true });
-  const own = (t, tok) => JSON.stringify({ pid: process.pid, host: hostname(), boot: 'other-kernel-boot', pidns: 'pid:[1]', t, token: tok });
-  writeFileSync(join(dir, 'owner'), own(Date.now() - 1000, 'young-foreign'));
-  assert.throws(() => ib.withLock('bx', () => {}, { timeoutMs: 1500, observeMs: 200 }), /lock timeout/, 'young foreign-kernel owner is not stolen');
-  assert.equal(JSON.parse(readFileSync(join(dir, 'owner'), 'utf-8')).token, 'young-foreign');
-  writeFileSync(join(dir, 'owner'), own(Date.now() - 60000, 'old-foreign'));
-  let ran = false; const t0 = Date.now(); ib.withLock('bx', () => { ran = true; }, { timeoutMs: 8000, observeMs: 1000 }); assert.ok(ran);
-  assert.ok(Date.now() - t0 >= 800, 'only after the monotonic observation window');
-  const lf = join(ib.dirs.leases, 'sx.lease'); mkdirSync(ib.dirs.leases, { recursive: true });
-  const lease = (exp) => JSON.stringify({ token: 'y', gen: 9, pid: process.pid, host: hostname(), boot: 'other-kernel-boot', pidns: 'pid:[1]', holder: 'h', expires: exp });
-  writeFileSync(lf, lease(Date.now() + 3600000));
-  assert.equal(ib.leaseState('sx'), 'live'); assert.equal(ib.acquireLease('sx', 'me'), null, 'unexpired foreign-kernel lease is held');
-  writeFileSync(lf, lease(Date.now() - 1000));
-  assert.equal(ib.leaseState('sx'), 'dead'); assert.ok(ib.acquireLease('sx', 'me'), 'expired: reclaimed');
-  writeFileSync(lf, JSON.stringify({ token: 'z', gen: 20, pid: process.pid, host: hostname(), boot: bootId(), pidns: 'pid:[1]', holder: 'h', expires: Date.now() + 3600000 }));
-  assert.equal(ib.acquireLease('sx', 'me'), null, 'control: same boot, foreign pidns, live');
+await t('round 21 control: SAME boot id + same pidns + dead pid is still reclaimed at once (pid-liveness reasoning applies only to equal boot ids)', () => {
+  const ib = new Inbox(join(TMP, 'boot21-ctl')); const dir = join(ib.dirs.locks, 'bc.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 2147483000, host: hostname(), boot: bootId(), ...(pidNs() ? { pidns: pidNs() } : {}), t: Date.now(), token: 'dead' }));
+  let ran = false; ib.withLock('bc', () => { ran = true; }, { timeoutMs: 20000 }); assert.ok(ran);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

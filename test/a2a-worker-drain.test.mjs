@@ -224,12 +224,17 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     for (let i = 0; i < 2000; i++) { const id = i.toString(16).padStart(32, '0'); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ v: 1, id, kind: 'reply', to: PEER, convId: 'c', msgId: id, body: '{}', state: 'sent', attempts: 1, createdAt: new Date(1000 + i).toISOString() })); }
     const fid = oid('f'); P.ib.outboxPut({ id: fid, kind: 'plain-msg', to: PEER, convId: 'c1', msgId: fid, body: plainBody, state: 'pending', nextAttemptAt: Date.now() + 600000 });
     const lc = loadWakeConfig(P.project); lc.cfg.sweepMs = 3600000; const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    const { Inbox: IB } = await import('../lib/a2a-inbox.mjs'); const origList = IB.prototype.outboxList; let lists = 0; IB.prototype.outboxList = function (...a) { lists++; return origList.apply(this, a); };
+    try {
     await w.start(); w.watch(); await w.pump();
     assert.ok(w.obStats.parses >= 2001, 'first scan parses history once'); const base = { ...w.obStats };
     for (let i = 0; i < 100; i++) { writeFileSync(join(P.ib.dirs.inbox, `evt${i}.tmp`), 'x'); w.kickOutboxIfAny(); if (i % 10 === 0) await sleep(20); }
-    await sleep(1600);
+    await sleep(1600); await w.pump();   // at least one scan has happened, whatever the host load did to the timers
     const scans = w.obStats.scans - base.scans; const parses = w.obStats.parses - base.parses;
-    assert.ok(scans >= 1 && scans <= 3, `coalesced to a few scans, got ${scans}`); assert.ok(parses <= scans * 2, `history is not re-parsed: ${parses} parses in ${scans} scans`);
+    // Load-robust: no timing bound on the NUMBER of scans. What matters is that no scan re-parsed the history: the cost is the live set (1 record)
+    // per scan, never the 2000 terminal records (the every-30th-scan safety re-parse cannot be reached in so few scans).
+    assert.ok(scans >= 1 && scans < 30, `scan count sane: ${scans}`); assert.ok(parses <= scans * 2, `history is not re-parsed: ${parses} parses in ${scans} scans`); assert.ok(parses < 1000, 'no full parse of the history');
+    assert.equal(lists, 0, 'a due-backlog-free pump never lists the whole outbox (Inbox.outboxList) at all');
     assert.equal(P.spawns(), 0, 'not-yet-due record never reaches the guard');
     // a state change on a cached terminal record is seen by the next (sweep) scan: a re-armed sent record is pumped
     const sid = (7).toString(16).padStart(32, '0');
@@ -237,7 +242,18 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), PASS_GUARD, { mode: 0o755 });
     w.kickOutboxIfAny({ force: true });
     assert.ok(await until(() => P.ib.outboxGet(sid).state === 'sent' && P.sent().length === 1, 6000), JSON.stringify(P.ib.outboxGet(sid)));
+    assert.equal(lists, 0, 'claiming and sending a re-armed record never lists the outbox either (single-record read)');
     w.stop();
+    } finally { IB.prototype.outboxList = origList; }
+  });
+  await t('R21: a full safety re-parse happens on every 30th scan (identity cache is not a proof)', async () => {
+    resetGuardBreaker(); const P = guardProject('r21reparse'); const dir = P.ib.dirs.outbox;
+    for (let i = 0; i < 40; i++) { const id = i.toString(16).padStart(32, '0'); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ v: 1, id, kind: 'reply', to: PEER, convId: 'c', msgId: id, body: '{}', state: 'sent', attempts: 1, createdAt: new Date(1000 + i).toISOString() })); }
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    w.outboxScan(); const p1 = w.obStats.parses; assert.equal(p1, 40);
+    w.outboxScan(); assert.equal(w.obStats.parses, p1, 'cached: no parse on the second scan');
+    while (w.obStats.scans < 29) w.outboxScan(); assert.equal(w.obStats.parses, p1);
+    w.outboxScan(); assert.equal(w.obStats.scans, 30); assert.equal(w.obStats.parses, p1 + 40, 'the 30th scan re-parses every terminal record');
   });
   await t('a LIVE same-host holder\'s sending record is never touched, never screened', async () => {
     resetGuardBreaker(); const P = guardProject('guardout2'); const id = oid('2');

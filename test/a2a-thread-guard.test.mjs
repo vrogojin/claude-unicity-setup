@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
-import { holdContentGuard, holdUnauthorized, claimOutbox, holdTestSeam, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
+import { holdContentGuard, holdUnauthorized, claimOutbox, touchClaim, rearmAfterHoldTimeout, outboxClaimable, holdTestSeam, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
@@ -129,7 +129,7 @@ t('H2 breaker disabled: one serve call is bounded by the per-call budget (2 expi
   try {
     const X = mkMany(8); const t0 = Date.now(); const r = sync(X, X.B); const el = Date.now() - t0;
     assert.equal(served(r), 0); assert.ok(el < 3 * DL, `serve call took ${el} ms with 8 entries (limit ${3 * DL})`);
-    assert.ok(X.A.logs.some((l) => /omitted \(gap\)/.test(l)), X.A.logs.join('\n')); assert.ok(!X.A.logs.join('\n').includes(SECRET));
+    assert.ok(X.A.logs.some((l) => /outbound guard expired; the answer stops before that entry/.test(l)), X.A.logs.join('\n')); assert.ok(!X.A.logs.join('\n').includes(SECRET));
   } finally { delete process.env.A2A_GUARD_BREAKER_SEC; }
 });
 
@@ -162,7 +162,7 @@ t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget; cooldow
   let calls = 0; let X;
   X = mkN(12, () => { calls++; X.clk.t += 400; return { allow: true, reason: 'pass' }; });
   const r = sync(X, X.B); assert.equal(calls, 4); assert.equal(served(r), 4);
-  assert.ok(X.A.logs.some((l) => /omitted \(gap\)/.test(l)));
+  assert.ok(X.A.logs.some((l) => /budget was exhausted/.test(l)));
   const r2 = sync(X, X.B); assert.equal(calls, 4, 'cooldown: no new guard call'); assert.equal(served(r2), 4, 'cached verdicts still served');
   X.clk.t += 31000; sync(X, X.B); assert.ok(calls > 4, 'cooldown over');
 });
@@ -287,32 +287,34 @@ t('R19-F8 closure cap: 1300 permanently unservable (redacted) entries then a liv
   const b = JSON.parse(o.out.at(-1).body);
   assert.deepEqual(b.messages.map((m) => m.id), [live], 'the live message is reached in one request');
 });
-t('R19-T1 a temporary skip (slow guard budget) never advances the cursor beyond the skipped entry; a later request serves it', () => {
+t('R21-T1 a temporary skip (slow guard budget) STOPS the walk: the answer is the prefix before it, no cursor; a later request serves it and the rest', () => {
   let slow = true; let X;
   X = mk(() => { if (slow) { slow = false; X.clk.t += 100000; } return { allow: true, reason: 'pass' }; }, { cfg: { batchMaxMsgs: 1, batchMaxParts: 2 } });
   const mids = [X.made.mid];
   for (let i = 1; i < 12; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
   for (const m of mids) X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted');
   const o1 = reqSync(X, X.B, 1); const b1 = JSON.parse(o1.out.at(-1).body);
-  assert.deepEqual(b1.messages.map((m) => m.id), [mids[0]], 'only the first was screened before the budget ran out');
-  assert.equal(b1.cursor, mids[0], 'cursor stops before the first temporarily dropped entry');
+  assert.deepEqual(b1.messages.map((m) => m.id), [mids[0]], 'only the first was screened before the budget ran out; nothing behind the stop');
+  assert.equal(b1.cursor, undefined, 'a temporary stop never names a cursor (so it can never pass the skipped entry)');
   X.clk.t += 1000000;   // cooldown over
-  const o2 = reqSync(X, X.B, 2, b1.cursor); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
-  assert.ok(got.includes(mids[1]), 'the skipped entry is served by the follow-up');
+  const o2 = reqSync(X, X.B, 2); const got = o2.out.flatMap((d) => JSON.parse(d.body).messages.map((m) => m.id));
+  assert.deepEqual(got, mids.slice(0, 2), 'the skipped entry is the head of the next answer (cached verdict for the first)');
+  assert.equal(JSON.parse(o2.out.at(-1).body).cursor, mids[1]);
 });
-t('R19-T1b / R20 a temporary skip as the very first entry of a TRUNCATED answer still yields a continuation cursor (last packed entry), and the rest is reached', () => {
-  let X; X = mk(({ text }) => (/SECRET/.test(text) ? { allow: false, reason: 'x', unavailable: true } : { allow: true, reason: 'pass' }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
+t('R21-T1b a temporary skip as the very first entry: nothing_to_send (no cursor, nothing behind it); once the guard recovers everything is served in order', () => {
+  let up = false; let X; X = mk(({ text }) => (!up && /SECRET/.test(text) ? { allow: false, reason: 'x', unavailable: true } : { allow: true, reason: 'pass' }), { cfg: { batchMaxMsgs: 1, batchMaxParts: 1 } });
   const mids = [X.made.mid];
   for (let i = 1; i < 5; i++) mids.push(X.A.svc.createMessage({ tid: X.made.tid, text: `m${i}`, to: [X.B.hex, X.C.hex] }).mid);
   for (const m of mids) X.A.store.markRecipient(X.made.tid, m, X.B.hex, 'relay_accepted');
+  for (let r = 0; r < 3; r++) { const o = reqSync(X, X.B, r + 1); assert.equal(o.out.length, 0, 'head of line unavailable: nothing is served'); assert.equal(o.reason, 'nothing_to_send'); }
+  up = true;
   let cursor; const got = [];
   for (let r = 0; r < 8; r++) {
-    const o = reqSync(X, X.B, r + 1, cursor); if (!o.out.length) break;
+    const o = reqSync(X, X.B, r + 10, cursor); if (!o.out.length) break;
     const b = JSON.parse(o.out.at(-1).body); got.push(...b.messages.map((m) => m.id));
     if (!b.cursor) break; cursor = b.cursor;
-    assert.ok(mids.includes(cursor));
   }
-  assert.deepEqual(got, mids.slice(1), 'all later messages are served in bounded steps although the genesis stays unavailable');
+  assert.deepEqual(got, mids, 'all messages in order once the head of the line is servable');
 });
 t('R19-T2 an empty-messages batch (cursor-only) is rejected as bad_messages', async () => {
   const { validateControl } = await import('../lib/a2a-thread.mjs');
@@ -332,12 +334,65 @@ t('R20-L2 a hold that could not be applied (manifest lock timeout) re-arms the c
   } finally { holdTestSeam.lockTimeoutMs = 0; }
   const cur = ib.outboxGet(o.id);
   assert.equal(cur.state, 'pending', 'claim released, not stranded in sending'); assert.equal(cur.claimToken, undefined); assert.equal(cur.holdRetries, 1);
-  assert.ok(cur.nextAttemptAt > Date.now() && cur.nextAttemptAt <= Date.now() + 6000, 'short retry time');
+  assert.ok(cur.nextAttemptAt > Date.now() - 60000 && cur.nextAttemptAt <= Date.now() + 5000 + 1, 'short retry time (bounded above by the retry window; no wall-clock lower bound under load)');
   assert.equal(sends, 0); assert.notEqual(cur.lastError, 'content_guard_quarantine');
   assert.ok(logs.some((m) => /hold not applied \(manifest lock timeout\)/.test(m)), logs.join('|'));
   // fenced: a record someone else now owns is left alone
   const o2 = claimOutbox(ib, o.id, { states: ['pending'] }); const { rearmAfterHoldTimeout } = await import('../lib/a2a-thread-runtime.mjs');
   assert.equal(rearmAfterHoldTimeout(ib, { ...o2, claimToken: 'someone-else' }), false); assert.equal(ib.outboxGet(o.id).state, 'sending');
+});
+
+// ---- round 21 ----
+t('R21-L3 rearmAfterHoldTimeout re-checks INSIDE the record lock: a heartbeat during the manifest-lock wait keeps the claim live (never flipped to pending)', async () => {
+  const X = mk(null); const o0 = outboxFor(X, X.B); const mid = X.made.mid; const ib = X.A.inbox;
+  const o = claimOutbox(ib, o0.id, { states: ['pending'] }); assert.equal(o.state, 'sending');
+  const origLock = ib.withLock.bind(ib);
+  // the owner's heartbeat lands while we wait for the manifest lock, then the wait times out
+  ib.withLock = (name, fn, opts) => { if (name === `mf-${mid}`) { assert.ok(touchClaim(ib, o.id, o.claimToken, () => o.sendingAt + 7000)); throw new Error(`lock timeout: ${name}`); } return origLock(name, fn, opts); };
+  let r;
+  try { r = await sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => ({ ok: true, eventId: 'e' }), guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} }); }
+  finally { ib.withLock = origLock; }
+  assert.equal(r.error, HOLD_LOCK_TIMEOUT);
+  const cur = ib.outboxGet(o.id);
+  assert.equal(cur.state, 'sending', 'the claim became live again: not flipped to pending'); assert.equal(cur.claimToken, o.claimToken); assert.equal(cur.sendingAt, o.sendingAt + 7000);
+  assert.equal(rearmAfterHoldTimeout(ib, o), false, 'the snapshot is stale (sendingAt moved): refused');
+  assert.equal(rearmAfterHoldTimeout(ib, ib.outboxGet(o.id)), true, 'an unchanged snapshot of our own claim is re-armed');
+  assert.equal(ib.outboxGet(o.id).state, 'pending');
+});
+t('R21-L4 an outbox-record (ob-<id>) lock timeout while the manifest lock is free is a hold_lock_timeout: no fictitious held:true (thread record AND plain reply)', async () => {
+  const X = mk(null); const o0 = outboxFor(X, X.B); const ib = X.A.inbox;
+  const origLock = ib.withLock.bind(ib);
+  const block = (on) => { ib.withLock = on ? (name, fn, opts) => { if (name.startsWith('ob-')) throw new Error(`lock timeout: ${name}`); return origLock(name, fn, opts); } : origLock; };
+  const o = claimOutbox(ib, o0.id, { states: ['pending'] });
+  try {
+    block(true);
+    const r = await sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => ({ ok: true, eventId: 'e' }), guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} });
+    assert.equal(r.error, HOLD_LOCK_TIMEOUT); assert.equal(r.held, false); assert.equal(r.retry, true);
+    const res = {}; assert.equal(holdContentGuard({ inbox: ib, store: X.A.store, o, res }), false); assert.equal(res.lockTimeout, true, 'holdContentGuard reports the record-lock timeout');
+    const plain = { id: 'a1'.repeat(16), kind: 'reply', to: X.B.hex, convId: 'c1', msgId: 'b2'.repeat(16), body: JSON.stringify({ text: 'plain reply' }), state: 'pending' };
+    block(false); ib.outboxPut(plain); const po = claimOutbox(ib, plain.id, { states: ['pending'] }); block(true);
+    const r2 = await sendOutboxRecord({ inbox: ib, store: X.A.store, o: po, helper: 'x', identityFile: 'x', relays: [], send: async () => ({ ok: true, eventId: 'e' }), guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} });
+    assert.equal(r2.error, HOLD_LOCK_TIMEOUT); assert.equal(r2.held, false, 'plain reply path: not a fictitious hold');
+  } finally { block(false); }
+  assert.notEqual(ib.outboxGet(o.id).state, 'held'); assert.notEqual(ib.outboxGet('a1'.repeat(16)).state, 'held');
+  assert.notEqual(X.A.store.getOutManifest(X.made.tid, X.made.mid).state[X.B.hex].state, 'held', 'manifest not stamped held without an outbox hold');
+});
+t('R21-L5 claimOutbox reads ONE record directly: claiming K records among N never calls Inbox.outboxList', () => {
+  const X = mk(null); const ib = X.A.inbox;
+  for (let i = 0; i < 40; i++) { const id = (i + 1000).toString(16).padStart(32, '0'); ib.outboxPut({ id, kind: 'plain-msg', to: X.B.hex, convId: 'c', msgId: id, body: '{}', state: i < 10 ? 'pending' : 'sent', nextAttemptAt: 0 }); }
+  let lists = 0; const orig = ib.outboxList.bind(ib); ib.outboxList = (...a) => { lists++; return orig(...a); };
+  let n = 0; for (const o of orig((x) => x.state === 'pending' && x.kind === 'plain-msg')) { const c = claimOutbox(ib, o.id, { states: ['pending'] }); if (c) { n++; assert.equal(c.state, 'sending'); } }
+  ib.outboxList = orig;
+  assert.equal(n, 10); assert.equal(lists, 0, 'no outboxList scan per claim');
+  assert.equal(outboxClaimable({ state: 'sending', sendingAt: Date.now(), claimHost: 'h' }), false);
+});
+t('R21-L6 a claim from ANOTHER boot id is stale only after CLAIM_STALE_MS (no instant steal); its pid is not trusted', async () => {
+  const { outboxDueAt, CLAIM_STALE_MS } = await import('../lib/a2a-thread-runtime.mjs'); const { hostname } = await import('node:os'); const { bootId } = await import('../lib/a2a-inbox.mjs');
+  if (!bootId()) return;
+  const now = Date.now(); const x = (age) => ({ state: 'sending', sendingAt: now - age, claimHost: hostname(), claimPid: process.pid, claimBoot: 'some-previous-boot' });
+  assert.equal(outboxClaimable(x(1000), now), false, 'fresh claim from another boot is not stolen at once');
+  assert.equal(outboxClaimable(x(CLAIM_STALE_MS + 5000), now), true, 'stale after CLAIM_STALE_MS (the live-looking pid does not extend it)');
+  assert.equal(outboxDueAt(x(1000)), now - 1000 + CLAIM_STALE_MS + 1);
 });
 
 let failed = 0;
