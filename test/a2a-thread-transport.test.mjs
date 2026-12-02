@@ -6,7 +6,7 @@
 //   node test/a2a-thread-transport.test.mjs          (needs node_modules; NOT run by CI; prints SKIP + exit 0 without them)
 //   env: A2A_TT_ONLY=<substring of scenario name>    run only matching scenarios;  A2A_TT_KEEP=1  keep the temp dir
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, openSync, closeSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, openSync, closeSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -51,7 +51,8 @@ const relay = spawn('node', [join(HERE, 'lib/mini-relay.mjs'), '--port', String(
 // Loss control, shared by concurrent worlds: each world owns a list of recipients whose traffic the relay silently loses right now.
 // hidden: the sender still confirms its publish by id (--require-relay-ack); the recipient's subscription and polls never see the event.
 const dropLists = new Map(); let dropSeq = 0;
-const writeDrop = () => writeFileSync(DROP, JSON.stringify({ dropTo: [...dropLists.values()].flat(), hidden: true }));
+// Atomic (tmp + rename): the relay re-reads the file on EVERY event, and a torn read (truncated by a plain writeFileSync) means "drop nothing".
+const writeDrop = () => { writeFileSync(`${DROP}.tmp`, JSON.stringify({ dropTo: [...dropLists.values()].flat(), hidden: true })); renameSync(`${DROP}.tmp`, DROP); };
 const relayLog = () => { try { return readFileSync(RELAY_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
 const dropped = (hex) => relayLog().filter((e) => e.ev === 'DROPPED' && e.p.includes(hex));
 writeDrop();
@@ -260,11 +261,15 @@ t('5. lost forever: after gapTimeout B delivers m2 ONCE with the GAP notice; a l
     assert.equal(turnsWith(W.B, t1).length, 0);
     const gaps = cliJson(W.B, 'gaps', tid).gaps; assert.ok(gaps.some((g) => g.mid === m1.j.mid && g.lost === true), 'm1 is a declared-lost placeholder');
     await sleep(6000); assert.equal(turnsWith(W.B, t2).length, 1, 'still once');
-    // A returns and serves the missing message (what B's own sync request would have produced), identical to the real wire
+    // A returns and answers B's OWN sync request for m1 (sent while A was down, stored by the relay). B accepts a batch only for a rid it
+    // sent (m1's placeholder is declared lost, so nothing is "unresolved"), and A serves one sync per (requester, tid) per
+    // serveMaxPerReqPerTidSec. So the nudge re-sends B's real request body (same rid) rather than a fresh rid: whichever copy A serves
+    // first (the relay-stored original or this one) is solicited for B. A fresh rid could win A's rate limit and its answer be dropped.
+    const own = ibOf(W.B).outboxList((o) => o.kind === 'thread-ctl' && o.to === W.A.hex).map((o) => { try { return JSON.parse(o.body); } catch { return null; } })
+      .filter((b) => b && b.kind === 'a2a.thread.sync' && b.tid === tid && (b.want || []).includes(m1.j.mid));
+    assert.ok(own.length >= 1, 'B asked A for m1 before declaring it lost');
     await startAgent(W.A);
-    const rid = sha(`late|${Date.now()}`).slice(0, 16);
-    const sync = JSON.stringify({ a2a: 1, kind: 'a2a.thread.sync', rid, tid, heads: [], want: [m1.j.mid] });
-    const sr = sendRaw(W.B, W.A, sync); assert.equal(sr.status, 0, sr.stderr);                  // B's identity asks A (as B's service would)
+    const sr = sendRaw(W.B, W.A, JSON.stringify(own.at(-1))); assert.equal(sr.status, 0, sr.stderr);   // B's identity, B's request bytes
     await until('m1 reached B (late arrival)', () => hasMsg(W.B, tid, m1.j.mid) && stateOf(W.B, W.A, m1.j.mid), 60000);
     await until('late m1 is context (B already answered a descendant), not a wake', () => stateOf(W.B, W.A, m1.j.mid) === 'context_only', 30000);
     await sleep(3000); assert.equal(turnsWith(W.B, t1).length, 0, 'late arrival did not wake the harness');

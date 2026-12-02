@@ -1398,6 +1398,37 @@ t('R20-W1 during the guard cooldown a serve call reads at most WINDOW store entr
   assert.ok(reads <= WINDOW + 1, `reads during cooldown: ${reads} (WINDOW ${WINDOW})`);
 });
 
+t('R22 late arrival after a lost placeholder needs the requester\'s OWN rid; a second sync inside serveMaxPerReqPerTidSec is rate-limited', () => {
+  // The interleaving behind the transport scenario-5 flake: the responder R gets a sync with a rid the requester A never sent and A's own
+  // relay-stored sync within serveMaxPerReqPerTidSec; R serves the first and rate-limits the second; A drops the answer to the foreign rid
+  // (its placeholder is lost, so nothing is unresolved) and m1 never arrives. Only an answer to A's own rid delivers the late m1.
+  const { A, X, clk } = pair();
+  const Rp = mkPeer('R'); A.reg.set.add(Rp.hex);
+  const g = genesis(X, [A.hex, X.hex, Rp.hex], [A.hex]);
+  const m1 = child(X, g.mid, [g.mid], [A.hex]); const m2 = child(X, g.mid, [m1.mid], [A.hex]);
+  recvStep(A, X.hex, g);
+  const i2 = recv(A, X.hex, m2); const h = step(A, i2); assert.equal(h.action, 'hold');
+  for (let k = 0; k < 10 && !outboxBy(A, 'thread-ctl').length; k++) { clk.t += 1000; A.svc.tick(); }
+  const own = outboxBy(A, 'thread-ctl').map((o) => JSON.parse(o.body)).find((b) => b.kind === 'a2a.thread.sync' && b.want.includes(m1.mid));
+  assert.ok(own, 'A asked X (the author) for m1');
+  clk.t = h.until + 1; A.svc.tick(); assert.equal(step(A, i2).action, 'deliver');
+  assert.ok(A.store.loadPlaceholders(g.mid)[m1.mid].lostAt, 'm1 declared lost');
+  // responder side: a participant service R holding g and m1 (standing in for X: it judges the sender only) serves the first sync and
+  // rate-limits the second one from the same requester
+  const R = mkAgent('R', clk, { authorized: [A.hex, X.hex] });
+  recvStep(R, X.hex, g); recvStep(R, X.hex, m1);
+  const foreign = syncBody(g.mid, { want: [m1.mid] });
+  const s1 = R.svc.processControl(ctlRec(A.hex, foreign)); assert.equal(s1.reason, 'served');
+  clk.t += 1000; assert.equal(R.svc.processControl(ctlRec(A.hex, own)).reason, 'rate_limited', 'A\'s own sync is rate-limited behind the foreign one');
+  const batchFor = (rid) => ({ ...JSON.parse(s1.out[0].body), rid });
+  // requester side: the answer to the foreign rid is dropped, the answer to A's own rid is ingested as a late arrival
+  const u = A.svc.processControl(ctlRec(X.hex, batchFor(foreign.rid)));
+  assert.equal(u.reason, 'unsolicited'); assert.equal(A.inbox.get(m1.mid), null, 'm1 not ingested from an unsolicited answer');
+  const ok = A.svc.processControl(ctlRec(X.hex, batchFor(own.rid)));
+  assert.equal(ok.ingested, 1); assert.equal(A.inbox.get(m1.mid).route, 'thread-recovery');
+  const r = step(A, m1.mid); assert.equal(r.thread.late, true);
+});
+
 // ---------------------------------------------------------------- runner
 let failed = 0;
 for (const [name, fn] of tests) {
