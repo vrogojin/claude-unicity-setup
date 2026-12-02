@@ -239,6 +239,33 @@ t('R18-F7 plain reply held as guard_unavailable is re-armed by `resend <id>` (CA
   assert.equal(inbox.outboxGet(id2).state, 'held');
 });
 
+// ---- round 18 ----
+t('R18-F3b a fail-open pass is never cached (second serve re-asks the guard); a clean pass still is', () => {
+  let calls = 0; let mode = 'failopen';
+  const X = mk(() => { calls++; return mode === 'failopen' ? { allow: true, reason: 'x_failopen', failopen: true } : { allow: true, reason: 'pass' }; });
+  X.A.store.markRecipient(X.made.tid, X.made.mid, X.B.hex, 'relay_accepted');
+  assert.equal(served(sync(X, X.B)), 1); const c1 = calls; assert.ok(c1 >= 1);
+  assert.equal(served(sync(X, X.B)), 1); assert.ok(calls > c1, 'fail-open verdict must not be cached');
+  mode = 'clean'; assert.equal(served(sync(X, X.B)), 1); const c2 = calls;
+  assert.equal(served(sync(X, X.B)), 1); assert.equal(calls, c2, 'a clean verdict is cached');
+});
+t('R18-F8 closure cap: 1300 unservable entries then a live one are reached in bounded steps via cursor-only batches', () => {
+  const X = mk(null);
+  let last = X.made.mid;
+  for (let i = 1; i < 1300; i++) last = X.A.svc.createMessage({ tid: X.made.tid, text: `u${i}`, to: [X.B.hex, X.C.hex] }).mid;   // never relay_accepted: own, not left the building => not served
+  const live = X.A.svc.createMessage({ tid: X.made.tid, text: 'live', to: [X.B.hex, X.C.hex] }).mid;
+  X.A.store.markRecipient(X.made.tid, live, X.B.hex, 'relay_accepted'); void last;
+  let cursor; let got = 0; let steps = 0;
+  for (; steps < 6 && !got; steps++) {
+    X.clk.t += 11000;
+    const o = X.A.svc.processControl({ id: sha256hex(`f8${steps}`), from: X.B.hex, body: JSON.stringify({ a2a: 1, kind: 'a2a.thread.sync', rid: `rid8${String(steps).padStart(7, '0')}`, tid: X.made.tid, heads: [], want: [], ...(cursor ? { cursor } : {}) }) });
+    assert.ok(o.out.length, `step ${steps} must answer`);
+    const b = JSON.parse(o.out.at(-1).body); got += b.messages.length; cursor = b.cursor;
+    if (!got) { assert.equal(b.messages.length, 0); assert.ok(cursor, 'cursor-only batch carries a continuation cursor'); }
+  }
+  assert.equal(got, 1, 'the live message was reached'); assert.ok(steps <= 3, `reached in ${steps} steps`);
+});
+
 let failed = 0;
 for (const [name, fn] of tests) { try { await fn(); console.log(`PASS ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n  ${(e && e.stack) || e}`); } }
 console.log(failed ? `${failed} FAILED` : 'ALL PASSED'); process.exit(failed ? 1 : 0);

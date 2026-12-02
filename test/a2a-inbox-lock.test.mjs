@@ -6,7 +6,7 @@ import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { Inbox } from '../lib/a2a-inbox.mjs';
+import { Inbox, pidNs } from '../lib/a2a-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const INBOX = join(HERE, '..', 'lib', 'a2a-inbox.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-inbox-lock-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
@@ -75,6 +75,22 @@ await t('a lock is released only by its own token (a stolen lock is never delete
   const ib = new Inbox(join(TMP, 'tok')); const dir = join(ib.dirs.locks, 'k.lock');
   ib.withLock('k', () => { writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'someone-else' })); });
   assert.ok(existsSync(dir), 'new holder\'s lock survives the old holder\'s release');
+});
+
+await t('round 18 pid namespace: a same-host owner from a DIFFERENT pidns is not judged by pid/st (no steal on equal pid + differing st); names the holder on timeout', () => {
+  const ib = new Inbox(join(TMP, 'pidns')); const dir = join(ib.dirs.locks, 'ns.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: 'pid:[1]', st: 'lx:1', t: Date.now(), token: 'foreign-ns' }));
+  let msg = ''; try { ib.withLock('ns', () => {}, { timeoutMs: 400 }); } catch (e) { msg = e.message; }
+  assert.match(msg, /lock timeout: ns \(held by pid \d+ on host .* pid:\[1\], acquired \d{4}-.*age \d+s\)/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'owner'), 'utf-8')).token, 'foreign-ns', 'not stolen');
+});
+await t('round 18 pidns: a foreign-pidns owner is stolen like a cross-host one (30 s wall + observation); same pidns + differing st still stolen at once', () => {
+  const ib = new Inbox(join(TMP, 'pidns2')); const dir = join(ib.dirs.locks, 'ns2.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), pidns: 'pid:[1]', st: 'lx:1', t: Date.now() - 60000, token: 'old-ns' }));
+  let ran = false; ib.withLock('ns2', () => { ran = true; }, { timeoutMs: 4000, observeMs: 200 }); assert.ok(ran);
+  const dir3 = join(ib.dirs.locks, 'ns3.lock'); mkdirSync(dir3, { recursive: true });
+  writeFileSync(join(dir3, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), pidns: pidNs(), st: 'lx:1', t: Date.now(), token: 'reused' }));
+  if (process.platform === 'linux') { ran = false; ib.withLock('ns3', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'same namespace: reused pid detected'); }
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);
