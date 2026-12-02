@@ -61,7 +61,7 @@ and record `st` too. Tests: `test/a2a-core-races.test.mjs` §6, `test/a2a-inbox-
 * Coordination handlers are idempotent but a crash between apply and seen can re-apply non-terminal fields (bids, progress).
 * Hung-but-alive same-host lock holders block contenders until killed, or until a long-lived contender has watched them for 5 min (`liveHolderStaleMs`). A short-lived CLI never builds up 5 min, so it times out and fails closed. A process stopped (SIGSTOP / heavy swap) inside a critical section for more than 5 min while a long-lived contender watches can still be overtaken.
 * Ownerless reclaim has a narrow check-then-rename window. A holder stuck for more than 2 s between `mkdir` and its owner write that writes the owner exactly between the stealer's re-check and its `rename` keeps running after its dir was moved away. This needs a >2 s stall at that exact instruction.
-* `ThreadService.heal()` (not in this file): a pass that hits a lock timeout still moves `_healSince` forward, so later passes skip that old pin by mtime and never retry its lock. The lock side now builds up the observation across calls, but heal has to retry for that to help (Astra round 13 MEDIUM #4, still open in `lib/a2a-thread-service.mjs`).
+* `ThreadService.heal()` (`lib/a2a-thread-service.mjs`): a pass that hits a lock timeout still moves `_healSince` forward, but a reply pin whose repair failed transiently is kept in a bounded retry set (`_healRetry`, 1 s backoff, 60 tries, then it gives up and logs; the next full pass after a restart retries it) and is retried regardless of mtime. Entries are removed on success or give-up; the set is capped (256 as of round 17). Closes Astra round 13 MEDIUM #4.
 
 ## Checked and found sound (with the invariant)
 

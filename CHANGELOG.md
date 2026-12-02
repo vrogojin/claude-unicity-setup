@@ -119,7 +119,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   re-armable `guard_unavailable` hold), so replies recover without manual action; only a genuine quarantine holds and stages `review`. A verdict
   with duplicate top-level `decision` keys no longer passes (node and `a2a.sh`). The `replied` stamp retry is capped (20 attempts, exponential
   backoff). Thread recovery serving is bounded: no screening cost when the guard is not enabled, only entries that fit a batch are screened
-  (the closure walk is bounded), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
+  (a request without a cursor walks at most 4x the batch capacity and gets a continuation cursor when truncated; a request that carries a cursor walks the full closure), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
   wall-time budget, and a requester that exhausts it is served only cached verdicts for 30 s. Team: `rejectedOwnerNpub` is honoured only while
   the task is in `todo`/`rejected` and is cleared by a new award, a cfp, or a snapshot that assigns the task.
 * **Round 15:** the guard-answer check in the shell paths (`a2a.sh`, team and remote coordination) also requires the single line to equal its own
@@ -129,6 +129,13 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   `a2a-thread.sh release --reviewed` re-arms the manifest recipient inside the outbox record lock as a compare-and-set (a concurrent
   re-quarantine can no longer be overwritten); a stopped worker, or one that lost its lease, never holds, claims or sends after an asynchronous
   guard verdict.
+* **Round 17:** the outbound-guard deferral (round 14) also covers a stale `sending` outbox record: it is converted to `pending` with a counted
+  deferral instead of being left behind; `guardDeferrals` resets when a record is re-armed, so a re-armed record gets a fresh budget. `a2a-doctor`
+  gains a row for records held as, or deferred by, `guard_unavailable`. The thread heal retry set is bounded (256 entries; 60 tries each) and the
+  `_serve` guard log lines are rate-limited (1 per 30 s per reason). Docs corrected: guard duplicate-key handling (node: exactly one top-level
+  `decision`; shell: canonical compact form), `guardEnabled` (sif enabled AND (required OR script present)), lock/claim staleness constants
+  (`liveHolderStaleMs` 5 min, claim 120 s / 1 h), the heal retry description, the suite count (45 `test/*.test.*` files + 1 hook test), and a
+  `guard_unavailable` troubleshooting row.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).
