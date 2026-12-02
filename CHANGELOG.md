@@ -119,7 +119,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   re-armable `guard_unavailable` hold), so replies recover without manual action; only a genuine quarantine holds and stages `review`. A verdict
   with duplicate top-level `decision` keys no longer passes (node and `a2a.sh`). The `replied` stamp retry is capped (20 attempts, exponential
   backoff). Thread recovery serving is bounded: no screening cost when the guard is not enabled, only entries that fit a batch are screened
-  (examination is windowed at 4x the batch capacity and a truncated answer carries a continuation cursor; see Round 19 for the final rules), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
+  (examination is windowed at 4x the batch capacity and a truncated answer carries a continuation cursor; see Rounds 19 and 20 for the final rules), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
   wall-time budget, and a requester that exhausts it is served only cached verdicts for 30 s. Team: `rejectedOwnerNpub` is honoured only while
   the task is in `todo`/`rejected` and is cleared by a new award, a cfp, or a snapshot that assigns the task.
 * **Round 15:** the guard-answer check in the shell paths (`a2a.sh`, team and remote coordination) also requires the single line to equal its own
@@ -136,6 +136,26 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   `decision`; shell: canonical compact form), `guardEnabled` (sif enabled AND (required OR script present)), lock/claim staleness constants
   (`liveHolderStaleMs` 5 min, claim 120 s / 1 h), the heal retry description, the suite count (45 `test/*.test.*` files + 1 hook test), and a
   `guard_unavailable` troubleshooting row.
+* **Round 20:** corrects round 19. `deadByBoot(rec)` is `sameLocal(rec) && otherBoot(rec)`: a boot-id difference proves a holder dead only when
+  the hostname matches and the pid namespaces are equal (an old record without `pidns` counts as the same view); a record whose `pidns` we cannot
+  match falls to the cross-host rule (lock: 30 s wall plus 2 s own observation; lease: wall expiry). This replaces the round-19 statement that
+  the boot check ignores the namespace; residual: reboot plus clock rollback plus a different `pidns` waits for wall expiry. Recovery serving
+  (no wire change): a truncated answer is always continuable (when the first examined entry is a temporary skip, the cursor is the last packed
+  entry; otherwise it never passes the first temporary skip), the cursor no longer hides entries named exactly in `want`, and leading temporary
+  skips that nothing wants are re-served only on a later cursorless sync. After a deferral the requester's follow-up cursor is the cursor of the
+  request being answered (or none). The temporary-hold index covers the outbox `msgId` and the signed reply id; a held own message is checked
+  before the left-the-building test, an unreadable outbox counts as a temporary hold, and the hold set is built once per serve call. A cached
+  quarantine verdict is a permanent skip (content verdict; a cursorless sync re-serves it after the 10 min cache expiry), not recoverable by
+  continuation. Walk bounds: every examined entry counts toward `WINDOW`; at `WINDOW` the walk stops if something is packed or a temporary drop
+  was seen; with nothing packed it stops at the first temporary drop for a cooling or budget-exhausted requester; `MAX_EXAMINE` (20000) bounds
+  only a run of consecutive permanent skips (one rate-limited 'hard stall' log line; documented hard stall: the answer is `nothing_to_send`).
+  Worker: the pump does one outbox scan per run (`scheduleOutbox` reuses its due times) and `outboxScan()` caches terminal records by
+  mtime/inode/size; watcher events coalesce into one trailing `kickOutboxIfAny()` kick (250 ms, at least 1000 ms apart) while the sweep timer
+  keeps its cadence and forces a kick (this replaces "every watcher tick pumps"). If the manifest lock times out while applying a hold, nothing
+  is held: `sendOutboxRecord` returns `hold_lock_timeout` (`retryAfterMs` 5000), the CLI prints `NOT SENT ... retried in ~5s` and exits 2, and
+  the worker re-arms the claim to `pending` (`holdRetries`, claim-token fenced), never stamping `review`; retries are not capped. The `release`
+  comment now states the lock order (`mf-<mid>`, then the outbox lock). The doctor test runs the real doctor; test seams `holdTestSeam.lockTimeoutMs`
+  and `obStats`.
 * **Round 19:** reverses part of round 18. There is no cursor-only batch: `messages: []` is rejected as `bad_messages` again, and the wire
   protocol of 1.1.0 is unchanged from the round-14 baseline. Recovery serving examines the closure in order with `WINDOW` = batch capacity x 4
   (1280 by default); past it the walk stops once it has batch material (continuation cursor on the last part), and while nothing is servable it
@@ -144,8 +164,8 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   the cursor; temporary skips (guard budget, cooldown, outage or uncached non-quarantine deny, an own message not yet relay-accepted, a hold with
   `registry_unavailable`, `guard_unavailable` or `recipient_not_authorized`) freeze the cursor at the last entry before them so the requester
   re-examines them. Residual: a never-resolving temporary skip stalls the cursor behind it. The previous-boot check (`deadByBoot`: same host,
-  different boot id) now applies regardless of the PID namespace, so such lock and lease holders are reclaimed at once; pid liveness and reuse
-  reasoning still needs the same host and namespace. The worker's sweep and every inbox-watch tick pump the outbox when a `pending` or `sending`
+  different boot id) applied regardless of the PID namespace (superseded in round 20: it now needs the same namespace too), so such lock and lease holders were reclaimed at once; pid liveness and reuse
+  reasoning needs the same host and namespace. The worker's sweep and (superseded in round 20: coalesced and debounced) every inbox-watch tick pump the outbox when a `pending` or `sending`
   record exists, so `a2a-thread.sh resend <id>` on an idle worker sends within one sweep; the worker pump claims with `requireDue` and refuses a
   record whose `nextAttemptAt` is in the future (CLI paths keep claim-now). `holdContentGuard` and `holdUnauthorized` apply the outbox hold and
   the manifest `held` under the manifest lock `mf-<mid>` and then the outbox lock, the order `release --reviewed` uses, closing the
