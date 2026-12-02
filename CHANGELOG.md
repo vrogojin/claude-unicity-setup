@@ -119,7 +119,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   re-armable `guard_unavailable` hold), so replies recover without manual action; only a genuine quarantine holds and stages `review`. A verdict
   with duplicate top-level `decision` keys no longer passes (node and `a2a.sh`). The `replied` stamp retry is capped (20 attempts, exponential
   backoff). Thread recovery serving is bounded: no screening cost when the guard is not enabled, only entries that fit a batch are screened
-  (a request without a cursor walks at most 4x the batch capacity and gets a continuation cursor when truncated; a request that carries a cursor walks the full closure), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
+  (examination is windowed at 4x the batch capacity and a truncated answer carries a continuation cursor; see Round 19 for the final rules), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
   wall-time budget, and a requester that exhausts it is served only cached verdicts for 30 s. Team: `rejectedOwnerNpub` is honoured only while
   the task is in `todo`/`rejected` and is cleared by a new award, a cfp, or a snapshot that assigns the task.
 * **Round 15:** the guard-answer check in the shell paths (`a2a.sh`, team and remote coordination) also requires the single line to equal its own
@@ -136,6 +136,22 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   `decision`; shell: canonical compact form), `guardEnabled` (sif enabled AND (required OR script present)), lock/claim staleness constants
   (`liveHolderStaleMs` 5 min, claim 120 s / 1 h), the heal retry description, the suite count (45 `test/*.test.*` files + 1 hook test), and a
   `guard_unavailable` troubleshooting row.
+* **Round 19:** reverses part of round 18. There is no cursor-only batch: `messages: []` is rejected as `bad_messages` again, and the wire
+  protocol of 1.1.0 is unchanged from the round-14 baseline. Recovery serving examines the closure in order with `WINDOW` = batch capacity x 4
+  (1280 by default); past it the walk stops once it has batch material (continuation cursor on the last part), and while nothing is servable it
+  keeps walking up to `MAX_EXAMINE` = 20000 entries, then answers `nothing_to_send` (logged once per 30 s as `examine_cap`). Permanent skips
+  (redacted, missing, unparsable, oversize, cached quarantine verdict, a manifest hold outside `TEMP_HOLDS`) cost no guard call and never block
+  the cursor; temporary skips (guard budget, cooldown, outage or uncached non-quarantine deny, an own message not yet relay-accepted, a hold with
+  `registry_unavailable`, `guard_unavailable` or `recipient_not_authorized`) freeze the cursor at the last entry before them so the requester
+  re-examines them. Residual: a never-resolving temporary skip stalls the cursor behind it. The previous-boot check (`deadByBoot`: same host,
+  different boot id) now applies regardless of the PID namespace, so such lock and lease holders are reclaimed at once; pid liveness and reuse
+  reasoning still needs the same host and namespace. The worker's sweep and every inbox-watch tick pump the outbox when a `pending` or `sending`
+  record exists, so `a2a-thread.sh resend <id>` on an idle worker sends within one sweep; the worker pump claims with `requireDue` and refuses a
+  record whose `nextAttemptAt` is in the future (CLI paths keep claim-now). `holdContentGuard` and `holdUnauthorized` apply the outbox hold and
+  the manifest `held` under the manifest lock `mf-<mid>` and then the outbox lock, the order `release --reviewed` uses, closing the
+  hold-versus-release race. `resend <msg-id>` filters to held `guard_unavailable` records before the ambiguity check, plain-msg sends write the
+  same outbound-ledger stages as thread-msg, `a2a-send` points to `a2a-thread.sh resend <id>`, worker finalisation deletes `guardDeferrals`
+  (and clears `lastError: guard_unavailable` on success), and the doctor's `deferring` count covers pending records only.
 * **Round 18:** the outbound guard marks a `pass` whose JSON status is `error-failopen` as `failopen:true` and the thread serve path never
   caches it. A missing guard script with `sif.required` (`guard_missing_required`) is now an outage (`unavailable:true`): deferred, then a
   re-armable `guard_unavailable` hold, never a content quarantine or terminal `review`. New `a2a-thread.sh resend <outbox-id-or-msg-id>`
@@ -144,10 +160,7 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   owner and lease records carry the PID namespace (`pidns`); a holder in a foreign namespace is judged like a cross-host one (30 s wall plus 2 s
   monotonic), old records keep host-only behaviour; the outbox send claim (`claimPid`) still uses host and boot only (residual). The lock
   timeout error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`); a hung live same-host holder is never
-  stolen by a short-lived CLI, so the operator inspects or kills the named pid. **Protocol note:** when the first 1280 closure entries a
-  responder examines yield nothing servable but the closure continues, it sends a cursor-only batch (`messages: []` with a continuation
-  cursor, reason `served_cursor_only`); `messages: []` is valid only with a cursor, and a peer built before this change rejects it as
-  `bad_messages` and does not advance (acceptable: unreleased).
+  stolen by a short-lived CLI, so the operator inspects or kills the named pid.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).
