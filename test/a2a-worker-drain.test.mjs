@@ -205,9 +205,39 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     await sleep(1800); w.stop();
     assert.equal(P.ib.outboxGet(id2).state, 'pending'); assert.equal(P.sent().length, 0, 'postponed record not sent');
   });
-  await t('R19-A6: doctor deferring count ignores sent/failed records (state===pending only)', async () => {
-    const src = readFileSync(join(REPO, 'lib', 'a2a-doctor.mjs'), 'utf-8');
-    assert.match(src, /o\.state === 'pending' && \(o\.guardDeferrals \|\| 0\) > 0/);
+  await t('R19-A6/R20-L7: doctor (run for real, --json) counts deferring only for pending records and reports guard_outage', async () => {
+    const P = guardProject('r20doc');
+    const rec = (c, o) => ({ id: c.repeat(32), kind: 'plain-msg', to: PEER, convId: 'c1', msgId: c.repeat(32), body: plainBody, attempts: 0, ...o });
+    P.ib.outboxPut(rec('1', { state: 'pending', guardDeferrals: 2, nextAttemptAt: Date.now() + 600000 }));
+    P.ib.outboxPut(rec('2', { state: 'pending', guardDeferrals: 1, nextAttemptAt: Date.now() + 600000 }));
+    P.ib.outboxPut(rec('3', { state: 'sent', guardDeferrals: 4, sentAt: new Date().toISOString() }));      // stale deferral counters on terminal records
+    P.ib.outboxPut(rec('4', { state: 'failed', guardDeferrals: 3 }));
+    P.ib.outboxPut(rec('5', { state: 'held', lastError: 'guard_unavailable' }));
+    let out = ''; try { out = execFileSync(process.execPath, [join(REPO, 'lib', 'a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], env: process.env }); } catch (e) { out = String(e.stdout || ''); }   // exit 3/4 (degraded/down) is expected
+    const rep = JSON.parse(out);
+    assert.deepEqual(rep.guard_outage.held, 1); assert.equal(rep.guard_outage.deferring, 2, 'only the 2 pending records are deferring (sent/failed history ignored)');
+    assert.equal(rep.outbox.sent, 1); assert.equal(rep.outbox.pending, 2);
+  });
+  await t('R20-M3: 100 inbox events + 2000 historical sent records + one future-due pending record: O(1) outbox parses per sweep, never O(events); guard not spawned', async () => {
+    resetGuardBreaker(); const P = guardProject('r20scan');
+    const dir = P.ib.dirs.outbox;
+    for (let i = 0; i < 2000; i++) { const id = i.toString(16).padStart(32, '0'); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ v: 1, id, kind: 'reply', to: PEER, convId: 'c', msgId: id, body: '{}', state: 'sent', attempts: 1, createdAt: new Date(1000 + i).toISOString() })); }
+    const fid = oid('f'); P.ib.outboxPut({ id: fid, kind: 'plain-msg', to: PEER, convId: 'c1', msgId: fid, body: plainBody, state: 'pending', nextAttemptAt: Date.now() + 600000 });
+    const lc = loadWakeConfig(P.project); lc.cfg.sweepMs = 3600000; const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    await w.start(); w.watch(); await w.pump();
+    assert.ok(w.obStats.parses >= 2001, 'first scan parses history once'); const base = { ...w.obStats };
+    for (let i = 0; i < 100; i++) { writeFileSync(join(P.ib.dirs.inbox, `evt${i}.tmp`), 'x'); w.kickOutboxIfAny(); if (i % 10 === 0) await sleep(20); }
+    await sleep(1600);
+    const scans = w.obStats.scans - base.scans; const parses = w.obStats.parses - base.parses;
+    assert.ok(scans >= 1 && scans <= 3, `coalesced to a few scans, got ${scans}`); assert.ok(parses <= scans * 2, `history is not re-parsed: ${parses} parses in ${scans} scans`);
+    assert.equal(P.spawns(), 0, 'not-yet-due record never reaches the guard');
+    // a state change on a cached terminal record is seen by the next (sweep) scan: a re-armed sent record is pumped
+    const sid = (7).toString(16).padStart(32, '0');
+    P.ib.outboxUpdate(sid, (x) => { x.state = 'pending'; x.nextAttemptAt = 0; return x; });
+    writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), PASS_GUARD, { mode: 0o755 });
+    w.kickOutboxIfAny({ force: true });
+    assert.ok(await until(() => P.ib.outboxGet(sid).state === 'sent' && P.sent().length === 1, 6000), JSON.stringify(P.ib.outboxGet(sid)));
+    w.stop();
   });
   await t('a LIVE same-host holder\'s sending record is never touched, never screened', async () => {
     resetGuardBreaker(); const P = guardProject('guardout2'); const id = oid('2');

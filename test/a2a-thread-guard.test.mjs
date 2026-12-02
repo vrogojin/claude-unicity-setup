@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
-import { holdContentGuard, holdUnauthorized, claimOutbox, holdTestSeam } from '../lib/a2a-thread-runtime.mjs';
+import { holdContentGuard, holdUnauthorized, claimOutbox, holdTestSeam, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
@@ -318,6 +318,26 @@ t('R19-T2 an empty-messages batch (cursor-only) is rejected as bad_messages', as
   const { validateControl } = await import('../lib/a2a-thread.mjs');
   const r = validateControl(JSON.stringify({ a2a: 1, kind: 'a2a.thread.batch', rid: 'r'.repeat(16), tid: 'a'.repeat(64), messages: [], part: 1, of: 1, cursor: 'c'.repeat(64) }), { transportSender: 'b'.repeat(64) });
   assert.equal(r.ok, false); assert.equal(r.reason, 'bad_messages');
+});
+
+// ---- round 20 ----
+t('R20-L2 a hold that could not be applied (manifest lock timeout) re-arms the claim to pending, reports hold_lock_timeout, never a hold', async () => {
+  const X = mk(null); const o0 = outboxFor(X, X.B); const mid = X.made.mid; const ib = X.A.inbox;
+  const o = claimOutbox(ib, o0.id, { states: ['pending'] }); assert.equal(o.state, 'sending');
+  let sends = 0; const logs = [];
+  holdTestSeam.lockTimeoutMs = 150;
+  try {
+    const r = await ib.withLock(`mf-${mid}`, () => sendOutboxRecord({ inbox: ib, store: X.A.store, o, helper: 'x', identityFile: 'x', relays: [], send: async () => { sends++; return { ok: true, eventId: 'e' }; }, guard: () => ({ allow: false, reason: 'quarantine' }), log: (m) => logs.push(m) }));
+    assert.equal(r.error, HOLD_LOCK_TIMEOUT); assert.equal(r.held, false); assert.equal(r.relayAccepted, false); assert.equal(r.retry, true);
+  } finally { holdTestSeam.lockTimeoutMs = 0; }
+  const cur = ib.outboxGet(o.id);
+  assert.equal(cur.state, 'pending', 'claim released, not stranded in sending'); assert.equal(cur.claimToken, undefined); assert.equal(cur.holdRetries, 1);
+  assert.ok(cur.nextAttemptAt > Date.now() && cur.nextAttemptAt <= Date.now() + 6000, 'short retry time');
+  assert.equal(sends, 0); assert.notEqual(cur.lastError, 'content_guard_quarantine');
+  assert.ok(logs.some((m) => /hold not applied \(manifest lock timeout\)/.test(m)), logs.join('|'));
+  // fenced: a record someone else now owns is left alone
+  const o2 = claimOutbox(ib, o.id, { states: ['pending'] }); const { rearmAfterHoldTimeout } = await import('../lib/a2a-thread-runtime.mjs');
+  assert.equal(rearmAfterHoldTimeout(ib, { ...o2, claimToken: 'someone-else' }), false); assert.equal(ib.outboxGet(o.id).state, 'sending');
 });
 
 let failed = 0;
