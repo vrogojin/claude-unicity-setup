@@ -416,12 +416,12 @@ await t('R24-M6 send claims use the lock rule: a dead sender (zombie / reused pi
   const live = mk('d4', { claimSt: c.claimSt }); assert.equal(outboxClaimable(ib.outboxGet(live)), false, 'matching start: a live sender');
   // a ZOMBIE sender: a child that exited but was never reaped by its (still running) parent
   let zp = null; try { zp = spawn('python3', ['-c', "import subprocess,time;p=subprocess.Popen(['true']);print(p.pid,flush=True);time.sleep(60)"], { stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
-  if (!zp) return;
+  if (!zp) throw new Error('zombie test needs python3 (spawn failed); install python3 or this assertion is unverified');
   try {
     const zpid = await new Promise((res) => { let b = ''; zp.stdout.on('data', (d) => { b += d; if (b.includes('\n')) res(Number(b)); }); zp.on('error', () => res(NaN)); zp.on('exit', () => res(NaN)); });
-    if (!Number.isInteger(zpid)) return;
+    if (!Number.isInteger(zpid)) throw new Error('zombie test: python3 did not start (is it installed?)');
     const deadline = Date.now() + 10000; let state = ''; while (Date.now() < deadline) { try { const s = readFileSync(`/proc/${zpid}/stat`, 'utf-8'); state = s.slice(s.lastIndexOf(')') + 2)[0]; } catch { break; } if (state === 'Z') break; await new Promise((r) => setTimeout(r, 25)); }
-    if (state !== 'Z') return;
+    assert.equal(state, 'Z', 'zombie fixture never became a zombie');
     const z = mk('d5', { claimPid: zpid }); assert.equal(outboxClaimable(ib.outboxGet(z)), true, 'zombie sender: stale after CLAIM_STALE_MS');
   } finally { try { zp.kill('SIGKILL'); } catch {} }
 });

@@ -54,9 +54,9 @@ Every item has a regression test. Two independent race audits plus review passes
 **Thread recovery** (algorithm: [`docs/a2a-threads.md`](docs/a2a-threads.md) section 6 step 2; wire format unchanged, an empty batch is `bad_messages`)
 
 * Serving is strict-prefix: permanent skips are passed over (20000 consecutive ones end the answer, logged), the first temporary skip ends it,
-  and a `cursor` appears only on an answer truncated by batch capacity or by the guard budget after at least one packed entry, naming the last packed entry. A terminally failed own message that never left the building, a corrupt outbox record and an unreadable manifest are permanent skips. Nothing is screened when the guard would
+  and a `cursor` appears only on an answer truncated by batch capacity or by the guard budget after at least one packed entry, naming the last packed entry. A terminally failed own message that never left the building, an unreadable or non-object outbox record of an own message that never left (and one for a requester who was not a recipient, while no recipient's copy is still in flight) and an unreadable manifest are permanent skips. Nothing is screened when the guard would
   not run; clean verdicts are cached 10 minutes per (message, requester); a serve call has a 1500 ms guard budget; when it runs out with nothing packed (or the guard expires) the requester is
-  served cached verdicts only for 30 s and gets `nothing_to_send`; serve log lines are rate-limited. Recovery batches are screened per requester.
+  served cached verdicts only for 30 s and gets `nothing_to_send` (or, when entries were already packed, that prefix without a cursor); serve log lines are rate-limited. Recovery batches are screened per requester.
 * Thread limits check authorization from one registry snapshot per 10 s (a hostile author count no longer stalls the worker; a failing refresh
   keeps the last good snapshot up to 10 minutes); the thread send check fails closed on a registry read failure and holds the record as
   `registry_unavailable` (re-armed by `resend`); the 30-day thread window counts our receipt time. The heal pass keeps a bounded retry set for

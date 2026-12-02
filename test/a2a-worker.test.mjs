@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig, rollbackToManual, workspaceRuleViolation } from '../lib/a2a-worker.mjs';
+import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
@@ -524,6 +525,23 @@ await t('stop() while the (passing) guard is pending: transport never invoked, r
   w.stop(); release(); await pumping; await sleep(50);
   assert.equal(sends, 0, 'a stopped worker must never send'); assert.equal(P.sent().length, 0);
   const r = P.ib.outboxList((o) => o.id === oid)[0]; assert.equal(r.state, 'pending', 'record untouched'); assert.ok(!r.claimToken);
+});
+
+console.log('\n-- round 26: a hold that did not apply is not acted on --');
+await t('pump: a hold that came back unchanged (a live sender owns the record) stamps no inbox review and leaves the record alone', async () => {
+  const P = mkProject(); P.ctl({});
+  const oid = 'ef'.repeat(16); const mid = 'e'.repeat(64);
+  P.ib.outboxPut({ id: oid, kind: 'reply', to: PEER, convId: 'conv', msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: mid, text: 'hello peer' }) });
+  const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+  const stale = P.ib.outboxGet(oid);                                  // what the pump observed: pending
+  const live = claimOutbox(P.ib, oid, { states: ['pending'] });      // then a live sender claimed it
+  assert.ok(live);
+  w.sifVerdict = async () => ({ allow: false, reason: 'quarantine' });
+  w.obGet = () => stale;                                             // the pump's re-reads still see the stale snapshot
+  const stages = []; const origStage = w.ib.stage.bind(w.ib); w.ib.stage = (...a) => { stages.push(a[1]); return origStage(...a); };
+  await w._pumpRecords([stale], () => true, new Set());
+  assert.ok(!stages.includes('review'), `no sticky review stamp (${stages.join(',')})`);
+  const r = P.ib.outboxGet(oid); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, live.claimToken);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

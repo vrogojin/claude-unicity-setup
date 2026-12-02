@@ -23,7 +23,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 
 | File | Responsibility, entry points, callers | Spec |
 |---|---|---|
-| `a2a-inbox.mjs` | durable spool + lifecycle ledger + outbox + leases + `withLock`; `Inbox`, `inboxRootFor`, `sameLocal`, `bootId`, `pidNs`, `scheduleRetention`, `FenceError`, CLI for the hooks; used by daemon, worker, bridge, runtime, store, doctor, send, session | a2a-wake.md, a2a-concurrency-audit.md |
+| `a2a-inbox.mjs` | durable spool + lifecycle ledger + outbox + leases + `withLock`; `Inbox`, `inboxRootFor`, `sameLocal`, `bootId`, `pidNs`, `pidGone`, `selfStart`, `scheduleRetention`, `FenceError`, CLI for the hooks; used by daemon, worker, bridge, runtime, store, doctor, send, session | a2a-wake.md, a2a-concurrency-audit.md |
 | `a2a-worker.mjs` | wake worker: drain/dispatch/reply, outbox pump, thread tick; `Worker`, `loadWakeConfig`, `workspaceRuleViolation`, `rollbackToManual`; run by `a2a-wake.sh`/bridge, read by doctor | a2a-wake.md, a2a-threads.md |
 | `a2a-adapters/{claude,codex,session}.mjs` | one harness each (`ClaudeAdapter`, `CodexAdapter`, `SessionAdapter`, `validateConfig`); `prompt.mjs` builds the untrusted-text-fenced prompt (`buildPrompt`, `THREAD_RULES`); loaded by the worker | a2a-wake.md, a2a-bridge.md |
 | `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
@@ -31,7 +31,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
 | `a2a-doctor.mjs` | READ-ONLY health report (`--project`, exit 0/4/3); never writes or prints bodies | a2a-wake.md |
 | `a2a-outbound-guard.mjs` | the one outbound content-guard check (sync + async, breaker); `outboundGuardCheck[Async]`, `guardOutboxRecord`, `guardEnabled`, `GUARD_*_REASON`; used by runtime, worker, thread-cli, a2a-send, service (injected) | a2a-wake.md "Outbound content guard" |
-| `a2a-thread.mjs` | PURE protocol: `strictParse`, `commitOf`, `midOf`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `LIMITS` | a2a-threads.md, a2a-threads-design.md |
+| `a2a-thread.mjs` | PURE protocol: `strictParse`, `commitOf`, `midOf`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `outboxIdFor`, `LIMITS` | a2a-threads.md, a2a-threads-design.md |
 | `a2a-thread-crypto.mjs` | dependency-free SHA-256/BIP-340 (`schnorrSign/Verify`); used by thread, service, runtime, helper | a2a-threads.md |
 | `a2a-thread-store.mjs` | create-once fs store (`ThreadStore`): messages, manifests, reply pins, placeholders, retention | a2a-threads.md |
 | `a2a-thread-service.mjs` | engine (`ThreadService`): gate, recovery serving/sync, heal, holds, send; injected clock, no timers | a2a-threads.md sections 4-7 |
@@ -96,7 +96,7 @@ must match except for the documented difference: `ci.yml` also runs `test/a2a-co
 * Never `pkill -f <pattern>` or `killall` (it can kill your own shell); kill by PID.
 * bash 3.2 and BSD userland only: no `setsid`, `flock` assumptions, GNU-only `sed`/`date -d`/`stat -c`/`mktemp`, associative arrays, `${var^^}`.
 * Keep the daemon's poll/IO async; never add an unbounded blocking call to the daemon or worker. The worker pump's guard (`outboundGuardCheckAsync`) is async; its registry
-  checks (`agent-registry.sh` via `execFileSync`, 15 s timeout) and `Inbox.withLock` (busy-wait with a bounded timeout) are synchronous but bounded, and thread recovery
+  checks (`agent-registry.sh` via `execFileSync`, 15 s timeout) and `Inbox.withLock` (busy-wait with a bounded timeout) are synchronous but bounded per call (a pump over many pending records can add up), and thread recovery
   serving runs the sync guard inside the per-requester budget. Never `eval` command text; whitelist and use `cd --`.
 * Never pass secrets or message-sized values through argv or `jq --arg` of big text; use stdin or a file.
 * Never put history narration ("round N", "was: ...") in code comments, docs or the changelog; state the current rule once, in its canonical document, and link to it.

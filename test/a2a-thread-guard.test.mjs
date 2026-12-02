@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
-import { holdOutbox, claimOutbox, touchClaim, rearmAfterHoldTimeout, outboxClaimable, sendOutboxRecord, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
+import { holdOutbox, claimOutbox, touchClaim, rearmAfterHoldTimeout, outboxClaimable, sendOutboxRecord, relaySend, relaysFor, HOLD_LOCK_TIMEOUT } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { outboundGuardCheck, resetGuardBreaker, GUARD_HELD_REASON } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
@@ -52,7 +52,7 @@ t('G1b batch: manifest-held copy is never served to that recipient', () => {
   assert.equal(served(sync(X, X.B)), 1);
 });
 
-t('G2 holdUnauthorized cannot overwrite a content_guard_quarantine (worker paused, CLI quarantines, worker resumes)', () => {
+t('G2 holdOutbox (unauthorized recipient) cannot overwrite a content_guard_quarantine (worker paused, CLI quarantines, worker resumes)', () => {
   const X = mk(null);
   const stale = outboxFor(X, X.C);                 // the worker's snapshot (pending), taken before the CLI acts
   holdOutbox({ reason: GUARD_HELD_REASON, inbox: X.A.inbox, store: X.A.store, o: stale });   // CLI quarantines
@@ -158,7 +158,7 @@ t('R14-4 unavailable/expired verdicts are not cached', () => {
   let calls = 0; const X = mkN(2, () => { calls++; return { allow: false, reason: 'guard_unavailable', unavailable: true }; });
   sync(X, X.B); const c1 = calls; sync(X, X.B); assert.ok(calls > c1);
 });
-t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget; cooldown blocks an immediate repeat', () => {
+t('R14-5 slow guard (400 ms each): serve stops after the 1500 ms budget with a cursor; the continuation gets a fresh budget', () => {
   let calls = 0; let X;
   X = mkN(12, () => { calls++; X.clk.t += 400; return { allow: true, reason: 'pass' }; });
   const r = sync(X, X.B); assert.equal(calls, 4); assert.equal(served(r), 4);
@@ -402,6 +402,28 @@ t('R24-M5 a hold from a stale-claim snapshot never overwrites a sender that hear
   // control: the unchanged claim IS held (and every claim field is cleared)
   assert.equal(holdOutbox({ reason: 'recipient_not_authorized', inbox: ib, store: X.A.store, o: { ...cur } }), 'held');
   const h = ib.outboxGet(o0.id); assert.equal(h.state, 'held'); assert.ok(!h.claimToken && !h.sendingAt && !h.claimPid && !h.claimHost && !h.claimBoot && !h.claimSt);
+});
+
+t('R26-N2 sendOutboxRecord: a hold that came back unchanged (a live sender owns it) reports queued, never held:true', async () => {
+  const X = mk(null); const o0 = outboxFor(X, X.B); const ib = X.A.inbox;
+  const claimed = claimOutbox(ib, o0.id, { states: ['pending'] }); const snapshot = { ...claimed };
+  assert.ok(touchClaim(ib, o0.id, claimed.claimToken, () => snapshot.sendingAt + 5000));
+  const r = await sendOutboxRecord({ inbox: ib, store: X.A.store, o: snapshot, helper: 'x', identityFile: 'x', relays: [], send: async () => { throw new Error('must not send'); }, guard: () => ({ allow: false, reason: 'quarantine' }), log: () => {} });
+  assert.equal(r.held, undefined); assert.equal(r.queued, true); assert.equal(ib.outboxGet(o0.id).state, 'sending');
+});
+t('R26-N3 relaysFor fails closed on an unreadable config.json, defaults only when it is absent', () => {
+  const proj = mkdtempSync(join(tmpdir(), 'relays-')); mkdirSync(join(proj, '.claude', 'agent'), { recursive: true });
+  assert.deepEqual(relaysFor(proj), ['wss://nostr-relay.testnet.unicity.network'], 'absent: default');
+  writeFileSync(join(proj, '.claude', 'agent', 'config.json'), '{corrupt');
+  assert.throws(() => relaysFor(proj), /cannot read config\.json/);
+  writeFileSync(join(proj, '.claude', 'agent', 'config.json'), JSON.stringify({ group: { relays: ['wss://r.example'] } }));
+  assert.deepEqual(relaysFor(proj), ['wss://r.example']);
+});
+t('R26-N4 relay failure text carries no userinfo (up to the last @) and no query/fragment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'redact-')); const helper = join(dir, 'h.mjs'); writeFileSync(helper, 'process.exit(1);\n');
+  const r = await relaySend({ helper, identityFile: 'x', relays: ['wss://user:p@ss@w0rd@host.example:7777/path?token=SECRET#frag'], to: 'a'.repeat(64), body: '{}' });
+  assert.equal(r.ok, false); assert.ok(r.error.includes('host.example:7777/path'), r.error);
+  assert.ok(!/SECRET|p@ss|w0rd|user:|frag/.test(r.error), r.error);
 });
 
 let failed = 0;

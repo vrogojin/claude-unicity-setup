@@ -803,7 +803,7 @@ t('FIX5 creation is recoverable: crash between each of the four writes, then hea
     const idg = A.inbox.list(() => true)[0].id; const rec = A.inbox.get(idg);
     crash(A, '/out/'); assert.throws(() => A.svc.prepareReply(rec, 'reply'), /crash/); settle(A);
     const pin = A.store.getReplyPin(g.mid, g.mid); assert.ok(pin && pin.json); assert.equal(A.store.getOutManifest(g.mid, pin.mid), null);
-    assert.equal(A.svc.hasReplyPin(rec), true); assert.equal(A.svc.hasReplyPin({ id: 'x', from: X.hex, body: child(X, g.mid, [g.mid], [A.hex]).json }), false);
+    assert.ok(A.svc.replyPin(rec)); assert.equal(A.svc.replyPin({ id: 'x', from: X.hex, body: child(X, g.mid, [g.mid], [A.hex]).json }), null);
     assert.deepEqual(A.svc.heal(), { messages: 1, outbox: 2, pins: 1 });
     const obs = outboxBy(A); assert.deepEqual(obs.map((o) => o.kind).sort(), ['reply', 'reply_cc']);
     assert.equal(obs.find((o) => o.kind === 'reply').msgId, rec.id); assert.equal(obs.find((o) => o.kind === 'reply').to, X.hex);
@@ -1134,7 +1134,7 @@ t('FIX2e two independent branches queued during downtime wake twice (one per hea
   assert.equal(log2.find((l) => l.env === c1.mid).r.action, 'deliver'); assert.equal(log2.find((l) => l.env === c2.mid).r.action, 'context');
 });
 
-t('FIX21 heal() is cheap: 3,000 healthy manifests => each call < 100 ms, zero signature validations; a broken one is still repaired', () => {
+t('FIX21 heal() is cheap: 3,000 healthy manifests => no signature validations, sliced across calls; a broken one is still repaired', () => {
   const { A, X } = pair(); A.store.setPeer(X.hex, { capable: true });
   const tid = sha256hex('heal-bulk-thread'); const N = 3000; const dir = (d) => join(A.store.threadsDir, tid, d);
   mkdirSync(dir('msgs'), { recursive: true }); mkdirSync(dir('out'), { recursive: true });
@@ -1375,6 +1375,22 @@ t('R24-M1b a still `pending` / `sending` outbox record stays a TEMPORARY skip (h
     assert.deepEqual(servedIds(so), [R.mids[0]], st);
   }
 });
+t('R26-N1/N5 an unreadable record, or NO record for the requester while no recipient copy is in flight, is a PERMANENT skip; an in-flight recipient copy stays temporary', () => {
+  const idOf = (R, to) => sha256hex(`${R.mids[1]}|${to}`).slice(0, 32);
+  const mk = () => { const R = r20Rig({ guard: null, genesisSent: true, n: 4, cfgS: { batchMaxMsgs: 10, batchMaxParts: 1 } });
+    R.S.store.markRecipient(R.tid, R.mids[1], R.A.hex, 'pending'); R.S.store.markRecipient(R.tid, R.mids[1], R.Y.hex, 'pending'); R.clk.t += 20000; return R; };
+  const sync = (R, rid) => R.S.svc.processControl(ctlRec(R.A.hex, { a2a: 1, kind: 'a2a.thread.sync', rid, tid: R.tid, heads: [], want: [] }));
+  const R1 = mk(); writeFileSync(join(R1.S.inbox.dirs.outbox, `${idOf(R1, R1.A.hex)}.json`), '{corrupt');
+  assert.deepEqual(servedIds(sync(R1, 'rid00026100')), [R1.mids[0], R1.mids[2], R1.mids[3]], 'corrupt unheld record: skipped for good');
+  const R2 = mk(); writeFileSync(join(R2.S.inbox.dirs.outbox, `${idOf(R2, R2.A.hex)}.json`), '5');
+  assert.deepEqual(servedIds(sync(R2, 'rid00026101')), [R2.mids[0], R2.mids[2], R2.mids[3]], 'non-object record: skipped for good');
+  const R3 = mk(); rmSync(join(R3.S.inbox.dirs.outbox, `${idOf(R3, R3.A.hex)}.json`));
+  R3.S.inbox.outboxUpdate(idOf(R3, R3.Y.hex), (x) => { x.state = 'failed'; return x; });
+  assert.deepEqual(servedIds(sync(R3, 'rid00026102')), [R3.mids[0], R3.mids[2], R3.mids[3]], 'no record for the requester, nobody in flight: permanent skip');
+  const R4 = mk(); rmSync(join(R4.S.inbox.dirs.outbox, `${idOf(R4, R4.A.hex)}.json`));
+  R4.S.inbox.outboxUpdate(idOf(R4, R4.Y.hex), (x) => { x.state = 'pending'; return x; });
+  assert.deepEqual(servedIds(sync(R4, 'rid00026103')), [R4.mids[0]], 'a recipient copy still pending: temporary');
+});
 t('R24-M1c end to end: m1 failed for the requester, requester-driven rounds still obtain every other message', () => {
   const R = r20Rig({ guard: null, genesisSent: true, n: 5, cfgS: { batchMaxMsgs: 2, batchMaxParts: 1 }, cfgA: R21A });
   R.S.inbox.outboxUpdate(sha256hex(`${R.mids[1]}|${R.A.hex}`).slice(0, 32), (x) => { x.state = 'failed'; x.lastError = 'relay_unreachable'; return x; });
@@ -1400,7 +1416,7 @@ t('R24-M3 slow-but-healthy guard (400 ms/check, default gap/negative-cache/round
   const so0 = (() => { R.clk.t += 20000; return R.S.svc.processControl(ctlRec(R.A.hex, { a2a: 1, kind: 'a2a.thread.sync', rid: 'rid00024300', tid: R.tid, heads: [], want: [] })); })();
   const b0 = JSON.parse(so0.out.at(-1).body);
   assert.ok(b0.messages.length >= 1 && b0.messages.length < 7 && b0.cursor === b0.messages.at(-1).id, 'partial batch names its last packed entry');
-  R.S.svc._serveReq.clear(); R.S.svc._serveWin.length = 0;
+  R.S.svc._serveReq.clear(); R.S.svc._serveWin.length = 0; R.S.svc._guardVerdicts.clear();   // cold verdicts: only the continuation can finish the walk
   const t0 = R.clk.t;
   const o = r20Drive(R, 40, { step: 6000 });
   assert.ok(!o.incomplete, `converged in ${o.rounds} rounds`);
