@@ -146,6 +146,10 @@ guard 'echo "[{\"decision\":\"pass\"}]"; exit 0'
 if ! sent12; then ok "round12: array-wrapped pass => blocked"; else bad "round12: array pass SENT"; fi
 guard 'echo "{\"status\":\"clean\",\"decision\":\"pass\",\"reasons\":[]}"; exit 0'
 if sent12; then ok "round12: one clean line => sent"; else bad "round12: clean line blocked"; fi
+guard 'echo "{\"decision\":\"quarantine\",\"decision\":\"pass\"}"; exit 0'
+if ! sent12; then ok "round14: duplicate top-level decision keys (quarantine,pass) => blocked"; else bad "round14: duplicate decision keys SENT"; fi
+guard 'echo "{\"decision\":\"pass\",\"reasons\":[{\"decision\":\"x\"}]}"; exit 0'
+if sent12; then ok "round14: a nested decision key is not a duplicate"; else bad "round14: nested decision key blocked"; fi
 rm -f "$HK/sif-guard.sh"
 if SIF_ENABLED=1 SIF_REQUIRED=1 sent12; then bad "contract: missing guard + enabled+required was SENT"; else ok "contract: missing guard + enabled+required => blocked"; fi
 if SIF_ENABLED=1 sent12; then ok "contract: missing guard + enabled, not required => sent"; else bad "contract: missing guard + not required blocked"; fi

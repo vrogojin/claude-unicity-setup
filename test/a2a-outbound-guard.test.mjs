@@ -241,4 +241,36 @@ await t('thread send: guard timeout under sif.required holds as guard_unavailabl
   assert.equal(r2.relayAccepted, true, JSON.stringify(r2)); assert.equal(inbox.outboxGet(id).state, 'sent');
 });
 
+// ---- round 14: outage vs quarantine, duplicate keys, guardEnabled ----
+const { guardEnabled, topLevelKeyCount } = await import('../lib/a2a-outbound-guard.mjs');
+const rawGuard = (d, body) => writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), `#!/bin/bash\ncat >/dev/null\n${body}\n`, { mode: 0o755 });
+await t('R14: exit 10 + status error-failclosed => guard_unavailable (unavailable:true); a content flag (status flagged / no status) stays quarantine', () => {
+  const d = mkProject('pass', { enabled: true, required: true }); resetGuardBreaker(); delete process.env.A2A_GUARD_BREAKER_SEC;
+  rawGuard(d, `echo '{"status":"error-failclosed","decision":"quarantine","reasons":["guard-unreachable"]}'; exit 10`);
+  let r = chk(d); assert.equal(r.allow, false); assert.equal(r.reason, 'guard_unavailable'); assert.equal(r.unavailable, true);
+  rawGuard(d, `echo '{"status":"flagged","decision":"quarantine"}'; exit 10`); r = chk(d); assert.equal(r.reason, 'quarantine'); assert.ok(!r.unavailable);
+  rawGuard(d, `echo '{"decision":"quarantine"}'; exit 10`); r = chk(d); assert.equal(r.reason, 'quarantine');
+  rawGuard(d, `echo 'not json'; exit 10`); r = chk(d); assert.equal(r.reason, 'quarantine');
+  rawGuard(d, `echo '{"status":"error-failclosed","decision":"quarantine"}'; exit 3`); r = chk(d); assert.equal(r.reason, 'guard_failed');
+});
+await t('R14: duplicate top-level decision keys never pass (node); a nested decision key is not a duplicate', () => {
+  const d = mkProject('pass'); resetGuardBreaker();
+  rawGuard(d, `echo '{"decision":"quarantine","decision":"pass"}'`); assert.equal(chk(d).allow, false);
+  rawGuard(d, `echo '{"decision":"pass","x":"a","decision":"pass"}'`); assert.equal(chk(d).allow, false);
+  rawGuard(d, `echo '{"decision":"pass","reasons":[{"decision":"q"}],"detail":"a \\"decision\\": b"}'`); assert.equal(chk(d).allow, true);
+  assert.equal(topLevelKeyCount('{"a":{"decision":1},"decision":2}', 'decision'), 1);
+});
+await t('R14: guardEnabled: disabled / enabled / missing script / env override', () => {
+  const d = mkProject('pass', { enabled: true }); const keep = { e: process.env.SIF_ENABLED };
+  try {
+    delete process.env.SIF_ENABLED;
+    assert.equal(guardEnabled(d), true);
+    assert.equal(guardEnabled(mkProject('pass')), false, 'sif not configured');
+    assert.equal(guardEnabled(mkProject('pass', { enabled: false })), false);
+    assert.equal(guardEnabled(mkProject(null, { enabled: true })), false, 'script missing');
+    process.env.SIF_ENABLED = '0'; assert.equal(guardEnabled(d), false, 'env disables');
+    process.env.SIF_ENABLED = '1'; assert.equal(guardEnabled(mkProject('pass')), true, 'env enables');
+  } finally { if (keep.e === undefined) delete process.env.SIF_ENABLED; else process.env.SIF_ENABLED = keep.e; }
+});
+
 process.exit(fail);

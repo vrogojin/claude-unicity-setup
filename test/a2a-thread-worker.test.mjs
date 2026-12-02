@@ -895,5 +895,60 @@ await t('R12-3. 30 queued records against a hanging guard do not freeze the even
   } finally { clearInterval(iv); w.stop(); if (pumpP) await pumpP.catch(() => {}); }
 });
 
+// ---------------------------------------------------------------------------------------------------- round 14
+// guard outage (sif.required + error-failclosed exit 10) is DEFERRED, not held/review; genuine quarantine still holds + review
+const hex = (n) => n.toString(16).padStart(2, "0").repeat(32);
+const downStub = (P) => writeFileSync(join(P.hooks, 'sif-guard.sh'), `#!/bin/bash\nB="$(cat)"\nif [ -e "${P.base}/down" ]; then echo '{"status":"error-failclosed","decision":"quarantine","reasons":["guard-unreachable"]}'; exit 10; fi\ncase "$B" in *EVIL*) echo '{"status":"flagged","decision":"quarantine"}'; exit 10;; esac\necho '{"decision":"pass"}'; exit 0\n`, { mode: 0o755 });
+function replyRecord(P, n, text) {
+  const mid = hex(n); P.ib.put({ id: mid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `env${n}`, text: 'q' }) });
+  P.ib.stage(mid, 'classified'); P.ib.stage(mid, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', noReply: false } }); P.ib.stage(mid, 'reply_queued');
+  const id = (n.toString(16).padStart(2, '0')).repeat(16);
+  P.ib.outboxPut({ id, kind: 'reply', to: P1.hex, convId: 'c', msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: `r${n}`, text }) });
+  return { id, mid };
+}
+const withGuardEnv = async (fn) => { const o = { r: process.env.SIF_REQUIRED, e: process.env.SIF_ENABLED, b: process.env.A2A_GUARD_BREAKER_SEC }; process.env.SIF_REQUIRED = '1'; process.env.SIF_ENABLED = '1'; process.env.A2A_GUARD_BREAKER_SEC = '0';
+  try { await fn(); } finally { for (const [k, v] of [['SIF_REQUIRED', o.r], ['SIF_ENABLED', o.e], ['A2A_GUARD_BREAKER_SEC', o.b]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } } };
+await t('R14-1. guard outage then recovery: the reply is deferred (pending, no review), later sent without manual action, inbox record ends replied', async () => withGuardEnv(async () => {
+  const P = mkProject({ authorize: [P1], wake: { maxGuardDeferrals: 50 } }); downStub(P); writeFileSync(join(P.base, 'down'), '');
+  const w = await mkWorker(P);
+  try {
+    const { id, mid } = replyRecord(P, 41, 'all good');
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'pending', 'deferred, not held'); assert.equal(obOf(P, id).lastError, 'guard_unavailable');
+    assert.notEqual(P.ib.get(mid).state, 'review', 'no terminal review stage for an outage');
+    rmSync(join(P.base, 'down')); await sleep(80); await w.pump(); await w.pump();
+    assert.equal(obOf(P, id).state, 'sent'); assert.equal(P.sent().length, 1);
+    assert.equal(P.ib.get(mid).state, 'replied');
+  } finally { w.stop(); }
+}));
+await t('R14-2. a genuine content flag still holds content_guard_quarantine + review; an outage beyond the bound holds guard_unavailable (re-armable, no review)', async () => withGuardEnv(async () => {
+  const P = mkProject({ authorize: [P1], wake: { maxGuardDeferrals: 2 } }); downStub(P);
+  const w = await mkWorker(P);
+  try {
+    const q = replyRecord(P, 42, 'EVIL text');
+    await w.pump();
+    assert.equal(obOf(P, q.id).state, 'held'); assert.equal(obOf(P, q.id).lastError, 'content_guard_quarantine'); assert.equal(P.ib.get(q.mid).state, 'review');
+    writeFileSync(join(P.base, 'down'), '');
+    const r = replyRecord(P, 43, 'fine');
+    for (let i = 0; i < 6; i++) { await sleep(120); await w.pump(); }
+    assert.equal(obOf(P, r.id).state, 'held'); assert.equal(obOf(P, r.id).lastError, 'guard_unavailable');
+    assert.notEqual(P.ib.get(r.mid).state, 'review'); assert.equal(P.sent().length, 0);
+  } finally { w.stop(); }
+}));
+await t('R14-3. stampReplied gives up after a bounded number of failures (single final log), never retrying forever', async () => {
+  const P = mkProject({ authorize: [P1] }); const w = await mkWorker(P);
+  try {
+    const logs = []; w.log = (m) => logs.push(String(m));
+    const mid = hex(44); P.ib.put({ id: mid, type: 'dm', from: P1.hex, to: SELFX, body: '{}' });
+    const orig = w.ib.stage; w.ib.stage = () => { throw new Error('record corrupt'); };
+    let calls = 0; w.stampReplied(mid, {}); while (w.unstamped?.has(mid) && calls++ < 100) { if (w.stampMeta?.get(mid)) w.stampMeta.get(mid).next = 0; await w.pump(); }
+    assert.ok(calls < 40, `gave up after a bounded number of pumps (${calls})`);
+    w.ib.stage = orig;
+    assert.equal(w.unstamped?.has(mid) || false, false, 'given up');
+    assert.equal(logs.filter((l) => /giving up/.test(l)).length, 1);
+    assert.ok(logs.length <= 3, `logs bounded: ${logs.length}`);
+  } finally { w.stop(); }
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
