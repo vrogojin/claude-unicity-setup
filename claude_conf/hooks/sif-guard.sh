@@ -109,7 +109,7 @@ trap _sif_cleanup EXIT
 _sif_sweep() {
   local root="${TMPDIR:-/tmp}" d
   [ -d "$root" ] || return 0
-  find "$root" -maxdepth 1 -type d -name 'sif-guard.??????' -user "$(id -u)" -mmin +60 2>/dev/null | while IFS= read -r d; do
+  find -H "$root" -maxdepth 1 -type d -name 'sif-guard.??????' -user "$(id -u)" -mmin +60 2>/dev/null | while IFS= read -r d; do
     [ -L "$d" ] && continue
     case "${d##*/}" in sif-guard.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) rm -rf "$d" 2>/dev/null;; esac
   done
@@ -166,9 +166,10 @@ VERDICT_CLASS="$(jq -r -s '
           or (($o.action   // "")|ascii_downcase|test("^(block|deny|quarantine)$"))
           or (($o.decision // "")|ascii_downcase|test("block|deny|quarantine"))
           or (($o.verdict  // "")|ascii_downcase|test("block|unsafe|malicious|deny"))) then "flag"
-    elif ([ ($o.action // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|none|)$")|not)),
-            ($o.decision // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|approve|approved|)$")|not)),
-            ($o.verdict // "" | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|benign|)$")|not)) ] | length) > 0 then "bad"
+    elif ([$sp[] | . as $k | select(($o[$k]|gsub("^\\s+|\\s+$";"")|length)==0)] | length) > 0 then "bad"
+    elif ([ (select($o|has("action"))   | $o.action   | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|none)$")|not)),
+            (select($o|has("decision")) | $o.decision | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|approve|approved)$")|not)),
+            (select($o|has("verdict"))  | $o.verdict  | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|benign)$")|not)) ] | length) > 0 then "bad"
     else "clean" end' "$SIF_DIR/resp" 2>/dev/null)" || VERDICT_CLASS="bad"
 RESP="$(cat "$SIF_DIR/resp")"
 case "$VERDICT_CLASS" in

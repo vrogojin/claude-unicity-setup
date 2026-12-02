@@ -214,11 +214,15 @@ _tc_sif_outbound_allows() {
   case "$out" in *$'\n'*) return 1;; esac
   # ONE document, an object, .decision == "pass": slurp the WHOLE captured output (so `{} {"decision":"pass"}` or a trailing/partial
   # second document cannot pass on the last result alone); no substring counting (a clean pass may mention "decision" in .reasons).
-  # exactly ONE top-level "decision" key (a duplicate-key object like {"decision":"quarantine","decision":"pass"} is contradictory; jq's
-  # normal parse is last-wins, --stream still reports both). Nested occurrences (e.g. inside .reasons) do not count.
-  [ "$(printf '%s' "$out" | jq -c --stream 'select(length == 2 and (.[0] | length) == 1 and .[0][0] == "decision")' 2>/dev/null | wc -l | tr -d ' ')" = 1 ] || return 1
-  printf '%s' "$out" | jq -e -s 'length == 1 and (.[0] | type == "object") and (.[0].decision == "pass")' >/dev/null 2>&1
+  printf '%s' "$out" | jq -e -s 'length == 1 and (.[0] | type == "object") and (.[0].decision == "pass")' >/dev/null 2>&1 || return 1
+  # CANONICAL FORM: the line must equal its own compact re-serialization. jq collapses duplicate keys (last wins), so any
+  # duplicate-key object (at any depth, any value type: {"decision":{"x":1},"decision":"pass"}) differs from its re-serialization and
+  # is blocked. The real guard prints `jq -c` output, so genuine output is unaffected; a guard must print compact one-line JSON.
+  [ "$(printf '%s' "$out" | jq -c . 2>/dev/null)" = "$out" ]
 }
+# Same identity in any canonical form (npub vs hex, case-insensitive hex); a token that cannot be canonicalised compares literally.
+_tc_same_key() { [ "$1" = "$2" ] && return 0; [ -n "$1" ] && [ -n "$2" ] && [ "$(_tc_key_canon "$1")" = "$(_tc_key_canon "$2")" ]; }
+_tc_in_list_canon() { local x="$1"; shift; local y; for y in "$@"; do _tc_same_key "$x" "$y" && return 0; done; return 1; }
 # The member list a coordinator announces (heartbeat / award / snapshot): coordinator + memberNpubs + legacy roster + ourselves.
 # Bounded; only safe identity tokens.
 _tc_member_list() {  # <team> -> JSON array
@@ -840,10 +844,10 @@ team_emit() {
     fi
   fi
   local sent=0 fail=0 n tfail=0
-  [ -n "$target" ] && ! _tc_is_self "$target" && [ "$tfail" = 0 ] && { _tc_in_list "$target" ${recips[@]+"${recips[@]}"} || { tfail=1; echo "team_emit: '$kind' target is not an authorized recipient — NOT delivered" >&2; }; }
+  [ -n "$target" ] && ! _tc_is_self "$target" && [ "$tfail" = 0 ] && { _tc_in_list_canon "$target" ${recips[@]+"${recips[@]}"} || { tfail=1; echo "team_emit: '$kind' target is not an authorized recipient — NOT delivered" >&2; }; }
   for n in "${recips[@]}"; do
     # Egress content-guard (same posture as /dm-agent). Envelope JSON is the body; strict one-line-"pass" contract.
-    if ! _tc_sif_outbound_allows "$TC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); [ "$n" = "$target" ] && tfail=1; continue; fi
+    if ! _tc_sif_outbound_allows "$TC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; fail=$((fail+1)); [ -n "$target" ] && _tc_same_key "$n" "$target" && tfail=1; continue; fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     # SECURITY: pipe the envelope via STDIN, never argv, so a body is never exposed on
@@ -851,7 +855,7 @@ team_emit() {
     elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
       printf 'sent → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     else
-      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1)); [ "$n" = "$target" ] && tfail=1
+      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1)); [ -n "$target" ] && _tc_same_key "$n" "$target" && tfail=1
     fi
   done
   # Exit codes: 0 delivered (a PURE broadcast — cfp, heartbeat, kb.publish, snapshot — is a success when at least one send went out);

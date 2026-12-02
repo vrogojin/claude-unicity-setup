@@ -292,9 +292,11 @@ _a2a_sif_pass() {  # <exit-code> <stdout>
   case "$out" in *$'\n'*) return 1;; esac
   # The WHOLE output must be exactly one JSON document (jq -s: a trailing `{`, a second document or any garbage fails the parse) and jq's own
   # exit status is checked: a `pass` document followed by junk used to be accepted because only jq's stdout was compared.
-  # Exactly ONE top-level "decision" key: {"decision":"quarantine","decision":"pass"} parses last-wins to pass, --stream still reports both (same check as team-coord.sh).
-  [ "$(printf '%s' "$out" | jq -c --stream 'select(length == 2 and (.[0] | length) == 1 and .[0][0] == "decision")' 2>/dev/null | wc -l | tr -d ' ')" = 1 ] || return 1
-  printf '%s' "$out" | jq -e -s 'length==1 and (.[0]|type=="object") and .[0].decision=="pass"' >/dev/null 2>&1
+  printf '%s' "$out" | jq -e -s 'length==1 and (.[0]|type=="object") and .[0].decision=="pass"' >/dev/null 2>&1 || return 1
+  # CANONICAL FORM (no tokenizer): the line must equal its own compact re-serialization. jq collapses duplicate keys (last wins), so a
+  # duplicate-key object at any depth/value type ({"decision":{"a":1},"decision":"pass"}) differs and is blocked. The guard must print
+  # compact one-line JSON (sif-guard.sh does: jq -c); pretty-printed output is blocked.
+  [ "$(printf '%s' "$out" | jq -c . 2>/dev/null)" = "$out" ]
 }
 # Is the sif guard configured enabled AND required? Same sources as sif-guard.sh (env > config.json). Used only when the guard script is missing.
 _a2a_sif_enabled_required() {

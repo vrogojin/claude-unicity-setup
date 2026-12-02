@@ -101,6 +101,22 @@ for B in '{"flagged":false}' '{"allowed":true,"safe":true}' '{"decision":"allow"
   o="$(SIF_REQUIRED=1 bodyrun "$B")"; rc=$?
   chk "clean $B passes when required" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"clean\"" >/dev/null'
 done
+# round 15: an EMPTY / whitespace verdict string is never clean (guard error through _failmode)
+for B in '{"decision":""}' '{"action":""}' '{"verdict":""}' '{"decision":"  "}' '{"flagged":false,"decision":""}'; do
+  o="$(SIF_REQUIRED=1 bodyrun "$B")"; rc=$?
+  chk "empty verdict $B, required: quarantine error-failclosed" '[ $rc = 10 ] && printf %s "$o" | jq -e ".status==\"error-failclosed\"" >/dev/null'
+  o="$(bodyrun "$B")"; rc=$?
+  chk "empty verdict $B, not required: error-failopen (never clean)" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"error-failopen\"" >/dev/null'
+done
+for B in '{"action":"none"}' '{"decision":"approved"}'; do
+  o="$(SIF_REQUIRED=1 bodyrun "$B")"; rc=$?
+  chk "recognised verdict $B still clean" '[ $rc = 0 ] && printf %s "$o" | jq -e ".status==\"clean\"" >/dev/null'
+done
+# round 15: every verdict branch prints compact one-line JSON equal to its own re-serialization (the canonical-form contract)
+for spec in "disabled|SIF_ENABLED=0 run 200" "clean|run 200" "flag|run flag" "failopen|run 500" "failclosed|SIF_REQUIRED=1 run 500"; do
+  o="$(eval "${spec#*|}")"
+  chk "canonical compact output: ${spec%%|*}" '[ "$(printf %s "$o" | jq -c .)" = "$o" ] && [ "$(printf %s "$o" | wc -l | tr -d " ")" = 0 ]'
+done
 # stale sweep
 rm -rf "$TMP/tmp"; mkdir -p "$TMP/tmp"
 mkdir -p "$TMP/tmp/sif-guard.OLD123" "$TMP/tmp/sif-guard.NEW123" "$TMP/tmp/other.OLD123" "$TMP/tmp/sif-guard.OLD123x" "$TMP/victim"
@@ -111,4 +127,10 @@ chk "sweep removed the stale sif-guard dir" '[ ! -e "$TMP/tmp/sif-guard.OLD123" 
 chk "sweep kept a fresh sif-guard dir" '[ -d "$TMP/tmp/sif-guard.NEW123" ]'
 chk "sweep kept non-matching names (other prefix, wrong suffix length)" '[ -d "$TMP/tmp/other.OLD123" ] && [ -d "$TMP/tmp/sif-guard.OLD123x" ]'
 chk "sweep never followed a symlink" '[ -f "$TMP/victim/f" ] && [ -L "$TMP/tmp/sif-guard.LNK123" ]'
+# round 15: TMPDIR that is a SYMLINK without a trailing slash is still swept (find does not traverse a command-line symlink without -H)
+rm -rf "$TMP/real" "$TMP/lnk"; mkdir -p "$TMP/real/sif-guard.OLD999" "$TMP/real/sif-guard.NEW999"; ln -s "$TMP/real" "$TMP/lnk"
+touch -t 202001010000 "$TMP/real/sif-guard.OLD999"
+o="$(TMPDIR="$TMP/lnk" run 200)"
+chk "symlinked TMPDIR (no trailing slash): stale dir swept" '[ ! -e "$TMP/real/sif-guard.OLD999" ]'
+chk "symlinked TMPDIR: fresh dir kept" '[ -d "$TMP/real/sif-guard.NEW999" ]'
 [ "$FAIL" = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

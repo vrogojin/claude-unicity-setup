@@ -150,6 +150,17 @@ guard 'echo "{\"decision\":\"quarantine\",\"decision\":\"pass\"}"; exit 0'
 if ! sent12; then ok "round14: duplicate top-level decision keys (quarantine,pass) => blocked"; else bad "round14: duplicate decision keys SENT"; fi
 guard 'echo "{\"decision\":\"pass\",\"reasons\":[{\"decision\":\"x\"}]}"; exit 0'
 if sent12; then ok "round14: a nested decision key is not a duplicate"; else bad "round14: nested decision key blocked"; fi
+# round 15: canonical-form check (duplicate keys with NESTED/array/string values, both orders; pretty-printed guard output)
+for g15 in 'echo "{\"decision\":{\"blocked\":true},\"decision\":\"pass\"}"' 'echo "{\"decision\":\"pass\",\"decision\":{\"blocked\":true}}"' \
+           'echo "{\"decision\":[1],\"decision\":\"pass\"}"' 'echo "{\"decision\":\"pass\",\"decision\":[1]}"' \
+           'echo "{\"decision\":\"quarantine\",\"decision\":\"pass\"}"' 'echo "{\"decision\":\"pass\",\"decision\":\"quarantine\"}"' \
+           'echo "{\"decision\":\"pass\",\"x\":{\"a\":1,\"a\":2}}"' \
+           'printf "{\n  \"decision\": \"pass\"\n}\n"' 'echo "{\"decision\": \"pass\"}"'; do
+  guard "$g15; exit 0"
+  if ! sent12; then ok "round15: non-canonical guard output blocked [$g15]"; else bad "round15: non-canonical guard output SENT [$g15]"; fi
+done
+guard 'echo "{\"status\":\"clean\",\"decision\":\"pass\",\"reasons\":[\"a\"],\"detail\":\"d\"}"; exit 0'
+if sent12; then ok "round15: canonical compact pass output is sent"; else bad "round15: canonical pass blocked"; fi
 rm -f "$HK/sif-guard.sh"
 if SIF_ENABLED=1 SIF_REQUIRED=1 sent12; then bad "contract: missing guard + enabled+required was SENT"; else ok "contract: missing guard + enabled+required => blocked"; fi
 if SIF_ENABLED=1 sent12; then ok "contract: missing guard + enabled, not required => sent"; else bad "contract: missing guard + not required blocked"; fi

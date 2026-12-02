@@ -893,13 +893,17 @@ mkg pass_then_q 'echo "{\"decision\":\"pass\"}"; echo "{\"decision\":\"quarantin
 mkg pass_junk   'echo "{\"decision\":\"pass\"}"; echo "garbage"; exit 0'
 mkg pass_exit10 'echo "{\"decision\":\"pass\"}"; exit 10'
 mkg dup_keys    'echo "{\"decision\":\"quarantine\",\"decision\":\"pass\"}"; exit 0'
+mkg dup_nested  'echo "{\"decision\":{\"blocked\":true},\"decision\":\"pass\"}"; exit 0'
+mkg dup_nested2 'echo "{\"decision\":\"pass\",\"decision\":{\"blocked\":true}}"; exit 0'
+mkg dup_array   'echo "{\"decision\":[1],\"decision\":\"pass\"}"; exit 0'
+mkg pretty      'printf "{\n  \"decision\": \"pass\"\n}\n"; exit 0'
 mkg empty       'exit 0'
 mkg garbage     'echo "not json"; exit 0'
 mkg quar        'echo "{\"decision\":\"quarantine\"}"; exit 0'
 mkg notobj      'echo "\"pass\""; exit 0'
 TE() { bash -c '. "$1" >/dev/null 2>&1; TC_SIF="$2"; team_emit r11b "{\"kind\":\"kb.publish\",\"team\":\"r11b\",\"payload\":{}}"' _ "$TC" "$1" 2>&1; }
 RE() { bash -c '. "$1" >/dev/null 2>&1; RC_SIF="$2"; rc_emit "{\"a2a\":\"1\",\"kind\":\"consult.open\",\"id\":\"x1\",\"payload\":{}}" --to "$3"' _ "$RC" "$1" "$N_CAROL" 2>&1; }
-for g in pass_then_q pass_junk pass_exit10 dup_keys empty garbage quar notobj; do
+for g in pass_then_q pass_junk pass_exit10 dup_keys dup_nested dup_nested2 dup_array pretty empty garbage quar notobj; do
   O="$(TE "$G11/$g.sh")"; chk "r11-4: team_emit blocks guard output '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
   O="$(RE "$G11/$g.sh")"; chk "r11-4: rc_emit blocks guard output '$g'" 'grep -q "BLOCKED(sif)" <<<"$O" && ! grep -q "DRY-RUN send" <<<"$O"'
 done
@@ -958,7 +962,14 @@ OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r12b "$AWH" 2>&1)"; RC12=$?
 chk "r12-3: award whose assignee is our own key in HEX form => 0 (not 4 forever)" '[ "$RC12" = 0 ] && grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT12"'
 AWH2="$(jq -nc --arg w "$ID_CAROL" '{a2a:"1",kind:"task.award",team:"r12b",task:"t1",epoch:1,id:"awh2",lamport:2,payload:{assigneeNpub:$w}}')"
 OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r12b "$AWH2" 2>&1)"; RC12=$?
-chk "r12-3: a hex target that is another authorized peer is still delivered normally" '[ "$RC12" = 4 ] || [ "$RC12" = 0 ]'
+chk "r12-3/r15: a hex target that is another authorized peer (npub in roster) is delivered => exit 0" '[ "$RC12" = 0 ] && grep -q "DRY-RUN send → $N_CAROL" <<<"$OUT12"'
+tc create r15b g >/dev/null; tc add-member --team r15b --npub "$ID_CAROL" >/dev/null
+AWH3="$(jq -nc --arg w "$N_CAROL" '{a2a:"1",kind:"task.award",team:"r15b",task:"t1",epoch:1,id:"awh3",lamport:2,payload:{assigneeNpub:$w}}')"
+OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r15b "$AWH3" 2>&1)"; RC12=$?
+chk "r15: npub target, roster holds the same peer as HEX => exit 0" '[ "$RC12" = 0 ] && grep -q "DRY-RUN send" <<<"$OUT12"'
+AWH4="$(jq -nc --arg w "$ID_DAN" '{a2a:"1",kind:"task.award",team:"r12b",task:"t1",epoch:1,id:"awh4",lamport:2,payload:{assigneeNpub:$w}}')"
+OUT12="$(TEAM_SELF_NPUB="$N_BOB" tcf team_emit r12b "$AWH4" 2>&1)"; RC12=$?
+chk "r15: a target that is NOT a recipient still exits 4" '[ "$RC12" = 4 ]'
 
 echo "── r12-4 registry read error never falls back to network nametag resolution ──"
 MARK="$TMP/nt-called"; rm -f "$MARK"
