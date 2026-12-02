@@ -110,6 +110,15 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
   window; one half-open probe afterwards). A thread recovery serve call tolerates at most 2 guard deadline expirations and omits the
   rest; the synchronous check kills the guard's whole process group. A plain `a2a-send` blocked by a guard outage is held as
   `guard_unavailable` (send again later), not as a content quarantine.
+* **Guard outage vs quarantine, round 14:** a guard outage (`sif-guard.sh` exit 10 with `status:"error-failclosed"`: server down, 5xx, timeout,
+  malformed answer under `sif.required`) is `guard_unavailable` on every send path, never `content_guard_quarantine`. The worker no longer holds
+  or stages `review` on an outage: it defers the reply (retry after the breaker window, bounded by `maxGuardDeferrals`, default 20, then a
+  re-armable `guard_unavailable` hold), so replies recover without manual action; only a genuine quarantine holds and stages `review`. A verdict
+  with duplicate top-level `decision` keys no longer passes (node and `a2a.sh`). The `replied` stamp retry is capped (20 attempts, exponential
+  backoff). Thread recovery serving is bounded: no screening cost when the guard is not enabled, only entries that fit a batch are screened
+  (the closure walk is bounded), clean verdicts are cached per message and requester for 10 minutes, each serve call has a 1500 ms guard
+  wall-time budget, and a requester that exhausts it is served only cached verdicts for 30 s. Team: `rejectedOwnerNpub` is honoured only while
+  the task is in `todo`/`rejected` and is cleared by a new award, a cfp, or a snapshot that assigns the task.
 * **Security: relay events are signature-checked.** Group events (and nametag/profile lookups) were accepted without verifying their id or
   Schnorr signature, so a malicious relay could forge an authorized peer's message. Every raw event is now verified (NIP-01 id + BIP-340);
   forged ones are dropped and counted (`invalid_events`).

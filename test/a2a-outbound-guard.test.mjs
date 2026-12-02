@@ -1,5 +1,6 @@
 // Outbound content guard on EVERY text-carrying sender: shared contract (lib/a2a-outbound-guard.mjs).
 // Hermetic: guard stubs, a fake transport; no relay, no model.
+import { pathToFileURL } from 'node:url';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -175,6 +176,14 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const spawnCountStub = (d) => `#!/bin/bash\necho x >> "${join(d, 'spawns.log')}"\ncat >/dev/null\nsleep 60\n`;
 const spawns = (d) => (existsSync(join(d, 'spawns.log')) ? readFileSync(join(d, 'spawns.log'), 'utf-8').split('\n').filter(Boolean).length : 0);
 const lock = (sif) => { const d = hangProject(sif); writeFileSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), spawnCountStub(d), { mode: 0o755 }); return d; };
+await t('guardEnabled: enabled+required with a MISSING script is still "enabled" (the check must run and block); enabled-not-required with a missing script is not', async () => {
+  const { guardEnabled: ge } = await import(pathToFileURL(join(REPO, 'lib', 'a2a-outbound-guard.mjs')).href);
+  const dReq = mkProject(null); writeFileSync(join(dReq, '.claude', 'agent', 'config.json'), JSON.stringify({ sif: { enabled: true, required: true } }));
+  const dOpt = mkProject(null); writeFileSync(join(dOpt, '.claude', 'agent', 'config.json'), JSON.stringify({ sif: { enabled: true, required: false } }));
+  for (const d of [dReq, dOpt]) { try { rmSync(join(d, '.claude', 'hooks', 'sif-guard.sh'), { force: true }); } catch {} }
+  assert.equal(ge(dReq), true); assert.equal(ge(dOpt), false);
+  assert.equal(outboundGuardCheck({ project: dReq, to: PEER, text: BODY }).allow, false, 'required + missing guard blocks');
+});
 await t('plain a2a-send: a guard OUTAGE with sif.required is held as guard_unavailable (re-sendable), not content_guard_quarantine', () => {
   const d = lock({ enabled: true, required: true, timeout_ms: 500 }); const hl = join(d, 'helper.log'); const r = plain(d, hl);
   const ob = new Inbox(inboxRootFor(d)).outboxList();
