@@ -187,7 +187,7 @@ await t('guardEnabled: enabled+required with a MISSING script is still "enabled"
 await t('plain a2a-send: a guard OUTAGE with sif.required is held as guard_unavailable (re-sendable), not content_guard_quarantine', () => {
   const d = lock({ enabled: true, required: true, timeout_ms: 500 }); const hl = join(d, 'helper.log'); const r = plain(d, hl);
   const ob = new Inbox(inboxRootFor(d)).outboxList();
-  assert.equal(r.status, 2); assert.ok(!existsSync(hl), 'helper must not run'); assert.match(r.stderr, /guard_unavailable/); assert.match(r.stderr, /send the message again later/);
+  assert.equal(r.status, 2); assert.ok(!existsSync(hl), 'helper must not run'); assert.match(r.stderr, /guard_unavailable/); assert.match(r.stderr, /a2a-thread\.sh resend/);
   assert.equal(ob.length, 1); assert.equal(ob[0].state, 'held'); assert.equal(ob[0].lastError, 'guard_unavailable');
 });
 await t('breaker: a deadline expiry opens it; required => immediate guard_unavailable without spawning (sync + async)', async () => {

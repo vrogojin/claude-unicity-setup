@@ -174,6 +174,41 @@ console.log('\n── 3. Stale `sending` record + guard outage: bounded deferral
     const { claimOutbox } = await import('../lib/a2a-thread-runtime.mjs');
     const c = claimOutbox(P.ib, id, { states: ['held'] }); assert.ok(c, 're-armable'); assert.equal(c.guardDeferrals, undefined, 're-arm resets the deferral budget');
   });
+  const PASS_GUARD = `#!/bin/bash\ncat >/dev/null\necho '{"decision":"pass"}'\n`;
+  const plainBody = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'd'.repeat(32), correlationId: 'c1', text: 'hello plain' });
+  await t('R19-A1/A5/A6: idle worker, held guard_unavailable plain-msg, CLI resend -> sent via the sweep with no other event; ledger written; deferral state cleared', async () => {
+    resetGuardBreaker(); const P = guardProject('r19a1'); const id = oid('a');
+    P.ib.outboxPut({ id, kind: 'plain-msg', to: PEER, convId: 'c1', msgId: id, body: plainBody, state: 'held', lastError: 'guard_unavailable', attempts: 0, guardDeferrals: 5 });
+    writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), PASS_GUARD, { mode: 0o755 });
+    const lc = loadWakeConfig(P.project); lc.cfg.sweepMs = 300; const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    await w.start(); w.watch(); await w.drain(); await sleep(400);
+    assert.equal(P.ib.outboxGet(id).state, 'held', 'nothing sends while held');
+    const { runCli } = await import('../lib/a2a-thread-cli.mjs');
+    assert.equal(await runCli(['resend', id.slice(0, 12), '--project', P.project], { out() {}, err() {} }), 0);
+    assert.ok(await until(() => P.ib.outboxGet(id).state === 'sent', 6000), JSON.stringify(P.ib.outboxGet(id)));
+    w.stop();
+    const r = P.ib.outboxGet(id); assert.equal(r.guardDeferrals, undefined); assert.equal(r.lastError, undefined);
+    const led = P.ib.outboundGet(id); assert.ok(led && led.stages.publish_attempted && led.stages.relay_accepted, 'plain-msg ledger stages written by the worker');
+    assert.equal(P.sent().length, 1);
+  });
+  await t('R19-A3: a record postponed while the guard awaits is never claimed/sent (claimOutbox requireDue)', async () => {
+    const { claimOutbox } = await import('../lib/a2a-thread-runtime.mjs'); const P = guardProject('r19a3'); const id = oid('b');
+    P.ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'f'.repeat(64), msgId: 'e'.repeat(64), body, state: 'pending', nextAttemptAt: Date.now() + 60000 });
+    assert.equal(claimOutbox(P.ib, id, { states: ['pending'], requireDue: true }), null, 'postponed: not claimed');
+    assert.equal(P.ib.outboxGet(id).state, 'pending');
+    assert.ok(claimOutbox(P.ib, id, { states: ['pending'] }), 'default still claims immediately (CLI sends)');
+    const id2 = oid('c'); P.ib.outboxPut({ id: id2, kind: 'plain-msg', to: PEER, convId: 'c1', msgId: id2, body: plainBody, state: 'pending', nextAttemptAt: 0 });
+    writeFileSync(join(P.project, '.claude/hooks/sif-guard.sh'), `#!/bin/bash\ncat >/dev/null\nsleep 0.6\necho '{"decision":"pass"}'\n`, { mode: 0o755 });
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} });
+    await w.start(); w.kickOutbox(); await sleep(200);
+    P.ib.outboxUpdate(id2, (x) => { x.nextAttemptAt = Date.now() + 600000; return x; });
+    await sleep(1800); w.stop();
+    assert.equal(P.ib.outboxGet(id2).state, 'pending'); assert.equal(P.sent().length, 0, 'postponed record not sent');
+  });
+  await t('R19-A6: doctor deferring count ignores sent/failed records (state===pending only)', async () => {
+    const src = readFileSync(join(REPO, 'lib', 'a2a-doctor.mjs'), 'utf-8');
+    assert.match(src, /o\.state === 'pending' && \(o\.guardDeferrals \|\| 0\) > 0/);
+  });
   await t('a LIVE same-host holder\'s sending record is never touched, never screened', async () => {
     resetGuardBreaker(); const P = guardProject('guardout2'); const id = oid('2');
     const rec = { id, kind: 'thread-msg', to: PEER, convId: 'f'.repeat(64), msgId: 'e'.repeat(64), body, state: 'sending', sendingAt: Date.now() - 600000, claimToken: 'live', claimPid: process.pid, claimHost: hostname() };

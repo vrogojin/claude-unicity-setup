@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
 import { ThreadService } from '../lib/a2a-thread-service.mjs';
-import { holdContentGuard, holdUnauthorized, claimOutbox } from '../lib/a2a-thread-runtime.mjs';
+import { holdContentGuard, holdUnauthorized, claimOutbox, holdTestSeam } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
 import { outboundGuardCheck, resetGuardBreaker } from '../lib/a2a-outbound-guard.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
@@ -237,6 +237,30 @@ t('R18-F7 plain reply held as guard_unavailable is re-armed by `resend <id>` (CA
   inbox.outboxPut({ id: id2, kind: 'reply', to: X.C.hex, convId: 'c', msgId: sha256hex('m2'), body: '{}', state: 'held', lastError: 'content_guard_quarantine' });
   assert.equal(await runCli(['resend', id2, '--project', project], { out() {}, err() {} }), 2);
   assert.equal(inbox.outboxGet(id2).state, 'held');
+});
+
+// ---- round 19 ----
+t('R19-A2 hold + manifest markHeld run under the manifest lock: a release cannot interleave between them', () => {
+  const X = mk(null); const o = outboxFor(X, X.B); const mid = X.made.mid;
+  let excluded = false;
+  holdTestSeam.betweenSteps = () => {
+    // mid-hold: the manifest lock is held, so a concurrent release (which takes mf-<mid> first) cannot proceed
+    try { X.A.inbox.withLock(`mf-${mid}`, () => {}, { timeoutMs: 150 }); } catch { excluded = true; }
+  };
+  try { assert.equal(holdContentGuard({ inbox: X.A.inbox, store: X.A.store, o }), true); } finally { holdTestSeam.betweenSteps = null; }
+  assert.ok(excluded, 'mf lock held across both steps');
+  assert.equal(X.A.inbox.outboxGet(o.id).state, 'held');
+  assert.equal(X.A.store.getOutManifest(X.made.tid, mid).state[X.B.hex].state, 'held');
+  // lock released afterwards (no inversion / leak)
+  X.A.inbox.withLock(`mf-${mid}`, () => {}, { timeoutMs: 150 });
+});
+t('R19-A4 resend <msg-id> is not made ambiguous by a sibling receipt sharing the msgId', async () => {
+  const X = mk(null); const project = cliProject(X); const inbox = new Inbox(inboxRootFor(project));
+  const mid = sha256hex('shared-msg').slice(0, 32); const id = sha256hex('plain-a4').slice(0, 32);
+  inbox.outboxPut({ id, kind: 'reply', to: X.C.hex, convId: 'c', msgId: mid, body: JSON.stringify({ text: 'hi' }), state: 'held', lastError: 'guard_unavailable' });
+  inbox.outboxPut({ id: sha256hex('rcpt-a4').slice(0, 32), kind: 'receipt', to: X.C.hex, convId: 'c', msgId: mid, body: '{}', state: 'sent' });
+  assert.equal(await runCli(['resend', mid.slice(0, 12), '--project', project], { out() {}, err() {} }), 0);
+  assert.equal(inbox.outboxGet(id).state, 'pending');
 });
 
 // ---- round 18 ----
