@@ -24,7 +24,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 | File | Responsibility, entry points, callers | Spec |
 |---|---|---|
 | `a2a-inbox.mjs` | durable spool + lifecycle ledger + outbox + leases + `withLock`; `Inbox`, `inboxRootFor`, `sameLocal`, `bootId`, `pidNs`, `pidGone`, `selfStart`, `scheduleRetention`, `FenceError`, CLI for the hooks; used by daemon, worker, bridge, runtime, store, doctor, send, session | a2a-wake.md, a2a-concurrency-audit.md |
-| `a2a-worker.mjs` | wake worker: drain/dispatch/reply, outbox pump, thread tick; `Worker`, `loadWakeConfig`, `workspaceRuleViolation`, `rollbackToManual`; run by `a2a-wake.sh`/bridge, read by doctor | a2a-wake.md, a2a-threads.md |
+| `a2a-worker.mjs` | wake worker: drain/dispatch/reply, outbox pump, thread tick (history scans go through the cached `scanInbox`, never `Inbox.list`; `Inbox.io` counts parses); `Worker`, `loadWakeConfig`, `workspaceRuleViolation`, `rollbackToManual`; run by `a2a-wake.sh`/bridge, read by doctor | a2a-wake.md, a2a-threads.md |
 | `a2a-adapters/{claude,codex,session}.mjs` | one harness each (`ClaudeAdapter`, `CodexAdapter`, `SessionAdapter`, `validateConfig`); `prompt.mjs` builds the untrusted-text-fenced prompt (`buildPrompt`, `THREAD_RULES`); loaded by the worker | a2a-wake.md, a2a-bridge.md |
 | `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
 | `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
@@ -80,7 +80,7 @@ bash test/ci-macos-emulation/run-ci.sh       # CI steps under bash 3.2 / BSD use
 node lib/a2a-doctor.mjs --project .          # read-only A2A health
 ```
 
-Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`. Real-relay hermetic-ish
+Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`. Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
 suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`.
 
 **CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists

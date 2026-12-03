@@ -24,6 +24,11 @@ with `node lib/a2a-doctor.mjs --project <dir>` (`version:` line) or `package.jso
 
 ### Hardening
 
+**Spool cost.** A woken message no longer parses the whole inbox several times: the worker's control pass, flood guard, queued-thread
+index and restart recovery work from one cached stat scan, an in-memory per-peer turn counter (`maxPerPeerPerMin` now resets when the
+worker restarts) and a recovery that skips already-final received replies. Per-message cost is therefore a stat pass (O(records), cheap, no parse of
+settled history), not yet O(active); the full fix (active-set markers) is planned for v1.1.1. Measure: `test/a2a-scale-bench.mjs`; counters asserted by `test/a2a-scale.test.mjs`.
+
 Every item has a regression test. Two independent race audits plus review passes produced the lock, lease and claim rules in
 [`docs/a2a-concurrency-audit.md`](docs/a2a-concurrency-audit.md) (fixed, residual risks, items found sound).
 

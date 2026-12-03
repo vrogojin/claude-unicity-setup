@@ -93,7 +93,7 @@ jobs:
                    test/a2a-thread-service.test.mjs test/a2a-thread-cli.test.mjs test/a2a-thread-worker.test.mjs \
                    test/a2a-thread-prompt.test.mjs test/a2a-inbox-lock.test.mjs \
                    test/a2a-thread-races.test.mjs test/a2a-core-races.test.mjs test/a2a-daemon-races.test.mjs \
-                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs; do
+                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs test/a2a-scale.test.mjs; do
             echo "== $t =="
             if [ ! -f "$t" ]; then echo "  MISSING $t"; rc=1; continue; fi
             if node "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
