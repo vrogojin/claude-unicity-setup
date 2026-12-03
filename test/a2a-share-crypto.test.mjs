@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { randomBytes, createHash } from 'node:crypto';
 import { EncryptStream, DecryptStream, Tap, newKey, keyToString, parseKey, encryptedSize, LIMITS } from '../lib/a2a-share-lib.mjs';
 import v8 from 'node:v8';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { runner } from './lib/share-fakes.mjs';
 
@@ -95,6 +96,19 @@ await t('the largest chunk a peer may declare (16 MiB) fed in small socket-sized
   const ct = await enc(plain, key, chunk, Math.ceil(plain.length / 16384)); const back = await dec(ct, key, chunk, 16384);
   assert.ok(back.equals(plain)); const ms = Date.now() - t0; console.log(`        ${ms} ms for ${(plain.length / 1048576).toFixed(0)} MiB in 16 KiB pieces`);
   assert.ok(ms < 10000, `took ${ms} ms: quadratic buffering`);
+});
+
+await t('one-byte fragments of a 16 MiB record are coalesced: memory stays near the bytes received, not per-fragment Buffer overhead', () => {
+  // measured in a fresh process: a clean heap makes the number stable (garbage left by the tests above skews an in-process measurement)
+  const lib = new URL('../lib/a2a-share-lib.mjs', import.meta.url).href;
+  const script = `const { DecryptStream, newKey, LIMITS } = await import(${JSON.stringify(lib)});
+    const mem = () => { gc(); const m = process.memoryUsage(); return m.arrayBuffers + m.heapUsed; };
+    const base = mem(); const d = new DecryptStream(newKey(), LIMITS.chunkMax); d.on('error', () => {});
+    for (let i = 0; i < 1 << 20; i++) d.write(Buffer.from([i & 255]));   // distinct 1-byte Buffers: 1 MiB of an incomplete record, nothing authenticated yet
+    console.log((mem() - base) / 1048576); d.destroy();`;
+  const growthMiB = Number(execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], { encoding: 'utf-8' }).trim());
+  console.log(`        ${growthMiB.toFixed(1)} MiB held for 1 MiB in 1-byte writes`);
+  assert.ok(growthMiB < 8, `held ${growthMiB.toFixed(1)} MiB for 1 MiB of input`);
 });
 
 done();

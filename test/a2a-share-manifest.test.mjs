@@ -183,6 +183,9 @@ await t('sanitizeFilename: traversal, dotfiles, controls, reserved names, length
 });
 await t('redaction: URLs lose userinfo and query; known secrets vanish from any text', () => {
   assert.equal(redactUrl('https://u:p@h.example/p/a.bin?X-Amz-Signature=abc&t=1#f'), 'https://h.example/p/a.bin?<redacted>'); assert.equal(redactUrl('https://h.example/p'), 'https://h.example/p'); assert.equal(redactUrl('nonsense'), '<unparseable url>');
+  for (const u of ['https://[2606:4700:4700::1111]/object?token=DUMMY_SECRET', 'https://store.example/object?label=)&signature=DUMMY_SECRET', 'https://h.example/a]?sig=DUMMY_SECRET']) {
+    assert.ok(!redactText(`see <${u}> and (${u})`).includes('DUMMY_SECRET'), u); assert.ok(!redactUrl(u).includes('DUMMY_SECRET'), u);
+  }
   const r = redactText('GET https://h.example/f?token=SECRETVALUE failed; key=KEYMATERIAL123 seen', ['KEYMATERIAL123', 'short']);
   assert.ok(!r.includes('SECRETVALUE') && !r.includes('KEYMATERIAL123') && r.includes('[redacted]'));
 });
