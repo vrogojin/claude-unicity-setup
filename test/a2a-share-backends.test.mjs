@@ -82,6 +82,14 @@ await t('http: templates, POST, headers (+0600 headers_file), get_auth from env 
   assert.throws(() => mk('http', cfg, {}), code('bad_config')); assert.throws(() => mk('http', { ...cfg, get_auth: { type: 'presigned' } }, { SHARE_HTTP_GET_TOKEN: 'x' }), code('bad_config')); assert.throws(() => mk('http', { method: 'DELETE' }), code('bad_config'));
   chmodSync(hf, 0o644); assert.throws(() => mk('http', cfg, { SHARE_HTTP_GET_TOKEN: 'x' }), code('bad_secret_file')); await s.close();
 });
+await t('http: headers_file secrets never go to a per-upload --put-url on another origin', async () => {
+  const home = await fakeStore(); const other = await fakeStore(); const dir = tmp(); const hf = join(dir, 'h.json'); writeFileSync(hf, JSON.stringify({ 'x-test': 'secret-header' }), { mode: 0o600 });
+  const b = mk('http', { put_url_template: `${home.url}/put/{id}?sig=SIG123`, get_url_template: `${home.url}/get/{id}?sig=SIG123`, headers_file: hf }); const bytes = randomBytes(100);
+  await b.upload(Readable.from([bytes]), meta(bytes, { putUrl: `${other.url}/put/o1?sig=SIG123`, getUrl: `${other.url}/get/o1?sig=SIG123` })); assert.equal(other.log[0].xtest, undefined);
+  await b.upload(Readable.from([bytes]), meta(bytes, { putUrl: `${home.url}/put/o2?sig=SIG123`, getUrl: `${home.url}/get/o2?sig=SIG123` })); assert.equal(home.log[0].xtest, 'secret-header');
+  await b.upload(Readable.from([bytes]), meta(bytes)); assert.equal(home.log[1].xtest, 'secret-header');
+  await home.close(); await other.close();
+});
 await t('local: 0600 file in a 0700 dir, file:// URL, same_host; cap enforced and nothing left behind; unsafe dir refused', async () => {
   const root = tmp(); const dir = join(root, 'share'); const b = mk('local', { dir }); const bytes = randomBytes(5000);
   const r = await b.upload(Readable.from([bytes]), meta(bytes, { name: '../../etc/passwd' })); assert.equal(r.same_host, true); assert.ok(r.url.startsWith('file://'));
@@ -89,6 +97,8 @@ await t('local: 0600 file in a 0700 dir, file:// URL, same_host; cap enforced an
   assert.ok(readFileSync(join(dir, names[0])).equals(bytes)); assert.ok(existsSync(join(root, 'share')) && !existsSync(join(root, 'etc')));
   const capped = mk('local', { dir }, {}); capped.configure({ dir }, { max_bytes: 100 }); await assert.rejects(capped.upload(Readable.from([bytes]), meta(bytes)), code('too_large')); assert.equal(readdirSync(dir).length, 1, 'no .part file left');
   const open = join(root, 'open'); mkdirSync(open, { mode: 0o777 }); chmodSync(open, 0o777); await assert.rejects(mk('local', { dir: open }).upload(Readable.from([bytes]), meta(bytes)), code('bad_config'));
+  await assert.rejects(b.upload(Readable.from([bytes]), meta(bytes, { size: bytes.length + 1 })), code('size_mismatch')); await assert.rejects(b.upload(Readable.from([bytes]), meta(bytes, { size: 10 })), code('too_large'));
+  assert.equal(readdirSync(dir).length, 1, 'a stream that is not the declared size leaves nothing');
   await assert.rejects(mk('local', {}).upload(Readable.from([bytes]), meta(bytes)), code('not_configured')); assert.equal((await b.health()).ok, true); assert.equal((await mk('local', {}).health()).ok, false);
 });
 await t('uploadFile: plaintext hash and size, encrypted object decrypts to the file and matches ciphertext_sha256, key only in the manifest', async () => {
@@ -117,7 +127,9 @@ await t('configuration: share section, env overrides, validation', () => {
   writeFileSync(cfgPath, JSON.stringify({ other: 1, share: { max_bytes: 1000, allow_hosts: ['a.lan'], kubo: { api: 'http://k:1' }, local: { dir: '/x' } } }));
   const c = loadShareConfig(dir, { SHARE_MAX_BYTES: '5000', SHARE_ALLOW_HOSTS: 'b.lan,c.lan', SHARE_KUBO_GATEWAY: 'https://g', SHARE_LOCAL_DIR: '/y' });
   assert.equal(c.max_bytes, 5000); assert.deepEqual(c.allow_hosts, ['a.lan', 'b.lan', 'c.lan']); assert.equal(c.kubo.api, 'http://k:1'); assert.equal(c.kubo.gateway, 'https://g'); assert.equal(c.local.dir, '/y');
-  assert.equal(loadShareConfig(dir, {}).max_bytes, 1000);
+  assert.equal(loadShareConfig(dir, {}).max_bytes, 1000); assert.deepEqual(loadShareConfig(dir, {}).token_hosts, ['www.googleapis.com'], 'own-token hosts default to the Drive API host');
+  writeFileSync(cfgPath, JSON.stringify({ share: { token_hosts: ['API.Example', '[::1]'], gdrive: { api_base: 'https://g.example' } } })); assert.deepEqual(loadShareConfig(dir, {}).token_hosts, ['api.example', '::1']);
+  writeFileSync(cfgPath, JSON.stringify({ share: { gdrive: { api_base: 'http://127.0.0.1:9' } } })); assert.deepEqual(loadShareConfig(dir, {}).token_hosts, ['127.0.0.1']);
   writeFileSync(cfgPath, JSON.stringify({ share: { max_bytes: 'lots' } })); assert.throws(() => loadShareConfig(dir, {}), code('bad_config'));
   writeFileSync(cfgPath, JSON.stringify({ share: [] })); assert.throws(() => loadShareConfig(dir, {}), code('bad_config')); writeFileSync(cfgPath, '{broken'); assert.throws(() => loadShareConfig(dir, {}), code('bad_config'));
   assert.throws(() => createBackend('ftp', loadShareConfig(tmp(), {})), code('usage'));

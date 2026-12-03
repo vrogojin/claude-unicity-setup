@@ -3,7 +3,7 @@
 #
 #   a2a-share.sh upload <file> --backend kubo|gdrive|http|local --policy public|encrypted|credentialed [--name N] [--mime M] [--note T] [--ttl 24h] [--json]
 #   a2a-share.sh extract [--file F]                 message text (stdin or file) -> links + validated manifests (secrets redacted); never fetches
-#   a2a-share.sh fetch <url> | --manifest-file F --index N  --out DIR [--max-bytes N] [--allow-private-host H] [--token-env VAR] [--yes]
+#   a2a-share.sh fetch <url> | --manifest-file F --index N  --out DIR [--max-bytes N] [--allow-private-host H] [--token-env VAR [--token-host H]] [--yes]
 #   a2a-share.sh verify <file> --sha256 H [--size N]
 #   a2a-share.sh backends                           configured backends + health (no secrets)
 #   a2a-share.sh schema                             the a2a-attachments JSON Schema

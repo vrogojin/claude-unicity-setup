@@ -76,12 +76,22 @@ await t('filename tricks: traversal, dotfiles, controls and collisions stay insi
 await t('credentials: sent to the origin, receiver token fills in a missing one, never in an error message', async () => {
   const bytes = randomBytes(64); const seen = []; const s = await serve(bytes, { seen }); const mkE = (auth) => entryFor(`${s.url}/x`, bytes, { policy: 'credentialed', auth });
   await fetchEntry(mkE({ type: 'bearer', token: 'T-FROM-MANIFEST' }), ctx()); assert.equal(seen.pop().auth, 'Bearer T-FROM-MANIFEST');
-  await fetchEntry(mkE({ type: 'bearer' }), ctx({ token: 'MY-OWN-TOKEN' })); assert.equal(seen.pop().auth, 'Bearer MY-OWN-TOKEN');
+  await fetchEntry(mkE({ type: 'bearer' }), ctx({ token: 'MY-OWN-TOKEN', tokenHosts: ['127.0.0.1'] })); assert.equal(seen.pop().auth, 'Bearer MY-OWN-TOKEN');
   await fetchEntry(mkE({ type: 'header', header: 'X-Key', token: 'HDR' }), ctx()); assert.equal(seen.pop().key, 'HDR');
   await fetchEntry(mkE({ type: 'query', param: 'tk', token: 'QRY' }), ctx()); assert.equal(seen.pop().url, '/x?tk=QRY');
   await fetchEntry(mkE({ type: 'presigned' }), ctx()); assert.equal(seen.pop().auth, undefined);
   const denied = await serve(bytes, { status: 403 }); await assert.rejects(fetchEntry(entryFor(`${denied.url}/x?X-Sig=SECRETSIG`, bytes, { policy: 'credentialed', auth: { type: 'bearer', token: 'TOPSECRET' } }), ctx()), (e) => e.code === 'http_status' && !/TOPSECRET|SECRETSIG/.test(e.message));
   await s.close(); await denied.close();
+});
+await t('the receiver\'s own token goes only to a token host: a peer cannot point it at its own server', async () => {
+  const bytes = randomBytes(64); const seen = []; const s = await serve(bytes, { seen }); const e = entryFor(`${s.url}/x`, bytes, { policy: 'credentialed', auth: { type: 'bearer' } });
+  for (const tokenHosts of [undefined, [], ['www.googleapis.com'], ['127.0.0.2']]) {
+    await assert.rejects(fetchEntry(e, ctx({ token: 'MY-OWN-TOKEN', tokenHosts })), (x) => x.code === 'token_host' && !x.message.includes('MY-OWN-TOKEN'));
+  }
+  assert.equal(seen.length, 0, 'no request was made');
+  await fetchEntry(e, ctx({ token: 'MY-OWN-TOKEN', tokenHosts: ['127.0.0.1'] })); assert.equal(seen.pop().auth, 'Bearer MY-OWN-TOKEN');
+  await fetchEntry(entryFor(`${s.url}/x`, bytes, { policy: 'credentialed', auth: { type: 'bearer', token: 'PEER-TOKEN' } }), ctx({ token: 'MY-OWN-TOKEN' })); assert.equal(seen.pop().auth, 'Bearer PEER-TOKEN', 'a manifest token is used as given');
+  await s.close();
 });
 await t('scheme and host rules: http needs the allowlist, private addresses blocked, bad URLs', async () => {
   const bytes = randomBytes(10);

@@ -39,7 +39,9 @@ characters; keys `__proto__`, `constructor`, `prototype` rejected; message scann
 | `credentialed` | the store is private; the manifest carries the credential (presigned URL, token) with an expiry | `auth` |
 
 `auth.type`: `presigned` (the URL is the credential), `bearer`, `header` (name in `header`), `query` (name in `param`, default `token`). A missing `token` means "use your own
-credential" (`fetch --token-env VAR`). `auth.expires` (ISO 8601) is the sender's declaration; `fetch` refuses an expired one. Tokens are sent only to the origin of `url`.
+credential" (`fetch --token-env VAR`); your own token is sent only when the URL's host is on `share.token_hosts` (default: the host of `share.gdrive.api_base`,
+i.e. `www.googleapis.com`) or a `--token-host H` you pass, so a peer cannot aim your credential at its own server. `auth.expires` (ISO 8601) is the sender's
+declaration; `fetch` refuses an expired one. Tokens are sent only to the origin of `url` (never across a redirect to another origin).
 
 ## 3. Backends
 
@@ -50,13 +52,13 @@ All backends implement `{ name, policies, configure(cfg, share, env), upload(str
 |---|---|---|---|
 | `kubo` | `POST {api}/api/v0/add?cid-version=1&pin=true`; URL `{gateway}/ipfs/{cid}` + `ipfs://cid` in `alt_urls` | public, encrypted | API default `http://127.0.0.1:5001`, gateway default `https://ipfs.unicity.network`. IPFS is public and effectively permanent; `public` warns. |
 | `gdrive` | Drive v3 resumable upload (one streamed PUT, no resume in v1), `permissions.create`, `webContentLink` | public, encrypted, credentialed | public/encrypted: anyone-reader. credentialed: reader permission for `--share-with EMAIL`, URL `files/{id}?alt=media`, `auth {bearer}` without token (the receiver uses its own Google token). Large files: `webContentLink` can answer an HTML virus-scan interstitial (fetch fails the hash check with an "html" hint); prefer `encrypted` (ciphertext is not scanned) or another backend. Token from `GDRIVE_ACCESS_TOKEN` or `share.gdrive.token_file` (0600), sent only to `api_base`. **Command mode:** `share.gdrive.command` = argv (e.g. `["rclone","rcat","remote:dir/{name}"]`), object on stdin, first stdout line must be the https URL. |
-| `http` | PUT/POST to `put_url_template`, or per upload `--put-url/--get-url` (presigned passthrough) | public, encrypted, credentialed | presigned passthrough gives `auth {presigned, expires=--ttl}` (the real expiry is what the signer encoded). `get_auth {type, header?, param?}` + token from `SHARE_HTTP_GET_TOKEN`/`get_token_file` for token-protected stores. Secret request headers in `headers_file` (0600 JSON). |
+| `http` | PUT/POST to `put_url_template`, or per upload `--put-url/--get-url` (presigned passthrough) | public, encrypted, credentialed | presigned passthrough gives `auth {presigned, expires=--ttl}` (the real expiry is what the signer encoded). `get_auth {type, header?, param?}` + token from `SHARE_HTTP_GET_TOKEN`/`get_token_file` for token-protected stores. Secret request headers in `headers_file` (0600 JSON) go only to the template's origin: a per-upload `--put-url` on another origin gets the plain `headers` only. |
 | `local` | copy into `share.local.dir` (0700 dir, 0600 files), URL `file://`, `same_host: true` | public, encrypted | same host only; refuses a dir that is group/world writable. |
 
 ### Configuration (`.claude/agent/config.json`, key `share`)
 
 ```json
-{ "share": { "max_bytes": 268435456, "allow_hosts": [],
+{ "share": { "max_bytes": 268435456, "allow_hosts": [], "token_hosts": ["www.googleapis.com"],
   "kubo": { "api": "http://127.0.0.1:5001", "gateway": "https://ipfs.unicity.network" },
   "gdrive": { "token_file": "/abs/0600/file", "api_base": "...", "download_base": "...", "command": null },
   "http": { "put_url_template": "https://.../{id}/{name}", "get_url_template": "...", "method": "PUT", "headers": {}, "headers_file": "/abs/0600.json",
