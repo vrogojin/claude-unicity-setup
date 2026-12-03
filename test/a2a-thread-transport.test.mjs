@@ -181,8 +181,9 @@ t('2. loss + recovery from the AUTHOR: B holds m2, asks A, gets m1 via the class
   try {
     const { tid } = await genesisToB(W);
     const t1 = tok('m1'); const t2 = tok('m2');
-    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); W.drop();
+    W.drop(W.B.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1));
     assert.equal(m1.status, 0, JSON.stringify(m1));
+    await until('relay logged the drop for B', () => dropped(W.B.hex).length >= 1); W.drop();
     assert.equal(dropped(W.B.hex).length, 1, 'the relay silently dropped exactly m1 for B');
     const m2 = post(W.A, tid, [W.B], txt('second', t2));
     assert.equal(m2.status, 0, JSON.stringify(m2));
@@ -383,7 +384,9 @@ t('10. restart mid-hold: the hold deadline persists (not reset) and m2 is delive
   try {
     const { tid } = await genesisToB(W);
     const t1 = tok('m1'); const t2 = tok('m2');
-    W.drop(W.B.hex, W.C.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); W.drop(); assert.equal(m1.status, 0);
+    W.drop(W.B.hex, W.C.hex); const m1 = post(W.A, tid, [W.B], txt('first', t1)); assert.equal(m1.status, 0);
+    await until('relay logged both drops of m1 (B and C)', () => dropped(W.B.hex).length >= 1 && dropped(W.C.hex).length >= 1); W.drop();   // A's worker pump may send a recipient's copy concurrently with the CLI: keep dropping until both are LOGGED
+    assert.equal(dropped(W.B.hex).length, 1); assert.equal(dropped(W.C.hex).length, 1);
     const m2 = post(W.A, tid, [W.B], txt('second', t2)); assert.equal(m2.status, 0);
     await stopAgent(W.A, 'SIGKILL');
     const ph = await until('B holds m2 with a persisted placeholder deadline', () => { const p = tsOf(W.B).loadPlaceholders(tid)[m1.j.mid]; return p && p.deadline ? p : null; }, 40000);

@@ -528,7 +528,7 @@ Recovery is on demand only (no periodic gossip), bounded and jittered.
 
    The batch itself is never empty (`messages: []` is `bad_messages`); the wire format is unchanged. A `cursor` only slices off what an earlier answer covered, which was all served or permanently skipped, so `want` needs no exception, and entries re-received are deduplicated by the requester. A follow-up's cursor is the cursor of the request being answered (or none). Residual: a temporary skip that never resolves stalls the answer behind it. Guard screening cost and verdict caching are in section 9.3.
 3. **Entries** are validated (`validateEnvelope`, any author; the entry's thread must equal the batch's), injected through the
-   classifier, and a `rescan` marker wakes the daemon intake. An invalid entry costs the responder a strike; 3 strikes
+   classifier, and a `rescan` marker is left for the daemon intake: the daemon stats it once per second (independent of the relay poll interval) and replays the pending records within about a second. An invalid entry costs the responder a strike; 3 strikes
    (`strikesToIgnore`) ignore that peer's control traffic for 3600 s (`ignoreSec`).
 4. **Relay deep backfill** is the expensive fallback. When a placeholder has been unresolved for `backfillAfterSec` (15 s) the
    service writes `threads/backfill-request.json` `{since, requestedAt}`; the daemon, which owns the relay connection, performs
