@@ -29,6 +29,8 @@ node test/poller-nip59.test.mjs               # the one JS test (also wrapped by
 bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
 for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
 node test/a2a-worker.test.mjs                 # A2A worker + Claude/Codex adapters (hermetic, fake harnesses)
+node test/a2a-acp.test.mjs                    # generic ACP adapter (fake ACP agent) + Worker end to end; docs/a2a-harnesses.md
+node test/a2a-command.test.mjs                # generic stdin->stdout command adapter (fake command) + Worker end to end
 node test/a2a-bridge.test.mjs                 # per-host bridge: courier pointer delivery, session adapter, class learning (hermetic)
 node test/a2a-bridge-live.mjs --count 20      # LIVE bridge gate: real relay + real courier + a disposable idle Claude session; exits 3 if claude is unavailable
 bash .claude/hooks/a2a-bridge.sh register     # run INSIDE an interactive session: join the host bridge so remote peers can wake it; `unregister` = manual

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+* **More harnesses for the wake worker (opt-in, class B).** Two generic adapters: `acp` (Agent Client Protocol over stdio, per-harness
+  profiles for OpenCode, Gemini CLI, Goose, Cline, Hermes, Grok Build, Qwen Code, or any ACP agent) and `command` (prompt on stdin,
+  answer on stdout, for Aider, `openclaw agent exec`, `goose run`, framework scripts). Enable with
+  `a2a-wake.sh enable --harness acp:<profile>|command [--harness-config '<json>']`. Permission requests are declined, never granted;
+  approve-all flags are refused; no fs/terminal capability is advertised; peer text never reaches argv or the environment; timeouts
+  cancel (ACP) and kill the whole process group. Hermetic tests only so far: no live run against a real agent. See
+  [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md).
+
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 
 Upgrade with **[`docs/a2a-upgrade.md`](docs/a2a-upgrade.md)**: snapshot, stop every supervisor/worker/daemon, pull, `setup.sh`, verify,

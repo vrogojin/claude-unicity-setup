@@ -79,7 +79,10 @@ jobs:
           exit $rc
 
       - name: A2A worker + adapters (hermetic, fake harnesses)
-        run: node test/a2a-worker.test.mjs
+        run: |
+          node test/a2a-worker.test.mjs
+          node test/a2a-acp.test.mjs
+          node test/a2a-command.test.mjs
 
       - name: "A2A bridge (hermetic - fake courier, session simulated through the real a2a-session CLI)"
         run: |

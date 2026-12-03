@@ -1,7 +1,9 @@
 #!/bin/bash
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
-#   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh enable  --harness claude|codex|acp:<profile>|command --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#                       [--harness-config '<json>']   acp: {"profile":..} extras or {"bin":..,"args":[..]} (profile generic);  command: {"argv":[..],"answer":..}
+#                       (see docs/a2a-harnesses.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh status [--json]    read-only health (a2a-doctor)
 #   a2a-wake.sh install-units      systemd --user units: start at boot/login, restart on failure (Linux/WSL)
@@ -25,12 +27,14 @@ UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 MARK="$PROJECT/.claude/agent/a2a/managed-by-service"
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
 
-write_cfg() { # harness workspace session peers_csv enabled
-  local h="$1" ws="$2" sess="$3" peers="$4" en="$5" tmp
+write_cfg() { # harness workspace session peers_csv enabled [subkey subjson]
+  local h="$1" ws="$2" sess="$3" peers="$4" en="$5" sk="${6:-}" sj="${7:-}" tmp
+  [ -n "$sj" ] || sj='{}'
   mkdir -p "$(dirname "$CFG")"; tmp="$CFG.tmp.$$"
   local base='{}'; [ -f "$CFG" ] && base="$(cat "$CFG")"
-  printf '%s' "$base" | jq --arg h "$h" --arg ws "$ws" --arg s "$sess" --arg peers "$peers" --argjson en "$en" '
+  printf '%s' "$base" | jq --arg h "$h" --arg ws "$ws" --arg s "$sess" --arg peers "$peers" --argjson en "$en" --arg sk "$sk" --argjson sj "$sj" '
       . + {version:1, enabled:$en, harness:$h, workspace:$ws, session:$s}
+      | (if $sk != "" then .[$sk] = $sj else . end)
       | (if $peers != "" then .peers = ($peers | split(",") | map(select(length==64))) else . end)' > "$tmp" \
     && chmod 600 "$tmp" && mv "$tmp" "$CFG"
 }
@@ -81,11 +85,23 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; HC=""
     while [ $# -gt 0 ]; do case "$1" in
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
-      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
-    case "$H" in claude|codex) ;; *) err "--harness claude|codex required"; exit 2;; esac
+      --peers) PEERS="$2"; shift 2;; --harness-config) HC="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    # acp:<profile> -> harness "acp" + {profile}; command needs {argv:[..]}; acp:generic needs {bin,args}
+    SK=""; SJ=""; BIN="$H"; [ -n "$HC" ] || HC='{}'
+    case "$H" in
+      claude|codex) ;;
+      acp|acp:*) _prof="${H#acp}"; _prof="${_prof#:}"; [ -n "$_prof" ] || _prof=generic
+        case "$_prof" in *[!A-Za-z0-9_-]*) err "bad acp profile name"; exit 2;; esac
+        H=acp; SK=acp; SJ="$(printf '%s' "$HC" | jq -c --arg p "$_prof" '. + {profile:$p}' 2>/dev/null)" || SJ=""
+        [ -n "$SJ" ] || { err "--harness-config is not valid JSON (an object)"; exit 2; }
+        BIN="$(printf '%s' "$SJ" | jq -r '.bin // empty')" ;;
+      command) SK=command; SJ="$(printf '%s' "$HC" | jq -c . 2>/dev/null)" || SJ=""
+        [ -n "$SJ" ] || { err "--harness-config is not valid JSON"; exit 2; }
+        BIN="$(printf '%s' "$SJ" | jq -r '.argv[0] // empty')" ;;
+      *) err "--harness claude|codex|acp:<profile>|command required"; exit 2;; esac
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
@@ -97,9 +113,20 @@ case "${1:-}" in
     _wsr="$("$NODE" "$LIB/a2a-worker.mjs" check-workspace --project "$PROJECT" --workspace "$WS" 2>&1 >/dev/null)"; _wrc=$?
     [ "$_wrc" -eq 64 ] && { err "$_upd"; exit 2; }
     [ "$_wrc" -eq 0 ] || { err "${_wsr:-workspace check failed}"; exit 2; }
-    command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
+    if [ -n "$SK" ]; then
+      # the harness's own config (approve-all flags, shell launchers, bad env names, unknown profile) is checked by the SAME code the worker runs
+      grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "$_upd"; exit 2; }
+      _hr="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --project "$PROJECT" --harness "$H" --config "$SJ" 2>&1 >/dev/null)"; _hrc=$?
+      [ "$_hrc" -eq 0 ] || { err "${_hr:-harness config refused}"; exit 2; }
+      if [ -z "$BIN" ]; then BIN="$("$NODE" --input-type=module -e "import('$LIB/a2a-adapters/acp.mjs').then(m=>process.stdout.write(m.resolveProfile(JSON.parse(process.argv[1])).bin||''))" "$SJ" 2>/dev/null)"; fi
+    fi
+    [ -n "$BIN" ] || { err "cannot determine the harness executable (set bin / argv[0] in --harness-config)"; exit 2; }
+    case "$BIN" in
+      /*) [ -x "$BIN" ] || { err "'$BIN' is not executable"; exit 2; } ;;
+      *) command -v "$BIN" >/dev/null 2>&1 || { err "'$BIN' CLI not found on PATH"; exit 2; } ;;
+    esac
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
-    write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }
+    write_cfg "$H" "$WS" "$SESS" "$PEERS" true "$SK" "$SJ" || { err "could not write $CFG"; exit 1; }
     echo "wrote $CFG (harness=$H session=$SESS workspace=$WS) — existing identity/registry/grants untouched"
     if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually (docs/a2a-wake.md): node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &"; fi
     sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;

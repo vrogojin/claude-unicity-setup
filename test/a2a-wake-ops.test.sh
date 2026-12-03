@@ -32,6 +32,18 @@ chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_
 chk "enable ends with the doctor report (shows ENABLED + degraded reasons with fixes)" 'echo "$OUT" | grep -q "ENABLED" && echo "$OUT" | grep -q "→"'
 chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
 chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
+printf '#!/bin/sh\necho fake 1.0.0\n' > "$BIN/fakeharness"; chmod +x "$BIN/fakeharness"
+chk "acp: unknown profile is refused"          '! $W enable --harness acp:nope --workspace "$WS" --no-services >/dev/null 2>&1'
+chk "acp:generic without bin/args is refused"  '! $W enable --harness acp:generic --workspace "$WS" --no-services >/dev/null 2>&1'
+chk "acp with an approve-all flag is refused (and the config is left alone)" '! $W enable --harness acp:generic --harness-config "{\"bin\":\"$BIN/fakeharness\",\"args\":[\"acp\",\"--yolo\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && [ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = claude ]'
+chk "acp profile whose CLI is not installed is refused" '! $W enable --harness acp:opencode --workspace "$WS" --no-services >/dev/null 2>&1 || command -v opencode >/dev/null'
+$W enable --harness acp:generic --harness-config "{\"bin\":\"$BIN/fakeharness\",\"args\":[\"acp\"]}" --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1
+chk "acp:generic enable writes harness=acp and acp.{profile,bin,args}" '[ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = acp ] && [ "$(jq -r .acp.profile "$P/.claude/agent/a2a-wake.json")" = generic ] && [ "$(jq -r ".acp.args[0]" "$P/.claude/agent/a2a-wake.json")" = acp ]'
+chk "command: a shell launcher / missing argv is refused" '! $W enable --harness command --harness-config "{\"argv\":[\"bash\",\"-c\",\"cat\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && ! $W enable --harness command --workspace "$WS" --no-services >/dev/null 2>&1'
+$W enable --harness command --harness-config "{\"argv\":[\"$BIN/fakeharness\"],\"answer\":\"stdout\"}" --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1
+chk "command enable writes harness=command and command.argv" '[ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = command ] && [ "$(jq -r ".command.argv[0]" "$P/.claude/agent/a2a-wake.json")" = "$BIN/fakeharness" ]'
+chk "identity + registry still untouched after harness switches" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
+$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1
 
 echo "── disable = rollback to manual, nothing deleted ──"
 cat > "$TMP/seed.mjs" <<JS
