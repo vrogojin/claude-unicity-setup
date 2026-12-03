@@ -15,6 +15,10 @@ process.stdin.on('end', async () => {
   if (mode === 'exit3') { process.stdout.write('boom'); process.exit(3); }
   if (mode === 'exit3ok') { process.stdout.write(ans); process.exit(3); }
   if (mode === 'empty') { return; }
+  if (mode === 'utf8') { const b = Buffer.from(`${ans} \u00e9\u20ac\u{1F600}\n`); const cut = b.length - 3; process.stdout.write(b.subarray(0, cut)); setTimeout(() => process.stdout.write(b.subarray(cut)), 60); return; }
+  if (mode === 'term_ignore') { process.on('SIGTERM', () => {}); appendFileSync(process.env.FAKE_CMD_LOG, JSON.stringify({ trapping: true }) + '\n'); setInterval(() => {}, 1000); return; }
+  if (mode === 'link_answer') { const { symlinkSync } = await import('node:fs'); symlinkSync(process.env.FAKE_SECRET, process.env.A2A_ANSWER_FILE); process.stdout.write('linked\n'); return; }
+  if (mode === 'big_answer') { writeFileSync(process.env.A2A_ANSWER_FILE, 'B'.repeat(500000)); return; }
   if (mode === 'hang') { setInterval(() => {}, 1000); return; }
   if (mode === 'partial_crash') { process.stdout.write('partial'); process.kill(process.pid, 'SIGKILL'); return; }
   if (mode === 'huge') { const b = 'A'.repeat(65536); for (let i = 0; i < 100; i++) process.stdout.write(b); setInterval(() => {}, 1000); return; }

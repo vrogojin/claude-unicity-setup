@@ -8,7 +8,9 @@
   `a2a-wake.sh enable --harness acp:<profile>|command [--harness-config '<json>']`. Permission requests are declined, never granted;
   approve-all flags are refused; no fs/terminal capability is advertised; peer text never reaches argv or the environment; timeouts
   cancel (ACP) and kill the whole process group. Hermetic tests only so far: no live run against a real agent. See
-  [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md).
+  [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md). Executables must resolve outside the workspace and not be a shell/launcher (also
+  behind a symlink or wrapper such as `env`, `xargs`, `node -e`); ACP replay never "recovers" an answer it cannot prove complete; the
+  command adapter's answer file is never read through a symlink.
 
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 

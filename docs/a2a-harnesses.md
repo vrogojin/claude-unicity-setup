@@ -68,10 +68,15 @@ Behaviour:
   (ambiguous, never re-run). A crash after the prompt left is `crashed` (ambiguous). A definite JSON-RPC rejection before any output is
   a retryable `failed`. Answers are capped (`maxAnswerBytes`, default 256 KiB) and a single protocol line over 8 MiB kills the agent.
 * The agent pid is recorded before every prompt, so recovery can prove "old execution terminated".
+* `initialize` must answer `protocolVersion: 1`; any other version is refused. A permission request counts as "turn started" (the
+  agent was acting on the prompt), so a later JSON-RPC error is never retried blindly. A second `runTurn` while one is in progress
+  (including during `session/load`) is `busy`.
 * `reconcile`: `neverSpawned` is proof the agent never saw the message. With `reconcile: replay` a terminated old process plus a
-  `session/load` replay can recover the answer or prove the marker was never seen (an empty replay proves nothing). `none` is
-  ambiguous. Replay completeness differs per agent, so only OpenCode, Gemini, Goose and Cline default to `replay`, and only because
-  `loadSession: true` was observed there.
+  non-empty `session/load` replay without the marker proves "never seen" (safe re-dispatch); an empty replay proves nothing. A replay
+  that CONTAINS the marker is always ambiguous, even with agent text after it: ACP history carries no stop reason, so that text may be
+  a truncated answer of a turn that died mid-stream, and it is never mailed to the peer as if complete. `none` is always ambiguous.
+  Only OpenCode (verified) and Goose (documented) default to `replay`: a partial replay would turn "marker not in the replayed tail"
+  into a false "never seen" and a re-run, and for Gemini/Cline only `loadSession: true` was observed, not replay completeness.
 
 ### Per-harness profile notes (from the 2026-12-03 survey)
 
@@ -89,10 +94,10 @@ Config (`a2a-wake.json` -> `command`):
 
 | Key | Meaning |
 |---|---|
-| `argv` | array; `argv[0]` is the program, run directly. Shells and launchers (`sh bash zsh env ...`) are refused. Placeholders: `{sessionId}`, `{answerFile}` only |
+| `argv` | array; `argv[0]` is the program, run directly: an absolute path or a bare name looked up on the absolute `PATH` entries. Placeholders: `{sessionId}`, `{answerFile}` only |
 | `answer` | `"stdout"` (default), `{"jsonPath":"a.b"}` (a dotted path into JSON stdout; last JSON line wins), or `{"file":true}` (the tool writes `$A2A_ANSWER_FILE`, create-once) |
 | `okExitCodes` | default `[0]` |
-| `env`, `envSet`, `maxOutputBytes`, `answerDir` | as above; stdout cap default 256 KiB |
+| `env`, `envSet`, `maxOutputBytes`, `answerDir`, `killGraceMs` | as above; stdout (and answer file) cap default 256 KiB; `answerDir` absolute (default `<workspace>/.a2a-answers`); timeout sends SIGTERM to the group, SIGKILL after `killGraceMs` (default 2000) |
 
 Behaviour: prompt on stdin only; process group per turn; timeout and output-cap kill the whole group (`kill(-pgid)`, no `setsid`, works
 on bash 3.2 / macOS); leftover group members are killed when the turn ends; pid recorded before the prompt is written. After the prompt
@@ -100,8 +105,25 @@ is written nothing is re-run: signal death is `crashed`, a non-zero exit is `fai
 `neverSpawned`, or "recorded pid group dead and the create-once answer file exists". Everything else is ambiguous, so prefer
 `{"file":true}` where the tool can write a file. No conversation continuity is promised beyond what `{sessionId}` gives the tool.
 
+The answer file lives where the agent can write, so it is read defensively: the answer directory and the file must not be symlinks
+(`O_NOFOLLOW`; a planted link to, say, the identity file is never read and mailed), only a regular file is read, and at most
+`maxOutputBytes` of it. Answer files are named by the full message id.
+
+Executable rules (both adapters; `validateConfig` plus the host-side `preflight` that `ready()` and `a2a-wake.sh enable` run):
+a relative `argv[0]`/`bin` with a slash is refused (it would resolve inside the workspace); the resolved, symlink-followed executable
+must lie OUTSIDE the workspace (the agent could rewrite it) and must not be a shell or launcher (`sh bash zsh dash ... busybox env sudo
+doas nohup nice timeout xargs stdbuf setsid script time strace ssh awk osascript ...`, compared case-insensitively with version
+suffixes stripped, so `/bin/BASH`, `python3.12`, or a symlink `my-agent -> /bin/sh` are caught); interpreters given inline code
+(`python -c`, `node -e/-p/--eval`, `perl -e`, `ruby -e`, `php -r`, `npx/npm/pnpm/yarn -c|--call`) are refused, a script file argument
+is fine. This is a safety net over operator-owned config, not a sandbox: a renamed copy of a shell cannot be recognised, and a script
+argument inside the workspace can still be rewritten by the agent, so keep host scripts outside it. Approve-all environment values
+(`GOOSE_MODE=auto`, `CLINE_AUTO_APPROVE=true`, `GEMINI_APPROVAL_MODE=yolo|auto_edit`) are refused in `envSet` and, at `ready()`, in
+the effective passed-through environment.
+
 Refused everywhere: `--yes`, `--yes-always`, `-y`, `--yolo`, `--auto`, `--always-approve`, `--force`, `--dangerously-skip-permissions`,
-`--approval-mode yolo|auto|auto_edit`, `--auto-approve` unless followed by `false`. Aider's `--yes` therefore cannot be used; run it
+`--full-auto`, `--approval-mode yolo|auto|auto_edit`, `--auto-approve` unless followed by `false`, `--permission-mode
+bypassPermissions|dontAsk`, `--ask-for-approval`/`-a never`, `--sandbox`/`-s danger-full-access`, and `key=value` overrides such as
+`-c approval_policy=never` or `sandbox_mode=danger-full-access`. Aider's `--yes` therefore cannot be used; run it
 read-only (`--dry-run`) or not at all. Example profiles: `openclaw agent exec --message-file - --json --cwd <ws> --state-dir <dir>`
 (`jsonPath: final`), `goose run -i - -q --no-profile -n {sessionId} -r`, `gemini -p "" -o json` (`jsonPath: response`).
 

@@ -92,7 +92,7 @@ case "${1:-}" in
     # acp:<profile> -> harness "acp" + {profile}; command needs {argv:[..]}; acp:generic needs {bin,args}
     SK=""; SJ=""; BIN="$H"; [ -n "$HC" ] || HC='{}'
     case "$H" in
-      claude|codex) ;;
+      claude|codex) [ "$HC" = '{}' ] || { err "--harness-config applies only to acp:<profile> and command (claude/codex use their own a2a-wake.json blocks)"; exit 2; } ;;
       acp|acp:*) _prof="${H#acp}"; _prof="${_prof#:}"; [ -n "$_prof" ] || _prof=generic
         case "$_prof" in *[!A-Za-z0-9_-]*) err "bad acp profile name"; exit 2;; esac
         H=acp; SK=acp; SJ="$(printf '%s' "$HC" | jq -c --arg p "$_prof" '. + {profile:$p}' 2>/dev/null)" || SJ=""
@@ -116,9 +116,11 @@ case "${1:-}" in
     if [ -n "$SK" ]; then
       # the harness's own config (approve-all flags, shell launchers, bad env names, unknown profile) is checked by the SAME code the worker runs
       grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "$_upd"; exit 2; }
-      _hr="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --project "$PROJECT" --harness "$H" --config "$SJ" 2>&1 >/dev/null)"; _hrc=$?
+      # --workspace adds the host-side preflight (executable resolves OUTSIDE the workspace, no launcher behind a symlink, no approve-all env)
+      _hr="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --project "$PROJECT" --harness "$H" --config "$SJ" --workspace "$WS" 2>&1 >/dev/null)"; _hrc=$?
       [ "$_hrc" -eq 0 ] || { err "${_hr:-harness config refused}"; exit 2; }
-      if [ -z "$BIN" ]; then BIN="$("$NODE" --input-type=module -e "import('$LIB/a2a-adapters/acp.mjs').then(m=>process.stdout.write(m.resolveProfile(JSON.parse(process.argv[1])).bin||''))" "$SJ" 2>/dev/null)"; fi
+      # paths travel as argv, never spliced into the JS source (a quote in the clone path must not break or inject code)
+      if [ -z "$BIN" ]; then BIN="$("$NODE" --input-type=module -e "import('node:url').then(u=>import(u.pathToFileURL(process.argv[1]).href)).then(m=>process.stdout.write(m.resolveProfile(JSON.parse(process.argv[2])).bin||''))" "$LIB/a2a-adapters/acp.mjs" "$SJ" 2>/dev/null)"; fi
     fi
     [ -n "$BIN" ] || { err "cannot determine the harness executable (set bin / argv[0] in --harness-config)"; exit 2; }
     case "$BIN" in

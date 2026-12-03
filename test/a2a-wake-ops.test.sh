@@ -42,6 +42,11 @@ chk "acp:generic enable writes harness=acp and acp.{profile,bin,args}" '[ "$(jq 
 chk "command: a shell launcher / missing argv is refused" '! $W enable --harness command --harness-config "{\"argv\":[\"bash\",\"-c\",\"cat\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && ! $W enable --harness command --workspace "$WS" --no-services >/dev/null 2>&1'
 $W enable --harness command --harness-config "{\"argv\":[\"$BIN/fakeharness\"],\"answer\":\"stdout\"}" --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1
 chk "command enable writes harness=command and command.argv" '[ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = command ] && [ "$(jq -r ".command.argv[0]" "$P/.claude/agent/a2a-wake.json")" = "$BIN/fakeharness" ]'
+chk "--harness-config is refused for claude/codex (it would be silently ignored)" '! $W enable --harness claude --harness-config "{\"argv\":[\"x\"]}" --workspace "$WS" --no-services >/dev/null 2>&1'
+ln -s /bin/sh "$BIN/innocent"; cp "$BIN/fakeharness" "$WS/inws"; chmod +x "$WS/inws"
+chk "command: a symlink to a shell, an executable inside the workspace, a relative argv[0] are refused (config left alone)" '! $W enable --harness command --harness-config "{\"argv\":[\"$BIN/innocent\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && ! $W enable --harness command --harness-config "{\"argv\":[\"$WS/inws\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && ! $W enable --harness command --harness-config "{\"argv\":[\"bin/fakeharness\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && [ "$(jq -r ".command.argv[0]" "$P/.claude/agent/a2a-wake.json")" = "$BIN/fakeharness" ]'
+chk "acp: env/xargs wrappers around an approve-all flag are refused" '! $W enable --harness acp:generic --harness-config "{\"bin\":\"env\",\"args\":[\"$BIN/fakeharness\",\"acp\"]}" --workspace "$WS" --no-services >/dev/null 2>&1 && ! $W enable --harness acp:goose --harness-config "{\"envSet\":{\"GOOSE_MODE\":\"auto\"}}" --workspace "$WS" --no-services >/dev/null 2>&1'
+rm -f "$WS/inws"
 chk "identity + registry still untouched after harness switches" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
 $W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1
 

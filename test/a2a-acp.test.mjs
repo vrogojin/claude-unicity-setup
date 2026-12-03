@@ -66,7 +66,28 @@ await t('env must be NAMES; envSet constants only; bad names refused', () => {
   assert.deepEqual(validateConfig({ profile: 'opencode', env: ['OPENAI_API_KEY'], envSet: { GOOSE_MODE: 'approve' } }), []);
 });
 
+await t('wrapper / launcher bypasses are refused: env, sh -c, xargs, nohup, node -e, npx -c, relative bin; codex/claude approve-all spellings', () => {
+  for (const [bin, args] of [['env', ['opencode', 'acp']], ['/usr/bin/env', ['opencode', 'acp']], ['/bin/SH', ['-c', 'opencode acp']], ['xargs', ['opencode']], ['nohup', ['opencode', 'acp']], ['node', ['-e', 'x']], ['python3', ['-c', 'x']], ['npx', ['-c', 'opencode acp']], ['sudo', ['opencode']]])
+    assert.match(validateConfig({ profile: 'generic', bin, args }).join(), /launcher|inline/, `${bin} ${args.join(' ')}`);
+  assert.match(validateConfig({ profile: 'generic', bin: 'bin/agent', args: ['acp'] }).join(), /relative path/);
+  for (const args of [['-c', 'approval_policy=never'], ['--permission-mode', 'bypassPermissions'], ['--ask-for-approval', 'never'], ['--sandbox', 'danger-full-access'], ['--full-auto']]) assert.match(validateConfig({ profile: 'generic', bin: 'x', args }).join(), /refused/, JSON.stringify(args));
+  assert.deepEqual(validateConfig({ profile: 'generic', bin: 'npx', args: ['-y-not', 'opencode-ai', 'acp'] }).filter((e) => /launcher|inline/.test(e)), []);
+  assert.match(validateConfig({ profile: 'goose', envSet: { GOOSE_MODE: 'auto' } }).join(), /GOOSE_MODE/);
+  assert.equal(PROFILES.gemini.reconcile, 'none'); assert.equal(PROFILES.cline.reconcile, 'none');   // only loadSession verified, not replay completeness
+});
+
 console.log('\n── ready / provision / session binding ──');
+await t('ready: an executable inside the workspace, a symlink to a shell, or an approve-all env value is refused', () => {
+  const m = mk(); const inWs = join(m.ws, 'agent'); cpSync(FAKE, inWs); execFileSync('chmod', ['+x', inWs]);
+  assert.match(new AcpAdapter({ ...m.cfg, bin: inWs }, m.ws).ready().reason, /inside the workspace/);
+  const ln = join(m.base, 'innocent-agent'); execFileSync('ln', ['-s', '/bin/sh', ln]);
+  assert.match(mk({ bin: ln }).a.ready().reason, /launcher/);
+  process.env.GOOSE_MODE = 'auto'; try { assert.match(mk({ env: ['GOOSE_MODE'] }).a.ready().reason, /GOOSE_MODE/); } finally { delete process.env.GOOSE_MODE; }
+});
+await t('initialize: an agent answering a different protocolVersion is refused (no session created)', async () => {
+  const m = mk(); m.ctl({ mode: 'badproto' }); await assert.rejects(m.a.provision(null), /protocolVersion/);
+  assert.equal(m.log().filter((e) => e.ev === 'session/new').length, 0);
+});
 await t('ready: version gate (pinned mismatch refused), missing binary refused, workspace required', () => {
   const m = mk();
   const r = m.a.ready(); assert.equal(r.ok, true); assert.equal(r.version, '1.2.3');
@@ -120,9 +141,23 @@ await t('a second prompt while one is pending is busy (never queued inside the a
 await t('permission request is DECLINED (cancelled, never an allow option) and the turn ends needs_approval', async () => {
   const m = mk(); const s = await m.a.provision(null); m.ctl({ mode: 'permission' });
   const r = await turn(m.a, s, 'run it');
-  assert.equal(r.status, 'needs_approval'); assert.match(r.error, /touch/); assert.equal(r.approvals.length, 1);
+  assert.equal(r.status, 'needs_approval'); assert.match(r.error, /touch/); assert.equal(r.approvals.length, 1); assert.ok(r.startedAt, 'a permission request means the agent was acting: started');
   const resp = m.log().find((e) => e.ev === 'permission-response'); assert.deepEqual(resp.outcome, { outcome: 'cancelled' });
   assert.ok(!m.log().some((e) => e.ev === 'PERMISSION-GRANTED'));
+});
+await t('two overlapping runTurn calls on a fresh adapter: one session/load, one prompt, the other busy', async () => {
+  const m = mk(); const s = await m.a.provision(null); const b = m.again(); m.ctl({ delayMs: 200 });
+  const [r1, r2] = await Promise.all([turn(b, s, 'one'), turn(b, s, 'two')]);
+  assert.deepEqual([r1.status, r2.status].sort(), ['busy', 'completed']);
+  assert.equal(m.log().filter((e) => e.ev === 'session/load').length, 1); assert.equal(m.log().filter((e) => e.ev === 'session/prompt').length, 1);
+});
+await t('permission request then a JSON-RPC error: started (ambiguous path), NOT a retryable pre-start failure', async () => {
+  const m = mk(); const s = await m.a.provision(null); m.ctl({ mode: 'perm_then_error' }); const r = await turn(m.a, s, 'x');
+  assert.ok(r.startedAt); assert.notEqual(r.status, 'spawn_failed');
+});
+await t('a multi-byte character split across stdout chunks is decoded intact', async () => {
+  const m = mk(); const s = await m.a.provision(null); m.ctl({ mode: 'utf8split' }); const r = await turn(m.a, s, 'x');
+  assert.equal(r.status, 'completed'); assert.equal(r.text, 'h\u00e9llo \u20ac\u{1F600}');
 });
 await t('fs/terminal requests from the agent get a method-not-found error', async () => {
   const m = mk(); const s = await m.a.provision(null); m.ctl({ mode: 'fs_probe' });
@@ -158,7 +193,9 @@ await t('malformed / non-object / unmatched lines are skipped, the turn still co
 });
 await t('huge answer is capped: failed with cancel, nothing oversized returned', async () => {
   const m = mk({ maxAnswerBytes: 100000 }); const s = await m.a.provision(null); m.ctl({ mode: 'huge' }); const r = await turn(m.a, s, 'x');
-  assert.equal(r.status, 'failed'); assert.match(r.error, /exceeds/); assert.equal(r.text, ''); assert.ok(m.log().some((e) => e.ev === 'cancel-seen'));
+  assert.equal(r.status, 'failed'); assert.match(r.error, /exceeds/); assert.equal(r.text, '');
+  for (let i = 0; i < 40 && !m.log().some((e) => e.ev === 'cancel-seen'); i++) await sleep(25);   // the cancel may be read after the agent already answered
+  assert.ok(m.log().some((e) => e.ev === 'cancel-seen'));
 });
 await t('an oversized single line kills the agent (crashed), no memory blow-up', async () => {
   const m = mk(); const s = await m.a.provision(null); m.ctl({ mode: 'oversized' }); const pid = m.a.srv.pid; const r = await turn(m.a, s, 'x', { timeoutMs: 8000 });
@@ -187,11 +224,11 @@ await t('neverSpawned (no pid record) is proof the agent never saw it; profile w
   assert.deepEqual(await m.a.reconcile({ marker: 'x', session: s, neverSpawned: true }), { found: false, verified: true });
   const r = await m.a.reconcile({ marker: 'x', session: s, proc: deadProc }); assert.equal(r.verified, false);
 });
-await t('replay profile: marker + agent reply after it + old process dead → answer recovered; no agent reply → seen, unfinished', async () => {
+await t('replay profile: marker seen (with or without agent text after it) + old process dead → SEEN, never "completed" (replay has no stopReason; text may be truncated)', async () => {
   const m = mk({ reconcile: 'replay' }); const s = await m.a.provision(null); const id = 'c'.repeat(64);
   await turn(m.a, s, `${markerFor(id)} CHALLENGE:rr`, { msgId: id }); await turn(m.a, s, 'later one'); m.a.close();
   const b = m.again(); const r = await b.reconcile({ marker: markerFor(id), session: s, proc: deadProc });
-  assert.equal(r.found, true); assert.equal(r.completed, true); assert.equal(r.text, `ANSWER-${sha('rr').slice(0, 8)}`);
+  assert.equal(r.found, true); assert.equal(r.completed, false); assert.equal(r.text, undefined);
   const st = JSON.parse(readFileSync(join(m.base, 'store/sessions.json'), 'utf-8')); st[s.sessionId].segs.push({ role: 'user', text: `${markerFor('d'.repeat(64))} unanswered` }); writeFileSync(join(m.base, 'store/sessions.json'), JSON.stringify(st));
   const r2 = await m.again().reconcile({ marker: markerFor('d'.repeat(64)), session: s, proc: deadProc }); assert.deepEqual([r2.found, r2.completed], [true, false]);
 });

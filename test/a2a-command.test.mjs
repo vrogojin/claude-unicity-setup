@@ -57,6 +57,21 @@ await t('only {sessionId}/{answerFile} placeholders; answer spec validated; env 
   assert.match(validateConfig({ argv: ['x'], autoApprove: true }).join(), /refused/);
   assert.deepEqual(validateConfig({ argv: ['x', '{answerFile}'], answer: { file: true }, okExitCodes: [0, 3] }), []);
 });
+await t('wrapper bypasses refused: /usr/bin/env, xargs, nohup, sudo, timeout, versioned/uppercase shells, interpreter inline code, npx -c, relative argv[0]', () => {
+  for (const argv of [['/usr/bin/env', 'aider', '--yes'], ['xargs', 'aider'], ['nohup', 'aider'], ['sudo', 'aider'], ['timeout', '60', 'aider'], ['/bin/BASH', 'x.sh'], ['bash5', 'x.sh'], ['/usr/bin/python3.12', '-c', 'x'], ['node', '-e', 'x'], ['perl', '-e', 'x'], ['npx', '-c', 'aider --yes'], ['busybox', 'sh']])
+    assert.match(validateConfig({ argv }).join(), /launcher|inline/, argv.join(' '));
+  assert.match(validateConfig({ argv: ['./host.sh'] }).join(), /relative path/);
+  assert.match(validateConfig({ argv: ['tool', '-c', 'approval_policy=never'] }).join(), /refused/);
+  assert.match(validateConfig({ argv: ['tool'], envSet: { GOOSE_MODE: 'auto' } }).join(), /GOOSE_MODE/);
+  assert.match(validateConfig({ argv: ['tool'], answerDir: 'rel/dir' }).join(), /answerDir/);
+  assert.deepEqual(validateConfig({ argv: ['/usr/bin/python3', '/opt/hosts/langgraph_host.py'] }), []);   // a script FILE is fine
+});
+await t('ready: argv[0] inside the workspace or a symlink to a shell is refused', () => {
+  const m = mk('echo'); const inWs = join(m.ws, 'tool'); cpSync(FAKE, inWs); execFileSync('chmod', ['+x', inWs]);
+  assert.match(new CommandAdapter({ ...m.cfg, argv: [inWs] }, m.ws).ready().reason, /inside the workspace/);
+  const ln = join(m.base, 'harmless'); execFileSync('ln', ['-s', '/bin/sh', ln]);
+  assert.match(new CommandAdapter({ ...m.cfg, argv: [ln, 'x'] }, m.ws).ready().reason, /launcher/);
+});
 await t('ready: executable present vs missing, workspace required', () => {
   assert.equal(mk('echo').a.ready().ok, true);
   assert.equal(new CommandAdapter({ argv: [join(TMP, 'no-such-cmd')] }, TMP).ready().ok, false);
@@ -115,6 +130,27 @@ await t('answer file: tool writes it once (exclusive create), an existing answer
   const r = await turn(m.a, 'CHALLENGE:af', { session: sess, msgId: id }); assert.equal(r.status, 'completed'); assert.equal(r.text, `ANSWER-${sha('af').slice(0, 8)}`);
   assert.equal(m.log()[0].answerFile, m.log()[0].argv[0]); assert.equal(m.log().length, 1);
   const r2 = await turn(m.a, 'CHALLENGE:other', { session: sess, msgId: id }); assert.equal(r2.text, r.text); assert.equal(m.log().length, 1);
+});
+await t('answer file is read defensively: a planted symlink is not followed (nothing secret mailed), a symlinked dir is refused, size is capped', async () => {
+  const secret = join(TMP, 'identity.json'); writeFileSync(secret, 'SECRET-NSEC');
+  const m = mk('link_answer', { answer: { file: true }, argv: [FAKE] }); m.cfg.envSet.FAKE_SECRET = secret;
+  const r = await turn(m.a, 'x', { msgId: '7'.repeat(64) }); assert.equal(r.status, 'failed'); assert.ok(!String(r.text).includes('SECRET'));
+  assert.ok(!JSON.stringify(m.a.reconcile({ session: m.a.provision(null), msgId: '7'.repeat(64), proc: { pid: 999999, host: hostname() } })).includes('SECRET'));
+  const d = mk('file', { answer: { file: true }, argv: [FAKE] }); mkdirSync(join(d.base, 'elsewhere')); execFileSync('ln', ['-s', join(d.base, 'elsewhere'), join(d.ws, '.a2a-answers')]);
+  const r2 = await turn(d.a, 'x'); assert.equal(r2.status, 'spawn_failed'); assert.match(r2.error, /symlink/); assert.equal(d.log().length, 0);
+  const big = mk('big_answer', { answer: { file: true }, argv: [FAKE], maxOutputBytes: 1000 }); const r3 = await turn(big.a, 'x'); assert.equal(r3.status, 'completed'); assert.equal(r3.text.length, 1000);
+});
+await t('answer files use the FULL message id (two ids sharing a 32-char prefix never share a create-once answer)', async () => {
+  const m = mk('file', { answer: { file: true }, argv: [FAKE] }); const sess = m.a.provision(null);
+  const a1 = await turn(m.a, 'CHALLENGE:one', { session: sess, msgId: 'ab'.repeat(16) + '1'.repeat(32) }); const a2 = await turn(m.a, 'CHALLENGE:two', { session: sess, msgId: 'ab'.repeat(16) + '2'.repeat(32) });
+  assert.notEqual(a1.text, a2.text); assert.equal(m.log().length, 2);
+});
+await t('timeout: SIGTERM first, then SIGKILL after killGraceMs for a child that ignores TERM; whole group gone', async () => {
+  const m = mk('term_ignore', { killGraceMs: 300 }); let pid; const t0 = Date.now(); const r = await turn(m.a, 'x', { timeoutMs: 300, onSpawn: (p) => { pid = p.pid; } });
+  assert.equal(r.status, 'timeout'); assert.ok(Date.now() - t0 >= 550, 'waited the grace'); await sleep(100); assert.equal(groupAlive(pid), false);
+});
+await t('a multi-byte character split across stdout chunks is decoded intact', async () => {
+  const r = await turn(mk('utf8').a, 'CHALLENGE:u8'); assert.equal(r.status, 'completed'); assert.equal(r.text, `ANSWER-${sha('u8').slice(0, 8)} \u00e9\u20ac\u{1F600}`);
 });
 const deadPid = await new Promise((res) => { const c = spawn(process.execPath, ['-e', '0'], { detached: true, stdio: 'ignore' }); c.on('close', () => res(c.pid)); });
 const liveChild = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { detached: true, stdio: 'ignore' }); process.on('exit', () => { try { process.kill(-liveChild.pid, 'SIGKILL'); } catch {} });

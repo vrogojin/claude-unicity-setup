@@ -27,7 +27,7 @@ async function handle(m) {
   const p = m.params || {}; const ok = (result) => send({ id: m.id, result }); const bad = (code, message) => send({ id: m.id, error: { code, message } });
   log({ ev: m.method, sessionId: p.sessionId, caps: m.method === 'initialize' ? p.clientCapabilities : undefined, promptLen: m.method === 'session/prompt' ? JSON.stringify(p.prompt).length : undefined });
   const c = ctl();
-  if (m.method === 'initialize') return ok({ protocolVersion: 1, agentCapabilities: { loadSession: c.mode === 'noload' ? false : true, promptCapabilities: {}, mcpCapabilities: { http: true, sse: true } }, authMethods: [] });
+  if (m.method === 'initialize') return ok({ protocolVersion: c.mode === 'badproto' ? 2 : 1, agentCapabilities: { loadSession: c.mode === 'noload' ? false : true, promptCapabilities: {}, mcpCapabilities: { http: true, sse: true } }, authMethods: [] });
   if (m.method === 'session/cancel') { cancelled.add(p.sessionId); log({ ev: 'cancel-seen' }); return; }
   const st = load();
   if (m.method === 'session/new') { if (c.mode === 'auth') return bad(-32000, 'API key is missing or not configured.'); const id = `ses_${randomUUID()}`; st[id] = { segs: [] }; save(st); return ok({ sessionId: id }); }
@@ -36,6 +36,7 @@ async function handle(m) {
     if (c.mode !== 'noreplay') for (const g of st[p.sessionId].segs) chunk(p.sessionId, g.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk', g.text);
     return ok({});
   }
+  let ans;
   if (m.method === 'session/prompt') {
     const sid = p.sessionId; if (!st[sid]) return bad(-32602, 'session not found');
     const text = (p.prompt || []).map((x) => x.text || '').join('');
@@ -47,7 +48,17 @@ async function handle(m) {
     if (mode === 'crash_after_update') { await sleep(20); process.exit(1); }
     if (mode === 'garbage') { process.stdout.write('not json at all\n{"jsonrpc":"2.0"}\n[1,2]\n{"id":9999,"result":{}}\n'); }
     if (mode === 'oversized') { process.stdout.write('x'.repeat(9 * 1024 * 1024)); return; }
-    if (mode === 'hang') return;                          // never answers, ignores session/cancel
+    if (mode === 'hang') return;
+    if (mode === 'utf8split') {   // one agent_message_chunk frame written in two raw writes that split a multi-byte character
+      ans = 'h\u00e9llo \u20ac\u{1F600}'; const b = Buffer.from(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ans } } } }) + '\n');
+      const cut = b.indexOf(Buffer.from('\u20ac')) + 1; process.stdout.write(b.subarray(0, cut)); await sleep(60); process.stdout.write(b.subarray(cut));
+      sess.segs.push({ role: 'agent', text: ans }); save(st); return ok({ stopReason: 'end_turn' });
+    }
+    if (mode === 'perm_then_error') {   // asks for permission (so it was acting on the prompt), then fails the request
+      const rid = `perm${Math.random()}`;
+      await new Promise((r) => { waiters.set(rid, r); send({ id: rid, method: 'session/request_permission', params: { sessionId: sid, toolCall: { toolCallId: 't2', title: 'write file', kind: 'edit' }, options: [] } }); });
+      return bad(-32603, 'tool failed');
+    }                          // never answers, ignores session/cancel
     if (mode === 'cancel_ok') { for (let i = 0; i < 400 && !cancelled.has(sid); i++) await sleep(25); return ok({ stopReason: 'cancelled' }); }
     if (mode === 'permission') {
       const rid = `perm${Math.random()}`;
@@ -63,7 +74,6 @@ async function handle(m) {
       log({ ev: 'fs-response', error: reply.error?.code });
     }
     if (c.delayMs) await sleep(c.delayMs);
-    let ans;
     if (mode === 'huge') { ans = 'A'.repeat(1024); for (let i = 0; i < 600; i++) chunk(sid, 'agent_message_chunk', ans); }
     else {
       const m2 = text.match(/CHALLENGE:(\S+)/); ans = m2 ? `ANSWER-${createHash('sha256').update(m2[1]).digest('hex').slice(0, 8)}` : (mode === 'empty' ? '' : 'ok');
