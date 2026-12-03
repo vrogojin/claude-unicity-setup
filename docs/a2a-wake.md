@@ -190,9 +190,9 @@ These are pilot numbers on one host with localhost relay latency — not a produ
 recipient tag, so the recipient check is wrap-level. `ambiguous` items need an operator decision by design. Claude Channels were evaluated from docs only.
 Codex tests are pinned to 0.163.0 and Claude to 2.1.322; re-run the live gate after upgrading either.
 
-**Spool size.** The per-message cost of the worker is a stat pass over the inbox directory (about 10 us per record, cached parses, no JSON parse of settled history),
+**Spool size.** The per-message cost of the worker is a stat pass over the inbox directory (about 10 us per record, cached parses, no JSON parse of settled inbox history; the outbox pump also stat-scans every pump and fully re-parses every 30th),
 so it still grows linearly with the number of records kept: fine for a few thousand, slow for 100k. The O(active) fix (active-set markers, so scans read only live
-records) is planned for v1.1.1. `maxPerPeerPerMin` is counted in memory from the turns this worker started: it resets when the worker restarts. Measure with
+records) is planned for v1.1.1. `maxPerPeerPerMin` is counted in memory from the turns this worker started (a turn whose harness never started, e.g. busy, does not count): it resets when the worker restarts, and it is per worker, so N session keys on one project multiply the limit. Measure with
 `node test/a2a-scale-bench.mjs --n 1000,10000` (not in CI); `test/a2a-scale.test.mjs` asserts the parse counters (`Inbox.io`).
 
 ## Threads

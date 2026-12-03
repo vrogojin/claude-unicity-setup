@@ -28,8 +28,8 @@ export function historyRecord(i, kind = 'replied') {
 // Default mix per 100 records: 88 replied, 5 receipt, 3 skipped, 2 finished replies, 2 redacted.
 const mixKind = (i) => { const m = i % 100; return m < 88 ? 'replied' : m < 93 ? 'receipt' : m < 96 ? 'skipped' : m < 98 ? 'finishedReply' : 'redacted'; };
 
-// opts: n (history size), kinds (override: i -> kind), maxPerPeerPerMin. -> { project, ib, queue, worker(), history }
-export function scaleProject(base, { n = 0, kinds = mixKind, maxPerPeerPerMin } = {}) {
+// opts: n (history size), kinds (override: i -> kind), maxPerPeerPerMin, outboxSent (settled outbox history), outboxPending (not-yet-due pending outbox records), threads (thread.enabled). -> { project, ib, queue, worker(), history }
+export function scaleProject(base, { n = 0, kinds = mixKind, maxPerPeerPerMin, outboxSent = 0, outboxPending = 0, threads = false } = {}) {
   const project = join(base, 'project'); const ws = join(base, 'ws');
   mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); mkdirSync(ws, { recursive: true });
   cpSync(join(REPO, 'claude_conf', 'hooks'), join(project, '.claude', 'hooks'), { recursive: true });
@@ -40,9 +40,14 @@ export function scaleProject(base, { n = 0, kinds = mixKind, maxPerPeerPerMin } 
   const reg = (...a) => execFileSync('bash', [join(project, '.claude/hooks/agent-registry.sh'), ...a], { encoding: 'utf-8', env: process.env });
   reg('upsert-pending', '--pubkey', PEER, '--name', 'peer-bee', '--intro', 'hi'); reg('authorize', PEER, 'chat');
   writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ version: 1, enabled: true, harness: 'claude', workspace: ws, session: 'a2a-scale', timeoutSec: 30, sweepSec: 3600, backoffSec: [0.01], replyBackoffMs: 10,
-    ...(maxPerPeerPerMin ? { maxPerPeerPerMin } : {}), claude: { bin: join(HERE, 'fake-claude.mjs'), projectsDir: join(base, 'projects') } }));
+    ...(maxPerPeerPerMin ? { maxPerPeerPerMin } : {}), ...(threads ? { thread: { enabled: true } } : {}), claude: { bin: join(HERE, 'fake-claude.mjs'), projectsDir: join(base, 'projects') } }));
   const ib = new Inbox(inboxRootFor(project));
   for (let i = 0; i < n; i++) { const r = historyRecord(i, kinds(i)); writeFileSync(ib.path(r.id), JSON.stringify(r)); }
+  mkdirSync(ib.dirs.outbox, { recursive: true });
+  for (let i = 0; i < outboxSent + outboxPending; i++) {
+    const id = hexId('0', i + 1).slice(32); const sent = i < outboxSent;
+    writeFileSync(join(ib.dirs.outbox, `${id}.json`), JSON.stringify({ v: 1, id, state: sent ? 'sent' : 'pending', kind: 'plain', to: PEER, attempts: sent ? 1 : 0, nextAttemptAt: sent ? 0 : Date.now() + 3600000, createdAt: new Date(T0 + i * 1000).toISOString(), text: 'x' }));
+  }
   let seq = 0;
   // A queued wake message exactly as daemon + classifier leave it (put, classified, queued).
   const queue = (text = 'hello') => {

@@ -680,7 +680,7 @@ applies that value to everyone, so older configs keep their meaning).
 | `contMaxPerWindow` per `contWindowSec` 600 (gap-recovery follow-ups only) | 20 | 120 | recovery storms |
 | store per-author bytes (`storeAuthorMaxBytes`) | 8 MB (64 MB total across all unauthorized authors) | 512 MB (2 GB global cap) | disk exhaustion |
 | `serveMaxPerReqPerTidSec` | 5 | 5 | per-requester spacing |
-| worker `maxPerPeerPerMin` (woken turns; DEFERS, never drops; counted in memory, resets on worker restart) | n/a: unauthorized senders never wake the worker | 60 | wake floods / model cost |
+| worker `maxPerPeerPerMin` (turns the harness started; DEFERS, never drops; counted in memory, resets on worker restart) | n/a: unauthorized senders never wake the worker | 60 | wake floods / model cost |
 
 **Registry reads.** The admission limits above are looked up in one registry snapshot (a single `list authorized` call per 10 s TTL). If a
 refresh fails, the last good snapshot keeps being served (stale-while-error) for up to 10 minutes, then the registry is treated as empty
