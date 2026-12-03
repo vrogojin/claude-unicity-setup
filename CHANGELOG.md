@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+* **Interactive Codex wake (C2), opt-in, hermetic tests only, not yet verified against a real Codex.** New `codex-session` worker harness: an
+  authorized DM puts a pointer-only message into the bound Codex thread's queue on the shared Codex App Server daemon (`thread/queue/add` with
+  `threadId` + `clientUserMessageId` only; never `turn/start|steer|interrupt`, never override fields, approvals never answered, version-gated to the pinned
+  0.163.0). The session reads/answers through the new stdio MCP server `lib/a2a-mcp.mjs`, authenticated by Codex's own turn metadata (thread id, turn id) plus a
+  per-message nonce. Register inside the session with `a2a-bridge.sh register --harness codex` (or `a2a-wake.sh enable --harness codex-session`); doctor rows
+  added. Wire, ledger stages and reply path unchanged. Design, risks, prior art: [`docs/a2a-codex-session.md`](docs/a2a-codex-session.md). Live gate:
+  `test/a2a-codex-session-live.mjs` (not in CI, not yet run).
+
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 
 Upgrade with **[`docs/a2a-upgrade.md`](docs/a2a-upgrade.md)**: snapshot, stop every supervisor/worker/daemon, pull, `setup.sh`, verify,

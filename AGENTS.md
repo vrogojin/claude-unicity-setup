@@ -27,6 +27,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-worker.mjs` | wake worker: drain/dispatch/reply, outbox pump, thread tick (per-message history scans go through the cached `scanInbox`, never `Inbox.list` (`recover()`/`rollbackToManual` still do one full `list` per start); scan records are shared read-only objects, write via `inbox.update`; `Inbox.io` counts inbox and outbox parses/dirents); `Worker`, `loadWakeConfig`, `workspaceRuleViolation`, `rollbackToManual`; run by `a2a-wake.sh`/bridge, read by doctor | a2a-wake.md, a2a-threads.md |
 | `a2a-adapters/{claude,codex,session}.mjs` | one harness each (`ClaudeAdapter`, `CodexAdapter`, `SessionAdapter`, `validateConfig`); `prompt.mjs` builds the untrusted-text-fenced prompt (`buildPrompt`, `THREAD_RULES`); loaded by the worker | a2a-wake.md, a2a-bridge.md |
 | `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
+| `a2a-adapters/codex-session.mjs`, `a2a-codex-lib.mjs`, `a2a-ws.mjs`, `a2a-mcp.mjs` | interactive Codex wake: adapter (queue/add pointer, look-before-send, retract), RPC client with a hard method allow-list + version gate, delivery records + MCP-side auth, dependency-free unix-socket WebSocket client, stdio MCP server (`a2a_read/reply/ack`); registered via `a2a-bridge.mjs register --harness codex`; never add `turn/start`/override fields or answer approvals | a2a-codex-session.md |
 | `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
 | `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
 | `a2a-doctor.mjs` | READ-ONLY health report (`--project`, exit 0/4/3); never writes or prints bodies | a2a-wake.md |
@@ -80,7 +81,7 @@ bash test/ci-macos-emulation/run-ci.sh       # CI steps under bash 3.2 / BSD use
 node lib/a2a-doctor.mjs --project .          # read-only A2A health
 ```
 
-Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`. Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
+Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`, `test/a2a-codex-session-live.mjs` (opt-in, needs a disposable CODEX_HOME). Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
 suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`.
 
 **CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists

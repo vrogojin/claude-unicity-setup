@@ -85,6 +85,7 @@ jobs:
         run: |
           node test/a2a-bridge.test.mjs
           node test/a2a-bridge-races.test.mjs
+          node test/a2a-codex-session.test.mjs
 
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |

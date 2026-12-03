@@ -1,0 +1,98 @@
+# A2A: waking an interactive Codex session (C2)
+
+Status: **implemented and hermetically tested; NOT verified against a real Codex yet.** The opt-in live gate
+(`test/a2a-codex-session-live.mjs`) exists but has not been run. Until it passes, treat this path as unproven. Design inputs: the
+Stage 0 spike (Codex 0.163.0 pin and 0.173.0), the research reports, and [`a2a-codex-handoff.md`](a2a-codex-handoff.md) item C2.
+
+Nothing changes on the wire, in `classify-inbound.sh`, the registry, the spool, the ledger stages or the reply path. The worker owns ordering,
+dedup, retries, receipts and the reply; this adds one more worker adapter (`codex-session`) plus a small MCP server the session answers through.
+
+## How it works
+
+```
+peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)──▶ Codex App Server daemon ──▶ the user's Codex session (TUI)
+                                │  thread/queue/add {threadId, clientUserMessageId, pointer}        │ (queue drains when the thread is idle,
+                                │                                                                   │  after the human's turn when busy)
+                                ◀── a2a_read / a2a_reply (A2A MCP server, authenticated) ───────────┘
+                                └─ outbox ─▶ relay-confirmed a2a.reply
+```
+
+1. **Attach**: the session must be on the shared Codex App Server daemon (plain `codex` auto-starts it; control socket
+   `$CODEX_HOME/app-server-control/app-server-control.sock`). A managed launch (`codex --remote unix://PATH`) works the same with
+   `--socket PATH`. A session started with `--no-daemon` cannot be reached (spike S7).
+2. **Register** (run inside the session): `bash .claude/hooks/a2a-bridge.sh register --harness codex` (same as
+   `a2a-wake.sh enable --harness codex-session`). It reads `CODEX_THREAD_ID` (or `--thread-id`), connects to the daemon, and fails closed unless
+   the daemon is on the pinned version and the thread is **loaded, non-ephemeral and not in error** (the loaded list also holds an ephemeral title thread, so
+   a thread is never auto-picked). It writes the registry entry (`harness: codex`, `threadId`, `socket`, no key material) and
+   `a2a-wake.json` (`harness: codex-session`), starts the bridge (which supervises the project's daemon and worker as for Claude), and prints the MCP
+   server block to add to the session's Codex config. **It never edits the Codex config.** Roll back with `a2a-bridge.sh unregister`.
+3. **Wake**: for each authorized message the adapter stores the prompt (0600, read by the MCP server), creates a create-once delivery record, and
+   sends `thread/queue/add` with exactly `threadId`, `clientUserMessageId` (derived from the message id and delivery cycle) and one text input: a
+   **pointer** (8 hex of the sender's public key, message id, per-delivery nonce, fixed instructions). No peer text, name or intro ever enters it.
+4. **Started is observed, not assumed**: queue acceptance is not start. `started` needs our `clientUserMessageId` in a user message of a turn
+   (`thread/read`) or an authenticated `a2a_read`. If nothing starts within `deliveryTimeoutSec` (default 900) the adapter retracts its own queued item
+   (`thread/queue/delete`) and reports a retryable failure (no surprise turn later).
+5. **Answer**: the session calls `a2a_read` then `a2a_reply` (one answer, create-once file), the worker turns it into the normal reply.
+
+### Hard rules (each has a test in `test/a2a-codex-session.test.mjs`)
+
+* The client can only send `initialize`, `thread/loaded/list`, `thread/read`, `thread/queue/add|list|delete`. `turn/start`, `turn/steer`,
+  `turn/interrupt`, `thread/start|resume|fork` and any override field (model, effort, cwd, approval policy, sandbox) are unsendable. Overrides persist in the
+  user's session (spike S4); `turn/start` on a busy thread merges into the human's turn (S3).
+* **Approvals are never answered.** Server requests are counted and ignored; the user's TUI owns them. A pointer turn that needs approval stays pending
+  until the user answers (or the pointer window ends and it is retracted).
+* **Version gate**: the experimental `thread/queue/*` API is used only when the daemon reports exactly the pinned version (`0.163.0`, `codexSession.pinnedVersion`
+  to re-pin after re-verification). Unknown or different versions: `ready()` is not ok, messages stay durable and queued.
+* **One outstanding A2A item per bound session** (`busy` for the next message until the first is answered or closed); later messages keep their order.
+* **Daemon down / session not loaded**: nothing is lost; the worker defers. There is no headless fallback; a headless worker answers only if the owner
+  configures `harness: codex` for that identity.
+* **No duplicate pointer**: a delivery in an unknown state (crash around `queue/add`) is looked up in the thread queue and turns first; only a pointer that
+  provably never reached the daemon is re-sent (new nonce).
+
+## Caller identity (the A2A MCP server)
+
+`CODEX_THREAD_ID` is forgeable by any command the model runs, so it is not trusted. Codex writes `_meta["x-codex-turn-metadata"].{thread_id,turn_id}` into
+every MCP `tools/call` (one MCP process per thread). `lib/a2a-mcp.mjs --project DIR` accepts a call only when the `thread_id` is the registered thread,
+the **per-message nonce** matches the stored hash of the current delivery cycle, and a reply comes from the **turn that read** the message. Every refusal
+returns the same "no such message" text (no oracle). Tools: `a2a_read`, `a2a_reply`, `a2a_ack` (file sharing tools can come later).
+
+Session config (printed by `register`):
+
+```toml
+[mcp_servers.a2a]
+command = "node"
+args = ["<clone>/lib/a2a-mcp.mjs", "--project", "<project>"]
+default_tools_approval_mode = "approve"   # lets the a2a tools run without a prompt (spike S6); limit it to this server only
+```
+
+Isolation scope (owner decision): **sibling agents and prompt-injected peers**, not hostile same-UID processes. A process that can read the spool files and
+open the daemon socket as the same user is outside this model (the daemon socket is full control for unsandboxed same-UID processes; a sandboxed Codex
+command cannot reach it, spike S6).
+
+## Operate
+
+`node lib/a2a-doctor.mjs --project .` shows `codex-session` registration, the adapter's readiness (daemon reachable, version, thread loaded) and
+`codex_pointer_queued_not_started` when a pointer sits in the queue for more than two minutes (long human turn, pending approval, or not attached).
+`a2a-bridge.sh status` lists the Codex session as `codex:<thread8>`. Tests: `node test/a2a-codex-session.test.mjs`. Live gate (not CI, needs a disposable
+`CODEX_HOME`): `node test/a2a-codex-session-live.mjs --i-understand-this-runs-real-codex-turns --codex-home DIR`.
+
+## Risks and what is unverified
+
+| Risk | Handling / status |
+|---|---|
+| `thread/queue/*` is experimental | exact version gate; shapes taken from the 0.163.0 schema and spike logs |
+| A thread with no TUI attached still drains the queue and attachment cannot be detected | conflicts with the owner's earlier default "act only on an attached thread"; **to revisit with the owner** |
+| An approval-needing turn blocks | never answered here; doctor flags it; the pointer is retracted if it never starts |
+| Daemon socket is full control for same-UID unsandboxed processes | out of scope by decision; socket lives in the user's Codex home |
+| 0.173 self-updating daemon can drift from the pin (its update loop survived `daemon stop`; kill by PID) | version gate fails closed |
+| **Unverified**: server-side dedupe of `clientUserMessageId`; ordering when the human types while an item is queued; idle thread unload time; Desktop; daemon start failure; `thread/read` exposing `clientId` on user items in every state; real MCP `_meta` on all versions | the adapter does not rely on server dedupe (local create-once + look-before-send); live gate to confirm the rest |
+| Codex 0.163.0's `thread/read` without `includeTurns` status field names | used `status.type`, as recorded in the spike logs |
+
+## Prior art: reused and rejected
+
+Reused: the Codex App Server protocol and generated schema (JSON-RPC, `thread/loaded/list`, `thread/queue/*`), MCP (stdio) for the session-side tools,
+Warren's idea of attaching to the daemon control socket (but queue, not `turn/start`), Agent Relay's loaded-list ownership check, and this repository's
+`session` adapter, answer files and bridge supervision. The WebSocket client is a ~100-line RFC 6455 implementation on `node:net` (no new dependency; Node's
+global WebSocket cannot dial a unix socket).
+Rejected: agent-bridge (a second App Server writer on the same thread, invisible to the open TUI), tmux/PTY keystroke injection, ACP/Codex SDK for waking,
+`turn/start`/`turn/steer` injection, attestation/agent-identity for caller identity, Codex Desktop private IPC (undocumented, build-specific).

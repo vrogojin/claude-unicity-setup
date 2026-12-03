@@ -30,6 +30,7 @@ bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
 for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
 node test/a2a-worker.test.mjs                 # A2A worker + Claude/Codex adapters (hermetic, fake harnesses)
 node test/a2a-bridge.test.mjs                 # per-host bridge: courier pointer delivery, session adapter, class learning (hermetic)
+node test/a2a-codex-session.test.mjs          # interactive Codex wake: fake App Server (WebSocket JSON-RPC on a unix socket) + MCP handler (hermetic)
 node test/a2a-bridge-live.mjs --count 20      # LIVE bridge gate: real relay + real courier + a disposable idle Claude session; exits 3 if claude is unavailable
 bash .claude/hooks/a2a-bridge.sh register     # run INSIDE an interactive session: join the host bridge so remote peers can wake it; `unregister` = manual
 node test/a2a-transport.test.mjs              # real relay protocol + real DMs: outage/backfill/restart/hostile payloads (no model)
