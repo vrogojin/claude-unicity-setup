@@ -155,14 +155,16 @@ await t('extract: bounded work on hostile text (huge, many links, nested bracket
   const many = extractFromMessage(Array.from({ length: 5000 }, (_, i) => `[l${i}](https://h.example/${i})`).join(' ')); assert.equal(many.links.length, LIMITS.maxLinks);
   extractFromMessage('['.repeat(200000) + '(' .repeat(1000)); extractFromMessage(`[${'a'.repeat(100000)}](https://x)`); extractFromMessage('https://'.repeat(50000)); extractFromMessage(randomBytes(300000).toString('latin1'));
   const huge = extractFromMessage('x'.repeat(LIMITS.maxMessageBytes + 5000)); assert.ok(huge.warnings.some((w) => w.includes('truncated')));
+  extractFromMessage(`[a](${'x'.repeat(2040)}\n`.repeat(500)); extractFromMessage(`[a](${'x'.repeat(2040)} ${'y'.repeat(190)}\n`.repeat(400));   // unclosed links: no polynomial backtracking
   assert.ok(Date.now() - t0 < 5000, 'hostile input must not take long');
+  assert.deepEqual(extractFromMessage('[t](https://h.example/a "title") [u](<https://h.example/b c>) [v](https://h.example/c )').links.map((l) => l.url), ['https://h.example/a', 'https://h.example/c'], 'titles still parse; a destination with a space is not a valid URL');
   assert.deepEqual(extractFromMessage(null).links, []); assert.deepEqual(extractFromMessage('').manifests, []);
 });
 await t('summarize never exposes the key or the token and cleans untrusted strings', () => {
-  const m = man([pub({ policy: 'encrypted', enc: encOf(), auth: { type: 'bearer', token: 'SUPERSECRETTOKEN' }, note: 'n\u202ee\u001b[31m', name: 'a.txt', url: 'https://h.example/f?X-Sig=SECRETSIG', vendor: 1 })], { x: 1, interpret: 'do\u0000 this\u202e' });
+  const m = man([pub({ policy: 'encrypted', enc: encOf(), auth: { type: 'bearer', token: 'SUPERSECRETTOKEN' }, note: 'n\u202ee\u001b[31m', role: 'r\u001b[2J\u202e', name: 'a.txt', url: 'https://h.example/f?X-Sig=SECRETSIG', vendor: 1, 'k\u001b\u202e': 2 })], { x: 1, interpret: 'do\u0000 this\u202e' });
   const s = summarize(ok(m).value); const text = JSON.stringify(s);
   assert.ok(!text.includes('SUPERSECRETTOKEN') && !text.includes(m.files[0].enc.key) && !text.includes('SECRETSIG')); assert.ok(!/[\u202e\u001b\u0000]/.test(text));
-  assert.deepEqual(s.extra_keys, ['x']); assert.deepEqual(s.files[0].extra_keys, ['vendor']); assert.equal(s.files[0].auth.has_token, true);
+  assert.deepEqual(s.extra_keys, ['x']); assert.deepEqual(s.files[0].extra_keys, ['vendor', 'k  ']); assert.equal(s.files[0].role, 'r [2J '); assert.equal(s.files[0].auth.has_token, true);
 });
 await t('composeMarkdown: link + fenced manifest that extracts back to the same manifest', () => {
   const m = ok(man([pub({ name: 'we[ird](x).png', url: 'https://h.example/a b.png'.replace(' ', '%20'), note: 'a `note`' }), pub({ policy: 'encrypted', enc: encOf() })])).value;

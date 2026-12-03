@@ -90,5 +90,11 @@ await t('64 MiB streams through encrypt and decrypt with bounded memory and corr
   const growthMiB = (peak - baseline) / 1048576; console.log(`        peak growth ${growthMiB.toFixed(1)} MiB for ${SIZE / 1048576} MiB`);
   assert.ok(growthMiB < 32, `memory grew ${growthMiB.toFixed(1)} MiB: not streaming`);
 });
+await t('the largest chunk a peer may declare (16 MiB) fed in small socket-sized pieces stays linear (no per-write re-concatenation)', async () => {
+  const key = newKey(); const chunk = LIMITS.chunkMax; const plain = randomBytes(2 * chunk + 12345); const t0 = Date.now();
+  const ct = await enc(plain, key, chunk, Math.ceil(plain.length / 16384)); const back = await dec(ct, key, chunk, 16384);
+  assert.ok(back.equals(plain)); const ms = Date.now() - t0; console.log(`        ${ms} ms for ${(plain.length / 1048576).toFixed(0)} MiB in 16 KiB pieces`);
+  assert.ok(ms < 10000, `took ${ms} ms: quadratic buffering`);
+});
 
 done();
