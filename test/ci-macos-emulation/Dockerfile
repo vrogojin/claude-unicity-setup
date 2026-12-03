@@ -2,7 +2,7 @@
 # It is an approximation (musl/busybox, not Darwin) — it catches the portability class that has bitten this repo, not everything.
 FROM bash:3.2 AS b32
 FROM alpine:3.20
-RUN apk add --no-cache nodejs jq git ncurses-libs
+RUN apk add --no-cache nodejs jq git ncurses-libs curl
 COPY --from=b32 /usr/local/bin/bash /opt/bash3/bash
 RUN ln -sf /opt/bash3/bash /bin/bash && ln -sf /opt/bash3/bash /usr/local/bin/bash && /bin/bash --version | head -1
 # tools macOS does not have must be ABSENT (not stubbed): scripts probe them with `command -v`

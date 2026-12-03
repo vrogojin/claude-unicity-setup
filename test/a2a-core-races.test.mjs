@@ -10,7 +10,7 @@ import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor, bootId, lockWatchSize } from '../lib/a2a-inbox.mjs';
-import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
+import { claimOutbox, outboxClaimable } from '../lib/a2a-thread-runtime.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ClaudeAdapter, groupAlive } from '../lib/a2a-adapters/claude.mjs';
 import { FenceError } from '../lib/a2a-inbox.mjs';
@@ -270,10 +270,60 @@ await t('a dead same-host holder is reclaimed immediately regardless of the reco
   writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: deadPid(), host: hostname(), t: Date.now() + 86400000, token: 'gone' }));
   let ran = false; ib.withLock('rec-dead', () => { ran = true; }, { timeoutMs: 2000 }); assert.equal(ran, true);
 });
-await t('a holder watched unchanged for hardStaleMs of MONOTONIC time is reclaimed even though its wall age looks fresh', () => {
-  const ib = new Inbox(join(TMP, 'lk3')); const dir = join(ib.dirs.locks, 'rec-wedged.lock'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'wedged' }));
-  let ran = false; ib.withLock('rec-wedged', () => { ran = true; }, { timeoutMs: 3000, hardStaleMs: 300 }); assert.equal(ran, true);
+await t('liveHolderStaleMs: a LIVE holder watched unchanged for that long (monotonic) is reclaimed', () => {
+  const ib = new Inbox(join(TMP, 'lk3b')); const dir = join(ib.dirs.locks, 'rec-wedged2.lock'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), t: Date.now(), token: 'wedged2' }));
+  const t0 = performance.now(); let ran = false; ib.withLock('rec-wedged2', () => { ran = true; }, { timeoutMs: 3000, liveHolderStaleMs: 400 });
+  assert.equal(ran, true); assert.ok(performance.now() - t0 >= 350, 'not before the observation window');
+});
+// Round 15 (Astra round-13 HIGH): round 13 still stole a live same-host holder after 2 s of an unchanged token once its wall age passed
+// absoluteStaleMs (1 h). A live holder (pid alive, same boot, same process start) is now never reclaimed on clock evidence at all.
+const withSkewSync = (ms, fn) => { const real = Date.now; Date.now = () => real() + ms; try { return fn(); } finally { Date.now = real; } };
+await t('a LIVE same-host holder whose owner time is 2 h old (or our clock 2 h ahead) is NOT stolen after 2 s of observation', () => {
+  const ib = new Inbox(join(TMP, 'lk4'));
+  const plant = (name, t) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), t, token: `live-${name}` })); return dir; };
+  const d1 = plant('rec-old', Date.now() - 2 * 3600000); let ran = false;
+  assert.throws(() => ib.withLock('rec-old', () => { ran = true; }, { timeoutMs: 3000 }), /lock timeout/); assert.equal(ran, false); assert.ok(existsSync(d1));
+  const d2 = plant('rec-skew', Date.now());
+  assert.throws(() => withSkewSync(2 * 3600000, () => ib.withLock('rec-skew', () => { ran = true; }, { timeoutMs: 3000 })), /lock timeout/); assert.equal(ran, false); assert.ok(existsSync(d2));
+  // observation accumulated across calls still does not reach the 5-min live-holder window
+  assert.throws(() => ib.withLock('rec-old', () => { ran = true; }, { timeoutMs: 300 }), /lock timeout/); assert.equal(ran, false);
+});
+if (process.platform === 'linux') {
+  await t('pid reuse on the SAME boot: an owner whose recorded process start differs from the live pid\'s is dead → reclaimed at once', () => {
+    const ib = new Inbox(join(TMP, 'lk5')); const dir = join(ib.dirs.locks, 'rec-reused.lock'); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), st: 'lx:1', t: Date.now(), token: 'reused' }));
+    let ran = false; ib.withLock('rec-reused', () => { ran = true; }, { timeoutMs: 1000 }); assert.ok(ran, 'reclaimed at once (the timeout is shorter than any observation window)');
+    let rec = null; ib.withLock('rec-own-st', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'rec-own-st.lock', 'owner'), 'utf-8')); });
+    assert.match(String(rec.st), /^lx:\d+$/, 'the owner records its process start');
+    const d2 = join(ib.dirs.locks, 'rec-same-st.lock'); mkdirSync(d2, { recursive: true });
+    writeFileSync(join(d2, 'owner'), JSON.stringify({ ...rec, token: 'same-st' }));
+    assert.throws(() => ib.withLock('rec-same-st', () => {}, { timeoutMs: 300 }), /lock timeout/, 'a matching process start is a live holder');
+  });
+}
+await t('an OWNERLESS old lock is reclaimed by a caller using 250 ms timeouts over successive calls (observation persists, counted from first sight)', () => {
+  const ib = new Inbox(join(TMP, 'lk6')); const dir = join(ib.dirs.locks, 'thread-x.lock'); mkdirSync(dir, { recursive: true });
+  const old = new Date(Date.now() - 3600000); utimesSync(dir, old, old);
+  const t0 = performance.now(); let ran = false; let calls = 0;
+  while (!ran && calls < 40) { calls++; try { ib.withLock('thread-x', () => { ran = true; }, { timeoutMs: 250 }); } catch (e) { if (!/lock timeout/.test(e.message)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } }
+  const dt = performance.now() - t0; assert.ok(ran, `never reclaimed after ${calls} calls`); assert.ok(dt >= 1800, `reclaimed after ${Math.round(dt)} ms (want >= ~2 s)`);
+});
+await t('ownerless observation does not carry over to a NEW ownerless incarnation of the same lock (another holder mid-acquire)', () => {
+  const ib = new Inbox(join(TMP, 'lk7')); const dir = join(ib.dirs.locks, 'rec-inc.lock'); mkdirSync(dir, { recursive: true });
+  // our clock 2 h ahead: every wall-clock check passes, only the monotonic observation of THIS incarnation protects it
+  withSkewSync(2 * 3600000, () => assert.throws(() => ib.withLock('rec-inc', () => {}, { timeoutMs: 1500 }), /lock timeout/, 'observed for 1.5 s'));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);                       // first sight is now > 2 s ago
+  rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });   // released; a NEW holder is between mkdir and its owner write
+  let ran = false;
+  assert.throws(() => withSkewSync(2 * 3600000, () => ib.withLock('rec-inc', () => { ran = true; }, { timeoutMs: 500 })), /lock timeout/, 'the fresh incarnation was stolen at once (observation carried over)');
+  assert.equal(ran, false);
+});
+await t('cross-host holder: unchanged rule — wall age >= staleMs (30 s) plus ~2 s of observation; a younger one is respected', () => {
+  const ib = new Inbox(join(TMP, 'lk8'));
+  const plant = (name, age) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 1, host: 'some-other-host.invalid', t: Date.now() - age, token: `x-${name}` })); return dir; };
+  plant('xh-old', 60000); let t0 = performance.now(); let ran = false; ib.withLock('xh-old', () => { ran = true; }, { timeoutMs: 6000 });
+  const dt = performance.now() - t0; assert.ok(ran && dt >= 1800, `old cross-host lock reclaimed after ${Math.round(dt)} ms`);
+  plant('xh-young', 10000); ran = false; assert.throws(() => ib.withLock('xh-young', () => { ran = true; }, { timeoutMs: 2500 }), /lock timeout/); assert.equal(ran, false);
 });
 
 console.log('\n── 7. an admit error never dispatches a thread message ungated ──');
@@ -281,7 +331,7 @@ await t('admit throws / returns the thread_error fallback → held with backoff 
   const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ad1', 'hello'));
   const w = mkWorker(P); await w.start();
   w.tcchain = Promise.resolve(); let mode = 'throw';
-  w.threads = { isThreadRecord: () => true, admit: () => { if (mode === 'throw') throw new Error('boom'); if (mode === 'fallback') return { action: 'plain', flags: ['thread_error'] }; return { action: 'plain', flags: [] }; }, release: () => false, hasReplyPin: () => false, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
+  w.threads = { isThreadRecord: () => true, admit: () => { if (mode === 'throw') throw new Error('boom'); if (mode === 'fallback') return { action: 'plain', flags: ['thread_error'] }; return { action: 'plain', flags: [] }; }, release: () => false, replyPin: () => null, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
   await w.drain(); let r = P.ib.get(id);
   assert.equal(r.state, 'queued'); assert.ok(r.nextAttemptAt > Date.now(), 'backoff set'); assert.equal(P.invokes(), 0); assert.ok(r.events.some((e) => e.stage === 'defer:thread_admit_error'));
   mode = 'fallback'; P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; }); await w.drain();
@@ -306,7 +356,7 @@ console.log('\n── 9. a persistent thread-admit fault ends in `review` (bound
 await t('10 admit errors → review/thread_admit_error (never dispatched, never dropped); admitErrs does not leak; doctor flags it', async () => {
   const P = mkProject(); P.ctl({}); const id = queue(P, 1, env('ae1', 'hello')); const id2 = queue(P, 2, env('ae2', 'other'));
   const w = mkWorker(P); await w.start(); w.tcchain = Promise.resolve();
-  w.threads = { isThreadRecord: () => true, admit: () => { throw new Error('corrupt store file'); }, release: () => false, hasReplyPin: () => false, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
+  w.threads = { isThreadRecord: () => true, admit: () => { throw new Error('corrupt store file'); }, release: () => false, replyPin: () => null, prepareReply: () => { throw Object.assign(new Error('x'), { code: 'not_participant' }); }, tick: () => ({}), canSendTo: () => true };
   const doctor = () => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: process.env }); return JSON.parse(r.stdout); };
   await w.drain(); assert.equal(P.ib.get(id).state, 'queued'); assert.ok(w.admitErrs.size >= 1);
   assert.ok(doctor().degraded.some((d) => d.code === 'thread_admit_errors'), 'doctor reports a record held by an admit error (even with a future nextAttemptAt)');
@@ -317,38 +367,63 @@ await t('10 admit errors → review/thread_admit_error (never dispatched, never 
   const dd = doctor().degraded.find((d) => d.code === 'thread_admit_errors'); assert.ok(dd && dd.detail.some((x) => x.endsWith(':review')), JSON.stringify(dd)); w.stop();
 });
 
-console.log('\n── 10. reboot: lock / lease / outbox-claim owners from a previous boot are dead, whatever their pid is now ──');
+console.log('\n── 10. boot id: another boot is judged like another host (never proof of death by itself); the pid is only trusted on an equal boot id ──');
 const withBoot = async (v, fn) => { const o = process.env.A2A_BOOT_ID_OVERRIDE; process.env.A2A_BOOT_ID_OVERRIDE = v; try { return await fn(); } finally { if (o === undefined) delete process.env.A2A_BOOT_ID_OVERRIDE; else process.env.A2A_BOOT_ID_OVERRIDE = o; } };
 await t('bootId(): override wins, empty override = unknown, and the real value is stable', async () => {
   await withBoot('abc', () => assert.equal(bootId(), 'abc')); await withBoot('', () => assert.equal(bootId(), null));
   const a = bootId(); assert.equal(a, bootId()); if (process.platform === 'linux') assert.match(a, /^[0-9a-f-]{36}$/);
 });
-await t('Inbox.withLock: owner records the boot id; a lock whose LIVE pid is from ANOTHER boot is taken at once; same boot / no boot id still waits', async () => {
+await t('Inbox.withLock: owner records the boot id; a lock from ANOTHER boot (live pid) is NOT taken at once: only via the cross-host rule (30 s wall age + own observation); same boot / no boot id still waits', async () => {
   const ib = new Inbox(join(TMP, 'boot-lock'));
-  const plant = (name, boot) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), t: Date.now(), token: 'ghost' })); };
+  const plant = (name, boot, age = 0) => { const dir = join(ib.dirs.locks, `${name}.lock`); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), t: Date.now() - age, token: 'ghost' })); };
   await withBoot('boot-B', () => {
-    plant('rb', 'boot-A'); const t0 = Date.now(); let ran = false; ib.withLock('rb', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran && Date.now() - t0 < 1500, 'taken immediately');
+    plant('rb', 'boot-A'); assert.throws(() => ib.withLock('rb', () => {}, { timeoutMs: 400, observeMs: 100 }), /lock timeout/, 'a young other-boot owner is not stolen');
+    plant('rb2', 'boot-A', 60000); let ran = false; const t0 = performance.now(); ib.withLock('rb2', () => { ran = true; }, { timeoutMs: 20000, observeMs: 500 }); assert.ok(ran, 'old enough: taken after the observation window'); assert.ok(performance.now() - t0 >= 400, 'not at once');
     plant('rs', 'boot-B'); assert.throws(() => ib.withLock('rs', () => {}, { timeoutMs: 300 }), /lock timeout/);
     plant('rn', null); assert.throws(() => ib.withLock('rn', () => {}, { timeoutMs: 300 }), /lock timeout/);
     let rec = null; ib.withLock('ro', () => { rec = JSON.parse(readFileSync(join(ib.dirs.locks, 'ro.lock', 'owner'), 'utf-8')); }); assert.equal(rec.boot, 'boot-B');
   });
   await withBoot('', () => { plant('ru', 'boot-A'); assert.throws(() => ib.withLock('ru', () => {}, { timeoutMs: 300 }), /lock timeout/); });   // our own boot id unknown: pid check only (as before)
 });
-await t('lease: a holder from another boot is stolen (acquire) and reported dead (leaseState); the lease records the boot id', async () => {
+await t('lease: a holder from another boot is judged by wall expiry only (live while unexpired, reclaimable once expired); the lease records the boot id', async () => {
   const ib = new Inbox(join(TMP, 'boot-lease')); const lf = join(ib.dirs.leases, 'k.lease');
-  const plant = (boot) => { rmSync(lf, { force: true }); writeFileSync(lf, JSON.stringify({ token: 'old', gen: 3, pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), holder: 'x', expires: Date.now() + 100000 })); };
+  const plant = (boot, exp = Date.now() + 100000) => { rmSync(lf, { force: true }); writeFileSync(lf, JSON.stringify({ token: 'old', gen: 3, pid: process.pid, host: hostname(), ...(boot ? { boot } : {}), holder: 'x', expires: exp })); };
   await withBoot('boot-B', () => {
-    plant('boot-A'); assert.equal(ib.leaseState('k'), 'dead'); const l = ib.acquireLease('k', 'new'); assert.ok(l && l.gen === 4); assert.equal(JSON.parse(readFileSync(lf, 'utf-8')).boot, 'boot-B'); assert.equal(ib.leaseState('k'), 'live');
+    plant('boot-A'); assert.equal(ib.leaseState('k'), 'live', 'unexpired other-boot lease is live'); assert.equal(ib.acquireLease('k', 'new'), null, 'not stolen');
+    plant('boot-A', Date.now() - 1000); assert.equal(ib.leaseState('k'), 'dead'); const l = ib.acquireLease('k', 'new'); assert.ok(l && l.gen === 4); assert.equal(JSON.parse(readFileSync(lf, 'utf-8')).boot, 'boot-B'); assert.equal(ib.leaseState('k'), 'live');
     plant('boot-B'); assert.equal(ib.acquireLease('k', 'n2'), null); plant(null); assert.equal(ib.leaseState('k'), 'live'); assert.equal(ib.acquireLease('k', 'n3'), null);
   });
 });
-await t('claimOutbox: a `sending` claim from another boot is reclaimed at once (no 5-min / 1-h wait); same boot / legacy claim stays owned', async () => {
+await t('claimOutbox: a `sending` claim from another boot is reclaimed only after CLAIM_STALE_MS (no instant steal, pid ignored); same boot / legacy claim with a live pid stays owned', async () => {
   const ib = new Inbox(join(TMP, 'boot-claim'));
-  const mk = (id, claimBoot) => { ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now(); o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (claimBoot) o.claimBoot = claimBoot; return o; }); };
+  const mk = (id, claimBoot, age = 0) => { ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now() - age; o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (claimBoot) o.claimBoot = claimBoot; return o; }); };
   await withBoot('boot-B', () => {
-    mk('c1'.padEnd(32, '0'), 'boot-A'); const c = claimOutbox(ib, 'c1'.padEnd(32, '0')); assert.ok(c && c.claimToken !== 'old' && c.claimBoot === 'boot-B');
+    mk('c1'.padEnd(32, '0'), 'boot-A'); assert.equal(claimOutbox(ib, 'c1'.padEnd(32, '0')), null, 'a fresh other-boot claim is not stolen');
+    mk('c4'.padEnd(32, '0'), 'boot-A', 130000); const c = claimOutbox(ib, 'c4'.padEnd(32, '0')); assert.ok(c && c.claimToken !== 'old' && c.claimBoot === 'boot-B', 'after CLAIM_STALE_MS (120 s)');
     mk('c2'.padEnd(32, '0'), 'boot-B'); assert.equal(claimOutbox(ib, 'c2'.padEnd(32, '0')), null); mk('c3'.padEnd(32, '0'), null); assert.equal(claimOutbox(ib, 'c3'.padEnd(32, '0')), null);
+    mk('c5'.padEnd(32, '0'), 'boot-B', 130000); assert.equal(claimOutbox(ib, 'c5'.padEnd(32, '0')), null, 'same boot + live pid: kept (HARD limit applies)');
   });
+});
+await t('R24-M6 send claims use the lock rule: a dead sender (zombie / reused pid) keeps no 1 h claim; a live one still does; legacy claims (no claimSt) keep the pid rule', async () => {
+  const ib = new Inbox(join(TMP, 'claim-gone')); const old = 10 * 60000;   // silent for 10 min: beyond CLAIM_STALE_MS, far below CLAIM_HARD_MS
+  const mk = (n, extra) => { const id = n.padEnd(32, '0'); ib.outboxPut({ id, kind: 'thread-msg', to: PEER, convId: 'c', msgId: 'm', body: '{}' }); ib.outboxUpdate(id, (o) => { o.state = 'sending'; o.sendingAt = Date.now() - old; o.claimToken = 'old'; o.claimPid = process.pid; o.claimHost = hostname(); if (bootId()) o.claimBoot = bootId(); Object.assign(o, extra); return o; }); return id; };
+  const legacy = mk('d1', {}); assert.equal(outboxClaimable(ib.outboxGet(legacy)), false, 'legacy claim without claimSt: live pid keeps it');
+  assert.equal(claimOutbox(ib, legacy), null);
+  const dead = mk('d2', { claimPid: 2147483000 }); assert.equal(outboxClaimable(ib.outboxGet(dead)), true, 'dead pid: stale after CLAIM_STALE_MS');
+  if (process.platform !== 'linux') return;   // no /proc: start-time / zombie detection is Linux-only
+  const reused = mk('d3', { claimSt: 'lx:1' }); assert.equal(outboxClaimable(ib.outboxGet(reused)), true, 'reused pid (recorded start differs): not kept for an hour');
+  const c = claimOutbox(ib, reused); assert.ok(c, 'reclaimable'); assert.match(String(c.claimSt), /^lx:\d+$/, 'a new claim records the sender start time'); assert.equal(c.claimPid, process.pid);
+  const live = mk('d4', { claimSt: c.claimSt }); assert.equal(outboxClaimable(ib.outboxGet(live)), false, 'matching start: a live sender');
+  // a ZOMBIE sender: a child that exited but was never reaped by its (still running) parent
+  // `sh`: a background child exits while the shell has exec'd `sleep`, which never wait()s for it (no python3 needed)
+  const zp = spawn('sh', ['-c', 'true & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const zpid = await new Promise((res) => { let b = ''; zp.stdout.on('data', (d) => { b += d; if (b.includes('\n')) res(Number(b)); }); zp.on('error', () => res(NaN)); zp.on('exit', () => res(NaN)); });
+    if (!Number.isInteger(zpid)) throw new Error('zombie test: the sh fixture did not start');
+    const deadline = Date.now() + 10000; let state = ''; while (Date.now() < deadline) { try { const s = readFileSync(`/proc/${zpid}/stat`, 'utf-8'); state = s.slice(s.lastIndexOf(')') + 2)[0]; } catch { break; } if (state === 'Z') break; await new Promise((r) => setTimeout(r, 25)); }
+    assert.equal(state, 'Z', 'zombie fixture never became a zombie');
+    const z = mk('d5', { claimPid: zpid }); assert.equal(outboxClaimable(ib.outboxGet(z)), true, 'zombie sender: stale after CLAIM_STALE_MS');
+  } finally { try { zp.kill('SIGKILL'); } catch {} }
 });
 await t('lockWatch does not grow: entries are dropped when the lock is acquired/released', () => {
   const ib = new Inbox(join(TMP, 'lw')); const base = lockWatchSize();

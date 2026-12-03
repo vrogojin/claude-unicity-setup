@@ -50,9 +50,14 @@ what the procedure below does about it, and what to do if it happens anyway.
 | R11 | **Doctor warnings that are expected**: `wake_not_configured` (you did not opt in), `worker : NOT RUNNING` in manual mode, `restored agent-registry.json` printed by `setup.sh` (it undid an overwrite; investigate the clone). | certain / none | step 5 lists them | no action unless the code is not on the expected list |
 | R12 | **Opting in changes behaviour and costs money**: the wake worker starts real model turns for authorized peers (token cost, writes inside its dedicated workspace); the bridge sends a pointer through a helper turn limited to a single `SendMessage` tool (it runs in the receiver's permission class; with `auto` it goes out through both a prompting and a bypass helper until the class is learned); threads change what an agent must send. | only if you opt in / medium | all three are opt-in, one mode per agent, narrow by design (steps 7+) and fully reversible without deleting the queue | the rollback table |
 | R13 | **Threads wire compatibility**: peers that do not know threads keep working with plain messages, but a legacy peer's messages make a thread-enabled agent ask it to upgrade and refuse state-changing work until it repeats the message in a thread; thread envelopes are limited to 30 000 bytes. | only if you enable threads / low | opt-in; `a2a-thread.sh peer <x> --legacy` records a legacy peer | set `thread.enabled=false` and restart the worker |
-| R14 | **A dead lock holder's reused pid** (same boot) can keep a lock or lease for up to an hour; a hung-but-alive lock holder blocks until killed or the one-hour bound; the bridge lease renewal is still wall-clock based; macOS-only paths (`ps` start token, boot id) are covered by tests but not by a real macOS CI run. | very low / low | documented in `a2a-concurrency-audit.md` ("Residual risks") | `rm` the stale lock only after confirming no process of that identity runs; otherwise wait |
+| R14 | **A hung or reused-pid lock holder.** On Linux a dead holder, a zombie or a reused pid on the same host and boot is reclaimed at once; a hung-but-alive same-host holder keeps its lock until it is killed or a long-lived contender has watched the same owner for 5 min (`liveHolderStaleMs` = 300000; a short-lived CLI cannot accumulate that, so it times out and fails closed). A record from another boot, pid namespace or host is never proven dead by its boot id: it is reclaimed by the cross-host rule (lock: 30 s wall age plus 2 s observation; lease: wall expiry). The timeout error names the holder (`lock timeout: <name> (held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s)`): inspect and, if hung, kill that pid. Residuals: outbox send claims judge a sender by host and boot only (live same-host sender: 1 h, `CLAIM_HARD_MS`; otherwise 120 s, `CLAIM_STALE_MS`); bridge lease renewal is wall-clock based; the macOS-only paths (`ps` start token, boot id) have no real macOS CI run. The rule itself: [`a2a-concurrency-audit.md`](a2a-concurrency-audit.md#lock-and-lease-staleness-rule-canonical-inboxwithlock-acquirelease-leasestate). | very low / low | documented in `a2a-concurrency-audit.md` ("Residual risks") | `rm` the stale lock only after confirming no process of that identity runs; otherwise wait |
 | R15 | **Coreutils differences**: on uutils coreutils (Ubuntu 25.10+) `mkdir` is not exclusive; the shell locks no longer use it. A host whose project directory sits on a filesystem **without hard links** (some FUSE/vboxsf mounts) uses a slower exclusive-create fallback. | low / low | built in; `A2A_FORCE_NO_LINK=1` exercises the fallback | none |
 | R16 | **Disk and permissions**: the spool, `.prev` generations and thread stores grow (retention redacts old bodies hourly); state files are 0600 and dirs 0700 — a backup copied elsewhere keeps the modes only if you use `cp -p`/`cp -a`. | low / low | retention is built in; the snapshot uses `cp -a` | prune old snapshots yourself |
+| R17 | **The merge re-adds template permissions you deliberately removed.** `settings.local.json` permissions are a UNION of yours and the template's: nothing you added is dropped, but a template entry you had removed (for example `Bash(make:*)`, `WebSearch`) comes back. | certain if you removed any / medium | step 5d lists anything dropped; review the file after the upgrade (rule 2: never widen permissions) | remove the entries again and keep a note: the union merge re-adds them on the next upgrade |
+| R18 | **Spool growth under hostile traffic is bounded, not zero.** Unauthorized records are redacted after 7 days (`review`/`quarantined`/quota skeletons: 14) and each body is stored once (a record is about as large as its body); a sender that is not authorized, not the owner and not us gets 200 full records (`A2A_UNAUTH_PER_SENDER`), then body-less skeletons (up to 10x that), then only a counter; the registry keeps at most 500 pending entries, evicting only entries older than a day (`AR_PENDING_MIN_AGE`) and otherwise holding NEW contacts out of the list (ledger `review` / `pending_cap_full`, visible in `a2a-doctor`), so during a flood a genuine new contact waits in the ledger instead of the owner's list. A reserved slice (10% of the slots, `AR_PENDING_RESERVE`; entries older than 1 h, `AR_PENDING_RESERVE_MIN_AGE`) reduces (does not eliminate) the chance that a flood displaces a genuine new contact, and held senders are listed by `a2a-doctor` (`pending_cap_held`, full public key, no bodies) and `agent-registry.sh held`; `authorize <pubkey>` re-evaluates their held messages (`requeue-held <pubkey>` does it alone). Authorized peers, `peer` entries and the owner are not capped. | low / low (disk); medium for a new contact during a flood | the caps above; `a2a-doctor` reports `spool_unauth_quota` (last 7 days) and `spool_bytes` (> 200 MB) | lower the knobs, prune `review` records you have dealt with; never delete non-terminal records |
+| R19 | **A woken Codex turn is sandboxed for writes, not necessarily for reads.** The headless Codex adapter uses `workspace-write`; a turn talked into reading files outside its workspace (for example another project's `identity.json`) could put them in its reply, which is sent automatically. Argued from the sandbox model, **not verified here**. | low / high if it happens | the workspace validator refuses `/`, `$HOME`, the project and any directory that is or sits inside a project; keep the content guard (SIF) on for hosts that run Codex workers; use a dedicated empty workspace | report it; rotate the identity if a secret leaked |
+| R20 | **Impersonation is flagged, not prevented, for look-alike names.** Name comparison is ASCII-case-insensitive; a Unicode look-alike (a Cyrillic `a` in `alice`) is a different name and is not flagged. | low / medium | owner flows show the public key; `authorize`/`deny`/`set-name` refuse a name claimed by more than one entry | always authorize and deny by public key (`/authorize-agent <pubkey>`) |
+| R21 | **Team failover is member-driven and manual, and a remote coordinator can still put keys on our roster while its lease is valid.** Teams created before this release keep working (the legacy roster and task assignees count as members). Only a member that has seen a roster from the live coordinator can take over a lapsed lease (`claim-coord`). Only canonical-key roster tokens are adopted; roster keys cannot receive our broadcasts unless our registry authorizes them by exact key; a held event is replayed only if its sender is still authorized with the right capability (a registry that fails `registry-ok` keeps held events and makes broadcasts return 3 to retry). An award from a coordinator whose lease lapsed is not applied for a third party, so a legitimate award delivered after the lapse is dropped and recovered via `team.snapshot`. Held events are capped at 50 (5 per sender), so a many-sender flood can evict others' entries; entries of a later-denied sender are discarded at the next replay or after 7 days. A claim made while the old lease still looks valid is not held (re-send). Members are only added, never removed. Bids must be plain numbers 0..1000000 and auto-award considers members only. | low / low | `team-status`; `docs/team-coordination.md` section 5.1 | have the coordinator send a heartbeat/snapshot after the upgrade so members learn the roster; re-send an ignored claim |
 
 ## Recovery if something was changed or lost
 
@@ -103,7 +108,7 @@ systemctl --user list-units 'unicity-a2a-*' 2>/dev/null          # systemd units
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"
 node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ" | head -20    # current state (DEGRADED is normal before the upgrade). A clone older than the durable-intake work has no doctor: skip it.
 ```
-Write down: which supervisors exist (systemd units, a `supervise` loop, the host bridge, Claude sessions in `$PROJ`), whether the daemon and worker run, whether `a2a-wake.json` exists (and its `harness`), and the other projects whose daemons use this clone.
+Lines that name **another project's** daemon belong to that project: leave them alone until you upgrade it (the host **bridge** is the exception: it supervises every registered project, see step 2). Write down: which supervisors exist (systemd units, a `supervise` loop, the host bridge, Claude sessions in `$PROJ`), whether the daemon and worker run, whether `a2a-wake.json` exists (and its `harness`), and the other projects whose daemons use this clone.
 On a host where the clone serves **several projects**, upgrade them one after another with steps 1–6, never in parallel.
 
 ### 1. Snapshot (the only way to undo a mistake exactly)
@@ -128,7 +133,8 @@ Undo: nothing to undo (read-only on the project). Delete the snapshot when you n
 Anything that supervises these processes restarts them **within seconds, on the old code**, so stop the supervisors first. Do only the lines that apply to what step 0 found:
 
 ```bash
-# a. the host bridge supervises the daemon AND worker of every registered project:
+# a. the host bridge supervises the daemon AND worker of EVERY registered project (this stops all of them). Upgrade every registered project in
+#    the same maintenance window (steps 1-5 for each) and start the bridge once at step 6, otherwise the others run new code with old hooks:
 bash "$PROJ/.claude/hooks/a2a-bridge.sh" stop            # or: systemctl --user stop unicity-a2a-bridge.service
 # b. systemd units of THIS project (Restart=always):
 systemctl --user stop "unicity-a2a-worker-$KEY.service" "unicity-a2a-daemon-$KEY.service"
@@ -141,10 +147,13 @@ Then stop the daemon itself, **checking first that the pid in the pidfile really
 ```bash
 PID=$(head -1 "$STATE_DIR/sphere-daemon.pid" 2>/dev/null)
 if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-  ps -p "$PID" -o args= | grep -q 'sphere-daemon.mjs' || { echo "STOP: pid $PID is not a sphere-daemon — do NOT run stop; report it"; }
-  node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"
-  n=0; while kill -0 "$PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done      # an old build returns before the process has exited
-  kill -0 "$PID" 2>/dev/null && echo "STOP: daemon $PID still running after 30 s — report it (do not kill it by hand)"
+  if ps -p "$PID" -o args= | grep -q 'sphere-daemon.mjs'; then
+    node "$CLONE/lib/sphere-daemon.mjs" stop --project "$PROJ"
+    n=0; while kill -0 "$PID" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n+1)); done      # an old build returns before the process has exited
+    kill -0 "$PID" 2>/dev/null && echo "STOP: daemon $PID still running after 30 s — report it (do not kill it by hand)"
+  else
+    echo "STOP: pid $PID is not a sphere-daemon — stop was NOT run; do not continue, report it"
+  fi
 fi
 ps -eo pid,args | grep -E '[o]n-dm.sh|[o]n-group-message.sh|[c]lassify-inbound.sh' ; echo "(nothing above = no hook is mid-flight)"
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"        # must say it is not running
@@ -156,7 +165,8 @@ Undo: start the same things again (step 6) — nothing was changed.
 
 ```bash
 git -C "$CLONE" rev-parse --short HEAD                    # the revision you are leaving (for the rollback and your report)
-git -C "$CLONE" checkout main && git -C "$CLONE" pull --ff-only
+git -C "$CLONE" fetch --tags && git -C "$CLONE" checkout main && git -C "$CLONE" pull --ff-only
+node -p "'framework ' + require('$CLONE/package.json').version"   # expect 1.1.0 or later (this document describes the 1.1.0 procedure); the release is also tagged v1.1.0
 git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf      # still MUST print nothing
 git -C "$CLONE" log --oneline -1
 # dependencies: setup.sh installs the SDK only when it is missing, not when versions change
@@ -200,7 +210,7 @@ for f in .claude/hooks/*.sh; do bash -n "$f" || echo "SYNTAX ERROR $f"; done
 
 # 5d. your own settings survived (the template's values win on a conflict; setup also rewrites CLAUDE_NOTIFY_URL and TEAM_SPHERE_HELPER)
 diff <(jq -S .env "$SNAP/settings.json") <(jq -S .env .claude/settings.json)                       # only template-owned keys may differ
-diff <(jq -S .permissions "$SNAP/settings.local.json" 2>/dev/null) <(jq -S .permissions .claude/settings.local.json 2>/dev/null)   # additions only
+jq -n --slurpfile a "$SNAP/settings.local.json" --slurpfile b .claude/settings.local.json '($a[0].permissions // {}) as $o | ($b[0].permissions // {}) as $n | [$o | to_entries[] | select(.value | type == "array") | {list: .key, dropped: (.value - ($n[.key] // []))} | select(.dropped | length > 0)]'   # must print [] : nothing you had was dropped (ordering differences are ignored)
 [ -f "$SNAP/.mcp.json" ] && diff <(jq -S . "$SNAP/.mcp.json") <(jq -S . .mcp.json)                 # only the serena entry may change
 ```
 If any check fails: **stop, do not start anything**, go to Recovery.
@@ -227,7 +237,7 @@ node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok /
 tail -n 15 "$STATE_DIR/sphere-daemon.log"                          # "Daemon running", "Poll cursor", "subscribed on wss://…"; no new errors after the restart
 ```
 Expected: `live watcher true`, last poll `ok=true`. `DEGRADED` with only `wake_not_configured` is fine (R11). Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice, then re-run the doctor. Old errors above the restart line in the log are history (the log is appended to).
-Then **restart the Claude sessions** you closed in step 2, and restart the **other projects' daemons that use this clone** the same way (steps 1–6 for each), one at a time.
+Note: the wake worker re-validates its configuration when it starts; a workspace that the 1.1.0 rules refuse (`/`, `$HOME`, the project or an ancestor, or anything inside or containing another project) shows as `wake_config_invalid` and the worker does not start until you point it at a dedicated directory. Then **restart the Claude sessions** you closed in step 2, and restart the **other projects' daemons that use this clone** the same way (steps 1–6 for each), one at a time.
 Undo: stop it again (step 2); to go back to the old code see the Roll back table.
 
 **You are now upgraded.** Nothing wakes yet: behaviour is the same as before plus durable intake. Everything below is optional and opt-in; run its commands from `cd "$PROJ"` (with `CLAUDE_PROJECT_DIR="$PROJ"` if you are in a session of another project).
@@ -333,6 +343,28 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 
 The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; it is safe to keep.
 
+**SIF guard users (`sif.required=true`):** the guard now treats any non-2xx reply, empty body or verdict-less body as a guard error. A
+misconfigured or unauthenticated guard endpoint therefore quarantines messages (inbound and outbound) instead of silently passing them.
+After upgrading run `printf 'x' | bash .claude/hooks/sif-guard.sh check --direction outbound` and confirm a clean `pass`. Thread sends and plain
+`a2a-send` are now screened too.
+
+## Release verification (1.1.0)
+
+What was run before this release, and what was **not**:
+
+| Check | Result |
+|---|---|
+| Hermetic suites (45 files `test/*.test.*` plus 1 hook test `claude_conf/hooks/test/a2a-session-arm.test.sh` = 46 files; `poller-nip59.test.sh` only wraps `poller-nip59.test.mjs`, and the real-relay `a2a-transport` / `a2a-thread-transport` suites are not in the CI hermetic list; CI runs a subset) | all pass; Ubuntu CI green on every merge; the emulated macOS CI (bash 3.2, strict BSD-like userland, symlinked `TMPDIR`, non-root) passes all steps (re-run after the last fix round; see the release notes of the tag) |
+| Interactive bridge, **live** (real relay process, real helper turns, disposable idle Claude session; claude 2.1.322) | prompting receiver 8/8 exchanges and bypass receiver 6/6, correlated, no duplicate replies |
+| Headless worker, **live** (`test/a2a-live.mjs`: real claude + real codex-cli 0.163.0, private relay, throwaway identities) | gate passed (10 exchanges + a burst of 3) |
+| Thread protocol over a **real relay** (`test/a2a-thread-transport.test.mjs`) | 10/10 scenarios: 3 parties, loss and recovery from the author and from a third participant, unreceipted resend, duplicate and replay, forged participant, size limit, lost-forever with GAP, restart mid-hold, unauthorized recovery |
+| This upgrade document, run verbatim on a real project (steps 0–6) | every command worked; every verification check passed; the daemon came back healthy |
+| Two independent race audits plus Opus reviews | all findings fixed or documented ([`a2a-concurrency-audit.md`](a2a-concurrency-audit.md)) |
+
+**Not verified** (be aware before you rely on them): a real macOS CI run (the hosted macOS runner never started on these merges, so macOS is
+covered by the emulation only); threads with a Codex harness; Codex or mixed Claude/Codex across **separate hosts** (see
+[`a2a-codex-handoff.md`](a2a-codex-handoff.md)); interactive Codex, Codex Desktop and the Dots agent; Windows.
+
 ## 10. Troubleshooting (`a2a-doctor` / `a2a-bridge.sh status` codes)
 
 | Code | Meaning | Fix |
@@ -341,6 +373,7 @@ The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; i
 | `wake_not_configured` / `wake_disabled` / `wake_config_invalid` | wake is off or the config file is wrong (the detail names the field) | fine if intended; otherwise redo step 7 |
 | `intake_hook_pending` / `intake_hook_failures_seen` / `spool_write_failures` / `spool_unreadable` | the intake hook or disk failed at least once (the daemon retries from the spool) | read the detail; `a2a-inbox.mjs rewind <id> received --project .` re-runs a stuck intake record |
 | `outbox_failed` / `outbox_held` | a reply could not be sent (relay), or was held by the outbound content guard | check relay health; held replies need an operator decision |
+| `outbox_guard_unavailable` (doctor degraded entry, report key `guard_outage`; `deferring` counts only pending records) | the outbound guard service was down or timed out while `sif.required` is true; records are deferred with retry (up to `maxGuardDeferrals`, default 20), then held (not a content quarantine) | restore the guard (`printf 'x' \| bash .claude/hooks/sif-guard.sh check --direction outbound` must print `pass`), then `a2a-thread.sh resend` (re-screens and re-arms held thread records) or, for a held PLAIN reply or message, `bash .claude/hooks/a2a-thread.sh resend <outbox-id-or-msg-id>` (hex prefix of at least 6 characters; only a record held as `guard_unavailable` is re-armed, exit 2 for any other state, 3 for an unknown id; the worker then re-screens it). A missing guard script with `sif.required` true (`guard_missing_required`) counts as the same outage: it is deferred and then held as `guard_unavailable`, not quarantined. `release <id> --reviewed` is only for `content_guard_quarantine` records |
 | `worker_not_running` | enabled but nothing consumes the queue | start the unit / `a2a-wake.sh supervise`; queued work is durable |
 | `adapter_not_ready` | harness binary, version, workspace or session is not usable (the detail says which) | install/fix it; for the bridge: `register` from the live session |
 | `queue_stalled` | messages queued, nothing processing | check the worker/bridge status above |

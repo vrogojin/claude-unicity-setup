@@ -1,5 +1,5 @@
 #!/bin/bash
-# pflock.sh — portable advisory file lock (flock(1) when present, atomic mkdir spinlock otherwise).
+# pflock.sh — portable advisory file lock (flock(1) when present, an exclusive-create lock file (bash noclobber) otherwise).
 # Extracted verbatim from agent-registry.sh so the daemon intake hooks (on-dm.sh /
 # on-group-message.sh) get the SAME lock on macOS, where flock(1) does not exist and the old
 # `command -v flock && …` guard silently turned the lock into a no-op (two concurrent hooks then

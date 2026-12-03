@@ -206,12 +206,12 @@ DENV=$(jq -nc '{a2a:"1",kind:"consult.request",id:"defer-14",consult:"c14",area:
 jq -nc --arg b "$DENV" --arg np "$DN" '{body:$b,receivedAt:"2026-01-01T00:00:00Z",npub:$np,unicityName:"d14",kind:"consult.request"}' > "$SD/agent-deferred/$DH/defer-14.json"
 # Redeem → authorizes DH with cap consult → fires the deferred-replay.
 redeem_msg "$DH" "$TIDD" "$SECD" "$DN" | bash "$TICKET" ingest-redeem - >/dev/null 2>&1
-if [ -f "$SD/agent-consult-events/defer-14.json" ] && [ ! -d "$SD/agent-deferred/$DH" ]; then
+if [ -f "$SD/agent-consult-events/${DH:0:16}-defer-14.json" ] && [ ! -d "$SD/agent-deferred/$DH" ]; then
   ok "stashed envelope replayed onto consult queue on ticket-authorize"
 else
   bad "deferred envelope not replayed (#14)"
 fi
-rm -f "$SD/agent-consult-events/defer-14.json"; rm -rf "$SD/agent-deferred/$DH"  # clean our shared-STATE_DIR footprint
+rm -f "$SD/agent-consult-events/${DH:0:16}-defer-14.json"; rm -rf "$SD/agent-deferred/$DH"  # clean our shared-STATE_DIR footprint
 
 echo "== 15. secret NEVER on child (node) argv — piped via stdin only =="
 # Shim `node` on PATH to record every child invocation's argv; the secret-bearing input to
@@ -237,6 +237,131 @@ if [ -s "$SBX/argv.log" ] && grep -aqF "ticket-verify" "$SBX/argv.log" && grep -
 else
   bad "secret leaked onto child node argv"
 fi
+
+echo "== 15b. ticket secrets NEVER on ANY child argv (jq, sha256sum, curl, node) — issue + redeem, v1 + v2 =="
+# Shim every external command that could receive the value and log its FULL argv. The v1 payload build, the v2/v1
+# redeem payload, the redeem envelope and the self-test must pass the secret through the environment or stdin only.
+# a --timeout 0 redeem must have verified + SENT; the only tolerated error is the (expected) missing grant.
+redeem_ok() { grep -q 'redeem sent to' "$1" && ! grep 'ERROR(ticket)' "$1" | grep -qv 'no grant within'; }
+SBIN="$SBX/shimbin"; mkdir -p "$SBIN"; : > "$SBX/argv-all.log"; : > "$SBX/gen-secrets.log"
+for c in jq node sha256sum curl awk tr; do
+  rc="$(command -v $c 2>/dev/null)" || continue
+  { printf '#!/bin/bash\n'; printf 'printf "%%s\\0" "$0" "$@" >> "%s"\n' "$SBX/argv-all.log"; printf 'exec "%s" "$@"\n' "$rc"; } > "$SBIN/$c"; chmod +x "$SBIN/$c"
+done
+# `head` generates the 43-char secrets (issue AND self-test): tee its output so the self-test's own secret can be searched too.
+{ printf '#!/bin/bash\n'; printf 'printf "%%s\\0" "$0" "$@" >> "%s"\n' "$SBX/argv-all.log"
+  printf '"%s" "$@" > "%s/head.out"; r=$?; cat "%s/head.out"; printf "%%s\\n" "$(cat "%s/head.out")" >> "%s"; exit $r\n' "$(command -v head)" "$SBX" "$SBX" "$SBX" "$SBX/gen-secrets.log"; } > "$SBIN/head"; chmod +x "$SBIN/head"
+T15V2="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --caps consult --name shimv2 2>/dev/null)"
+T15V1="$(PATH="$SBIN:$PATH" bash "$TICKET" issue --v1 --caps consult --name shimv1 2>/dev/null)"
+printf '%s' "$T15V2" > "$SBX/t15v2"; printf '%s' "$T15V1" > "$SBX/t15v1"
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v2" --yes --timeout 0 >"$SBX/r15a.out" 2>&1; R15A=$?
+PATH="$SBIN:$PATH" bash "$TICKET" redeem --ticket-file "$SBX/t15v1" --yes --timeout 0 >"$SBX/r15b.out" 2>&1; R15B=$?
+PATH="$SBIN:$PATH" bash "$TICKET" self-test >"$SBX/r15c.out" 2>&1; R15C=$?
+S15V2="$(secret_of "$T15V2")"; S15V1="$(v1_secret_of "$T15V1")"
+# every generated 43-char secret (issue v2, issue v1, self-test v2)
+S15GEN="$(grep -E '^[A-Za-z0-9]{43}$' "$SBX/gen-secrets.log" | sort -u)"
+[ "$R15C" -eq 0 ] && grep -q 'self-test OK' "$SBX/r15c.out" && ok "self-test succeeded under the argv shims" || bad "self-test did not succeed (rc=$R15C): $(head -c 200 "$SBX/r15c.out")"
+redeem_ok "$SBX/r15a.out" && ok "v2 redeem reached the send step (rc=$R15A; only 'no grant within 0s' allowed)" || bad "v2 redeem failed: $(head -c 300 "$SBX/r15a.out")"
+redeem_ok "$SBX/r15b.out" && ok "v1 redeem reached the send step (rc=$R15B; only 'no grant within 0s' allowed)" || bad "v1 redeem failed: $(head -c 300 "$SBX/r15b.out")"
+if [ -s "$SBX/argv-all.log" ]; then
+  LEAKED=0; NSEC=0
+  for sec in "$S15V2" "$S15V1" $S15GEN; do
+    [ "${#sec}" -ge 20 ] || { LEAKED=1; continue; }
+    NSEC=$((NSEC+1)); grep -aqF -- "$sec" "$SBX/argv-all.log" && { LEAKED=1; echo "    leaked secret ${sec:0:6}…"; }
+  done
+  if [ "$NSEC" -ge 3 ] && [ "$(printf '%s\n' "$S15GEN" | wc -l)" -ge 3 ] && [ "$LEAKED" -eq 0 ]; then
+    ok "all $NSEC generated secrets (issue v1/v2 + self-test) absent from every logged jq/node/sha256sum/curl/awk/tr/head argv"
+  else
+    bad "a ticket secret leaked onto a child argv, or secrets could not be recovered (searched $NSEC, generated $(printf '%s\n' "$S15GEN" | wc -l))"
+  fi
+else
+  bad "argv shim recorded nothing (test harness broken)"
+fi
+
+echo "== 15c. portability: issue/redeem with NO sha256sum / basenc (stock macOS userland) is byte-identical =="
+mk_path() {  # <dir> <excluded cmds…> : a PATH dir symlinking every tool except the excluded ones
+  local d="$1"; shift; mkdir -p "$d"; local dir f n x
+  local IFS=':'; for dir in $PATH; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*; do n="${f##*/}"; [ -x "$f" ] && [ -f "$f" ] || continue
+      for x in "$@"; do [ "$n" = "$x" ] && continue 2; done
+      [ -e "$d/$n" ] || ln -s "$f" "$d/$n"
+    done
+  done
+}
+mk_path "$SBX/nogn" sha256sum basenc            # shasum (if present) + node fallbacks
+mk_path "$SBX/nogn2" sha256sum basenc shasum    # openssl / node only
+for NG in nogn nogn2; do
+  [ "$NG" = nogn2 ] || command -v shasum >/dev/null 2>&1 || continue
+  PATH="$SBX/$NG" command -v sha256sum >/dev/null 2>&1 && { bad "$NG still has sha256sum (harness)"; continue; }
+  PATH="$SBX/$NG" command -v basenc >/dev/null 2>&1 && { bad "$NG still has basenc (harness)"; continue; }
+  TP2="$(PATH="$SBX/$NG" bash "$TICKET" issue --caps consult --name "ng2$NG" 2>"$SBX/ng2.err")"
+  TP1="$(PATH="$SBX/$NG" bash "$TICKET" issue --v1 --caps consult --name "ng1$NG" 2>>"$SBX/ng2.err")"
+  # v2: recorded secretHash/tid must equal the GNU sha256 of the secret
+  SEC="$(secret_of "$TP2")"; WANT="$(printf '%s' "$SEC" | sha256sum | awk '{print $1}')"
+  GOT="$(jq -r --arg n "ng2$NG" '.tickets[] | select(.label==$n) | .secretHash' "$SBX/coord/tickets.json" 2>/dev/null)"
+  [ "${#SEC}" -eq 43 ] && [ "$GOT" = "$WANT" ] && ok "[$NG] v2 secretHash identical to GNU sha256sum ($(printf %s "$WANT" | cut -c1-8)…)" || bad "[$NG] v2 secretHash differs (got '$GOT' want '$WANT')"
+  # the v2 relay event is addressed by that hash: verify it with GNU tools end to end
+  [ -n "$(v2_payload_of "$TP2")" ] && ok "[$NG] v2 ticket verifies via GNU-hash relay lookup" || bad "[$NG] v2 ticket not verifiable via GNU hash"
+  # v1: the string must be byte-identical to a GNU basenc encoding of its own decoded event, and decode under GNU tools
+  case "$TP1" in unicity-ticket:v1.*) ;; *) bad "[$NG] v1 ticket malformed: ${TP1:0:40}";; esac
+  EVN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"
+  RE="unicity-ticket:v1.$(printf '%s' "$EVN" | jq -c . | basenc --base64url -w0)"
+  [ -n "$EVN" ] && [ "$RE" = "$TP1" ] && ok "[$NG] v1 string byte-identical to GNU basenc encoding" || bad "[$NG] v1 encoding differs from GNU basenc"
+  GN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"; NGD="$(PATH="$SBX/$NG" bash "$TICKET" decode "$TP1" 2>/dev/null)"
+  [ -n "$NGD" ] && [ "$GN" = "$NGD" ] && ok "[$NG] v1 decode identical with and without basenc" || bad "[$NG] v1 decode differs without basenc"
+  [ -z "$(PATH="$SBX/$NG" bash "$TICKET" decode "unicity-ticket:v1.@@@@" 2>/dev/null)" ] && ok "[$NG] malformed base64url still rejected" || bad "[$NG] malformed base64url accepted"
+  printf '%s' "$TP2" > "$SBX/ng-t"; PATH="$SBX/$NG" bash "$TICKET" redeem --ticket-file "$SBX/ng-t" --yes --timeout 0 >"$SBX/ng-r.out" 2>&1
+  ! grep -qi 'command not found' "$SBX/ng-r.out" && redeem_ok "$SBX/ng-r.out" && ok "[$NG] v2 redeem runs without GNU sha256sum/basenc" || bad "[$NG] redeem error: $(head -c 300 "$SBX/ng-r.out")"
+done
+
+echo "== 15d. base64url decode: GNU basenc and node paths agree on the safe superset =="
+mk_path "$SBX/nogn3" basenc
+TP1D="$(bash "$TICKET" issue --v1 --caps consult --name b64d 2>/dev/null)"; WANTD="$(bash "$TICKET" decode "$TP1D" 2>/dev/null)"
+PFX="unicity-ticket:v1."; B64D="${TP1D#"$PFX"}"
+WRAP="$(printf '%s' "$B64D" | fold -w 20)"
+for PV in default nogn3; do
+  if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
+  for FORM in plain nl wrapped wrapped-crlf; do
+    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | sed 's/$/\r/')";; esac
+    GOTD="$(PATH="$PP" bash "$TICKET" decode "$T" 2>/dev/null)"
+    [ -n "$WANTD" ] && [ "$GOTD" = "$WANTD" ] && ok "[$PV] $FORM ticket decodes identically" || bad "[$PV] $FORM ticket decode differs/failed"
+  done
+  for BADB in 'YQ==YQ==' 'YQ==YQ' 'YQ=A' '=YQ=' 'YQ=' 'Y@Q=' 'YWJj YQ='; do
+    GOTD="$(PATH="$PP" bash "$TICKET" decode "${PFX}${BADB}" 2>/dev/null)"
+    [ -z "$GOTD" ] && ok "[$PV] rejects invalid base64url '$BADB'" || bad "[$PV] accepted invalid base64url '$BADB'"
+  done
+done
+# the unit itself, byte-exact, on both paths
+for PV in default nogn3; do
+  if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
+  R="$(PATH="$PP" bash -c ". '$TICKET' >/dev/null 2>&1; printf 'YWJj\nZGVm\n' | _tk_b64url_dec")"
+  [ "$R" = "abcdef" ] && ok "[$PV] _tk_b64url_dec joins wrapped lines" || bad "[$PV] wrapped lines gave '$R'"
+  PATH="$PP" bash -c ". '$TICKET' >/dev/null 2>&1; printf 'YQ==YQ==' | _tk_b64url_dec" >/dev/null 2>&1 && bad "[$PV] concatenated padding accepted" || ok "[$PV] concatenated padding rejected"
+done
+
+echo "== 15e. SKILL.md documented --ticket-file snippet, run literally =="
+SK="$REPO/claude_conf/skills/redeem-ticket/SKILL.md"
+awk '/^```bash/{blk="";inb=1;next} /^```/{if(inb&&blk ~ /ticket-file/)print blk; inb=0; next} inb{blk=blk $0 "\n"}' "$SK" > "$SBX/snippet.sh"
+SNP="$SBX/snip"; mkdir -p "$SNP/.claude/hooks" "$SNP/tmp"
+cat > "$SNP/.claude/hooks/ticket.sh" <<'STUB'
+#!/bin/bash
+# dry-run redeem: record the path/content/mode it was given, never contact a relay
+[ "$1" = redeem ] && [ "$2" = --ticket-file ] || exit 2
+[ -n "$3" ] && [ -f "$3" ] || { echo "EMPTY-OR-MISSING-PATH:[$3]" > "$SNIP_REC"; exit 3; }
+{ echo "path=$3"; echo "content=$(cat "$3")"; echo "mode=$(stat -c %a "$3" 2>/dev/null || stat -f %Lp "$3")"; } > "$SNIP_REC"
+STUB
+[ -s "$SBX/snippet.sh" ] && ok "snippet extracted from SKILL.md" || bad "no ticket-file snippet found in SKILL.md"
+( cd "$SNP" && printf 'ut2_SECRETTICKET' | SNIP_REC="$SNP/rec" TMPDIR="$SNP/tmp" bash "$SBX/snippet.sh" ) >/dev/null 2>&1; SRC=$?
+grep -q '^content=ut2_SECRETTICKET$' "$SNP/rec" 2>/dev/null && ok "redeem received a real path holding the ticket" || bad "redeem got no/empty path: $(cat "$SNP/rec" 2>/dev/null)"
+grep -q '^mode=600$' "$SNP/rec" 2>/dev/null && ok "ticket file is 0600" || bad "ticket file mode not 600"
+[ -z "$(ls -A "$SNP/tmp")" ] && ok "secret-bearing temp file removed after redeem" || bad "temp file left behind: $(ls "$SNP/tmp")"
+cat > "$SNP/.claude/hooks/ticket.sh" <<'STUB'
+#!/bin/bash
+exit 7
+STUB
+( cd "$SNP" && printf 'ut2_X' | TMPDIR="$SNP/tmp" bash "$SBX/snippet.sh" ) >/dev/null 2>&1
+[ -z "$(ls -A "$SNP/tmp")" ] && ok "temp file removed even when redeem fails" || bad "temp file left after failed redeem"
 
 echo "== 16. least-privilege + short-lived defaults (#25 a/e) =="
 TDEF=$(issue --name defaults)                 # NO --caps / --ttl → defaults apply
@@ -310,6 +435,17 @@ bash "$REG" authorize "$SH" consult --owner >/dev/null 2>&1 && ok "owner --owner
 [ "$(authst "$SH")" = "authorized" ] && ok "owner re-authorized the peer (un-deny)" || bad "owner authorize did not un-deny"
 [ "$(jq -r '.count // 0' "$SURF" 2>/dev/null)" = "0" ] && ok "surface cleared after owner un-deny" || bad "surface not cleared"
 rm -f "$SURF"  # clean our shared-STATE_DIR footprint (repo-default dir, like section 14)
+
+echo "== _tk_epoch_to_iso works without GNU 'date -d', BSD 'date -r' and python3 (macOS without Xcode tools made every ticket look expired) =="
+mkdir -p "$SBX/nodate"; REALDATE="$(command -v date)"
+printf '#!/bin/sh\ncase "$*" in *"-d "*|*"-r "*) exit 1;; esac\nexec %s "$@"\n' "$REALDATE" > "$SBX/nodate/date"; chmod +x "$SBX/nodate/date"
+BADE=0
+for t in 0 59 86399 86400 951782400 951868800 1709164800 1796130000 2000000000 4102444799; do
+  GOT="$( PATH="$SBX/nodate:$PATH" bash -c ". '$TICKET' >/dev/null 2>&1; _tk_epoch_to_iso $t" )"; WANT="$("$REALDATE" -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$GOT")"
+  [ "$GOT" = "$WANT" ] || { BADE=1; echo "    epoch $t: got [$GOT] want [$WANT]"; }
+done
+[ "$BADE" = 0 ] && ok "pure-bash epoch->ISO equals the reference for 10 samples (leap day, 2038+, 2099 included)" || bad "epoch->ISO mismatch without date -d/-r"
+[ -z "$(PATH="$SBX/nodate:$PATH" bash -c ". '$TICKET' >/dev/null 2>&1; _tk_epoch_to_iso notanumber" 2>/dev/null)" ] && ok "a non-numeric epoch yields nothing (never a bogus date)" || bad "non-numeric epoch accepted"
 
 echo ""
 echo "════════════════════════════════════════"

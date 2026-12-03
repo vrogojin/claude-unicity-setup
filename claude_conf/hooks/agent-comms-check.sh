@@ -132,36 +132,71 @@ CAP="${AGENT_MESSAGES_MAX:-500}"; case "$CAP" in ''|*[!0-9]*) CAP=500 ;; esac
 # under it; an unlocked rewrite here could erase a message the daemon appended in between. On lock timeout nothing is written and the
 # last-OK floor is rolled back so the next poll re-fetches this window.
 . "$HOOK_DIR/pflock.sh" 2>/dev/null || true
-NEW_MSGS="$(echo "$POLL_RESULT" | jq -c '.messages')"
+. "$HOOK_DIR/state-overflow.sh" || { echo "agent-comms-check: state-overflow.sh missing" >&2; exit 70; }
+# The poll result can be far larger than the kernel's 128 KB per-ARGUMENT limit (about 7 DMs of 20 KB): it travels through files
+# (--slurpfile), never as an argv value. Dedup is by canonical id (as on-dm.sh); trimming evicts ONLY classified messages.
+UCAP="${CLASSIFY_MAX_UNCLASSIFIED:-500}"; case "$UCAP" in ''|*[!0-9]*) UCAP=500 ;; esac; [ "$UCAP" -ge 1 ] || UCAP=500
 MERGE_LOCK="$STATE_FILE.lock"
+POLLF="$STATE_FILE.poll.$$"
+printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f "$POLLF"; echo "agent-comms-check: cannot read the poll result" >&2; exit 70; }
 (
+  trap 'rm -f "$POLLF" "$STATE_FILE.tmp.$$" "$STATE_FILE.def.$$" "$STATE_FILE.ovf.$$.reg" "$STATE_FILE.tmp.$$.stats" 2>/dev/null' EXIT
   _pflock "$MERGE_LOCK" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-comms-check: lock timeout on $STATE_FILE — poll NOT merged" >&2; exit 75; }
+  SRC="$STATE_FILE"
   if [ -f "$STATE_FILE" ]; then
-    CURRENT=$(cat "$STATE_FILE")
-    echo "$CURRENT" | jq -e . >/dev/null 2>&1 || { echo "agent-comms-check: $STATE_FILE is not valid JSON — poll NOT merged" >&2; exit 70; }
+    jq -e . "$STATE_FILE" >/dev/null 2>&1 || { echo "agent-comms-check: $STATE_FILE is not valid JSON — poll NOT merged" >&2; exit 70; }
   else
-    CURRENT='{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}'
+    SRC="$STATE_FILE.def.$$"; printf '%s' '{"unread": false, "unread_count": 0, "priority_count": 0, "messages": []}' > "$SRC" || exit 74
   fi
-  # Merge: append new messages, update counts, then trim to the newest CAP.
-  MERGED=$(echo "$CURRENT" | jq \
-    --argjson new_msgs "$NEW_MSGS" \
-    --argjson cap "$CAP" \
-    '.messages += $new_msgs |
-     .unread = true |
-     .unread_count = (.unread_count + ($new_msgs | length)) |
-     .priority_count = (.priority_count + ($new_msgs | map(select(.priority == true)) | length)) |
-     .messages |= .[-$cap:]') || exit 70
-  echo "$MERGED" > "$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.tmp.$$"; exit 74; }
+  # Merge: append the messages whose id is not already present, update the counts, stamp the OLDEST unclassified NON-EXEMPT messages beyond the
+  # backlog cap as overflow (priority, owner and authorized-peer messages are exempt: the polling path has no spool, so an overflowed message
+  # is gone for good), then trim to the newest CAP evicting classified messages only. The exempt set comes from the registry file and the owner
+  # identity through ONE jq pass.
+  ovf_prepare "$HOOK_DIR" "$CONFIG_FILE" "$STATE_FILE.ovf.$$" || exit $?
+  jq -c \
+    --slurpfile new "$POLLF" --slurpfile reg "$OVF_REG_FILE" --arg owner "$OVF_OWNER" --arg oname "$OVF_ONAME" \
+    --argjson cap "$CAP" --argjson ucap "$UCAP" \
+    "$OVF_DEFS"'($new[0] // []) as $nm
+     | (.messages | map(.id // "") | map(select(. != "")) | reduce .[] as $i ({}; .[$i] = true)) as $have
+     | (reduce $nm[] as $m ({seen: $have, out: []};
+          if (($m.id // "") != "") then
+            (if .seen[$m.id] then . else .seen[$m.id] = true | .out += [$m] end)
+          else .out += [$m] end) | .out) as $fresh
+     | .messages += $fresh
+     | .unread = ((.unread) or (($fresh | length) > 0))
+     | .unread_count = (.unread_count + ($fresh | length))
+     | .priority_count = (.priority_count + ($fresh | map(select(.priority == true)) | length))
+     | ([.messages[] | select(.authz == null)] | length) as $nunc
+     | (if $nunc > $ucap then ($nunc - $ucap) else 0 end) as $over
+     | (if $over > 0 then apply_overflow($over; $reg[0]; $owner; $oname) else {messages: .messages, n: 0} end) as $r
+     | .messages = $r.messages
+     | (.messages | trim_state($cap)) as $t
+     | .messages = $t.out
+     | ({stamped: $r.n, evicted: $t.ovf} | stderr | empty), .' "$SRC" > "$STATE_FILE.tmp.$$" 2>"$STATE_FILE.tmp.$$.stats" || exit 70
+  OVS="$(jq -r '.stamped // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"; OVE="$(jq -r '.evicted // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"
+  { [ "${OVS:-0}" -gt 0 ] || [ "${OVE:-0}" -gt 0 ]; } 2>/dev/null && echo "agent-comms-check: unclassified backlog cap ($UCAP): stamped $OVS oldest non-exempt message(s) overflow (NOT recoverable on the polling path); retention evicted $OVE overflow-stamped message(s). Priority, owner and authorized-peer messages are exempt." >&2
+  mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || exit 74
 ) 9>"$MERGE_LOCK" || {
   MRC=$?
+  rm -f "$POLLF" 2>/dev/null
   # roll the lookback floor back so the un-merged window is polled again
-  [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null || true
+  [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
   exit "$MRC"
 }
+rm -f "$POLLF" 2>/dev/null
 
 # --- Route newly-merged messages through the authorization classifier (DEFAULT-DENY) ---
+# Its failure propagates (non-zero) and the lookback floor is rolled back, so the next poll retries; a failed classify must never be
+# reported as success. Unclassified messages stay `authz == null` and are picked up by the next classifier run either way.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
-  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
+  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+    CRC=$?
+    echo "agent-comms-check: classify-inbound.sh failed (exit $CRC): $(head -c 300 "$STATE_DIR/classify.stderr.$$" 2>/dev/null | tr '\n' ' ')" >&2
+    rm -f "$STATE_DIR/classify.stderr.$$"
+    [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
+    exit "$CRC"
+  }
+  rm -f "$STATE_DIR/classify.stderr.$$"
 fi
 
 # --- Notify ---

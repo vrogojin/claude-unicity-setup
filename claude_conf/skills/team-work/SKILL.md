@@ -88,6 +88,10 @@ Check role: `bash "$TC" get <teamId> | jq -r .role`.
   ```bash
   bash "$TC" emit <teamId> "$(bash "$TC" award <teamId> <taskId>)"     # auto-picks top score
   ```
+  `emit` exits **4** when the award (or an accept/reject) did not reach its named target even though other members got it,
+  and 3 when the registry/transport is unavailable: both mean *retry the same emit next pass* (the task stays awarded locally).
+  The retry keeps the guarantee for a reject too: `reject-result` records the former owner in `rejectedOwnerNpub`, so re-emitting (or
+  regenerating with `reject-result`) still targets that owner and exits 4 until it is reached. A registry read error is also exit 3 (never "not authorized").
   Award **only one** holder per overlapping scope (the ready-set is already serialized;
   never award two live tasks that share an exclusive scope).
 - **Review submitted results** (`state == submitted`). Read the result artifact and judge

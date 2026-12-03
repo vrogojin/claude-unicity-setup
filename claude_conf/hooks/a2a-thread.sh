@@ -6,6 +6,7 @@
 #   a2a-thread.sh gaps [tid|prefix] [--json]       missing (cited but never seen) messages
 #   a2a-thread.sh pending [--json]                 undelivered (message, recipient) pairs
 #   a2a-thread.sh resend [--tid T] [--all] [--json]     re-send pending pairs (identical bytes)
+#   a2a-thread.sh release <outboxId> --reviewed   re-screen + re-arm a content_guard_quarantine record (never bypasses the guard)
 #   a2a-thread.sh peer <hex|npub|name> --capable|--legacy   record whether a peer speaks threads
 #   a2a-thread.sh verify <tid|prefix> [--json]     re-validate every stored message (read-only)
 # Exit: 0 ok / 2 usage or refusal / 3 not found / 4 verify found problems.
@@ -23,6 +24,6 @@ export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:
 TH=("$NODE" "$LIB/a2a-thread-cli.mjs")
 
 case "${1:-}" in
-  list|show|gaps|pending|resend|peer|verify) cmd="$1"; shift; exec "${TH[@]}" "$cmd" --project "$PROJECT" "$@" ;;
-  *) sed -n 2,12p "$0"; exit 2 ;;
+  list|show|gaps|pending|resend|release|peer|verify) cmd="$1"; shift; exec "${TH[@]}" "$cmd" --project "$PROJECT" "$@" ;;
+  *) sed -n 2,13p "$0"; exit 2 ;;
 esac

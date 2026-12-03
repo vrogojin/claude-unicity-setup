@@ -27,8 +27,9 @@ set -uo pipefail
 
 # --- Portable advisory file lock (bug: macOS/BSD ships no flock(1)) ---------------
 # Prefer the real flock(1) when present → byte-identical behavior on Linux. When it
-# is absent (notably macOS), fall back to an atomic mkdir spinlock: mkdir is atomic
-# on every POSIX filesystem and needs no external binary. The mkdir lock auto-releases
+# is absent (notably macOS), fall back to an exclusive-create lock FILE made with bash's
+# own noclobber redirection (open O_EXCL: no external binary; NOT mkdir, which uutils
+# coreutils does not make exclusive). The lock file auto-releases
 # when the calling (sub)shell exits, mirroring flock's fd-close semantics — so callers
 # keep the existing `( _pflock "$lock" [timeout]; … ) 9>"$lock"` subshell form
 # unchanged. `PFLOCK_FORCE_MKDIR=1` forces the fallback path (used by tests on Linux).
@@ -134,6 +135,20 @@ _ar_registry_path() {
 
 AGENT_REGISTRY_FILE="$(_ar_registry_path)"
 
+# Project root used for the config / inbox paths. CLAUDE_PROJECT_DIR when set; otherwise DERIVED FROM THE REGISTRY FILE LOCATION
+# (<project>/.claude/agent/agent-registry.json -> <project>), the same fallback _ar_registry_path uses, so a terminal run
+# (no CLAUDE_PROJECT_DIR) reads the same project it writes. Only if the registry sits elsewhere (override) does it fall back to $PWD.
+_ar_project_root() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then printf '%s' "$CLAUDE_PROJECT_DIR"; return 0; fi
+  local d p
+  d="$(cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd || true)"   # LOGICAL path (no -P): a symlinked .claude/agent must not move the root to the link target
+  if [ -n "$d" ] && [ "$(basename "$d")" = agent ]; then
+    p="$(dirname "$d")"
+    if [ "$(basename "$p")" = .claude ]; then dirname "$p"; return 0; fi
+  fi
+  printf '%s' "$PWD"
+}
+
 # --- Atomic, locked read-modify-write --------------------------------------------
 _ar_now() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 
@@ -174,15 +189,35 @@ _ar_write() {
     _pflock "$lock" "${AR_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "agent-registry: lock timeout on $f — NOT written" >&2; exit 75; }
     _ar_init_locked || { echo "agent-registry: cannot initialize $f" >&2; exit 74; }
     if jq "$@" "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+      # counts-only eviction notices emitted by a filter via debug("AR_EVICT ...") (never any key, name or message text)
+      grep -o 'AR_EVICT reserve=[0-9]* total=[0-9]*' "$tmp.err" 2>/dev/null | head -1 | sed 's/^AR_EVICT/agent-registry: pending cap evicted from the reserved slice:/' >&2 || true
       rm -f "$tmp.err" 2>/dev/null || true
       mv "$tmp" "$f" || { rm -f "$tmp" 2>/dev/null || true; exit 74; }
     else
       local rc=1
       grep -q 'DENIED_STICKY' "$tmp.err" 2>/dev/null && rc=3
+      grep -q 'PENDING_CAP_FULL' "$tmp.err" 2>/dev/null && rc=6
       rm -f "$tmp" "$tmp.err" 2>/dev/null || true
       exit "$rc"
     fi
   ) 9>"$lock"
+}
+
+# _ar_snapshot: read the registry ONCE into $_AR_SNAP and validate that SAME copy (so a read error can never be diagnosed by a LATER,
+# different read). Returns 0 = usable (a missing file is an empty registry), 5 = read error (unreadable, directory, broken symlink,
+# empty file, invalid JSON or wrong shape). Callers then set _AR_USE_SNAP=1 so _ar_read/_ar_resolve_key query the snapshot.
+_ar_snapshot() {
+  _AR_SNAP=""
+  local f="$AGENT_REGISTRY_FILE"
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    [ -f "$f" ] && [ -r "$f" ] || return 5
+    _AR_SNAP="$(cat "$f" 2>/dev/null)" || return 5
+    [ -n "$_AR_SNAP" ] || return 5
+    printf '%s' "$_AR_SNAP" | jq -e '(type=="object") and ((.agents // null)|type=="object")' >/dev/null 2>&1 || return 5
+  else
+    _AR_SNAP="$_AR_EMPTY"
+  fi
+  return 0
 }
 
 _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argument; a missing registry reads as empty (no unlocked init)
@@ -191,44 +226,127 @@ _ar_read() {  # _ar_read [jq-opts...] <jq-filter>  — filter is the LAST argume
   [ "$n" -ge 1 ] || return 1
   local filter="${args[$((n-1))]}"
   unset 'args[$((n-1))]'
-  if [ -f "$AGENT_REGISTRY_FILE" ]; then
+  if [ "${_AR_USE_SNAP:-0}" = 1 ]; then
+    printf '%s' "$_AR_SNAP" | jq ${args[@]+"${args[@]}"} "$filter" 2>/dev/null
+  elif [ -f "$AGENT_REGISTRY_FILE" ]; then
     jq ${args[@]+"${args[@]}"} "$filter" "$AGENT_REGISTRY_FILE" 2>/dev/null
   else
     printf '%s' "$_AR_EMPTY" | jq ${args[@]+"${args[@]}"} "$filter" 2>/dev/null
   fi
 }
 
-# --- Lookup: resolve a free-form query → the pubkey KEY of the matching entry ----
-# Matches (in order): exact key, exact npub, exact unicityName (case-insensitive),
-# unique short hex-prefix. Prints the key on stdout, or nothing (exit 1) if no/ambiguous.
-# Prints the resolved pubkey key, or the sentinel "__AMBIGUOUS__" when a NAME (or hex
-# prefix) matches more than one distinct pubkey — so name-based authorize/deny refuses
-# rather than acting on the wrong (possibly impersonating) key. Exact key/npub always win
-# and are unique.
+# --- Identity = the transport pubkey ONLY ----------------------------------------------
+# Every string a PEER chooses (claimed name, envelope `from`, claimed npub) is untrusted
+# display text. Resolution of an owner command therefore goes: exact full key (64 hex, never
+# by name) > unique key PREFIX for hex-looking queries (>=8 hex) > canonical LABEL (a label shared
+# by MORE THAN ONE entry is always AMBIGUOUS: no verified-wins preference, the owner must use
+# the public key) > short key prefix. Stored npub text is never consulted.
+#
+# Shared jq helpers. `norm`: lowercase, control characters -> removed (tab/newline/CR become a
+# space first), whitespace collapsed + trimmed. `lbl`: the ONE canonical display label of an
+# entry = normalised unicityName, else the label derived from a "teammate: <name>" note (what
+# onboard-teammate.sh writes) — used by resolution, find-name, impersonation detection, list.
+_AR_JQ_DEFS='
+def norm: (. // "") | tostring | ascii_downcase | explode
+  | map(if . == 9 or . == 10 or . == 13 then 32 else . end)
+  | map(select(. > 31 and . != 127)) | implode
+  | gsub("\\s+"; " ") | gsub("^ | $"; "");
+def dlbl: ((.unicityName // "") | tostring) as $u
+  | if $u != "" then $u
+    else ((.note // "") | tostring | if startswith("teammate: ") then (ltrimstr("teammate: ") | split(" — ")[0]) else "" end) end;
+def lbl: dlbl | norm;
+def hexlike: test("^[0-9a-fA-F]{8,}$");
+# vmap: ONE pass label -> first VERIFIED (non-pending) key. impm: impersonation lookup for an
+# entry against that map (O(1) per entry; never rescans the registry).
+def vmap($a): reduce ($a | to_entries[]) as $x ({};
+  if ($x.value.status // "pending") != "pending"
+  then (($x.value | lbl) as $l | if $l != "" and (.[$l] == null) then .[$l] = $x.key else . end)
+  else . end);
+def impm($m; $e): if ($e.status // "pending") != "pending" then ""
+  else (($e | lbl) as $l | if $l == "" then "" else ($m[$l] // "") end) end;
+'
+
+# Prints the resolved pubkey KEY, or the sentinel "__AMBIGUOUS__" when a prefix/NAME matches
+# more than one distinct key. Nothing (exit 1) when there is no match.
 _ar_resolve_key() {
   local q="$1"
   [ -n "$q" ] || return 1
-  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" '
+  # An npub query is resolved by the KEY it decodes to — NEVER by the stored npub text,
+  # which a peer controls. A non-decodable npub matches nothing.
+  case "$q" in
+    npub1*) q="$(_ar_npub_to_hex "$q" 2>/dev/null || true)"; [ -n "$q" ] || return 1;;
+  esac
+  local _rk _rkrc
+  _rk="$({ if [ "${_AR_USE_SNAP:-0}" = 1 ]; then printf '%s' "$_AR_SNAP"; elif [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" "$_AR_JQ_DEFS"'
     .agents as $a
     | ($q | ascii_downcase) as $ql
-    | ( [ $a | keys[] | select(. == $q) ]
-        + [ $a | to_entries[] | select(.value.npub == $q) | .key ]
-      ) as $idmatch
-    | if ($idmatch | length) > 0 then ($idmatch | first)
-      else
-        ( [ $a | to_entries[]
-            | select((.value.unicityName // "" | ascii_downcase) == $ql and $ql != "") | .key ]
-          | unique ) as $named
-        | if   ($named | length) == 1 then $named[0]
-          elif ($named | length) >  1 then "__AMBIGUOUS__"
-          else
-            ( [ $a | keys[] | select(startswith($q)) ] | unique ) as $pre
-            | if   ($pre | length) == 1 then $pre[0]
-              elif ($pre | length) >  1 then "__AMBIGUOUS__"
-              else empty end
-          end
-      end
-  ' 2>/dev/null | head -1
+    | ($q | norm) as $qn
+    | def one($l): if ($l | length) == 1 then $l[0] elif ($l | length) > 1 then "__AMBIGUOUS__" else empty end;
+      def byname:
+        one([ $a | to_entries[] | select(($qn != "") and (.value | lbl) == $qn) | .key ] | unique);
+      def byprefix: one([ $a | keys[] | select(ascii_downcase | startswith($ql)) ] | unique);
+    if ($ql | test("^[0-9a-f]{64}$")) then
+      ( [ $a | keys[] | select(ascii_downcase == $ql) ] | first // empty )
+    elif ($q | hexlike) then
+      ( [ $a | keys[] | select(ascii_downcase | startswith($ql)) ] | unique ) as $pre
+      | if ($pre | length) > 0 then one($pre) else byname end
+    else
+      ( byname // byprefix )
+    end
+  ' 2>/dev/null)"; _rkrc=$?
+  # jq's own status is kept (a jq failure => 5, distinct from "no match" => empty, 0) for callers that must tell them apart.
+  [ "$_rkrc" = 0 ] || return 5
+  printf '%s\n' "$_rk" | head -1
+}
+
+# _ar_ambig_msg <query> : stderr explanation for an ambiguous query, listing each candidate's
+# FULL public key + status so the owner can copy the one they mean.
+_ar_ambig_msg() {
+  local q="$1"
+  echo "ERR: '$q' is ambiguous (more than one registry entry matches — possible impersonation). Use the PUBLIC KEY (64 hex) or npub, not the name. Candidates:" >&2
+  { if [ -f "$AGENT_REGISTRY_FILE" ]; then cat "$AGENT_REGISTRY_FILE"; else printf '%s' "$_AR_EMPTY"; fi; } 2>/dev/null | jq -r --arg q "$q" "$_AR_JQ_DEFS"'
+    ($q | norm) as $qn | ($q | ascii_downcase) as $ql
+    | .agents | to_entries[]
+    | select((($qn != "") and (.value | lbl) == $qn) or ($ql != "" and (.key | ascii_downcase | startswith($ql))))
+    | "  " + .key + "  (" + (.value.status // "pending") + ")"' 2>/dev/null | head -20 >&2
+  return 0
+}
+
+# _ar_derive_npubs : stdin = JSON (array of entries, or one entry object, each with a
+# `pubkey` field); stdout = same JSON with `npub` REPLACED by the bech32 encoding of the
+# entry's own pubkey (or "" when the key is not a 64-hex key / node is unavailable).
+# Stored npub text is peer-claimed and may sit on the wrong entry in registries saved by
+# older versions: it is never trusted, and the file is not rewritten on a read path.
+_ar_derive_npubs() {
+  local in; in="$(cat)"
+  if command -v node >/dev/null 2>&1; then
+    local out
+    out="$(printf '%s' "$in" | node -e '
+      const CH="qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+      const polymod=(v)=>{const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];let c=1;for(const x of v){const b=c>>>25;c=((c&0x1ffffff)<<5)^x;for(let i=0;i<5;i++)if((b>>i)&1)c^=G[i];}return c>>>0;};
+      const hrpE=(h)=>[...[...h].map(c=>c.charCodeAt(0)>>5),0,...[...h].map(c=>c.charCodeAt(0)&31)];
+      const enc=(hex)=>{ if(!/^[0-9a-fA-F]{64}$/.test(hex)) return "";
+        const bytes=Buffer.from(hex,"hex"); let acc=0,bits=0; const d=[];
+        for(const b of bytes){acc=(acc<<8)|b;bits+=8;while(bits>=5){bits-=5;d.push((acc>>bits)&31);}} if(bits)d.push((acc<<(5-bits))&31);
+        const pm=polymod(hrpE("npub").concat(d,[0,0,0,0,0,0]))^1; const cs=[];for(let i=0;i<6;i++)cs.push((pm>>(5*(5-i)))&31);
+        return "npub1"+d.concat(cs).map(x=>CH[x]).join(""); };
+      let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        const j=JSON.parse(s);
+        const fix=(e)=>{ if(e&&typeof e==="object"&&!Array.isArray(e)&&e.pubkey!==undefined){ e.npub=enc(String(e.pubkey||"")); } return e; };
+        process.stdout.write(JSON.stringify(Array.isArray(j)?j.map(fix):fix(j)));
+      });' 2>/dev/null)" && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  fi
+  # No node (or failure): fail closed — blank every npub rather than echo peer-claimed text.
+  printf '%s' "$in" | jq -c 'def f: if type=="object" and has("pubkey") then .npub="" else . end; if type=="array" then map(f) else f end'
+}
+
+# _ar_npub_matches <npub> <pubkeyhex> : echo the npub iff it decodes to that key, else empty.
+_ar_npub_matches() {
+  local n="${1:-}" pk="${2:-}" h=""
+  [ -n "$n" ] && [ -n "$pk" ] || return 0
+  h="$(_ar_npub_to_hex "$n" 2>/dev/null || true)"
+  if [ -n "$h" ] && [ "$h" = "$(printf '%s' "$pk" | tr 'A-F' 'a-f')" ]; then printf '%s' "$n"; fi
+  return 0
 }
 
 # --- Public helpers (for sourcing hooks) -----------------------------------------
@@ -237,6 +355,14 @@ registry_status() {
   local key; key="$(_ar_resolve_key "$1")"
   if [ -z "$key" ] || [ "$key" = "__AMBIGUOUS__" ]; then echo "unknown"; return 0; fi
   _ar_read -r --arg k "$key" '.agents[$k].status // "unknown"'
+}
+
+# 0 iff the registry file exists but cannot be read / parsed as the expected shape (an absent file is an empty registry, not an error).
+_ar_file_unreadable() {
+  [ -e "$AGENT_REGISTRY_FILE" ] || [ -L "$AGENT_REGISTRY_FILE" ] || return 1
+  [ -f "$AGENT_REGISTRY_FILE" ] && [ -r "$AGENT_REGISTRY_FILE" ] || return 0
+  jq -e '(type=="object") and ((.agents // null)|type=="object")' "$AGENT_REGISTRY_FILE" >/dev/null 2>&1 || return 0
+  return 1
 }
 
 # registry_has_cap <query> <capability> : exit 0 iff authorized AND cap granted
@@ -325,6 +451,55 @@ _ar_replay_deferred_for() {  # <hex>
   [ "${n:-0}" != "0" ] && echo "replayed ${n} deferred envelope(s) for ${hex}" >&2 || true
 }
 
+# --- Held-out contacts (pending cap full) -----------------------------------------
+# A message from a NEW sender that the pending cap held out is ledger state `review`, reason `pending_cap_full`
+# (see classify-inbound.sh). `held` lists those senders (full pubkey + count, NEVER a body); `requeue-held <pubkey>`
+# rewinds that sender's held records to `received` so the intake hook re-evaluates them (after an authorize they
+# are then processed normally). `authorize` calls it automatically for the key it just granted. Best-effort: no
+# ledger / no inbox CLI => silent no-op.
+_ar_inbox_cli() {
+  local c="${A2A_INBOX_CLI:-}" h=""
+  [ -n "$c" ] && [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+  h="${TEAM_SPHERE_HELPER:-}"
+  if [ -z "$h" ] || [ ! -f "$h" ]; then
+    local cfg; cfg="$(_ar_project_root)/.claude/agent/config.json"
+    [ -f "$cfg" ] && h="$(jq -r '.transport.helper_path // ""' "$cfg" 2>/dev/null || echo "")"
+  fi
+  [ -n "$h" ] && [ -f "$(dirname "$h")/a2a-inbox.mjs" ] && { printf '%s' "$(dirname "$h")/a2a-inbox.mjs"; return 0; }
+  return 1
+}
+_ar_held_run() {  # <list|requeue> [pubkey]  → JSON on stdout
+  local cli; cli="$(_ar_inbox_cli)" || { echo '[]'; return 0; }
+  command -v node >/dev/null 2>&1 || { echo '[]'; return 0; }
+  AR_INBOX_MOD="$cli" AR_INBOX_PROJECT="$(_ar_project_root)" AR_HELD_MODE="$1" AR_HELD_KEY="${2:-}" node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const m = await import(pathToFileURL(process.env.AR_INBOX_MOD).href);
+    const ib = new m.Inbox(m.inboxRootFor(process.env.AR_INBOX_PROJECT));
+    const mode = process.env.AR_HELD_MODE, only = process.env.AR_HELD_KEY;
+    const by = new Map(); const ids = [];
+    ib.scan((r) => {
+      if (r.state !== "review" || r.pruned || r.skeleton) return;
+      const reason = r.verdict?.reason || [...(r.events || [])].reverse().find((e) => e.reason)?.reason;
+      if (reason !== "pending_cap_full") return;
+      const f = String(r.from || ""); if (!/^[0-9a-f]{64}$/.test(f) || (only && f !== only)) return;
+      const e = by.get(f) || { pubkey: f, count: 0, oldest: r.receivedAt, newest: r.receivedAt };
+      e.count++; if (String(r.receivedAt) < String(e.oldest)) e.oldest = r.receivedAt; if (String(r.receivedAt) > String(e.newest)) e.newest = r.receivedAt;
+      by.set(f, e); ids.push(r.id);
+    });
+    if (mode === "requeue") {
+      let n = 0; for (const id of ids) { try { ib.rewind(id, "received", "held_sender_authorized"); n++; } catch {} }
+      console.log(JSON.stringify({ requeued: n }));
+    } else console.log(JSON.stringify([...by.values()].sort((a, b) => String(a.oldest).localeCompare(String(b.oldest)))));
+  ' 2>/dev/null || echo '[]'
+}
+_ar_requeue_held_for() {  # <hex>
+  local hex="$1" out n
+  [[ "$hex" =~ ^[0-9a-f]{64}$ ]] || return 0
+  out="$(_ar_held_run requeue "$hex")"
+  n="$(printf '%s' "$out" | jq -r '.requeued // 0' 2>/dev/null || echo 0)"
+  [ "${n:-0}" != "0" ] && echo "re-queued ${n} held (pending_cap_full) message(s) from ${hex} for re-evaluation" >&2 || true
+}
+
 # --- Deny-stickiness surface (owner-in-the-loop) ----------------------------------
 # When an AUTOMATIC / ticket-driven authorize is REFUSED because the peer is currently
 # `denied`, record the blocked attempt so the Stop gate (check-diagnostics.sh) prompts the
@@ -401,52 +576,122 @@ _ar_cli() {
   case "$cmd" in
     path) printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
     ensure) _ar_ensure && printf '%s\n' "$AGENT_REGISTRY_FILE" ;;
+    registry-ok)
+      # exit 0 + "ok": registry absent (= empty registry) or readable, valid JSON of the expected shape AND node available.
+      # exit 5 + reason (keywords only, no content) otherwise: callers treat non-zero as "retry later", never as "empty".
+      local rf="$AGENT_REGISTRY_FILE"
+      command -v node >/dev/null 2>&1 || { echo "registry-unavailable: node missing"; return 5; }
+      if [ -e "$rf" ] || [ -L "$rf" ]; then
+        [ -f "$rf" ] && [ -r "$rf" ] || { echo "registry-unavailable: unreadable"; return 5; }
+        jq -e '(type=="object") and ((.agents // null)|type=="object")' "$rf" >/dev/null 2>&1 \
+          || { echo "registry-unavailable: corrupt or wrong shape"; return 5; }
+      fi
+      echo ok
+      ;;
+    to-hex)  # to-hex <npub|64-hex> → the lowercase 64-hex key (exit 1 when it is neither); used to compare identities across forms
+      case "${1:-}" in
+        npub1*) local th; th="$(_ar_npub_to_hex "$1" 2>/dev/null || true)"; [ -n "$th" ] || return 1; printf '%s\n' "$th" | tr 'A-F' 'a-f';;
+        *) [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]] || return 1; printf '%s\n' "$1" | tr 'A-F' 'a-f';;
+      esac
+      ;;
     caps) printf '%s\n' "$AGENT_CAPABILITIES" ;;
     caps-destructive) printf '%s\n' "$AGENT_CAPS_DESTRUCTIVE" ;;
 
     get)
       local key; key="$(_ar_resolve_key "${1:-}")"
-      [ "$key" = "__AMBIGUOUS__" ] && { echo "ERR: '${1:-}' is ambiguous (matches multiple pubkeys) — pass the exact pubkey or npub" >&2; echo '{}'; return 1; }
+      [ "$key" = "__AMBIGUOUS__" ] && { _ar_ambig_msg "${1:-}"; echo '{}'; return 1; }
       [ -n "$key" ] || { echo '{}'; return 1; }
-      _ar_read --arg k "$key" '.agents[$k]'
+      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs
       ;;
 
-    status) registry_status "${1:-}" ;;
+    # get-authorized <query> : like `get`, but the name/prefix is matched ONLY among AUTHORIZED
+    # entries (pending/denied/peer entries are invisible, so a stranger claiming a teammate's
+    # name never makes it ambiguous). Several authorized matches => refused. For OUTBOUND
+    # target resolution; owner commands (deny/authorize) keep using the strict resolver.
+    get-authorized)
+      local aq="${1:-}"
+      case "$aq" in npub1*) aq="$(_ar_npub_to_hex "$aq" 2>/dev/null || true)";; esac
+      [ -n "$aq" ] || { echo '{}'; return 1; }
+      # ONE registry read: the key selection AND the returned entry come from the same parse, and the entry must itself be
+      # status==authorized (a concurrent deny between two reads can never yield a denied object). A READ ERROR (unreadable /
+      # corrupt registry, jq failure) exits 5 and is distinct from a genuine "no authorized match" (exit 1, `{}`).
+      local aout arc
+      _ar_snapshot || { echo '{}'; return 5; }   # same-snapshot validity + query: a transient read error is NEVER a miss
+      aout="$(printf '%s' "$_AR_SNAP" | jq -c --arg q "$aq" "$_AR_JQ_DEFS"'
+          ($q | ascii_downcase) as $ql | ($q | norm) as $qn
+          | [ .agents | to_entries[] | select(.value.status == "authorized") ] as $au
+          | def one($l): if ($l | length) == 1 then $l[0] else empty end;
+            ( if ($ql | test("^[0-9a-f]{64}$")) then one([ $au[] | select(.key | ascii_downcase == $ql) | .key ])
+              else ( one([ $au[] | select($qn != "" and (.value | lbl) == $qn) | .key ] | unique)
+                     // (if ($q | hexlike) then one([ $au[] | select(.key | ascii_downcase | startswith($ql)) | .key ] | unique) else empty end) ) end ) as $k
+          | $au[] | select(.key == $k) | .value | select(.status == "authorized") | .pubkey = $k' 2>/dev/null)"; arc=$?
+      [ "$arc" = 0 ] || { echo '{}'; return 5; }
+      aout="$(printf '%s\n' "$aout" | head -1)"
+      [ -n "$aout" ] || { echo '{}'; return 1; }
+      printf '%s' "$aout" | _ar_derive_npubs
+      ;;
 
-    has-cap)  # has-cap <query> <cap> → prints yes|no, exit reflects result
-      if registry_has_cap "${1:-}" "${2:-}"; then echo yes; else echo no; return 1; fi
+    status)  # status [--strict] <query>: --strict exits 5 (no answer printed) when the registry cannot be read, instead of "unknown"
+      if [ "${1:-}" = "--strict" ]; then
+        shift
+        local sst; sst="$(registry_status "${1:-}")"
+        if [ "$sst" != authorized ] && _ar_file_unreadable; then echo "registry-unavailable"; return 5; fi
+        printf '%s\n' "$sst"
+      else registry_status "${1:-}"; fi
+      ;;
+
+    has-cap)  # has-cap <query> <cap> → prints yes|no, exit 0 yes / 1 no / 5 registry READ ERROR (prints "error"; not a denial)
+      # ONE snapshot for validity + key resolution + capability lookup; each jq's own status is checked (a failed lookup is 5, never "no").
+      local hk hkrc hok hrc
+      _ar_snapshot || { echo error; return 5; }
+      _AR_USE_SNAP=1
+      hk="$(_ar_resolve_key "${1:-}")"; hkrc=$?
+      [ "$hkrc" = 5 ] && { echo error; return 5; }
+      { [ -n "$hk" ] && [ "$hk" != "__AMBIGUOUS__" ]; } || { echo no; return 1; }
+      hok="$(_ar_read -r --arg k "$hk" --arg c "${2:-}" \
+        '(.agents[$k] | select(.status=="authorized") | .capabilities // [] | index($c)) // empty')"; hrc=$?
+      [ "$hrc" = 0 ] || { echo error; return 5; }
+      if [ -n "$hok" ]; then echo yes; else echo no; return 1; fi
       ;;
 
     is-destructive-cap)
       if _ar_is_destructive_cap "${1:-}"; then echo yes; else echo no; return 1; fi
       ;;
 
-    list)  # list [status] → compact JSON array
-      _ar_read --arg s "${1:-}" '
-        [ .agents | to_entries[]
+    list)  # list [status] → compact JSON array (npub derived from each KEY, never stored text)
+      _ar_read --arg s "${1:-}" "$_AR_JQ_DEFS"'
+        .agents as $a | vmap($a) as $vm
+        | [ .agents | to_entries[]
           | select($s == "" or .value.status == $s)
-          | { name: (if (.value.unicityName // "") != "" then .value.unicityName
-                     else ((.value.note // "") | if startswith("teammate: ") then (ltrimstr("teammate: ") | split(" — ")[0]) else "" end) end),
+          | { name: (.value | dlbl),
               status: .value.status,
               capabilities: (.value.capabilities // []),
-              npub: (.value.npub // ""), pubkey: .key,
+              npub: "", pubkey: .key,
               did: ("did:nostr:" + .key),
               intro: (.value.intro // ""), firstContact: (.value.firstContact // ""),
               requestedSkill: (.value.requestedSkill // ""),
-              impersonationSuspect: (.value.impersonationSuspect // false),
-              impersonationOf: (.value.impersonationOf // ""),
+              impersonationSuspect: ((.value.impersonationSuspect // false) or (impm($vm; .value) != "")),
+              impersonationOf: ((.value.impersonationOf // "") as $o | if $o != "" then $o else impm($vm; .value) end),
               firstSeen: .value.firstSeen, lastSeen: (.value.lastSeen // ""),
-              note: (.value.note // "") } ]'
+              note: (.value.note // "") } ]' | _ar_derive_npubs
       ;;
 
-    # find-name <name> → JSON array of {pubkey,status,npub} whose claimed name matches
-    # (case-insensitive). Used to detect a name claimed by a DIFFERENT pubkey.
+    held)  # held → JSON [{pubkey,count,oldest,newest}] of senders held out by the pending cap (no bodies)
+      _ar_held_run list ;;
+    requeue-held)  # requeue-held <pubkey-hex> → {"requeued":N}: re-evaluate that sender's held messages
+      [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "ERR: requeue-held needs a full 64-hex pubkey" >&2; return 1; }
+      _ar_held_run requeue "$(printf '%s' "$1" | tr 'A-F' 'a-f')" ;;
+
+    # find-name <name> → JSON array of {pubkey,status,npub} whose canonical label matches
+    # (normalised: lowercase, control chars stripped, whitespace collapsed). The label is the
+    # unicityName, else the note-derived label — the same one list/resolution use. npub is
+    # derived from the key. Used to detect a name claimed by a DIFFERENT pubkey.
     find-name)
-      _ar_read --arg n "${1:-}" '
-        ($n | ascii_downcase) as $nl
+      _ar_read --arg n "${1:-}" "$_AR_JQ_DEFS"'
+        ($n | norm) as $nl
         | [ .agents | to_entries[]
-            | select((.value.unicityName // "" | ascii_downcase) == $nl and $nl != "")
-            | { pubkey: .key, status: .value.status, npub: (.value.npub // "") } ]'
+            | select($nl != "" and (.value | lbl) == $nl)
+            | { pubkey: .key, status: .value.status, npub: "" } ]' | _ar_derive_npubs
       ;;
 
     upsert-pending)
@@ -468,8 +713,33 @@ _ar_cli() {
         esac
       done
       [ -n "$pubkey" ] || { echo "ERR: --pubkey required" >&2; return 1; }
-      _ar_write '
-        .updated_at=$now
+      # Only keep an npub that decodes to THIS entry's own key (the field is peer-claimed).
+      npub="$(_ar_npub_matches "$npub" "$pubkey")"
+      # The claimed name is normalised FIRST (control chars stripped, whitespace collapsed) and a
+      # name that looks like a hex key/prefix or an npub is stored EMPTY: such a string would let
+      # a stranger ride a later by-name/prefix owner command onto someone else's key.
+      # Hard cap on PENDING entries (default 500): every stranger key adds one that is never
+      # pruned, so an unbounded set would make every hook (list/classify/Stop gate) slower.
+      local cap="${AR_MAX_PENDING:-500}" pre_n=0 pre_new=0
+      case "$cap" in ''|*[!0-9]*) cap=500;; esac
+      [ "$cap" -ge 1 ] || cap=500
+      local minage="${AR_PENDING_MIN_AGE:-86400}"
+      case "$minage" in ''|*[!0-9]*) minage=86400;; esac
+      # Reserved slice: a flood of fresh throwaway keys must not hold out EVERY new contact. The R newest pending entries
+      # (default 10% of the cap, >= 1) form a reserve that newcomers may evict from once an entry is older than
+      # AR_PENDING_RESERVE_MIN_AGE (default 1h), oldest first. Entries outside that slice stay protected until $minage.
+      local reserve="${AR_PENDING_RESERVE:-}" resmin="${AR_PENDING_RESERVE_MIN_AGE:-3600}"
+      case "$reserve" in ''|*[!0-9]*) reserve=$((cap / 10)); [ "$reserve" -ge 1 ] || reserve=1;; esac
+      case "$resmin" in ''|*[!0-9]*) resmin=3600;; esac
+      pre_n="$(_ar_read --arg k "$pubkey" '[.agents[] | select((.status // "pending") == "pending")] | length' 2>/dev/null || echo 0)"
+      pre_new="$(_ar_read -r --arg k "$pubkey" 'if .agents[$k] == null then 1 else 0 end' 2>/dev/null || echo 0)"
+      _ar_write "$_AR_JQ_DEFS"'
+        (.agents[$k] == null) as $isnew
+        | ($name | explode | map(if . == 9 or . == 10 or . == 13 then 32 else . end) | map(select(. > 31 and . != 127)) | implode
+           | gsub("\\s+"; " ") | gsub("^ | $"; "") | .[0:120]) as $name
+        | (if ($name | hexlike) or ($name | ascii_downcase | startswith("npub1")) then "" else $name end) as $name
+        | ($intro | explode | map(select(. == 9 or . == 10 or (. > 31 and . != 127))) | implode | .[0:2000]) as $intro
+        | .updated_at=$now
         | .agents[$k] =
           ( (.agents[$k] // {
               pubkey:$k, npub:$npub, unicityName:$name, status:"pending",
@@ -484,10 +754,40 @@ _ar_cli() {
             | (if $skill   != "" then .requestedSkill = $skill else . end)
             | (if $suspect != "" then (.impersonationSuspect = true | .impersonationOf = $suspect) else . end)
           )
-      ' --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
+        | (impm(vmap(.agents); .agents[$k])) as $imp
+        | (if $imp != "" and ((.agents[$k].impersonationSuspect // false) | not)
+             then (.agents[$k].impersonationSuspect = true | .agents[$k].impersonationOf = $imp) else . end)
+        | if $isnew then
+            ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending") ] | length ) as $np
+            | if $np > $cap then
+                # Only entries FIRST SEEN more than $minage seconds ago may be evicted (a flood of
+                # throwaway keys must not push out a genuine, recent first-contact request, and a
+                # spammer cannot refresh an age); among those, impersonation-flagged first, then oldest.
+                # No evictable entry => the NEW entry is refused (rc 6), the cap holds.
+                ( [ .agents | to_entries[] | select((.value.status // "pending") == "pending" and .key != $k)
+                    | { key: .key, fs: (.value.firstSeen // ""), flag: (.value.impersonationSuspect // false),
+                        one: (((.value.lastSeen // "") == "") or (.value.lastSeen == (.value.firstSeen // ""))),
+                        age: (try (($now | fromdateiso8601) - ((.value.firstSeen // "") | fromdateiso8601)) catch 999999999) } ] ) as $pend
+                | ( [ $pend[] | select(.age >= $minage) | { key: .key, o: [ (if .flag then 0 else 1 end), .fs ] } ] | sort_by(.o) | map(.key) ) as $cand
+                | ( ( $pend | sort_by(.fs) | reverse | .[0:$reserve] ) | map(select(.age >= $resmin))
+                    | sort_by([ (if .flag then 0 else 1 end), (if .one then 0 else 1 end), .fs ]) | map(.key)
+                    | map(select(. as $x | ($cand | index($x)) == null)) ) as $cand2
+                | ( $cand + $cand2 ) as $cand
+                | ($np - $cap) as $need
+                | if ($cand | length) < $need then error("PENDING_CAP_FULL")
+                  else ( $cand | .[0:$need] ) as $ev
+                    | ( [ $ev[] | select(. as $x | ($cand2 | index($x)) != null) ] | length ) as $nres
+                    | (if $nres > 0 then ("AR_EVICT reserve=" + ($nres | tostring) + " total=" + ($ev | length | tostring) | debug) else null end) as $_
+                    | reduce $ev[] as $x (.; del(.agents[$x]))
+                  end
+              else . end
+          else . end
+      ' --argjson cap "$cap" --argjson minage "$minage" --argjson reserve "$reserve" --argjson resmin "$resmin" --arg k "$pubkey" --arg npub "$npub" --arg name "$name" \
         --arg intro "$intro" --arg mtype "$mtype" --arg suspect "$suspect" --arg skill "$skill" \
         --arg now "$(_ar_now)" \
-        && registry_status "$pubkey"
+        && { [ "$pre_new" = 1 ] && [ "${pre_n:-0}" -ge "$cap" ] 2>/dev/null \
+               && echo "agent-registry: pending cap $cap reached — evicted $((pre_n + 1 - cap)) oldest pending entr(y/ies)" >&2; \
+             registry_status "$pubkey"; }
       ;;
 
     authorize)  # authorize <query> [caps] [--note <text>] [--owner]
@@ -508,7 +808,7 @@ _ar_cli() {
         esac
       done
       local key; key="$(_ar_resolve_key "$q")"
-      [ "$key" = "__AMBIGUOUS__" ] && { echo "ERR: '$q' is ambiguous (matches multiple pubkeys — possible impersonation) — authorize by the exact pubkey or npub, not the name" >&2; return 1; }
+      [ "$key" = "__AMBIGUOUS__" ] && { _ar_ambig_msg "$q"; return 1; }
       # PRE-AUTHORIZE-BY-NPUB: no existing entry, but the query is an npub → decode it to
       # the pubkey hex and authorize that key directly (seeding a fresh entry). Lets the
       # owner grant a peer BEFORE its first message ever arrives. Invalid npub → hard error,
@@ -522,9 +822,26 @@ _ar_cli() {
             preauth_npub="$q"
             ;;
           *)
-            echo "ERR: no registry entry matches '$q' (must have made contact first, or pass its exact pubkey/npub)" >&2; return 1
+            if printf '%s' "$q" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+              # A full 64-hex key with no entry is an unknown peer: pre-authorize THAT key (never
+              # another entry that merely claims it).
+              key="$(printf '%s' "$q" | tr 'A-F' 'a-f')"
+            else
+              echo "ERR: no registry entry matches '$q' (must have made contact first, or pass its exact pubkey/npub)" >&2; return 1
+            fi
             ;;
         esac
+      elif ! printf '%s' "$q" | grep -Eiq '^(npub1.*|[0-9a-f]{8,})$'; then
+        # Resolved BY NAME: refuse a pending entry that impersonates a known peer (its claimed
+        # name equals the label of a verified entry, or it was flagged at first contact). The
+        # owner must then authorize by pubkey.
+        local imp; imp="$(_ar_read -r --arg k "$key" "$_AR_JQ_DEFS"'
+          .agents as $a | ($a[$k] // {}) as $e | vmap($a) as $vm
+          | if ($e.status // "") == "pending" and (($e.impersonationSuspect // false) or (impm($vm; $e) != "")) then "yes" else "" end')"
+        if [ "$imp" = "yes" ]; then
+          echo "ERR: '$q' resolves to a PENDING entry (${key:0:12}…) whose claimed name matches a known peer — possible impersonation. Authorize by its exact pubkey (agent-registry.sh authorize <64-hex>) only if you have verified it." >&2
+          return 4
+        fi
       fi
       # DENY IS STICKY. If this key is currently `denied`, only an OWNER-EXPLICIT authorize
       # (--owner) may un-deny it. Every automatic path (ticket redeem / finalize-grant /
@@ -561,7 +878,7 @@ _ar_cli() {
       fi
       [ "$arc" = 0 ] || return "$arc"
       _ar_clear_denied_reauth "$key" || true
-      _ar_read --arg k "$key" '.agents[$k]'; _ar_replay_deferred_for "$key"
+      _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; _ar_replay_deferred_for "$key"; _ar_requeue_held_for "$key"
       ;;
 
     deny)  # deny <query> [--note <text>]
@@ -569,7 +886,7 @@ _ar_cli() {
       local note=""
       [ "${1:-}" = "--note" ] && { note="${2:-}"; shift 2 || true; }
       local key; key="$(_ar_resolve_key "$q")"
-      [ "$key" = "__AMBIGUOUS__" ] && { echo "ERR: '$q' is ambiguous (matches multiple pubkeys) — deny by the exact pubkey or npub" >&2; return 1; }
+      [ "$key" = "__AMBIGUOUS__" ] && { _ar_ambig_msg "$q"; return 1; }
       [ -n "$key" ] || { echo "ERR: no registry entry matches '$q'" >&2; return 1; }
       _ar_write '
         .updated_at=$now
@@ -578,12 +895,12 @@ _ar_cli() {
         | .agents[$k].decidedAt=$now
         | (if $note != "" then .agents[$k].note=$note else . end)
       ' --arg k "$key" --arg note "$note" --arg now "$(_ar_now)" \
-        && _ar_read --arg k "$key" '.agents[$k]'
+        && { _ar_read --arg k "$key" '.agents[$k] | .pubkey = $k' | _ar_derive_npubs; }
       ;;
 
     set-name)  # set-name <query> <name>  (label a peer, e.g. before outbound first-contact)
       local key; key="$(_ar_resolve_key "${1:-}")"
-      [ "$key" = "__AMBIGUOUS__" ] && { echo "ERR: '${1:-}' is ambiguous — pass the exact pubkey or npub" >&2; return 1; }
+      [ "$key" = "__AMBIGUOUS__" ] && { _ar_ambig_msg "${1:-}"; return 1; }
       [ -n "$key" ] || { echo "ERR: no match for '${1:-}'" >&2; return 1; }
       _ar_write '.updated_at=$now | .agents[$k].unicityName=$name' \
         --arg k "$key" --arg name "${2:-}" --arg now "$(_ar_now)"
@@ -609,6 +926,7 @@ _ar_cli() {
       fi
       # Key by pubkey hex when known (derived or given), else fall back to the npub string.
       local key="${pubkey:-$npub}"
+      if [ -n "$pubkey" ]; then npub="$(_ar_npub_matches "$npub" "$pubkey")"; fi
       [ -n "$key" ] || { echo "ERR: --npub or --pubkey required" >&2; return 1; }
       _ar_write '
         .updated_at=$now
@@ -631,20 +949,30 @@ Usage: agent-registry.sh <command> [args]
 
   path                                   Print resolved registry file path
   ensure                                 Create empty default-deny registry if missing
+  registry-ok                            exit 0 + "ok" if the registry is absent (empty) or valid and node is available;
+                                         exit 5 + reason if unreadable/corrupt/node missing (callers: non-zero = retry later)
   caps                                   List the capability enum
   caps-destructive                       List capabilities that still need owner-confirm
   get <query>                            Print the matching entry (pubkey|npub|name|hex-prefix)
   status <query>                         authorized|pending|denied|unknown
-  has-cap <query> <cap>                  yes/no (+ exit code) — the enforcement gate
+  has-cap <query> <cap>                  yes/no (+ exit code; 5 + "error" = registry read error, not a denial) — the enforcement gate
+  status [--strict] <query>              authorized|pending|denied|unknown; --strict exits 5 on a registry read error
+  get-authorized exits 5 (prints {}) on a registry read error; 1 = no authorized match
   is-destructive-cap <cap>               yes/no
   list [status]                          JSON array (optionally filtered by status)
   upsert-pending --pubkey <hex> [--npub --name --intro --type --group]
   upsert-peer  --npub <npub> [--name --pubkey]
   authorize <query> [cap,cap,...] [--note <text>] [--owner]
+                                         <query> = npub (resolved by decoded key), pubkey hex
+                                         (PREFERRED, unambiguous), or name (refused if >1 entry
+                                         claims it)
                                          --owner = owner-explicit (the ONLY thing that
                                          un-denies a denied peer; auto paths omit it)
   deny <query> [--note <text>]
   set-name <query> <name>
+  held                                   Senders held out by the pending cap (ledger review/pending_cap_full):
+                                         JSON [{pubkey,count,oldest,newest}], never message bodies
+  requeue-held <pubkey-hex>              Re-evaluate that sender's held messages (authorize does this itself)
 
 Capabilities: $AGENT_CAPABILITIES
 EOF

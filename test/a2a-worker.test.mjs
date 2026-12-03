@@ -14,7 +14,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
-import { Worker, loadWakeConfig, rollbackToManual } from '../lib/a2a-worker.mjs';
+import { Worker, loadWakeConfig, rollbackToManual, workspaceRuleViolation } from '../lib/a2a-worker.mjs';
+import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
@@ -391,6 +392,72 @@ console.log('\n── permissions cannot be widened by config ──');
   ]) { const P = mkProject({ wake }); await t(`config refused: ${label}`, () => { const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), re); }); }
 }
 
+console.log('\n── workspace rules (config validation) ──');
+{
+  const { homedir } = await import('node:os');
+  const P0 = mkProject();
+  const other = join(P0.base, 'otherproj'); mkdirSync(join(other, '.claude', 'agent'), { recursive: true }); writeFileSync(join(other, '.claude/agent/identity.json'), '{}'); mkdirSync(join(other, 'sub'));
+  for (const [label, ws0] of [['filesystem root', '/'], ['home directory', homedir()], ['the project itself', P0.project], ['an ancestor of the project', 'ANCESTOR'],
+    ['another project', other], ['inside another project tree', join(other, 'sub')]]) {
+    await t(`config refused: workspace is ${label}`, () => { let ws = ws0;
+      const P = mkProject(); if (ws === 'ANCESTOR') ws = P.base; else if (ws === P0.project) ws = P.project; writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(P.project, '.claude/agent/a2a-wake.json'), 'utf-8')), workspace: ws })); const lc = loadWakeConfig(P.project);
+      assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), /workspace rule/);
+    });
+  }
+  await t('config refused: a workspace that CONTAINS another project below it (depth 3)', () => {
+    const P = mkProject(); const W = join(P.base, 'srcroot'); const deep = join(W, 'a', 'b', 'dream');
+    mkdirSync(join(deep, '.claude', 'agent'), { recursive: true }); writeFileSync(join(deep, '.claude/agent/identity.json'), '{}');
+    writeFileSync(join(P.project, '.claude/agent/a2a-wake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(P.project, '.claude/agent/a2a-wake.json'), 'utf-8')), workspace: W }));
+    const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(';'), /must not contain another project/);
+  });
+  await t('a workspace with a project only BELOW the scan depth, or only under node_modules/.git, is accepted', () => {
+    const P = mkProject(); const W = join(P.base, 'wsdeep');
+    for (const d of [join(W, 'a', 'b', 'c', 'd', 'e'), join(W, 'node_modules', 'x'), join(W, '.git', 'y')]) { mkdirSync(join(d, '.claude', 'agent'), { recursive: true }); writeFileSync(join(d, '.claude/agent/identity.json'), '{}'); }
+    assert.equal(workspaceRuleViolation(W, P.project), '');
+  });
+  await t('case-insensitive filesystems (darwin): /USERS/me style spellings cannot evade the home / project / ancestor checks', () => {
+    const P = mkProject(); const RB = realpathSync(P.base);   // resolved base: a symlinked TMPDIR (macOS /var -> /private/var) must not defeat the injected spellings
+    const fakeHome = join(RB, 'Fakehome'); mkdirSync(fakeHome);
+    const upper = join(RB, 'FAKEHOME');                       // does not exist on this (case-sensitive) fs
+    assert.equal(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: false }), '', 'case-sensitive: distinct paths');
+    assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: true }), /home directory/);
+    assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, platform: 'darwin' }), /home directory/);
+    const ws = join(RB, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });
+    assert.match(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: true }), /project directory or an ancestor/);
+    assert.equal(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: false }), '');
+  });
+  await t('a dedicated empty directory is still accepted', () => { const P = mkProject(); assert.equal(loadWakeConfig(P.project).ok, true); });
+}
+
+console.log('\n── sustained conversation rate (a free real-time conversation of 10 msg/min per direction must never be throttled) ──');
+{
+  const P0 = mkProject(); P0.ctl({});
+  await t('default per-peer wake rate is >= 60/min (3x headroom over 20 msgs/min per pair) and the template agrees', () => {
+    assert.ok(loadWakeConfig(P0.project).cfg.maxPerPeerPerMin >= 60, String(loadWakeConfig(P0.project).cfg.maxPerPeerPerMin));
+    assert.ok(JSON.parse(readFileSync(join(HERE, '..', 'claude_conf', 'templates', 'a2a-wake.example.json'), 'utf-8')).maxPerPeerPerMin >= 60);
+  });
+  // 25 messages from one authorized peer arrive within a minute (burst above the steady 10/min): NONE may be deferred as rate_limited
+  const P = mkProject(); P.ctl({});
+  for (let i = 0; i < 25; i++) queue(P, 200 + i, env(`rate${i}`, `msg ${i}`));
+  const w = await run(P, { keep: true });
+  await t('25 messages in one minute from an authorized peer: all answered, none deferred by the rate limiter', () => {
+    for (let i = 0; i < 25; i++) assert.equal(P.ib.get(hex(200 + i)).state, 'replied', `msg ${i}: ${P.ib.get(hex(200 + i)).state}`);
+    const deferred = P.ib.list((r) => (r.events || []).some((e) => /rate_limited/.test(JSON.stringify(e))));
+    assert.equal(deferred.length, 0, `${deferred.length} messages were rate-limit deferred`);
+  });
+  w.stop();
+  // the limiter still works when an operator configures it low (flood protection is intact, and it DEFERS, never drops)
+  const Q = mkProject({ wake: { maxPerPeerPerMin: 5 } }); Q.ctl({});
+  for (let i = 0; i < 9; i++) queue(Q, 300 + i, env(`rl${i}`, `m${i}`));
+  const lcQ = loadWakeConfig(Q.project); const wq = new Worker({ project: Q.project, cfg: lcQ.cfg, log: () => {} }); await wq.start(); await wq.drain();
+  await t('a low configured limit defers the overflow (not drops it): >= 1 message is still queued with a retry time', () => {
+    const queued = Q.ib.list((r) => r.state === 'queued' && r.verdict?.wake);
+    assert.ok(queued.length >= 1, 'nothing was deferred'); assert.ok(queued.every((r) => r.nextAttemptAt || r.retryAt || r.events?.length), 'deferred messages keep their record');
+    assert.equal(Q.ib.list((r) => r.state === 'skipped').length, 0, 'nothing is skipped');
+  });
+  wq.stop();
+}
+
 console.log('\n── doctor (read-only) ──');
 {
   const P = mkProject(); P.ctl({}); queue(P, 1, env('d1', 'CHALLENGE:SECRETBODY')); queue(P, 2, env('d2', 'second')); P.ib.stage(hex(2), 'ambiguous', { reason: 'test' });
@@ -420,6 +487,61 @@ await t('rollbackToManual is compare-and-set: a record a worker already claimed 
     assert.equal(P.ib.get(queued).state, 'review'); assert.equal(P.ib.get(queued).reason, 'rolled_back_to_manual');
     assert.equal(rollbackToManual(P.project), 0, 'idempotent');
   } finally { if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR; else process.env.CLAUDE_PROJECT_DIR = saved; }
+});
+
+await t('check-workspace CLI (the one implementation used by a2a-wake.sh enable) agrees with workspaceRuleViolation / loadWakeConfig', () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-cw-'))); const home = join(base, 'home'); const project = join(base, 'proj');
+  mkdirSync(home); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude', 'agent', 'identity.json'), '{}');
+  const ded = join(base, 'ded'); mkdirSync(ded);
+  const holder = join(base, 'holder'); mkdirSync(join(holder, 'x', 'other', '.claude', 'agent'), { recursive: true }); writeFileSync(join(holder, 'x', 'other', '.claude', 'agent', 'identity.json'), '{}');
+  const inside = join(holder, 'x', 'other', 'sub'); mkdirSync(inside);
+  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'a2a-worker.mjs');
+  const run = (ws) => spawnSync(process.execPath, [cli, 'check-workspace', '--project', project, '--workspace', ws], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
+  const saved = process.env.HOME; process.env.HOME = home;
+  try {
+    for (const [ws, want] of [[ded, true], ['/', false], [home, false], [project, false], [base, false], [holder, false], [inside, false], ['relative/dir', false], [join(base, 'nope'), false]]) {
+      const r = run(ws);
+      assert.equal(r.status === 0, want, `${ws}: cli status ${r.status} ${r.stderr}`);
+      if (!want) { assert.equal(r.status, 2); assert.ok(r.stderr.trim().length > 0, 'the rule text is on stderr'); }
+      if (existsSync(ws) && ws.startsWith('/')) assert.equal(workspaceRuleViolation(ws, project) === '', want, `${ws}: library verdict`);
+    }
+    writeFileSync(join(project, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ harness: 'claude', workspace: inside }));
+    assert.ok(!loadWakeConfig(project).ok, 'config validation refuses what the CLI refuses');
+    writeFileSync(join(project, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ harness: 'claude', workspace: ded }));
+    assert.ok(!loadWakeConfig(project).errors.some((e) => /workspace rule/.test(e)), 'and allows what the CLI allows');
+  } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; rmSync(base, { recursive: true, force: true }); }
+});
+
+console.log('\n-- round 15: a stopped worker never sends after an async guard --');
+await t('stop() while the (passing) guard is pending: transport never invoked, record stays pending', async () => {
+  const P = mkProject(); P.ctl({});
+  const oid = 'cd'.repeat(16); const tid = 'c'.repeat(64); const mid = 'd'.repeat(64);
+  P.ib.outboxPut({ id: oid, kind: 'thread-msg', to: PEER, convId: tid, msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: mid, text: 'hello peer' }) });
+  const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+  let release; const gate = new Promise((r) => { release = r; });
+  w.sifVerdict = async () => { await gate; return { allow: true, reason: 'pass' }; };
+  let sends = 0; const origSend = w.send.bind(w); w.send = (o) => { sends++; return origSend(o); };
+  const pumping = w.pump(); await sleep(100);
+  w.stop(); release(); await pumping; await sleep(50);
+  assert.equal(sends, 0, 'a stopped worker must never send'); assert.equal(P.sent().length, 0);
+  const r = P.ib.outboxList((o) => o.id === oid)[0]; assert.equal(r.state, 'pending', 'record untouched'); assert.ok(!r.claimToken);
+});
+
+console.log('\n-- round 26: a hold that did not apply is not acted on --');
+await t('pump: a hold that came back unchanged (a live sender owns the record) stamps no inbox review and leaves the record alone', async () => {
+  const P = mkProject(); P.ctl({});
+  const oid = 'ef'.repeat(16); const mid = 'e'.repeat(64);
+  P.ib.outboxPut({ id: oid, kind: 'reply', to: PEER, convId: 'conv', msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: mid, text: 'hello peer' }) });
+  const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+  const stale = P.ib.outboxGet(oid);                                  // what the pump observed: pending
+  const live = claimOutbox(P.ib, oid, { states: ['pending'] });      // then a live sender claimed it
+  assert.ok(live);
+  w.sifVerdict = async () => ({ allow: false, reason: 'quarantine' });
+  w.obGet = () => stale;                                             // the pump's re-reads still see the stale snapshot
+  const stages = []; const origStage = w.ib.stage.bind(w.ib); w.ib.stage = (...a) => { stages.push(a[1]); return origStage(...a); };
+  await w._pumpRecords([stale], () => true, new Set());
+  assert.ok(!stages.includes('review'), `no sticky review stamp (${stages.join(',')})`);
+  const r = P.ib.outboxGet(oid); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, live.claimToken);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

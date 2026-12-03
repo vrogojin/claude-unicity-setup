@@ -226,8 +226,9 @@ check "jq -e '.subscriptions.groups | map(select(type==\"object\")) | any(.id ==
 echo "== T9: a STRAY agent state file in the source tree never overwrites the project's live registry/identity =="
 # setup.sh refuses to run from an installer under /tmp or $TMPDIR, so this copy lives next to the repo (removed on exit)
 SRC9="$REPO/.setup-stray-test.$$"; mkdir -p "$SRC9"; trap 'rm -rf "$SBX" "$SRC9"' EXIT; cp "$REPO/setup.sh" "$SRC9/"; cp -r "$REPO/claude_conf" "$SRC9/claude_conf"; ln -s "$REPO/lib" "$SRC9/lib"; [ -e "$REPO/node_modules" ] && ln -s "$REPO/node_modules" "$SRC9/node_modules"
-for f in agent-registry.json identity.json config.json daemon.json; do echo '{"STRAY":"must-never-reach-a-project"}' > "$SRC9/claude_conf/agent/$f"; done
+for f in agent-registry.json identity.json config.json daemon.json a2a-wake.json; do echo '{"STRAY":"must-never-reach-a-project"}' > "$SRC9/claude_conf/agent/$f"; done
 P9="$SBX/proj9"; seed_configured "$P9"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"/home/real/ws"}' > "$P9/.claude/agent/a2a-wake.json"; WAKE9="$(cat "$P9/.claude/agent/a2a-wake.json")"
 echo '{"version":1,"updated_at":"2026-12-01T00:00:00Z","agents":{"abc":{"status":"authorized","capabilities":["chat"]}}}' > "$P9/.claude/agent/agent-registry.json"
 BEFORE9="$(cd "$P9/.claude/agent" && sha256sum identity.json agent-registry.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json)"
 OUT9="$(bash "$SRC9/setup.sh" "$P9" --yes </dev/null 2>&1)"; RC9=$?
@@ -236,8 +237,96 @@ check "[ $RC9 -eq 0 ]" "setup with a stray source state file exits 0"
 check "[ \"\$BEFORE9\" = \"\$AFTER9\" ]" "identity.json and agent-registry.json are byte-identical after the upgrade"
 check "! grep -q STRAY '$P9/.claude/agent/agent-registry.json' '$P9/.claude/agent/identity.json' '$P9/.claude/agent/config.json' '$P9/.claude/agent/daemon.json'" "no stray content reached any state file"
 check "grep -q 'restored agent-registry.json' <<< \"\$OUT9\"" "the restore is announced (so the stray source file gets noticed)"
+check "[ \"\$(cat '$P9/.claude/agent/a2a-wake.json')\" = \"\$WAKE9\" ]" "a project's a2a-wake.json is byte-identical (the stray source one never replaces it)"
 P9B="$SBX/proj9b"; mkdir -p "$P9B/.git"; OUT9B="$(bash "$SRC9/setup.sh" "$P9B" --yes </dev/null 2>&1)"
 check "[ ! -f '$P9B/.claude/agent/agent-registry.json' ] || ! grep -q STRAY '$P9B/.claude/agent/agent-registry.json'" "a project with NO registry does not get the stray one either"
+check "[ ! -f '$P9B/.claude/agent/a2a-wake.json' ]" "a project with NO a2a-wake.json does not get the stray one"
+
+echo "== T10: an ABORTED setup (read-only target file) still restores the project identity and leaves no secret snapshot =="
+P10="$SBX/proj10"; seed_configured "$P10"; mkdir -p "$P10/.claude/hooks"; echo '# ro' > "$P10/.claude/hooks/notify.sh"; chmod 0444 "$P10/.claude/hooks/notify.sh"
+ID10_BEFORE="$(cat "$P10/.claude/agent/identity.json")"; T10TMP="$SBX/tmp10"; mkdir -p "$T10TMP"
+_ro="$SBX/ro-probe"; mkdir -p "$_ro/src" "$_ro/dst"; echo new > "$_ro/src/f"; echo old > "$_ro/dst/f"; chmod 0444 "$_ro/dst/f"
+if [ "$(id -u)" = 0 ]; then echo "  SKIP T10 abort case (root can overwrite a 0444 file)"
+elif cp -r "$_ro/src/." "$_ro/dst/" 2>/dev/null; then echo "  SKIP T10 abort case (this cp silently overwrites read-only files, e.g. busybox; GNU/BSD cp refuse)"
+else
+  OUT10="$(TMPDIR="$T10TMP" bash "$SRC9/setup.sh" "$P10" --yes </dev/null 2>&1)"; RC10=$?
+  check "[ $RC10 -ne 0 ]" "setup aborts on the unwritable target file (rc=$RC10)"
+  check "[ \"\$(cat '$P10/.claude/agent/identity.json')\" = \"\$ID10_BEFORE\" ]" "the project's identity.json is byte-identical after the abort"
+  check "! grep -rq STRAY '$P10/.claude/agent/'" "no stray content left in the project's agent state after the abort"
+  check "[ -z \"\$(ls -A '$T10TMP' | grep '^unicity-agent-state')\" ]" "no unicity-agent-state.* snapshot directory (it holds the nsec) is left in TMPDIR"
+fi
+chmod 0644 "$P10/.claude/hooks/notify.sh"
+echo "== T11: the success path leaves no snapshot dir, and the snapshot is created 0700 =="
+P11="$SBX/proj11"; seed_configured "$P11"; T11TMP="$SBX/tmp11"; mkdir -p "$T11TMP"
+TMPDIR="$T11TMP" bash "$SRC9/setup.sh" "$P11" --yes </dev/null >/dev/null 2>&1; RC11=$?
+check "[ $RC11 -eq 0 ]" "setup succeeds"
+check "[ -z \"\$(ls -A '$T11TMP' | grep '^unicity-agent-state')\" ]" "no snapshot directory left after success"
+grep -q 'umask 077; mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state' "$REPO/setup.sh" && ok "snapshot dir is created under umask 077 (+ chmod 700)" || bad "snapshot dir creation is not 0700"
+
+echo "== T12: a2a-wake disable fails CLOSED when ps cannot identify a live worker pid; enable refuses a workspace that contains a project =="
+P12="$SBX/proj12"; seed_configured "$P12"; cp -r "$REPO/claude_conf/hooks" "$P12/.claude/hooks.t" 2>/dev/null
+HK12="$REPO/claude_conf/hooks"; mkdir -p "$P12/.claude/agent/a2a" "$SBX/bin12"
+printf '#!/bin/sh\nexit 1\n' > "$SBX/bin12/ps"; chmod +x "$SBX/bin12/ps"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"'"$SBX"'/ws12"}' > "$P12/.claude/agent/a2a-wake.json"
+sleep 60 & SLP=$!
+echo '{"pid":'"$SLP"'}' > "$P12/.claude/agent/a2a/worker-status.json"
+OUT12="$(PATH="$SBX/bin12:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" disable 2>&1)"; RC12=$?
+kill -0 "$SLP" 2>/dev/null; ALIVE12=$?; kill "$SLP" 2>/dev/null; wait "$SLP" 2>/dev/null
+check "[ $RC12 -eq 3 ]" "disable exits 3 when the pid cannot be verified (rc=$RC12)"
+check "grep -q 'cannot verify that pid' <<< \"\$OUT12\"" "the refusal says the pid cannot be verified"
+check "[ $ALIVE12 -eq 0 ]" "the unverifiable pid was NOT signalled"
+check "[ \"\$(jq -r .enabled '$P12/.claude/agent/a2a-wake.json')\" = true ]" "enabled=true is restored"
+mkdir -p "$SBX/ws13/a/b/proj/.claude/agent" "$SBX/bin13"; echo '{}' > "$SBX/ws13/a/b/proj/.claude/agent/identity.json"
+printf '#!/bin/sh\nexit 0\n' > "$SBX/bin13/claude"; chmod +x "$SBX/bin13/claude"
+OUT13="$(PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$SBX/ws13" --no-services 2>&1)"; RC13=$?
+check "[ $RC13 -ne 0 ] && grep -q 'must not contain another project' <<< \"\$OUT13\"" "enable refuses a workspace with a project below it"
+
+echo "== T12b: disable succeeds when the worker exits between the liveness check and ps; enable and the worker's check-workspace CLI give the same verdict =="
+mkdir -p "$SBX/bin12b"; printf '#!/bin/sh\nsleep 2\nexit 1\n' > "$SBX/bin12b/ps"; chmod +x "$SBX/bin12b/ps"
+echo '{"version":1,"enabled":true,"harness":"claude","workspace":"'"$SBX"'/ws12"}' > "$P12/.claude/agent/a2a-wake.json"
+GONE12="$(sh -c 'sleep 1 >/dev/null 2>&1 & echo $!')"   # an orphan: reaped by init as soon as it exits (no zombie that kill -0 still sees)
+echo '{"pid":'"$GONE12"'}' > "$P12/.claude/agent/a2a/worker-status.json"
+OUT12B="$(PATH="$SBX/bin12b:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" disable 2>&1)"; RC12B=$?
+check "[ $RC12B -eq 0 ]" "disable succeeds when the pid vanished while ps ran (rc=$RC12B)"
+check "[ \"\$(jq -r .enabled '$P12/.claude/agent/a2a-wake.json')\" = false ]" "enabled=false stays (the rollback happened)"
+mkdir -p "$SBX/home12" "$SBX/ded12" "$SBX/ws13/a/b/proj/sub"
+for case12 in "ded12:allowed" "/:refused" "home12:refused" "proj12:refused" ".:refused" "ws13:refused" "ws13/a/b/proj/sub:refused"; do
+  d="${case12%%:*}"; want="${case12##*:}"
+  case "$d" in /*) w="$d";; .) w="$SBX";; *) w="$SBX/$d";; esac
+  OUTE="$(HOME="$SBX/home12" PATH="$SBX/bin13:$PATH" CLAUDE_PROJECT_DIR="$P12" bash "$HK12/a2a-wake.sh" enable --harness claude --workspace "$w" --no-services 2>&1)"; ERC=$?
+  # the refusal is the CLI's rule text (one implementation); an allowed workspace gets past the rules (the enable then writes the config)
+  HOME="$SBX/home12" node "$REPO/lib/a2a-worker.mjs" check-workspace --project "$P12" --workspace "$w" >/dev/null 2>&1; CRC=$?
+  if [ "$want" = allowed ]; then
+    check "[ $CRC -eq 0 ] && grep -q '^wrote ' <<< \"\$OUTE\"" "workspace '$d': allowed by the CLI and by enable"
+  else
+    check "[ $CRC -eq 2 ] && [ $ERC -eq 2 ] && grep -q 'workspace rule' <<< \"\$OUTE\"" "workspace '$d': refused by the CLI (rc=$CRC) and by enable (rc=$ERC) with the rule text"
+  fi
+done
+
+echo "== T13: an abort WHILE the agent-state snapshot is being taken never deletes the project's real state files =="
+if [ "$(id -u)" = 0 ]; then echo "  SKIP: running as root (file modes are not enforced)"; else
+SRC13="$REPO/.setup-snap-abort-test.$$"; mkdir -p "$SRC13"; cp "$REPO/setup.sh" "$SRC13/"; cp -r "$REPO/claude_conf" "$SRC13/claude_conf"; ln -s "$REPO/lib" "$SRC13/lib"; [ -e "$REPO/node_modules" ] && ln -s "$REPO/node_modules" "$SRC13/node_modules"
+trap 'rm -rf "$SBX" "${SRC9:-}" "${SRC13:-}"' EXIT
+P13="$SBX/proj13"; seed_configured "$P13"
+echo '{"version":1,"updated_at":"2026-12-01T00:00:00Z","agents":{"abc":{"status":"authorized","capabilities":["chat"]}}}' > "$P13/.claude/agent/agent-registry.json"
+echo '{"harness":"claude"}' > "$P13/.claude/agent/a2a-wake.json"
+B13="$(cd "$P13/.claude/agent" && sha256sum identity.json agent-registry.json a2a-wake.json daemon.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json a2a-wake.json daemon.json)"
+chmod 000 "$P13/.claude/agent/config.json"        # the snapshot loop cannot read this one
+TD13="$SBX/tmp13"; mkdir -p "$TD13"
+OUT13="$(TMPDIR="$TD13" bash "$SRC13/setup.sh" "$P13" --yes </dev/null 2>&1)"; RC13=$?
+chmod 600 "$P13/.claude/agent/config.json"
+A13="$(cd "$P13/.claude/agent" && sha256sum identity.json agent-registry.json a2a-wake.json daemon.json 2>/dev/null || shasum -a 256 identity.json agent-registry.json a2a-wake.json daemon.json)"
+check "[ $RC13 -ne 0 ]" "setup fails (it could not snapshot an unreadable state file)"
+check "[ \"\$B13\" = \"\$A13\" ]" "identity, registry, wake config and daemon.json are all still there and byte-identical (nothing was 'removed as stray')"
+check "[ -z \"\$(ls \"$TD13\" | grep unicity-agent-state)\" ]" "the partial snapshot (it holds secrets) was removed"
+check "! grep -q 'removed stray' <<< \"\$OUT13\"" "no 'removed stray' warning"
+fi
+
+echo "== T14: setup refuses a jq that is too old for --rawfile =="
+mkdir -p "$SBX/oldjq"; printf '#!/bin/sh\necho jq-1.5\n' > "$SBX/oldjq/jq"; chmod +x "$SBX/oldjq/jq"
+P14="$SBX/proj14"; seed_configured "$P14"
+OUT14="$(PATH="$SBX/oldjq:$PATH" bash "$SETUP" "$P14" --dry-run --yes </dev/null 2>&1)"; RC14=$?
+check "[ $RC14 -ne 0 ] && grep -q 'too old' <<< \"\$OUT14\"" "jq 1.5 is rejected with a clear message"
 
 echo ""
 echo "== setup-idempotency: $PASS passed, $FAIL failed =="

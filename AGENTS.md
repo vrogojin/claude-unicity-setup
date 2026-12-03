@@ -1,0 +1,103 @@
+# AGENTS.md — index for coding agents
+
+Read `CLAUDE.md` first (what this repo is, commands). This file is a map: where things live, who calls what, which document governs it,
+and what never to do. `docs/code-map.md` (generated from the code, with a staleness check) arrives in 1.1.1; until then this index is
+hand-maintained: when you add, remove or rename a file below, update it in the same change.
+
+## Layout
+
+```
+setup.sh                    installer: copies claude_conf/ into a target project's .claude/ (idempotent; snapshot first, see docs/a2a-upgrade.md)
+lib/                        Node ESM (no build step; deps pinned in package.json)
+claude_conf/                SOURCE TREE of the deployed .claude/ (hooks, skills, settings, templates, reference); editing it changes nothing live
+claude_conf/hooks/*.sh      bash 3.2 hooks and CLIs (no hooks/lib directory; shared helpers are the sourced files named below)
+claude_conf/hooks/test/     hook-level test (a2a-session-arm)
+test/*.test.sh|mjs          hermetic suites, one standalone file each; test/lib/ = fake harnesses/relay/helper; test/fixtures/
+test/*-live.mjs, a2a-live.mjs   LIVE gates (real relay + real claude/codex); not in CI
+test/ci-macos-emulation/    run-ci.sh: bash 3.2 + BSD-userland emulation of CI
+docs/                       specs and operator guides (see the "Spec" column)
+.github/workflows/ci.yml    CI (ubuntu + macOS)
+```
+
+## lib/ modules (one line each: responsibility; main exports/entry; callers; spec)
+
+| File | Responsibility, entry points, callers | Spec |
+|---|---|---|
+| `a2a-inbox.mjs` | durable spool + lifecycle ledger + outbox + leases + `withLock`; `Inbox`, `inboxRootFor`, `sameLocal`, `bootId`, `pidNs`, `pidGone`, `selfStart`, `scheduleRetention`, `FenceError`, CLI for the hooks; used by daemon, worker, bridge, runtime, store, doctor, send, session | a2a-wake.md, a2a-concurrency-audit.md |
+| `a2a-worker.mjs` | wake worker: drain/dispatch/reply, outbox pump, thread tick (per-message history scans go through the cached `scanInbox`, never `Inbox.list` (`recover()`/`rollbackToManual` still do one full `list` per start); scan records are shared read-only objects, write via `inbox.update`; `Inbox.io` counts inbox and outbox parses/dirents); `Worker`, `loadWakeConfig`, `workspaceRuleViolation`, `rollbackToManual`; run by `a2a-wake.sh`/bridge, read by doctor | a2a-wake.md, a2a-threads.md |
+| `a2a-adapters/{claude,codex,session}.mjs` | one harness each (`ClaudeAdapter`, `CodexAdapter`, `SessionAdapter`, `validateConfig`); `prompt.mjs` builds the untrusted-text-fenced prompt (`buildPrompt`, `THREAD_RULES`); loaded by the worker | a2a-wake.md, a2a-bridge.md |
+| `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
+| `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
+| `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
+| `a2a-doctor.mjs` | READ-ONLY health report (`--project`, exit 0/4/3); never writes or prints bodies | a2a-wake.md |
+| `a2a-outbound-guard.mjs` | the one outbound content-guard check (sync + async, breaker); `outboundGuardCheck[Async]`, `guardOutboxRecord`, `guardEnabled`, `GUARD_*_REASON`; used by runtime, worker, thread-cli, a2a-send, service (injected) | a2a-wake.md "Outbound content guard" |
+| `a2a-thread.mjs` | PURE protocol: `strictParse`, `commitOf`, `midOf`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `outboxIdFor`, `LIMITS` | a2a-threads.md, a2a-threads-design.md |
+| `a2a-thread-crypto.mjs` | dependency-free SHA-256/BIP-340 (`schnorrSign/Verify`); used by thread, service, runtime, helper | a2a-threads.md |
+| `a2a-thread-store.mjs` | create-once fs store (`ThreadStore`): messages, manifests, reply pins, placeholders, retention | a2a-threads.md |
+| `a2a-thread-service.mjs` | engine (`ThreadService`): gate, recovery serving/sync, heal, holds, send; injected clock, no timers | a2a-threads.md sections 4-7 |
+| `a2a-thread-runtime.mjs` | wiring to a real project: config, registry adapter (`makeRegistry`, `makeCanSendTo`), outbox claim/finalize (`claimOutbox`, `finalizeOutbox`, `relaySend`), `openThreadRuntime` | a2a-threads.md 9.1 |
+| `a2a-thread-cli.mjs` | operator CLI behind `hooks/a2a-thread.sh` (`runCli`: status, gaps, pending, resend, release, peer...) | a2a-threads.md |
+| `sphere-daemon.mjs` | background relay listener: poll/subscribe, persist-then-ack, cursor/seen, pidfile identity, hooks dispatch; started by `daemon-session.sh` | a2a-wake.md, a2a-upgrade.md |
+| `sphere-helper.mjs` | CLI over sphere-sdk (identity, send-dm, groups, `signing-key`, event verification); used by hooks, setup, runtime | agent-coordination.md |
+
+## claude_conf/hooks (workflow gates, comms plumbing, engines)
+
+* **Gates (settings.json):** `branch-guard`, `prefer-serena`, `pre-commit-check`, `check-diagnostics`, `steelman-plan`; async: `remote-sync-check`,
+  `dep-update-check`, `agent-comms-check`, `roadmap-sync-check`; session: `serena-reaper`, `a2a-session-arm`, `recall-prior-work`. Helpers sourced by others:
+  `state-dir`, `notify`, `state-overflow`, `pflock` (portable lock).
+* **Intake:** `on-dm`, `on-group-message` (daemon hooks) -> `classify-inbound` (SOLE authorization decider, fails closed) -> `agent-registry`
+  (default-deny registry, locked mutations) -> capability processors `a2a`, `team-coord`, `remote-coord`, `ticket`, `onboard-teammate`.
+* **Egress:** `sif-guard` (content guard; exit 0 only on a clean pass); `a2a.sh dm`, `team-coord.sh` (`team_emit`) and `remote-coord.sh` (`rc_emit`) all call
+  `_tc_sif_outbound_allows` in `team-coord.sh` (one shell contract; HTTP-response parsing stays inside `sif-guard.sh`).
+* **Operator entry points:** `a2a.sh`, `a2a-wake.sh`, `a2a-bridge.sh`, `a2a-thread.sh`, `daemon-session.sh`, `a2a-queue-watch.sh`.
+* Specs: agent-coordination.md (registry/authorization), team-coordination.md (teams), onboarding-ticket-design.md + TEAMMATE-ONBOARDING.md (tickets),
+  serena-memory-hardening.md.
+
+## Where to start
+
+* **Add an A2A verb / control kind:** classifier `case` lists in `classify-inbound.sh`; capability name in `agent-registry.sh`; handler in `a2a.sh`
+  or `team-coord.sh`/`remote-coord.sh`; thread control kinds: docs/a2a-threads.md 9.3 (`validateControl` -> `ThreadService._processControl` ->
+  `loop_suppressed` in `Worker.threadControl`). Add a hermetic test next to the neighbouring one.
+* **Change authorization:** only `classify-inbound.sh` and `agent-registry.sh` decide; never add a second decider. Authorization may only restrict.
+* **Touch locks / leases / the outbox / claims:** read `docs/a2a-concurrency-audit.md` first (the rules, residuals and "found sound" list); lock code is
+  `Inbox.withLock`, `acquireLease`, `claimOutbox`, `pflock.sh`. Lock order for holds: `mf-<mid>` then the outbox record lock.
+* **Change the outbound guard contract:** `lib/a2a-outbound-guard.mjs` + `team-coord.sh` `_tc_sif_outbound_allows` must stay equivalent; tests
+  `a2a-outbound-guard`, `sif-guard-transport`, `coord-races`, `a2a-dm-body-file`.
+* **Add a test (hermetic pattern):** copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_PROJECT_DIR`, feed crafted inbound messages through the real
+  hooks with outbound in dry-run (shell); for Node use `test/lib/` fakes (`mini-relay`, `fake-claude`, `fake-codex`, `fake-helper`) and an injected clock. No
+  network, no real identity, no state outside the temp dir. Then add the file to BOTH CI lists (below).
+* **Invariants:** `docs/a2a-concurrency-audit.md` and `docs/a2a-threads.md` 9.4 ("Invariants a change must keep"). Upgrading deployments: `docs/a2a-upgrade.md`.
+
+## Commands
+
+```bash
+bash -n claude_conf/hooks/<script>.sh        # shell syntax
+node --check lib/<module>.mjs                # JS syntax
+bash test/<name>.test.sh                     # one shell suite
+node test/<name>.test.mjs                    # one Node suite
+for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done
+bash test/ci-macos-emulation/run-ci.sh       # CI steps under bash 3.2 / BSD userland
+node lib/a2a-doctor.mjs --project .          # read-only A2A health
+```
+
+Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`. Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
+suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`.
+
+**CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists
+must match except for the documented difference: `ci.yml` also runs `test/a2a-conversation-soak.test.mjs --n 60` (the soak step), which `run-ci.sh` does not
+(the emulation is how a macOS-only break is caught without a Mac).
+
+## What NOT to do
+
+* Never `|| true` around a persistence step (spool, ledger, outbox, cursor, registry write) or a lock-protected read-modify-write; hook exit codes are
+  meaningful (non-zero makes the daemon retry from the spool).
+* Never use `mkdir` (or any coreutils call) for mutual exclusion: uutils lets concurrent `mkdir`s of one path all succeed. Use bash noclobber
+  (`( set -C; : > f )`), `flock`, `pflock.sh` or `Inbox.withLock`; stealing a stale lock must be serialized.
+* Never `pkill -f <pattern>` or `killall` (it can kill your own shell); kill by PID.
+* bash 3.2 and BSD userland only: no `setsid`, `flock` assumptions, GNU-only `sed`/`date -d`/`stat -c`/`mktemp`, associative arrays, `${var^^}`.
+* Keep the daemon's poll/IO async; never add an unbounded blocking call to the daemon or worker. The worker pump's guard (`outboundGuardCheckAsync`) is async; its registry
+  checks (`agent-registry.sh` via `execFileSync`, 15 s timeout) and `Inbox.withLock` (busy-wait with a bounded timeout) are synchronous but bounded per call (a pump over many pending records can add up), and thread recovery
+  serving runs the sync guard inside the per-requester budget. Never `eval` command text; whitelist and use `cd --`.
+* Never pass secrets or message-sized values through argv or `jq --arg` of big text; use stdin or a file.
+* Never put history narration ("round N", "was: ...") in code comments, docs or the changelog; state the current rule once, in its canonical document, and link to it.
+* Do not edit `claude_conf/` expecting live effect; do not run `setup.sh` against a live project without the snapshot procedure in `docs/a2a-upgrade.md`.

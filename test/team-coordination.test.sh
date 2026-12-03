@@ -148,7 +148,7 @@ chk "teammate card stored with source provenance" 'grep -rqi "source: teammate/'
 # 12) Idempotency: replaying the same bid id does not double-count.
 deliver "$WORKER_PK" "$BID"
 for f in "$TE_DIR"/*.json; do bash "$TC" ingest "$f" >/dev/null 2>&1; done
-DUP="$(bash "$TC" ingest "$BID")"
+DUP="$(bash "$TC" ingest "$(jq -nc --arg k "$WORKER_PK" --argjson e "$BID" '{from_pubkey:$k,envelope:$e}')")"
 chk "duplicate message id is de-duplicated" 'echo "$DUP" | grep -qi dup'
 
 echo; echo "── Member side: join → cfp-open → awarded-to-us; scope serialization ──"
@@ -193,7 +193,7 @@ deliver_ts "$WORKER_PK" "$DEDUP_BODY" "2026-08-18T10:00:00Z"   # daemon path
 deliver_ts "$WORKER_PK" "$DEDUP_BODY" "2026-08-18T10:00:03Z"   # poll path — SAME body, +3s ts
 WI_AFTER=$(ls "$WI_DIR"/*.json 2>/dev/null | wc -l | tr -d ' ')
 chk "duplicate DM (differing ts) produced exactly ONE work item" '[ "$(( WI_AFTER - WI_BEFORE ))" = 1 ]'
-EXP_ID="$(printf '%s|%s' "$WORKER_PK" "$DEDUP_BODY" | sha1sum | cut -c1-16)"
+EXP_ID="$(printf '%s|%s' "$WORKER_PK" "$DEDUP_BODY" | { sha1sum 2>/dev/null || shasum; } | cut -c1-16)"
 chk "work item keyed by sha1(from|body), not the timestamp" '[ -f "'"$WI_DIR/$EXP_ID.json"'" ]'
 # A genuinely different body from the same sender IS still its own distinct work item.
 deliver_ts "$WORKER_PK" "a different request entirely" "2026-08-18T10:00:05Z"
@@ -223,7 +223,7 @@ deliver_ts "$WORKER_PK" "$QUAR_BODY" "2026-08-18T11:00:00Z"   # daemon path
 deliver_ts "$WORKER_PK" "$QUAR_BODY" "2026-08-18T11:00:04Z"   # poll path — SAME body, +4s ts
 QUAR_AFTER=$(ls "$QUAR_DIR"/*.json 2>/dev/null | wc -l | tr -d ' ')
 chk "duplicate flagged DM (differing ts) produced exactly ONE quarantine entry" '[ "$(( QUAR_AFTER - QUAR_BEFORE ))" = 1 ]'
-QEXP_ID="$(printf '%s|%s' "$WORKER_PK" "$QUAR_BODY" | sha1sum | cut -c1-16)"
+QEXP_ID="$(printf '%s|%s' "$WORKER_PK" "$QUAR_BODY" | { sha1sum 2>/dev/null || shasum; } | cut -c1-16)"
 chk "quarantine entry keyed by sha1(from|body), not the timestamp" '[ -f "'"$QUAR_DIR/$QEXP_ID.json"'" ]'
 mv "$SIF_SAVED" "$HOOKS/sif-guard.sh"   # restore the real content-guard
 
@@ -240,7 +240,7 @@ deliver_ts "$DEF_PK" "$DEF_ENV" "2026-08-18T12:00:00Z"   # daemon path (no event
 deliver_ts "$DEF_PK" "$DEF_ENV" "2026-08-18T12:00:07Z"   # poll path — SAME body, +7s ts
 DEF_AFTER=$(ls "$DEF_DIR/$DEF_PK"/*.json 2>/dev/null | wc -l | tr -d ' ')
 chk "duplicate pre-auth envelope (differing ts) produced exactly ONE deferred stash" '[ "$(( DEF_AFTER - DEF_BEFORE ))" = 1 ]'
-DEXP_ID="$(printf '%s|%s' "$DEF_PK" "$DEF_ENV" | sha1sum | cut -c1-16)"
+DEXP_ID="$(printf '%s|%s' "$DEF_PK" "$DEF_ENV" | { sha1sum 2>/dev/null || shasum; } | cut -c1-16)"
 chk "deferred stash keyed by sha1(from|body), not the timestamp" '[ -f "'"$DEF_DIR/$DEF_PK/$DEXP_ID.json"'" ]'
 
 echo; echo "── Rendered ledgers ──"

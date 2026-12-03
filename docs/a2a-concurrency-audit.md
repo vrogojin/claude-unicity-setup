@@ -25,23 +25,48 @@ Every finding that was open after PR #79 was fixed with a regression test (new s
 
 | Area | Findings fixed |
 |---|---|
-| Spool / worker | claim and lease **fencing** (per-claim token + lease generation; every completion write fenced; a stalled worker cannot dispatch or settle); recovery adopts only **abandoned** claims; stopping the worker kills the child **process group**; a quiet transcript is `ambiguous` unless the old process is proven gone, a crash before spawn re-dispatches (`procTracked`); a queued/sent reply is reconciled at recovery (never ambiguous, never retransmitted); envelope alias + record published atomically; durable duplicate paths; admit errors **hold** (capped at 10 -> `review`, doctor `thread_admit_errors`) instead of dispatching ungated; locks are not stolen from a live holder on age alone; reboot-surviving lock/lease/claim files carry a **boot id** so a reused pid never blocks them |
-| Threads | `creating` outbox state: creation, abort and heal are serialized under the manifest lock, an aborted message is never resurrected or sent, no abort once any record committed; resend never overwrites a live claim; placeholder read-modify-write locked (and resolved on the `stored` path); outbound ledger written before an outbox is claimable; `sent` outboxes reconciled into manifests; claim expiry judged by pid/host/boot; fsync of duplicate/creation paths |
+| Spool / worker | claim and lease **fencing** (per-claim token + lease generation; every completion write fenced; a stalled worker cannot dispatch or settle); recovery adopts only **abandoned** claims; stopping the worker kills the child **process group**; a quiet transcript is `ambiguous` unless the old process is proven gone, a crash before spawn re-dispatches (`procTracked`); a queued/sent reply is reconciled at recovery (never ambiguous, never retransmitted); envelope alias + record published atomically; durable duplicate paths; admit errors **hold** (capped at 10 -> `review`, doctor `thread_admit_errors`) instead of dispatching ungated; locks are not stolen from a live holder on age alone; lock/lease/claim files carry boot id, pid namespace and process start time, so a reused pid cannot block or be mistaken for a holder |
+| Threads | `creating` outbox state: creation, abort and heal are serialized under the manifest lock, an aborted message is never resurrected or sent, no abort once any record committed; resend never overwrites a live claim; placeholder read-modify-write locked (and resolved on the `stored` path); outbound ledger written before an outbox is claimable; `sent` outboxes reconciled into manifests; claim expiry judged by age, host and boot; fsync of duplicate/creation paths |
 | Bridge | requeue after a closed answer window; prune re-checks under the delivery lock and ages from last activity; `unregister` waits for the worker before rolling back; lease/status ownership; uncertain liveness fails safe |
 | Daemon | create-once identity pidfile (pid + start token + generation), verified `stop`, locale/TZ-invariant start token; per-record hook lock, orphan handling and drain on shutdown; atomic cursor/seen with a previous generation; recoverable backfill `.taken` job with backoff; hard-link fallback |
 | Registry / message state | deny-stickiness decided inside the locked mutation; initializers under the lock; every `agent-messages.json` writer takes the shared lock; `publish_once`; stamp failures propagate; a lock timeout is not counted against the classify budget |
 | Coordination | fail-closed locks; initializers under the lock; no-replace queues; dedup + apply + seen-mark in one locked transaction (an event is seen only after its writes succeeded; poison events park after 5 attempts via `event-fail`); epoch fencing under the team lock, only the holder renews a lease; bash-only lease date arithmetic (no `date -d`) |
 | Operations | `a2a-wake.sh disable` waits for the worker and restores `enabled` on failure; `daemon-session.sh` never starts unlocked and no longer leaks its lock fd to the daemon |
 
+## Lock and lease staleness rule (canonical; `Inbox.withLock`, `acquireLease`, `leaseState`)
+
+A clock is never evidence against a live holder: wall clocks of two processes can disagree (a forward step, suspend/resume), and an unchanged
+owner token proves nothing about whether its holder still runs. Owner and lease records carry `host`, `boot`, `pidns` (Linux
+`readlink /proc/self/ns/pid`; `A2A_PIDNS_OVERRIDE` for tests, empty = unknown) and `st` (process start time, Linux `/proc/<pid>/stat`).
+`sameLocal(rec)` (`lib/a2a-inbox.mjs`) is true only for the same host AND the same boot id (or either unknown) AND the same pid
+namespace (a record without `pidns` counts as the same view). **A boot-id difference is never proof of death by itself** (two kernels or
+containers can share a hostname and state dir), so a record from another boot, namespace or host takes the cross-host rule.
+
+| Holder seen in `owner` / lease | Reclaimed when |
+|---|---|
+| `sameLocal`, **gone**: pid dead, zombie, or (Linux) a live pid whose start time differs from the recorded `st` (a **reused pid**) | at once (no clock involved) |
+| `sameLocal`, **live** | lock: only after this process has watched the same owner token for `liveHolderStaleMs` (300000) of **monotonic** time, no wall-clock rule; lease: only when overdue by max(3 x ttl, 5 min) |
+| **ownerless** lock dir (holder died between `mkdir` and its owner write) | wall age >= `ownerlessMs` (2 s) AND 2 s of monotonic observation of that same incarnation (inode + mtime); the count starts the first time the process sees it and is kept across `withLock` calls, so a caller with a 250 ms timeout builds it up over repeated calls |
+| **not `sameLocal`** (another host, boot or pid namespace) | lock: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation; lease: wall expiry |
+
+A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is removed after 5 s of wall age AND 5 s of monotonic observation of that
+same guard. The `lock timeout` error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`). The outbox send
+claim (`outboxStale` / `claimTtlMs`, `lib/a2a-thread-runtime.mjs`) follows the same principle and the same liveness rule: the claim records `claimPid`, host, boot and, on Linux, the process start time `claimSt`; it is reclaimable after `CLAIM_STALE_MS` (120 s) when `pidGone(pid, st)` (dead, zombie or reused pid), another host or boot (a pid there proves nothing), and after `CLAIM_HARD_MS` (1 h) of silence when its sender is a live process on this host and boot (also a claim without `claimSt`, as on macOS). Holds and rearms re-check the observed claim (token and `sendingAt`) inside the record lock (`sameClaim`). Tests:
+`test/a2a-core-races.test.mjs` section 6, `test/a2a-inbox-lock.test.mjs`, `test/a2a-worker-drain.test.mjs` section 1.
+
 ## Residual risks (documented, not fixed)
 
-* A dead holder whose pid was reused by an unrelated live process on the SAME boot keeps a lock/lease for up to an hour (the boot id covers reboots).
+* Pid reuse on the SAME boot is detected only where `/proc` exists (Linux). Elsewhere (macOS), and for owner records without `st`, a dead holder whose pid now belongs to an unrelated live process keeps a lock until a long-lived process (worker, daemon, bridge) has watched it for 5 min, or until that process exits. Short CLI callers time out (fail closed, retried) in the meantime. Leases: until `expires` + max(3 x ttl, 5 min) passes.
+* The outbox send claim (`claimPid`, `lib/a2a-thread-runtime.mjs`) judges a sender by host, boot and pid only, not the PID namespace: a pid from another container on the same host and boot could look live (claim kept up to `CLAIM_HARD_MS`) or dead. Without `/proc` (macOS) there is no `claimSt`, so a reused pid also counts as live.
+* A hung LIVE same-host lock holder is never stolen by a fresh short-lived CLI (it cannot accumulate the 5 min observation); the timeout error names the holder pid, host, namespace and age so the operator can inspect or kill it.
 * The old and a new bridge can both run for up to 8 s after a lease steal (until the old one's next renewal); bridge lease renewal is still wall-clock based.
 * Codex and the session adapter have no process proof at reconcile (they rely on `thread/read` and the delivery record).
 * A thread send already on the wire cannot be recalled by an abort; the manifest stamp is refused instead.
 * The macOS boot-id and `ps` start-token paths are covered by code reading and forced-fallback tests only (no real macOS run).
 * Coordination handlers are idempotent but a crash between apply and seen can re-apply non-terminal fields (bids, progress).
-* Hung-but-alive same-host lock/lease holders block their session until killed or the one-hour bound.
+* Hung-but-alive same-host lock holders block contenders until killed, or until a long-lived contender has watched them for 5 min (`liveHolderStaleMs`). A short-lived CLI never builds up 5 min, so it times out and fails closed. A process stopped (SIGSTOP / heavy swap) inside a critical section for more than 5 min while a long-lived contender watches can still be overtaken.
+* Ownerless reclaim has a narrow check-then-rename window. A holder stuck for more than 2 s between `mkdir` and its owner write that writes the owner exactly between the stealer's re-check and its `rename` keeps running after its dir was moved away. This needs a >2 s stall at that exact instruction.
+* `ThreadService.heal()` (`lib/a2a-thread-service.mjs`): a pass that hits a lock timeout still moves `_healSince` forward; the bounded retry set that rescues such pins is described in [`a2a-threads.md`](a2a-threads.md#operational-notes).
 
 ## Checked and found sound (with the invariant)
 

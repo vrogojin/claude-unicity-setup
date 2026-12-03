@@ -112,7 +112,7 @@ mechanism; the worker turns that answer into a signed, pinned thread reply autom
 
 * Turn it on or off with `thread.enabled` in `a2a-wake.json` and restart the worker. Off = today's behaviour.
 * Health: `node <clone>/lib/a2a-doctor.mjs --project .` gains a `threads` section and four codes (section 7.3).
-* Day-to-day: `a2a-thread.sh list|show|gaps|pending|resend|verify`. `a2a-thread.sh peer <peer> --capable|--legacy` overrides
+* Day-to-day: `a2a-thread.sh list|show|gaps|pending|resend|release|verify`. `a2a-thread.sh peer <peer> --capable|--legacy` overrides
   what we believe about a peer (section 7.1).
 * Nothing is ever widened: authorization is still the default-deny registry, and threads add only restrictions
   (restricted threads, never sending to unauthorized participants).
@@ -257,7 +257,7 @@ Sync request (control kind; a **flat** envelope, not a thread message; unsigned;
 
 Batch response (control kind; `messages` are the **raw JSON texts** of stored thread messages, oldest first; an entry may
 also be an object, which is re-serialised; `part`/`of` count DMs of this answer; `cursor` is present on the last part only
-when the answer was truncated):
+when the answer was truncated). `messages` must hold 1..64 entries (an empty list is rejected as `bad_messages`):
 
 ```json
 {
@@ -519,9 +519,16 @@ Recovery is on demand only (no periodic gossip), bounded and jittered.
    0..2 s deterministic jitter apart. Wants are grouped per (thread, peer) into one `a2a.thread.sync`.
 2. **Batch response.** The responder returns the causal closure of `want` plus everything it has that is not an ancestor of the
    requester's `heads`, oldest first, split into at most 5 `a2a.thread.batch` DMs (each at most 34 000 bytes, 64 messages). Entries are envelope **objects**, not escaped strings (a string entry is still accepted when ingesting). At most `maxBatchEntriesPerCall` (32) new entries are verified per call; the rest is deferred to a continuation sync.
-   If more remains, the last part carries `cursor` and the requester asks again (continuation, at most 20 per (thread, peer)).
+   If more remains, the last part carries `cursor` and the requester asks again (continuation, at most `contMaxPerWindow` = 20 follow-ups per (thread, peer) in any sliding `contWindowSec` = 600 s window, 120 for an authorized peer (`contMaxPerWindowAuthorized`); the budget resets on progress).
+   **Serving is strict-prefix (head-of-line).** The responder walks the causal closure in topological order (computed in full per request, rate limited) and the answer is always a *prefix* of what the requester lacks:
+
+   * **Permanent skips** are passed over at no guard cost: redacted, missing or unparsable entries, entries too large for a batch, a cached `quarantine` verdict (a content verdict, re-served only after the 10 min cache entry expires), an unreadable manifest, a held own message whose reason is not in `TEMP_HOLDS`, a held own message whose outbox record is corrupt (unparsable), and an own message that never left the building and never will, for this requester: its outbox record is terminally `failed`, unreadable or invalid (not an object, or no known `state`), or there is none for them and no recipient's copy is still `creating`, `pending`, `sending` or temporarily held (the cursor passes it and later messages are served). A run of 20000 consecutive permanent skips ends the walk with `nothing_to_send` and one rate-limited `examine_cap` ("hard stall") log line.
+   * **Servable entries** are packed until the batch parts are full or the guard budget runs out after at least one entry was packed. Only then is the answer truncated, and only then does the last part carry a `cursor`, naming the last packed entry. A budget stop that carries a cursor does not cool the requester down: the follow-up gets a fresh budget. A budget stop with nothing packed, or a guard deadline expiry, cools the requester down; with nothing packed the answer is `nothing_to_send`, otherwise the packed prefix is served without a cursor.
+   * **The first temporary skip stops the walk.** What precedes it is served (no cursor, except for a guard budget stop after at least one packed entry, see below; otherwise the requester's next sync recomputes its heads) and the entries behind it are not examined, so a cursor can never pass a temporary skip and a cooling requester costs at most the entries before its first text entry. Temporary reasons: guard budget or cooldown exhausted, guard unavailable / expired / warned / error or an uncached non-`quarantine` deny, one of our own messages still `pending` or `sending` (not yet relay-accepted), a held own message whose outbox record cannot be read for any reason other than being corrupt, and a held own message whose reason is in `TEMP_HOLDS` (`registry_unavailable`, `guard_unavailable`, `recipient_not_authorized`; the outbox record of an own message is looked up by its outbox id with one `outboxGet`).
+
+   The batch itself is never empty (`messages: []` is `bad_messages`); the wire format is unchanged. A `cursor` only slices off what an earlier answer covered, which was all served or permanently skipped, so `want` needs no exception, and entries re-received are deduplicated by the requester. A follow-up's cursor is the cursor of the request being answered (or none). Residual: a temporary skip that never resolves stalls the answer behind it. Guard screening cost and verdict caching are in section 9.3.
 3. **Entries** are validated (`validateEnvelope`, any author; the entry's thread must equal the batch's), injected through the
-   classifier, and a `rescan` marker wakes the daemon intake. An invalid entry costs the responder a strike; 3 strikes
+   classifier, and a `rescan` marker is left for the daemon intake: the daemon stats it once per second (independent of the relay poll interval) and replays the pending records within about a second. An invalid entry costs the responder a strike; 3 strikes
    (`strikesToIgnore`) ignore that peer's control traffic for 3600 s (`ignoreSec`).
 4. **Relay deep backfill** is the expensive fallback. When a placeholder has been unresolved for `backfillAfterSec` (15 s) the
    service writes `threads/backfill-request.json` `{since, requestedAt}`; the daemon, which owns the relay connection, performs
@@ -555,7 +562,9 @@ any unique hex prefix of 4 or more characters.
 | `show <tid> [--text]` | topological view: mid8, author8, ISO ts, kind, ledger state (`own`, or the ledger state, or `not_delivered`), flags (`genesis`, `own`, `gap:N`, `re:<mid8>`, `head`), missing parents as `MISSING`; `--text` adds a 200-character excerpt with control characters removed |
 | `gaps [tid]` | placeholders: thread, mid8, `citedBy`, `firstReferencedAt`, `lost` |
 | `pending` | undelivered (mid, recipient) pairs: state (`pending`, `relay_accepted`, non-final `failed`), age, attempts (a `held` recipient is done for the store and is not listed; `resend` still finds it through its outbox record) |
+| `release <outboxId> --reviewed` | operator release of a `content_guard_quarantine` record: re-screens the text, re-arms it only if the guard passes |
 | `resend [--tid T] [--all]` | re-arm and send pending/failed pairs (identical bytes, never a new outbox record) and `held` ones whose recipient is an authorized `chat` peer again; `--all` also re-sends pairs awaiting a receipt |
+| `resend <outbox-id\|msg-id>` | re-arm an exhausted `guard_unavailable` hold on a PLAIN (non-thread) reply or message (hex prefix of at least 6 characters; compare-and-set on `held` + `guard_unavailable`: state `pending`, `nextAttemptAt` now, `guardDeferrals` cleared); the worker re-screens it through the guard. Exit 2 if the record is in another state or the id is ambiguous, 3 for an unknown id |
 | `list --with <peer>` | only the threads a peer (hex, npub or registry name) takes part in; use it to decide extend vs start |
 | `peer <hex\|npub\|name> --capable\|--legacy` | record whether a peer speaks threads (exactly one flag required) |
 | `verify <tid>` | read-only re-validation of every stored message and the DAG |
@@ -650,6 +659,50 @@ values are **not type-checked**, so change them only with care.
 Environment: `A2A_THREAD_SIGNING_HELPER` / `TEAM_SPHERE_HELPER` select the helper that provides the signing key (default
 `lib/sphere-helper.mjs`).
 
+### 7.4a Rate limits and conversation throughput (authorized peers are never throttled by a normal conversation)
+
+Requirement and guarantee: two authorized agents can hold a free real-time conversation of **up to 10 messages per minute per direction**
+(tested at 20/min per direction for 30 virtual minutes, bursts of 60/min per peer and per thread, 300+ threads with one peer) with nothing
+throttled, flagged, struck or dropped. Every limiter an authorized conversation can touch has two values: the original key is the tight
+value for **unauthorized** senders, a `<key>Authorized` key is the generous one for authorized peers (setting only the original key
+applies that value to everyone, so older configs keep their meaning).
+
+| Limiter | Unauthorized sender (plain key) | Authorized peer (`<key>Authorized`) | What it protects against |
+|---|---|---|---|
+| threads counted per peer (`maxThreadsPerPeer`) | 200, lifetime | 5000 first seen locally in the last 30 days (`threadsWindowDays`; our receipt time, never the sender's signed `ts`) | thread-table flooding |
+| `maxNewThreadsPerPeerPerHour` (rolling hour, local clock) | 20 | 600 | thread-start floods |
+| `maxUnresolvedGenesisPerPeer` | 32 | 256 | fabricated thread ids |
+| `maxUnverifiedPerThread` | 32 | 256 | unverifiable-thread floods |
+| `maxUnresolvedPerAuthor` | 8 | 64 | fabricated parents (gap stalls) |
+| `maxPlaceholdersPerThread` | 64 | 256 | gap-table growth |
+| `serveMaxPerMin` (recovery serving) | 20 | 240 | recovery amplification |
+| `verifyPerPeerPerMin` | 256 | 1200 | CPU exhaustion |
+| `contMaxPerWindow` per `contWindowSec` 600 (gap-recovery follow-ups only) | 20 | 120 | recovery storms |
+| store per-author bytes (`storeAuthorMaxBytes`) | 8 MB (64 MB total across all unauthorized authors) | 512 MB (2 GB global cap) | disk exhaustion |
+| `serveMaxPerReqPerTidSec` | 5 | 5 | per-requester spacing |
+| worker `maxPerPeerPerMin` (turns the harness started; DEFERS, never drops; counted in memory, resets on worker restart) | n/a: unauthorized senders never wake the worker | 60 | wake floods / model cost |
+
+**Registry reads.** The admission limits above are looked up in one registry snapshot (a single `list authorized` call per 10 s TTL). If a
+refresh fails, the last good snapshot keeps being served (stale-while-error) for up to 10 minutes, then the registry is treated as empty
+(fail closed). The age cap (10 minutes from the last GOOD refresh) is checked on **every** access, including during the retry backoff, so an
+expired snapshot is never served again after one failed refresh. The refresh call is bounded (3 s timeout) and the next attempt is scheduled
+from the end of the failed call with an idle gap of `max(retryMs, min(4 x call duration, ttl))`, i.e. 4x the call duration capped at the 10 s
+TTL (about 3.3x for a call that timed out at 3 s), and at least `retryMs` (2 s), so a slow failing registry cannot monopolise the event loop.
+The **send check** (`canSendTo`) is different: it is uncached, has no backoff window (the next send re-reads), and it **fails closed** on a
+registry read failure (no stale snapshot is used). A read failure holds the queued message with the distinct reason `registry_unavailable`
+(not `recipient_not_authorized`); `a2a-thread.sh resend --tid <tid>` re-arms it once the registry reads again, and the CLI message names
+that command.
+
+"Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
+per TTL, not per author): a revocation or a new authorization takes effect within that TTL after a successful refresh. If the registry cannot be read (error, timeout or oversize output) the last good snapshot keeps being served and a revoked peer may keep authorized limits for up to 10 minutes (the stale cap); after that, or if there never was a good snapshot, all peers are treated as unauthorized (fail closed). A counts-only warning is logged once per failure streak and `registryRefreshFailures` / `registrySnapshotAgeMs` appear in `stats()`. An operator who sets only a plain key
+gets that value for everyone.
+
+Unchanged: `maxInvalidPerPeerPerMin: 10` (invalid headers only), `strikesToIgnore: 3` / `ignoreSec: 3600` (strikes come only from invalid entries
+inside a recovery batch; duplicates, reordering and recovered messages never strike), `maxGraphCache: 64` (an evicted
+graph is rebuilt from disk: slower, still correct). Measure it yourself: `node test/a2a-sustained-rate.test.mjs` (prints the effective table).
+The real throughput ceiling is the model: a headless turn takes seconds, so a worker answers about 6-8 messages a minute; for threads only the
+newest addressed head wakes the model, so a fast conversation stays real time and earlier messages arrive as context.
+
 ### 7.5 Retention and storage layout
 
 Under `.claude/agent/a2a/threads/` (directories 0700, files 0600, every id validated as 64 lowercase hex):
@@ -718,10 +771,28 @@ converted like any queued item.
   message was queued gets nothing: the outbox record is `held` with `lastError: recipient_not_authorized`, the manifest recipient
   is marked `held` (see "Held recipients" below) and a log line is written. After re-authorizing, `a2a-thread.sh resend` re-arms exactly
   those held records, and only when `canSendTo(recipient)` is true again (a still-unauthorized one is left held, reported as
-  `recipient_not_authorized`, and never claimed). A record held by the outbound content guard is never re-armed this way. Legacy kinds (plain reply, receipt) are unaffected.
+  `recipient_not_authorized`, and never claimed). A record held by the outbound content guard is never re-armed this way.
+
+* **Outbound content guard on every text-carrying send.** Thread messages (`thread-msg`, the CLI send and every resend), plain
+  `a2a-send` messages and the worker's replies / CCs are screened with `sif-guard.sh check --direction outbound --principal <peer>
+  --source agent-comms` (body on stdin, never argv) by one shared helper, `lib/a2a-outbound-guard.mjs`. A send is allowed only if the guard
+  exits 0 and prints exactly one JSON line with `decision` = `pass`; any other outcome (quarantine/exit 10, crash, timeout, empty,
+  multi-line or unparseable output) blocks. If `sif-guard.sh` is missing the send is allowed only when sif is not both enabled and required
+  (a fresh install without sif config still sends). A blocked message is recorded as an outbox record `held` with
+  `lastError: content_guard_quarantine` (visible in `a2a-doctor` as `outbox_held`), the thread recipient is marked `held`, the CLI prints a
+  "NOT SENT" message and exits 2. Receipts and `a2a.thread.sync` requests carry ids only. `a2a.thread.batch` recovery
+  responses carry COMPLETE message envelopes (text and topic), so they are screened **per requester**: before a message is placed in a batch
+  for requester R, its text is screened through the same guard with principal R, and a message the guard blocks is omitted (R sees a gap,
+  as for any message we cannot serve; the log names the message id only). A message whose copy for R is `held` in our manifest is never
+  served to R either. A message held for C stays out of C's recovery even if B already received it.
+  **A held message must not be "corrected" by a follow-up that cites it:** a reply cites every head you know (`_frontier` parents), so
+  receivers would wait for the held parent and deliver with a GAP. Start a NEW thread with the corrected text instead, or, after you have
+  reviewed the text yourself, run `a2a-thread.sh release <outboxId> --reviewed`: it re-screens the text through the guard NOW, re-arms
+  the record (`pending`) only if the guard passes (otherwise it says so and changes nothing, never bypassing the guard), and logs an
+  audit line (id and action, no text). A hold is compare-and-set: a late authorization hold never overwrites a content-guard quarantine.
+  Legacy kinds (plain reply, receipt) are unaffected.
 * **One outbox claim protocol.** The worker pump and the CLI both claim a record by moving `pending` to `sending` with `sendingAt` and a
-  `claimToken` inside the per-record lock, then verify their token won. A `sending` claim older than 120 s belongs to a crashed
-  sender and is reclaimed by either side. A concurrent worker and CLI therefore send a record exactly once. A send tries each relay
+  `claimToken` inside the per-record lock, then verify their token won. A `sending` claim records the holder's pid, host, boot and (on Linux) process start time `claimSt`. It is reclaimed by either side after 120 s (`CLAIM_STALE_MS`) when the holder is a dead, zombie or reused pid (the lock rule `pidGone(pid, st)`) or sits on another host or boot, and only after 1 h (`CLAIM_HARD_MS`) of silence when the holder is a LIVE same-host process (also for a claim without `claimSt`, e.g. on macOS). The worker and the CLI never hold the same claim at once, but delivery is **at-least-once**: a sender that lost its claim after the relay accepted the message can be followed by a reclaim, so the receiver deduplicates by envelope id. A send tries each relay
   with a 60 s timeout, so both senders **heartbeat**: `sendingAt` is refreshed before every relay attempt, which keeps a live
   multi-relay send from being reclaimed at 120 s. Every finalising update (`sent`, `pending`, `failed`) is conditional on
   `claimToken === ours`: a sender whose claim was lost never overwrites the new owner's outcome (it can no longer flip a delivered
@@ -771,7 +842,7 @@ messages never bypass `classify-inbound.sh`. Peer text, including topic and exce
 | `lib/a2a-thread-crypto.mjs` | zero-dependency SHA-256 and BIP-340: `sha256hex`, `pubkeyXOnly`, `schnorrSign`, `schnorrVerify` |
 | `lib/a2a-thread.mjs` | pure protocol core (no fs, no clock): `strictParse`, `commitOf`, `midOf`, `buildMessage`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `LIMITS` |
 | `lib/a2a-thread-store.mjs` | durable fs store: create-once files via `link(2)`, atomic replace, fsync, per-thread lock `thread-<tid>`, manifests, reply pins, placeholders, peers, budgets, retention |
-| `lib/a2a-thread-service.mjs` | the engine: `admit`, `promptContext`, `processControl`, `tick`, `createMessage`, `prepareReply`, `release`, `threadView`, `stats`; all time from an injected `now()`, no timers inside |
+| `lib/a2a-thread-service.mjs` | the engine: `admit`, `promptContext`, `processControl`, `tick`, `createMessage`, `prepareReply`, `release`, `stats`; all time from an injected `now()`, no timers inside |
 | `lib/a2a-thread-runtime.mjs` | wiring to a real project: config, identity, signing key via `sphere-helper signing-key`, registry adapter, `runThreadSend`, relay send of outbox records |
 | `lib/a2a-thread-cli.mjs` + `claude_conf/hooks/a2a-thread.sh` | operator CLI |
 | `lib/a2a-worker.mjs` | owns the timers (`threadTick` every 2 s), the control chain, the gate in the drain path, thread-aware reply and fan-out |
@@ -791,7 +862,9 @@ All hermetic and dependency-free except where noted; none needs a relay or a mod
 | `node test/a2a-thread-service.test.mjs` | gate/hold/lost/late/gap propagation/budgets, recovery by sync and batch, serving rules, restricted threads, reply pinning, resend, wake counts and catch-up, with an injected clock |
 | `node test/a2a-thread-cli.test.mjs` | runtime, `a2a-send` thread flags, the CLI, the doctor section, the daemon backfill marker (`ONLY=<substring>` filters) |
 
-CI (`.github/workflows/ci.yml`, step "A2A threads") runs these plus `test/a2a-thread-worker.test.mjs` (worker integration); at the time this guide was written that file was not yet present in the branch, in which case the CI step reports `MISSING` and fails. Real-relay and live suites for the base wake feature are in `a2a-wake.md`.
+CI (`.github/workflows/ci.yml`, step "A2A threads") runs these plus `test/a2a-thread-worker.test.mjs` (worker integration). Real-relay and live suites for the base wake feature are in `a2a-wake.md`.
+
+Transport-test note (`test/a2a-thread-transport.test.mjs`, scenario 5): after a placeholder is declared lost, a late message arrives only in answer to a sync the requester itself sent (the requester accepts a batch only for a `rid` it sent; that set is in memory and lost on restart), and the responder answers one sync per requester and thread every 5 s (`serveMaxPerReqPerTidSec`). The test therefore replays the requester's own original sync body (same `rid`) after the author returns, instead of sending a fresh request that could win the rate limit and have its answer dropped.
 
 ### 9.3 Adding a control kind
 
@@ -801,6 +874,8 @@ CI (`.github/workflows/ci.yml`, step "A2A threads") runs these plus `test/a2a-th
 3. Add the kind to the `case` lists in `classify-inbound.sh` (so it is recognised, never wakes a model and never becomes a work
    item) and to the `loop_suppressed` filter in `Worker.threadControl`.
 4. Send it only to capable peers; extend the doctor/stats if it can fail visibly; add vectors and service tests.
+
+Serving and the outbound guard: the walk rule is in section 6 step 2; this is the screening cost. (1) When the guard would not run (`guardEnabled(project)` false: sif disabled, or enabled, not required and no script) nothing is spawned; this is decided once per serve call. (2) Packing and screening are one pass, so only entries that will fit a batch are screened. (3) Clean `allow` and `quarantine` verdicts are cached per (mid, requester) for 10 min (2048 entries); unavailable, expired and fail-open answers (`failopen:true`, a `pass` with `status:"error-failopen"`) are never cached. (4) Each serve call has a guard wall-time budget of 1500 ms (`guardServeBudgetMs`, service clock, slow answers count) and a deadline expiry, or a budget that runs out with nothing packed yet, stops the walk at that entry and puts the requester on a 30 s cooldown (`guardCooldownMs`) during which only cached verdicts are used; the answer is `nothing_to_send` when nothing was packed, otherwise the packed prefix without a cursor; a budget that runs out after at least one entry was packed sends that partial batch with a `cursor` on its last packed entry, without a cooldown (the follow-up gets a fresh budget); log lines are rate-limited to 1 per 30 s per reason. The serve path is synchronous: one call blocks the event loop for at most the budget plus one in-flight check (up to the guard deadline), so the per-requester budget is what bounds it, and the guard's circuit breaker (`A2A_GUARD_BREAKER_SEC`, see [`a2a-wake.md`](a2a-wake.md#authorization--safety)) short-circuits further checks. A thread outbox record held because the guard could not answer while sif is required carries `lastError: guard_unavailable` (re-armable by `resend`; its manifest entry stays `pending`).
 
 ### 9.4 Invariants a change must keep
 
@@ -884,3 +959,11 @@ Where the code and `a2a-threads-design.md` differ, the code wins.
 | Resend for messages that never get a receipt | resend when no receipt arrives | replies and merges are sent with `receipts:false`, and so are `--no-receipts` messages. A `relay_accepted` recipient of such a message is **done** (no receipt will ever come): it is not resent and is not counted in `thread_pending_recipients` |
 | Recipient capability at send | recipients must be "thread-capable at send time" | only a new thread with more than two participants checks capability; a reply into an existing thread checks authorization only (resend and sync still skip non-capable peers) |
 | CI | test suites listed | `.github/workflows/ci.yml` runs every thread suite including `test/a2a-thread-worker.test.mjs` and the shell test `test/a2a-thread-classifier.test.sh` |
+
+### Operational notes
+
+- **Heal retry.** `heal()` keeps a bounded retry set (`_healRetry`: 1 s backoff, 60 tries then a log line and give-up, at most 256 entries) of reply pins whose repair failed transiently (for example a thread-lock timeout on an ownerless lock that needs ~2 s of observation). A pin in the set is retried regardless of its mtime and of `_healSince`; a restart's full pass retries a given-up pin.
+- **Hold and release order.** Every hold of a thread record (`holdOutbox`) and `a2a-thread release <id> --reviewed` take the manifest lock `mf-<mid>` first, then the outbox record lock, and change the outbox record and the manifest `held` together (the release re-arms the recipient `held` -> `pending` inside the record lock as a compare-and-set on `holdGen`). A concurrent re-quarantine either runs after both writes or makes the compare-and-set refuse ("a newer hold was applied ... nothing released"). If the manifest lock times out, nothing is held: `sendOutboxRecord` returns `{held:false, error:'hold_lock_timeout', retry:true, retryAfterMs:5000}`, the CLI prints `NOT SENT ... retried in ~5s` and exits 2, and the worker re-arms the claim to `pending` (`nextAttemptAt` +5 s, `holdRetries`, fenced on the claim token) and never stamps `review`; retries are not capped. The worker's `obStats` counts the outcomes. `holdOutbox` re-checks inside the record lock that the claim it observed (token AND `sendingAt`) is unchanged, through the `sameClaim` helper that `rearmAfterHoldTimeout` also uses, and returns `'unchanged'` otherwise (a heartbeat while it waited means the claim is live again).
+- **Send path details.** The worker and the CLI check the recipient through one `list authorized` (`makeCanSendTo`, 15 s timeout, resolved per call, fail closed). `relaySend` tries the next relay when spawning the helper throws, and relay URL credentials (`user:pass@`) are stripped from failure text before it is persisted or logged. The outbox scan skips files that are not JSON objects with a string `state` (logged once per file version).
+- **Outbox pump.** The worker's sweep pumps the outbox, so `a2a-thread.sh resend <id>` on an idle worker sends within one sweep. A pump does ONE outbox scan (`outboxScan()`, which caches terminal `sent`/`failed`/`held` records per file by mtime/inode/size and always re-reads `pending`/`sending`; `scheduleOutbox` reuses its due times). The worker claims with `claimOutbox(..., { requireDue: true })` and refuses a pending record whose `nextAttemptAt` is in the future; CLI paths claim immediately. After the asynchronous guard verdict the pump re-checks `stopped` and lease validity: a stopped worker never holds, claims or sends.
+- **Resend and finalisation.** `resend <msg-id>` filters to `held` + `guard_unavailable` records before the ambiguity check, so sibling records sharing the msgId do not make it ambiguous. A plain-msg send writes the same outbound-ledger stages as a thread-msg; on send the worker deletes `guardDeferrals` and clears `lastError: guard_unavailable`.

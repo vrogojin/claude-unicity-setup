@@ -16,9 +16,9 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { ThreadStore } from '../lib/a2a-thread-store.mjs';
-import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
+import { buildMessage, validateEnvelope, outboxIdFor } from '../lib/a2a-thread.mjs';
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
-import { openThreadRuntime, sendOutboxIds, outboxIdFor, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS, CLAIM_HARD_MS } from '../lib/a2a-thread-runtime.mjs';
+import { openThreadRuntime, sendOutboxIds, claimOutbox, touchClaim, finalizeOutbox, sendOutboxRecord, relaySend, CLAIM_STALE_MS, CLAIM_HARD_MS } from '../lib/a2a-thread-runtime.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-thread-worker-'));
@@ -590,6 +590,26 @@ await t('15. a held reply_cc (msgId = reply mid, no inbox record) does not end t
   assert.equal(P.sent().length, 1, 'the later record was still sent'); assert.equal(P.sent()[0].to, P1.hex);
 });
 
+await t('15b. worker screens thread-msg too; a silent/empty guard output blocks (shared contract); receipts and thread-ctl stay unscreened', async () => {
+  const P = mkProject({ authorize: [P1, P2] }); sifStub(P);
+  const w = await mkWorker(P);
+  const th = { tid: 'a'.repeat(64), v: 1 };
+  try {
+    P.ib.outboxPut({ id: 'c1'.repeat(16), kind: 'thread-msg', to: P2.hex, convId: 'a'.repeat(64), msgId: 'e'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(64), text: 'EVIL tm', thread: th }) });
+    await w.pump();
+    assert.equal(P.ib.outboxList((o) => o.id === 'c1'.repeat(16))[0].state, 'held');
+    assert.equal(P.ib.outboxList((o) => o.id === 'c1'.repeat(16))[0].lastError, 'content_guard_quarantine');
+    assert.equal(P.sent().length, 0);
+    // a guard that prints nothing (exit 0) is no longer a pass
+    writeFileSync(join(P.hooks, 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\nexit 0\n', { mode: 0o755 });
+    P.ib.outboxPut({ id: 'c2'.repeat(16), kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'y', text: 'fine' }) });
+    P.ib.outboxPut({ id: 'c3'.repeat(16), kind: 'receipt', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.receipt', id: 'z', stage: 'received' }) });
+    await w.pump();
+    assert.equal(P.ib.outboxList((o) => o.id === 'c2'.repeat(16))[0].state, 'held', 'empty guard output blocks a reply');
+    assert.equal(P.ib.outboxList((o) => o.id === 'c3'.repeat(16))[0].state, 'sent', 'receipts are not screened');
+  } finally { w.stop(); }
+});
+
 await t('16. outbox claim: worker and a racing second sender send each record exactly once; a crashed sender\'s stale claim is reclaimed', async () => {
   const P = mkProject({ authorize: [P1] });
   const ids = [];
@@ -815,19 +835,138 @@ await t('22. 1,000 rapid inbox events cause <= 3 thread-control scans (coalesced
 });
 
 // ---------------------------------------------------------------------------------------------------- 23 (held recipient state)
-await t('23. holdUnauthorized marks the manifest recipient `held` (falls back to non-final `failed` only on a store without the state)', async () => {
-  const { holdUnauthorized } = await import('../lib/a2a-thread-runtime.mjs');
-  const mk = (accept) => { const calls = []; return { calls, markRecipient: (tid, mid, to, st) => { calls.push(st); if (!accept.includes(st)) { const e = new Error(`bad recipient state: ${st}`); e.code = 'bad_arg'; throw e; } } }; };
+await t('23. holdOutbox marks the manifest recipient `held`', async () => {
+  const { holdOutbox } = await import('../lib/a2a-thread-runtime.mjs');
+  const calls = []; const st = { markRecipient: (tid, mid, to, state) => { calls.push(state); } };
   const P = mkProject({ authorize: [P1] });
   const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'ab'.repeat(32), text: 'x', thread: { tid: 'cd'.repeat(32) } });
-  for (const [accept, expectLast] of [[['held', 'failed'], 'held'], [['failed'], 'failed']]) {
-    const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
-    const o = claimOutbox(P.ib, id); const st = mk(accept);
-    holdUnauthorized({ inbox: P.ib, store: st, o });
-    assert.equal(st.calls[0], 'held', 'held is tried first'); assert.equal(st.calls[st.calls.length - 1], expectLast);
-    assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
-  }
+  const id = sha(`h${++seq}`).slice(0, 32); P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: 'cd'.repeat(32), msgId: 'ab'.repeat(32), body });
+  const o = claimOutbox(P.ib, id);
+  assert.equal(holdOutbox({ inbox: P.ib, store: st, o, reason: 'recipient_not_authorized' }), 'held');
+  assert.deepEqual(calls, ['held']);
+  assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'recipient_not_authorized');
 });
 
+// ---------------------------------------------------------------------------------------------------- round 12
+await t('R12-1. a pending plain-msg the guard blocks is held by the worker pump, never sent (plain-msg is a guarded kind)', async () => {
+  const P = mkProject({ authorize: [P1] }); sifStub(P);
+  const w = await mkWorker(P);
+  try {
+    const id = 'f1'.repeat(16);
+    P.ib.outboxPut({ id, kind: 'plain-msg', to: P1.hex, convId: id, msgId: id, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id, text: 'EVIL plain' }) });
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'content_guard_quarantine');
+  } finally { w.stop(); }
+});
+
+await t('R12-2. registry READ failure holds a thread record as registry_unavailable (re-armable); a readable registry that lacks the peer stays recipient_not_authorized', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const w = await mkWorker(P);
+  try {
+    const th = { tid: 'a'.repeat(64), v: 1 }; const id = 'f2'.repeat(16); const regf = join(P.project, '.claude/agent/agent-registry.json'); const good = readFileSync(regf, 'utf-8');
+    P.ib.outboxPut({ id, kind: 'thread-msg', to: P1.hex, convId: th.tid, msgId: 'e'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e'.repeat(64), text: 'hello', thread: th }) });
+    writeFileSync(regf, '{ this is not json');
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'held'); assert.equal(obOf(P, id).lastError, 'registry_unavailable');
+    writeFileSync(regf, good);
+    const id2 = 'f3'.repeat(16); const P9 = mkKey('9');
+    P.ib.outboxPut({ id: id2, kind: 'thread-msg', to: P9.hex, convId: th.tid, msgId: 'd'.repeat(64), body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'd'.repeat(64), text: 'hello', thread: th }) });
+    await w.pump();
+    assert.equal(obOf(P, id2).state, 'held'); assert.equal(obOf(P, id2).lastError, 'recipient_not_authorized');
+  } finally { w.stop(); }
+});
+
+await t('R12-3. 30 queued records against a hanging guard do not freeze the event loop or another peer\'s wake', async () => {
+  const P = mkProject({ authorize: [P1, P2] });
+  writeFileSync(join(P.hooks, 'sif-guard.sh'), '#!/bin/bash\ncat >/dev/null\nsleep 9\necho \'{"decision":"pass"}\'\n', { mode: 0o755 });
+  const w = await mkWorker(P);
+  let pumpP; let max = 0; let last = Date.now(); const iv = setInterval(() => { const n = Date.now(); max = Math.max(max, n - last); last = n; }, 25);
+  try {
+    for (let i = 0; i < 30; i++) { const id = (i.toString(16).padStart(2, '0')).repeat(16); P.ib.outboxPut({ id, kind: 'reply', to: P1.hex, convId: 'c', msgId: 'm', body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id, text: `r${i}` }) }); }
+    pumpP = w.pump(); await sleep(150);
+    const g = genesis(P2, [SELFX, P2.hex], [SELFX], { text: 'CHALLENGE:other-peer', topic: 'T2' });
+    const id = recvT(P, P2, g);
+    const t0 = Date.now(); let ok = false;
+    while (Date.now() - t0 < 4000) { await w.drain(); if (P.ib.get(id).stages.finished) { ok = true; break; } await sleep(60); }
+    assert.ok(ok, 'the second peer\'s message was woken and finished while the guard hung');
+    assert.ok(max < 500, `event loop stalled ${max} ms`);
+  } finally { clearInterval(iv); w.stop(); if (pumpP) await pumpP.catch(() => {}); }
+});
+
+// ---------------------------------------------------------------------------------------------------- round 14
+// guard outage (sif.required + error-failclosed exit 10) is DEFERRED, not held/review; genuine quarantine still holds + review
+const hex = (n) => n.toString(16).padStart(2, "0").repeat(32);
+const downStub = (P) => writeFileSync(join(P.hooks, 'sif-guard.sh'), `#!/bin/bash\nB="$(cat)"\nif [ -e "${P.base}/down" ]; then echo '{"status":"error-failclosed","decision":"quarantine","reasons":["guard-unreachable"]}'; exit 10; fi\ncase "$B" in *EVIL*) echo '{"status":"flagged","decision":"quarantine"}'; exit 10;; esac\necho '{"decision":"pass"}'; exit 0\n`, { mode: 0o755 });
+function replyRecord(P, n, text) {
+  const mid = hex(n); P.ib.put({ id: mid, type: 'dm', from: P1.hex, to: SELFX, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `env${n}`, text: 'q' }) });
+  P.ib.stage(mid, 'classified'); P.ib.stage(mid, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', noReply: false } }); P.ib.stage(mid, 'reply_queued');
+  const id = (n.toString(16).padStart(2, '0')).repeat(16);
+  P.ib.outboxPut({ id, kind: 'reply', to: P1.hex, convId: 'c', msgId: mid, body: JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: `r${n}`, text }) });
+  return { id, mid };
+}
+const withGuardEnv = async (fn) => { const o = { r: process.env.SIF_REQUIRED, e: process.env.SIF_ENABLED, b: process.env.A2A_GUARD_BREAKER_SEC }; process.env.SIF_REQUIRED = '1'; process.env.SIF_ENABLED = '1'; process.env.A2A_GUARD_BREAKER_SEC = '0';
+  try { await fn(); } finally { for (const [k, v] of [['SIF_REQUIRED', o.r], ['SIF_ENABLED', o.e], ['A2A_GUARD_BREAKER_SEC', o.b]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } } };
+await t('R14-1. guard outage then recovery: the reply is deferred (pending, no review), later sent without manual action, inbox record ends replied', async () => withGuardEnv(async () => {
+  const P = mkProject({ authorize: [P1], wake: { maxGuardDeferrals: 50 } }); downStub(P); writeFileSync(join(P.base, 'down'), '');
+  const w = await mkWorker(P);
+  try {
+    const { id, mid } = replyRecord(P, 41, 'all good');
+    await w.pump();
+    assert.equal(P.sent().length, 0); assert.equal(obOf(P, id).state, 'pending', 'deferred, not held'); assert.equal(obOf(P, id).lastError, 'guard_unavailable');
+    assert.notEqual(P.ib.get(mid).state, 'review', 'no terminal review stage for an outage');
+    rmSync(join(P.base, 'down')); await sleep(80); await w.pump(); await w.pump();
+    assert.equal(obOf(P, id).state, 'sent'); assert.equal(P.sent().length, 1);
+    assert.equal(P.ib.get(mid).state, 'replied');
+  } finally { w.stop(); }
+}));
+await t('R14-2. a genuine content flag still holds content_guard_quarantine + review; an outage beyond the bound holds guard_unavailable (re-armable, no review)', async () => withGuardEnv(async () => {
+  const P = mkProject({ authorize: [P1], wake: { maxGuardDeferrals: 2 } }); downStub(P);
+  const w = await mkWorker(P);
+  try {
+    const q = replyRecord(P, 42, 'EVIL text');
+    await w.pump();
+    assert.equal(obOf(P, q.id).state, 'held'); assert.equal(obOf(P, q.id).lastError, 'content_guard_quarantine'); assert.equal(P.ib.get(q.mid).state, 'review');
+    writeFileSync(join(P.base, 'down'), '');
+    const r = replyRecord(P, 43, 'fine');
+    for (let i = 0; i < 6; i++) { await sleep(120); await w.pump(); }
+    assert.equal(obOf(P, r.id).state, 'held'); assert.equal(obOf(P, r.id).lastError, 'guard_unavailable');
+    assert.notEqual(P.ib.get(r.mid).state, 'review'); assert.equal(P.sent().length, 0);
+  } finally { w.stop(); }
+}));
+await t('R14-3. stampReplied gives up after a bounded number of failures (single final log), never retrying forever', async () => {
+  const P = mkProject({ authorize: [P1] }); const w = await mkWorker(P);
+  try {
+    const logs = []; w.log = (m) => logs.push(String(m));
+    const mid = hex(44); P.ib.put({ id: mid, type: 'dm', from: P1.hex, to: SELFX, body: '{}' });
+    const orig = w.ib.stage; w.ib.stage = () => { throw new Error('record corrupt'); };
+    let calls = 0; w.stampReplied(mid, {}); while (w.unstamped?.has(mid) && calls++ < 100) { if (w.unstamped.get(mid)) w.unstamped.get(mid).next = 0; await w.pump(); }
+    assert.ok(calls < 40, `gave up after a bounded number of pumps (${calls})`);
+    w.ib.stage = orig;
+    assert.equal(w.unstamped?.has(mid) || false, false, 'given up');
+    assert.equal(logs.filter((l) => /giving up/.test(l)).length, 1);
+    assert.ok(logs.length <= 3, `logs bounded: ${logs.length}`);
+  } finally { w.stop(); }
+});
+
+// ---------------------------------------------------------------------------------------------------- round 24
+await t('R24-L4 relaySend: a synchronous spawn failure on one relay tries the next; credentials in a relay URL never reach the error text', async () => {
+  const P = mkProject({ authorize: [P1] });
+  const ok = join(P.base, 'ok-helper.mjs'); writeFileSync(ok, `import { readFileSync } from 'node:fs'; readFileSync(0); console.log(JSON.stringify({ status: 'sent', relay_confirmed: true, event_id: 'e'.repeat(64) }));`);
+  const r = await relaySend({ helper: ok, identityFile: 'x', relays: ['bad\0relay', 'wss://relay.example'], to: P1.hex, body: '{}' });   // a NUL byte makes spawn() throw synchronously
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const bad = join(P.base, 'bad-helper.mjs'); writeFileSync(bad, `import { readFileSync } from 'node:fs'; readFileSync(0); console.error('connect wss://u:s3cret@relay.example failed'); process.exit(1);`);
+  const f = await relaySend({ helper: bad, identityFile: 'x', relays: ['wss://user:hunter2@relay.example/path'], to: P1.hex, body: '{}' });
+  assert.equal(f.ok, false); assert.ok(!/hunter2|s3cret|user:/.test(f.error), f.error); assert.match(f.error, /relay wss:\/\/relay\.example\/path/);
+  const f2 = await relaySend({ helper: bad, identityFile: 'x', relays: ['bad\0relay'], to: P1.hex, body: '{}' });
+  assert.equal(f2.ok, false); assert.match(f2.error, /^spawn:/);
+});
+await t('R24-L3 worker chatCheck resolves this.threads per call (never captured once)', async () => {
+  const P = mkProject({ authorize: [P1] }); const w = await mkWorker(P);
+  try {
+    w.threads = null; assert.equal(w.chatCheck(P1.hex).ok, true, 'authorized with chat, no service veto');
+    w.threads = { canSendTo: () => false }; assert.equal(w.chatCheck(P1.hex).ok, false, 'a later-installed service veto is honoured');
+    w.threads = null; assert.equal(w.chatCheck(P1.hex).ok, true);
+  } finally { w.stop(); }
+});
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

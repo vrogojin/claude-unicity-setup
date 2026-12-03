@@ -29,7 +29,9 @@ re-surfaced in the authorization gate.
      deny "<name-or-npub>" --note "<optional reason>"
    ```
    If it prints `ERR: no registry entry matches …`, the name/npub is wrong — ask for
-   the exact npub.
+   the exact npub. If it prints `ERR: '<name>' is ambiguous …`, two entries share that
+   name (possible impersonation): **deny BY PUBLIC KEY** — copy the full 64-hex key from
+   the candidates it lists (or from `list pending`) and re-run `deny <pubkey>`.
 
 3. Clear the gate so the pending prompt disappears:
    ```bash

@@ -110,13 +110,17 @@ a2a_check() {
   # Merge only messages whose id is not already in the state file (dedup — an improvement over
   # the cooldown-poll path, which can double-append). The WHOLE read-merge-write runs under the SAME lock the intake hooks and the
   # classifier take ($sf.lock): CURRENT is read fresh under it and published with tmp + rename, so a concurrent daemon append is never lost.
-  local fresh mrc=0 lock="$sf.lock"
+  local fresh mrc=0 lock="$sf.lock" pollf="$sf.poll.$$"
+  # the poll can exceed the kernel's 128 KB per-argument limit: it goes to jq as a FILE (--slurpfile), never as an argv value
+  printf '%s' "$poll" > "$pollf" || { _a2a_err "cannot stage the poll result"; return 74; }
   fresh="$( (
+    trap 'rm -f "$pollf" "$sf.tmp.$$" 2>/dev/null' EXIT
     _pflock "$lock" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "a2a check: lock timeout on $sf — poll result NOT merged (re-run)" >&2; exit 75; }
     if [ -f "$sf" ]; then cur="$(cat "$sf")"; else cur='{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}'; fi
     printf '%s' "$cur" | jq -e . >/dev/null 2>&1 || { echo "a2a check: $sf is not valid JSON — NOT merged" >&2; exit 70; }
-    merged="$(printf '%s' "$cur" | jq --argjson poll "$poll" '
-      (.messages | map(.id) ) as $have
+    merged="$(printf '%s' "$cur" | jq --slurpfile pollf "$pollf" '
+      ($pollf[0] // {messages: []}) as $poll
+      | (.messages | map(.id) ) as $have
       | ($poll.messages | map(select((.id // "") as $i | ($i=="" or (($have|index($i))==null))))) as $fresh
       | .messages += $fresh
       | .unread = ((.unread) or (($fresh|length)>0))
@@ -127,9 +131,12 @@ a2a_check() {
     printf '%s' "$merged" | jq 'del(._a2a_fresh)' > "$sf.tmp.$$" && mv "$sf.tmp.$$" "$sf" || { rm -f "$sf.tmp.$$"; exit 74; }
     printf '%s' "$merged" | jq '._a2a_fresh'
   ) 9>"$lock" )" || mrc=$?
+  rm -f "$pollf" 2>/dev/null
   if [ "$mrc" -ne 0 ]; then _a2a_err "could not merge the poll into $sf (rc=$mrc)"; return "$mrc"; fi
   if [ -f "$A2A_HOOK_DIR/classify-inbound.sh" ]; then
-    CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
+    local crc=0
+    CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || crc=$?
+    [ "$crc" -eq 0 ] || { _a2a_err "classify-inbound failed (rc=$crc): merged messages stay unclassified; re-run 'a2a check'"; return "$crc"; }
   fi
   echo "checked: $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
   echo "  read them:  /check-messages    ·    coordination queue: /coordinator-advise (or /consult-coordinator)"
@@ -277,12 +284,18 @@ a2a_ingest() {  # ingest-redeem|ingest-grant|ingest-deny  --from H --body J
 # dm — send a plain human DM (SIF egress-guarded, optional first-contact intro). Body via
 # STDIN to the helper (never argv — mirrors rc_emit's secret-safe send).
 # ══════════════════════════════════════════════════════════════════════════════════════
+# Config read when the guard script is missing: the project's, else the hook tree's own (team-coord.sh defaults to the team identity dir).
+_a2a_sif_cfg() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ -f "$CLAUDE_PROJECT_DIR/.claude/agent/config.json" ]; then printf '%s' "$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
+  else printf '%s' "$A2A_HOOK_DIR/../agent/config.json"; fi
+}
+
 a2a_dm() {
   local intro=1 ; local to="" ; local body_file="" ; local dash=0 ; local -a words=()
   while [ $# -gt 0 ]; do case "$1" in
     --no-intro)  intro=0; shift;;
     --body-file) body_file="${2:-}"; shift; [ $# -gt 0 ] && shift;;
-    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -). It used to be stored as a literal word.
+    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -).
     -) if [ -z "$to" ]; then to="$1"; else dash=1; fi; shift;;
     *) if [ -z "$to" ]; then to="$1"; else words+=("$1"); fi; shift;; esac; done
   if [ "$dash" = 1 ]; then
@@ -306,6 +319,7 @@ a2a_dm() {
     [ "${#words[@]}" -gt 0 ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
     msg="${words[*]}"
   fi
+  type _tc_sif_outbound_allows >/dev/null 2>&1 || { _a2a_err "outbound blocked: content guard unavailable (team-coord.sh not loaded) — NOT sent"; return 1; }
   local npub; npub="$(rc_resolve_target "${to#@}" 2>/dev/null)" || { _a2a_err "could not resolve '$to' to an npub (pass a raw npub for a brand-new peer)"; return 1; }
   # First-contact intro unless suppressed and unless we already know this peer.
   local known; known="$(bash "$A2A_REGISTRY" get "$npub" 2>/dev/null | jq -r '.status // ""' 2>/dev/null || echo "")"
@@ -313,11 +327,11 @@ a2a_dm() {
   if [ "$intro" = "1" ] && [ -z "$known" ]; then
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
-  # Egress content-guard (fail-closed on quarantine).
-  if [ -f "$A2A_SIF" ]; then
-    local dec; dec="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-    [ "$dec" = "quarantine" ] && { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
-  fi
+  # Egress content-guard: the ONE shared contract (team-coord.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
+  _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || {
+    if [ -f "$A2A_SIF" ]; then _a2a_err "outbound blocked by content-guard — NOT sent"; else _a2a_err "outbound blocked: content guard required but not installed — NOT sent"; fi
+    return 1
+  }
   local id; id="$(_a2a_identity)"
   local sres sev sconf
   if sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)"; then

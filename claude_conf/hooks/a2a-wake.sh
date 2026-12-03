@@ -65,7 +65,10 @@ stop_worker() {
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
   # by PID, never pkill -f; and only a pid whose command line really is the A2A worker (a stale status file can carry a reused pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+    local _cmd; _cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
+    case "$_cmd" in
+      "") kill -0 "$pid" 2>/dev/null || return 0   # exited between the liveness check and ps: nothing left to stop
+          echo "a2a-wake: cannot verify that pid $pid is the A2A worker (ps unsupported or unusable?) — not rolling back" >&2; return 1 ;;   # FAIL CLOSED: alive but unidentifiable
       *a2a-worker*) kill -TERM "$pid" 2>/dev/null
         # WAIT for it to exit (bounded): a rollback while the worker still owns records would hand the same message to a manual work item AND the worker
         local n=0; while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "${A2A_WAKE_STOP_WAIT_S:-30}" ]; do sleep 1; n=$((n + 1)); done
@@ -85,6 +88,15 @@ case "${1:-}" in
     case "$H" in claude|codex) ;; *) err "--harness claude|codex required"; exit 2;; esac
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
+    # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
+    command -v "$NODE" >/dev/null 2>&1 || { err "node is required to validate the workspace ($NODE not found)"; exit 2; }
+    # FAIL CLOSED on a half-upgrade (hooks newer than lib): an old a2a-worker.mjs treats ANY command as "run the worker", so never invoke
+    # a verb the lib does not name. Refusal by the rules is exit 2 (rule text); a lib without the verb is exit 64 -> update the clone.
+    _upd="this lib does not support the workspace check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"
+    grep -q "'check-workspace'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "$_upd"; exit 2; }
+    _wsr="$("$NODE" "$LIB/a2a-worker.mjs" check-workspace --project "$PROJECT" --workspace "$WS" 2>&1 >/dev/null)"; _wrc=$?
+    [ "$_wrc" -eq 64 ] && { err "$_upd"; exit 2; }
+    [ "$_wrc" -eq 0 ] || { err "${_wsr:-workspace check failed}"; exit 2; }
     command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
     write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }
