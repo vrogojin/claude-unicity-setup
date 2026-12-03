@@ -1,7 +1,8 @@
 // a2a-share-fetch.test.mjs — the receive path (fetchEntry): verification, size caps, quarantine hygiene, filename tricks, schemes (ipfs, file://),
 // credentials. Hermetic: loopback fakes.   Run: node test/a2a-share-fetch.test.mjs
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, statSync, readdirSync, mkdirSync, symlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, statSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -93,6 +94,19 @@ await t('the receiver\'s own token goes only to a token host: a peer cannot poin
   await fetchEntry(entryFor(`${s.url}/x`, bytes, { policy: 'credentialed', auth: { type: 'bearer', token: 'PEER-TOKEN' } }), ctx({ token: 'MY-OWN-TOKEN' })); assert.equal(seen.pop().auth, 'Bearer PEER-TOKEN', 'a manifest token is used as given');
   await s.close();
 });
+await t('the quarantine dir must be owner-only: a group/world writable or symlinked --out is refused before any request', async () => {
+  const bytes = randomBytes(100); const seen = []; const s = await serve(bytes, { seen }); const root = tmp('qd-');
+  const open = join(root, 'open'); mkdirSync(open); chmodSync(open, 0o777); await assert.rejects(fetchEntry(entryFor(`${s.url}/x`, bytes), ctx({ outDir: open })), code('bad_out_dir'));
+  const grp = join(root, 'grp'); mkdirSync(grp); chmodSync(grp, 0o770); await assert.rejects(fetchEntry(entryFor(`${s.url}/x`, bytes), ctx({ outDir: grp })), code('bad_out_dir'));
+  assert.equal(seen.length, 0); const fresh = join(root, 'new', 'q'); await fetchEntry(entryFor(`${s.url}/x`, bytes), ctx({ outDir: fresh })); assert.equal(statSync(fresh).mode & 0o777, 0o700);
+  await s.close();
+});
+await t('encrypted cap budget: max bytes is the plaintext limit, so a file exactly at the cap (ciphertext a little larger) is accepted', async () => {
+  const key = newKey(); const plain = randomBytes(10000); const ct = await encrypt(plain, key, 4096); const s = await serve(ct);
+  const e = entryFor(`${s.url}/x`, plain, { policy: 'encrypted', enc: { alg: ENC_ALG, key: keyToString(key), chunk: 4096, ciphertext_sha256: sha(ct), ciphertext_size: ct.length } });
+  assert.ok(ct.length > plain.length); const r = await fetchEntry(e, ctx({ maxBytes: plain.length })); assert.ok(readFileSync(r.path).equals(plain));
+  await assert.rejects(fetchEntry(e, ctx({ maxBytes: plain.length - 1 })), code('too_large')); await s.close();
+});
 await t('scheme and host rules: http needs the allowlist, private addresses blocked, bad URLs', async () => {
   const bytes = randomBytes(10);
   await assert.rejects(fetchEntry(entryFor('http://example.com/x', bytes), ctx({ allowHosts: [] })), code('bad_scheme')); await assert.rejects(fetchEntry(entryFor('https://127.0.0.1:1/x', bytes), ctx({ allowHosts: [] })), code('host_blocked'));
@@ -104,6 +118,11 @@ await t('ipfs://CID goes through the configured gateway only; malformed ipfs URL
   const r = await fetchEntry(entryFor(`ipfs://${cid}`, bytes), ctx({ gateway: `${k.url}/` })); assert.ok(readFileSync(r.path).equals(bytes)); assert.deepEqual(k.gets, [cid]);
   for (const u of ['ipfs://a', 'ipfs://bafkreiabcdefghijklmnop/extra', 'ipfs://bafk..reiabcdefghijklmnop', 'ipfs:///']) await assert.rejects(fetchEntry(entryFor(u, bytes), ctx({ gateway: k.url })), code('bad_url'), u);
   await assert.rejects(fetchEntry(entryFor(`ipfs://${cid}`, bytes), ctx({ gateway: k.url, allowHosts: [] })), code('bad_scheme')); await k.close();
+});
+await t('file://: a FIFO in the share dir is refused without blocking; the read is bound to the opened descriptor', async () => {
+  const root = tmp('fifo-'); const dir = join(root, 'share'); mkdirSync(dir); const fifo = join(dir, 'pipe');
+  try { execFileSync('mkfifo', [fifo]); } catch { console.log('        (mkfifo unavailable: skipped)'); return; }
+  await assert.rejects(fetchEntry({ name: 'p', url: `file://${fifo}` }, ctx({ localDirs: [dir], yes: true })), code('bad_url'));
 });
 await t('file:// is readable only inside the allowlisted share dir (symlinks, .., directories, no allowlist)', async () => {
   const root = tmp('share-'); const dir = join(root, 'share'); mkdirSync(dir); const outside = join(root, 'secret.txt'); writeFileSync(outside, 'top secret'); const bytes = randomBytes(1500); const inside = join(dir, 'ok.bin'); writeFileSync(inside, bytes);

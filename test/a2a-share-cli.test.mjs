@@ -84,6 +84,22 @@ await t('fetch of a bare URL: refused without --yes, accepted with it and report
   const lan = (await run(['fetch', `${kubo.url}/ipfs/x`, '--out', out, '--project', project('p-none', {}), '--yes'])); assert.equal(lan.code, 2, '127.0.0.1 is not reachable unless allowlisted');
   const allow = (await run(['fetch', url, '--out', join(root, 'q-allow'), '--project', project('p-none2', {}), '--yes', '--allow-private-host', '127.0.0.1'])); assert.equal(allow.code, 0, allow.err);
 });
+await t('a message made of several upload snippets: extract numbers every attachment (fetch_index) and fetch --index reaches each one', async () => {
+  const a = randomBytes(3000); const b = randomBytes(4000); const fa = join(root, 'a.bin'); const fb = join(root, 'b.bin'); writeFileSync(fa, a); writeFileSync(fb, b);
+  const ua = await run(['upload', fa, '--backend', 'local', '--policy', 'public', '--project', P1]); const ub = await run(['upload', fb, '--backend', 'local', '--policy', 'encrypted', '--project', P1]);
+  assert.equal(ua.code, 0, ua.err); assert.equal(ub.code, 0, ub.err); const msg = join(root, 'multi.md'); writeFileSync(msg, `Two files:\n\n${ua.out}\nand\n\n${ub.out}`);
+  const ex = JSON.parse((await run(['extract', '--file', msg])).out); assert.deepEqual(ex.manifests.map((m) => m.files.map((f) => f.fetch_index)), [[0], [1]]);
+  for (const [i, want] of [[0, a], [1, b]]) {
+    const out = join(root, `q-multi-${i}`); const r = await run(['fetch', '--manifest-file', msg, '--index', String(i), '--out', out, '--project', P1]); assert.equal(r.code, 0, r.err); assert.ok(readFileSync(JSON.parse(r.out).path).equals(want));
+  }
+  assert.equal((await run(['fetch', '--manifest-file', msg, '--index', '2', '--out', join(root, 'q-multi-x'), '--project', P1])).code, 2);
+});
+await t('extract: URLs with brackets/parentheses are redacted whole; huge input is read with a bound and reported truncated', async () => {
+  const msg = 'see <https://[2606:4700:4700::1111]/object?token=DUMMY_SECRET> and [x](<https://store.example/object?label=)&signature=DUMMY_SECRET>)';
+  const ex = await run(['extract'], { input: msg }); assert.equal(ex.code, 0, ex.err); assert.ok(!ex.out.includes('DUMMY_SECRET'), ex.out); assert.equal(JSON.parse(ex.out).links.length, 2);
+  const big = await run(['extract'], { input: `[a](https://h.example/a)\n${'x'.repeat(8 * 1024 * 1024)}` }); assert.equal(big.code, 0, big.err); const bj = JSON.parse(big.out);
+  assert.ok(bj.warnings.some((w) => w.includes('truncated'))); assert.equal(bj.links.length, 1);
+});
 
 await Promise.all([kubo.close(), drive.close(), store.close(), open.close()]);
 done();

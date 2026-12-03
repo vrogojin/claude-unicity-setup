@@ -81,12 +81,17 @@ last record non-final: all fail authentication. Each record is authenticated bef
 
 ## 5. Fetching (receiver)
 
-`extract` never fetches. `fetch` is an explicit act into a quarantine directory (0700; files 0600; written to a temp name, verified, then hard-linked to a sanitized name, collisions get `-1`,
+`extract` never fetches; input to `extract` / `fetch --manifest-file` is read with a 1 MiB bound. Each attachment gets a `fetch_index`, numbered across ALL valid manifests
+in the message (a message made of several upload snippets), and `fetch --manifest-file M --index N` uses that number. `fetch` is an explicit act into a quarantine directory
+(created 0700; an existing one must be owned by you and not group/world writable, else refused; files 0600; written to a temp name, verified, then hard-linked to a sanitized name, collisions get `-1`,
 `-2`; never executed or opened). Order: expiry check, declared size vs cap, request, Content-Length vs cap, streaming byte cap, ciphertext hash/size, decrypt, plaintext size and sha256;
 any failure removes the temp file. A URL without a manifest hash needs `--yes` and is reported `verified: false`.
 
 Schemes: `https`; `http` only for allowlisted hosts; `ipfs://CID` through the configured gateway (CID charset checked, no path); `file://` only inside `share.local.dir` or `allow_dirs`
-(symlinks resolved before the containment check, regular files only). Default cap 256 MiB (`share.max_bytes`, `--max-bytes`).
+(symlinks resolved before the containment check; the file is opened with `O_NOFOLLOW` and the check is re-bound to the open descriptor: same inode, still inside the
+directory, and on Linux the descriptor's own path; regular files only, so a FIFO cannot block). Default cap 256 MiB (`share.max_bytes`, `--max-bytes`); the cap is the
+PLAINTEXT budget, the same one `upload` enforces, so an encrypted object may exceed it by exactly the AEAD overhead (`encryptedSize(cap, chunk)`). Redirect and error
+response bodies are destroyed, never drained.
 
 ## 6. Threat model
 

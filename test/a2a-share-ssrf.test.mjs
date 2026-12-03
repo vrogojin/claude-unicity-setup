@@ -71,6 +71,17 @@ await t('redirects: followed up to the limit, relative Location works, over the 
   const ok = await guardedGet(`${srv.url}/r${9 - MAX_REDIRECTS + 1}`, opts); assert.equal((await readBody(ok)).toString(), 'done'); assert.ok(ok.finalUrl.pathname === '/final');
   await assert.rejects(guardedGet(`${srv.url}/r${9 - MAX_REDIRECTS}`, opts), code('too_many_redirects')); await srv.close();
 });
+await t('a redirect body is destroyed, not drained: an endless 302 body stops consuming bandwidth', async () => {
+  let closed = false; let sent = 0;
+  const srv = await listen((req, res) => {
+    if (req.url === '/final') return res.end('done');
+    res.statusCode = 302; res.setHeader('location', '/final'); res.on('close', () => { closed = true; });
+    const pump = () => { if (res.destroyed || res.writableEnded) return; sent += 65536; if (res.write(Buffer.alloc(65536))) setImmediate(pump); else res.once('drain', pump); }; pump();
+  });
+  const r = await guardedGet(`${srv.url}/start`, { allowHosts: ['127.0.0.1'] }); assert.equal((await readBody(r)).toString(), 'done');
+  for (let i = 0; i < 100 && !closed; i++) await new Promise((x) => setTimeout(x, 20));
+  assert.ok(closed, 'the redirect response was closed'); const at = sent; await new Promise((x) => setTimeout(x, 100)); assert.equal(sent, at, 'nothing more is sent'); await srv.close();
+});
 await t('redirects are re-vetted at every hop: private, metadata, non-http schemes, missing Location', async () => {
   const targets = ['http://169.254.169.254/latest/meta-data/', 'https://10.0.0.1/', 'https://[::1]/', 'file:///etc/passwd', 'ftp://x/y', 'https://2130706434/', 'http://127.0.0.2/'];
   const srv = await listen((req, res) => { const i = Number(req.url.slice(1)); if (Number.isInteger(i)) { res.statusCode = 301; res.setHeader('location', targets[i]); } else res.statusCode = 302; res.end(); });
