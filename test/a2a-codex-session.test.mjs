@@ -15,7 +15,9 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
-import { CodexRpc, CodexDeliveries, versionGate, probeThread } from '../lib/a2a-codex-lib.mjs';
+import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256 } from '../lib/a2a-codex-lib.mjs';
+import { wsConnect } from '../lib/a2a-ws.mjs';
+import net from 'node:net';
 import { CodexSessionAdapter, pointerText, validateConfig } from '../lib/a2a-adapters/codex-session.mjs';
 import { handle as mcpHandle } from '../lib/a2a-mcp.mjs';
 import { startFakeAppServer } from './lib/fake-app-server.mjs';
@@ -267,11 +269,13 @@ await t('stdio MCP server: initialize / tools/list / tools/call round trip with 
 });
 
 console.log('\n── registration / operations ──');
+// earlier tests bind many test projects to the one fake thread directly in the registry; registration enforces one identity per thread
+const freeThread = (tid) => new BridgeStore().mutateRegistry((r) => { for (const [k, v] of Object.entries(r.sessions)) if (v && v.harness === 'codex' && v.threadId === tid) delete r.sessions[k]; });
 const BRIDGE = join(REPO, 'lib/a2a-bridge.mjs');
 await t('register --harness codex: verified against the daemon, writes codex-session wake config + registry entry (no keys), prints the MCP config; grants untouched', async () => {
   const sock = newSock(); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {}, [TITLE]: { ephemeral: true } } });
   try {
-    const P = mkProject({ register: false, wake: { harness: 'codex-session' } }); const before = P.reg('status', PEER);
+    freeThread(THREAD); const P = mkProject({ register: false, wake: { harness: 'codex-session' } }); const before = P.reg('status', PEER);
     const r = await run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start']);
     assert.equal(r.status, 0, r.stderr); const j = JSON.parse(r.stdout); assert.equal(j.registered, true); assert.match(j.mcpConfig, /a2a-mcp\.mjs/); assert.match(j.mcpConfig, /default_tools_approval_mode/);
     const e = new BridgeStore().entryFor(P.selfHex); assert.equal(e.harness, 'codex'); assert.equal(e.threadId, THREAD); assert.equal(e.socket, sock); assert.ok(!JSON.stringify(e).includes('key'));
@@ -297,7 +301,7 @@ await t('register --harness codex fails closed: daemon down, ephemeral/not-loade
 await t('register refuses to take a pubkey registered to another interactive session without --takeover; status reports a codex session', async () => {
   const sock = newSock(); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} } });
   try {
-    const P = mkProject({ register: false }); new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { project: P.project, pid: process.pid, sessionId: 'x', receiverClass: 'auto', registeredAt: 'now' }; });
+    freeThread(THREAD); const P = mkProject({ register: false }); new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { project: P.project, pid: process.pid, sessionId: 'x', receiverClass: 'auto', registeredAt: 'now' }; });
     let r = await run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start']); assert.equal(r.status, 2); assert.match(r.stderr, /--takeover/);
     r = await run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start', '--takeover']); assert.equal(r.status, 0, r.stderr);
     const st = await run([BRIDGE, 'status', '--json']); const j = JSON.parse(st.stdout); const s = j.sessions.find((x) => x.project === P.project); assert.equal(s.live, true); assert.match(s.receiverClass, /^codex:/);
@@ -309,13 +313,130 @@ await t('doctor: codex-session block reports registration and a pointer queued b
   const r = await run([join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json']); const j = JSON.parse(r.stdout);
   assert.equal(j.codexSession.registered, true); assert.equal(j.codexSession.queuedNotStarted, 1); assert.ok(j.degraded.some((d) => d.code === 'codex_pointer_queued_not_started'));
 });
-await t('reconcile is read-only: queued/started → pending (never re-sent), answered → completed, unknown → verified not found', async () => {
+await t('reconcile is read-only: started → pending, queued/sending → re-dispatch (look-before-send), answered → completed, unknown → verified not found', async () => {
   const sock = newSock(); const P = mkProject({ socket: sock });
   const a = new CodexSessionAdapter({}, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib') });
   assert.deepEqual(a.reconcile({ msgId: hex(960) }), { found: false, verified: true });
   P.cd.ensure({ msgId: hex(960), threadId: THREAD, project: P.project }); assert.equal(a.reconcile({ msgId: hex(960) }).found, false);   // "sending": runTurn verifies against the daemon before any send
-  P.cd.update(hex(960), (r) => { r.state = 'queued'; return r; }); assert.equal(a.reconcile({ msgId: hex(960) }).pending, true);
+  P.cd.update(hex(960), (r) => { r.state = 'queued'; return r; }); assert.deepEqual(a.reconcile({ msgId: hex(960) }), { found: false, verified: true }, 'queued → re-dispatch (runTurn finds it without re-sending)');
+  P.cd.update(hex(960), (r) => { r.state = 'started'; return r; }); assert.equal(a.reconcile({ msgId: hex(960) }).pending, true);
   writeFileSync(join(inboxRootFor(P.project), 'session-answers', `${hex(960)}.json`), JSON.stringify({ text: 'done' })); assert.equal(a.reconcile({ msgId: hex(960) }).completed, true);
+});
+
+
+console.log('\n── review fixes (RFC 6455 limits, look-before-send, ownership, races, registration) ──');
+// raw server: completes the handshake (optionally with bad headers), then writes the given bytes
+async function rawWs(sock, { bytes = Buffer.alloc(0), headers = null } = {}) {
+  try { rmSync(sock, { force: true }); } catch {}
+  const srv = net.createServer((c) => { let h = ''; c.on('error', () => {}); c.on('data', (d) => { if (h.includes('\r\n\r\n')) return; h += d; const k = /sec-websocket-key:\s*(.+)/i.exec(h); if (!k || !h.includes('\r\n\r\n')) return;
+    const acc = createHash('sha1').update(k[1].trim() + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    c.write(headers ? headers(acc) : `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acc}\r\n\r\n`); if (bytes.length) c.write(bytes); }); });
+  await new Promise((r) => srv.listen(sock, r)); return { stop: () => new Promise((r) => srv.close(() => r())) };
+}
+const closeReason = async (sock, opts) => { const ws = await wsConnect(sock, { timeoutMs: 2000, ...opts }); return await new Promise((r) => { ws.onclose = r; setTimeout(() => r('still_open'), 3000); }); };
+await t('ws client: masked server frame, RSV bits, oversized/fragmented control frame, orphan continuation all fail the connection', async () => {
+  const cases = [[Buffer.from([0x81, 0x82, 1, 2, 3, 4, 0, 0]), /masked/], [Buffer.from([0xc1, 0x00]), /rsv/], [Buffer.concat([Buffer.from([0x89, 126, 0, 200]), Buffer.alloc(200)]), /control/], [Buffer.from([0x09, 0x00]), /control/], [Buffer.from([0x80, 0x00]), /orphan/], [Buffer.from([0x83, 0x00]), /opcode/]];
+  for (const [bytes, re] of cases) { const sock = newSock(); const srv = await rawWs(sock, { bytes }); try { assert.match(String(await closeReason(sock)), re); } finally { await srv.stop(); } }
+});
+await t('ws client: a flood of empty continuation frames is cut off at the fragment cap quickly (no quadratic rescans)', async () => {
+  const sock = newSock(); const n = 40000; const flood = Buffer.alloc(2 + n * 2); flood[0] = 0x01; flood[1] = 0x00; for (let i = 0; i < n; i++) { flood[2 + i * 2] = 0x00; flood[3 + i * 2] = 0x00; }
+  const srv = await rawWs(sock, { bytes: flood }); const t0 = Date.now();
+  try { assert.match(String(await closeReason(sock)), /too_many_fragments/); assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0}ms`); } finally { await srv.stop(); }
+});
+await t('ws client: a frame above the message cap is refused from its header; a handshake without Upgrade: websocket is refused', async () => {
+  let sock = newSock(); const big = Buffer.alloc(10); big[0] = 0x81; big[1] = 127; big.writeBigUInt64BE(BigInt(64 * 1024 * 1024), 2);
+  let srv = await rawWs(sock, { bytes: big }); try { assert.match(String(await closeReason(sock)), /frame_too_large/); } finally { await srv.stop(); }
+  sock = newSock(); srv = await rawWs(sock, { headers: (acc) => `HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${acc}\r\n\r\n` });
+  try { await assert.rejects(wsConnect(sock, { timeoutMs: 2000 }), /ws_bad_upgrade_headers/); } finally { await srv.stop(); }
+  // fragmented message assembled correctly (text split across 3 frames with a ping in between)
+  sock = newSock(); const fr = Buffer.concat([Buffer.from([0x01, 3]), Buffer.from('{"a'), Buffer.from([0x89, 1, 0x41]), Buffer.from([0x00, 3]), Buffer.from('":1'), Buffer.from([0x80, 1]), Buffer.from('}')]);
+  srv = await rawWs(sock, { bytes: fr }); try { const ws = await wsConnect(sock); const got = await new Promise((r) => { ws.onmessage = r; setTimeout(() => r(null), 2000); }); assert.equal(got, '{"a":1}'); ws.close(); } finally { await srv.stop(); }
+});
+await t('socket check: a non-socket path or a missing path is refused before any connect (DAEMON_DOWN, so messages stay queued)', async () => {
+  const f = join(TMP, 'not-a-socket'); writeFileSync(f, 'x'); assert.equal(checkSocket(f).reason, 'not_a_socket'); assert.equal(checkSocket('rel/x.sock').ok, false);
+  await assert.rejects(CodexRpc.connect(f), (e) => e.code === 'DAEMON_DOWN' && /not_a_socket/.test(e.message));
+});
+await t('version gate: strictVersion:false never admits an UNKNOWN version; an invalid pinnedVersion is a config error and fails closed', async () => {
+  assert.equal(versionGate('0.163.0', 'latest').ok, false); assert.match(validateConfig({ pinnedVersion: 'latest' }).join(), /pinnedVersion/); assert.match(validateConfig({ strictVersion: 'no' }).join(), /strictVersion/);
+  const sock = newSock(); const srv = await startFakeAppServer({ socket: sock, version: 'x', threads: { [THREAD]: {} } });   // userAgent without a semver
+  try { await assert.rejects(CodexRpc.connect(sock, { strict: false }), (e) => e.code === 'VERSION'); } finally { await srv.stop(); }
+  const sock2 = newSock(); const srv2 = await startFakeAppServer({ socket: sock2, version: '0.170.1', threads: { [THREAD]: {} } });
+  try { const c = await CodexRpc.connect(sock2, { strict: false }); assert.equal(c.version, '0.170.1'); c.close(); } finally { await srv2.stop(); }
+});
+await t('thread/loaded/list is paginated: a thread listed on a later page is found (never misread as not loaded)', async () => {
+  const sock = newSock(); const others = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`01a23da9-0000-0000-0000-00000000000${i}`, {}]));
+  const srv = await startFakeAppServer({ socket: sock, threads: { ...others, [THREAD]: {} }, loadedPageSize: 3 });
+  try { const p = await probeThread({ socket: sock, threadId: THREAD }); assert.equal(p.ok, true, p.reason); } finally { await srv.stop(); }
+});
+const mkAdapter = (P, cfg = {}) => new CodexSessionAdapter({ deliveryTimeoutSec: 3, pollMs: 40, ...cfg }, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib') });
+const inboxPut = (P, id) => P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{}', wrap_created_at: 1 }, { route: 'live' });
+await t('look-before-send: a "sending" record that never reached the daemon is re-sent with the SAME nonce and clientUserMessageId (the stored hash still matches)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const log = [];
+  const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, onTurnStart: modelFor(P.project, { mode: 'readonly', log }) });
+  try {
+    const id = hex(970); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });   // crash before queue/add
+    const res = await mkAdapter(P).runTurn({ prompt: 'p\nCHALLENGE:same', msgId: id, meta: { peer: PEER } });
+    assert.equal(res.status, 'pending'); const adds = srv.calls.filter((c) => c.method === 'thread/queue/add'); assert.equal(adds.length, 1);
+    assert.equal(adds[0].params.clientUserMessageId, put.rec.cuid); assert.ok(adds[0].params.input[0].text.includes(put.nonce), 'same nonce re-sent');
+    assert.equal(P.cd.get(id).nonceHash, sha256(put.nonce));
+  } finally { await srv.stop(); }
+});
+await t('look-before-send: a failing queue lookup is never read as "absent" — nothing is sent, result is failed/not started (not crashed → ambiguous)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} } });
+  try {
+    const id = hex(971); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); srv.listError = 'boom';
+    const res = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {} });
+    assert.equal(res.status, 'failed'); assert.equal(res.startedAt, null); assert.match(res.error, /lookup_failed/); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+  } finally { await srv.stop(); }
+});
+await t('ownership: a worker that lost its claim (or was stopped) never calls thread/queue/add; a stopped adapter leaves a queued item for the next owner', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(972); inboxPut(P, id);
+    const r1 = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {}, owned: () => false }); assert.equal(r1.status, 'failed'); assert.equal(r1.startedAt, null);
+    assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+    const a = mkAdapter(P, { deliveryTimeoutSec: 30 }); const pr = a.runTurn({ prompt: 'p', msgId: id, meta: {} });
+    await waitFor(() => srv.threads.get(THREAD).queue.length === 1); a.close(); const r2 = await pr;
+    assert.equal(r2.status, 'failed'); assert.equal(srv.threads.get(THREAD).queue.length, 1, 'not retracted by a stopped worker'); assert.ok(!srv.calls.some((c) => c.method === 'thread/queue/delete'));
+    assert.equal(P.cd.get(id).state, 'queued');
+  } finally { await srv.stop(); }
+});
+await t('restart with a queued pointer: re-dispatch finds it (no second queue/add), keeps start detection, and retracts it if it never starts', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(973); inboxPut(P, id);
+    const a1 = mkAdapter(P, { deliveryTimeoutSec: 30 }); const pr = a1.runTurn({ prompt: 'p', msgId: id, meta: {} }); await waitFor(() => srv.threads.get(THREAD).queue.length === 1); a1.close(); await pr;
+    const a2 = mkAdapter(P, { deliveryTimeoutSec: 1 }); assert.deepEqual(a2.reconcile({ msgId: id }), { found: false, verified: true });
+    P.cd.update(id, (r) => { r.queuedAt = new Date(Date.now() - 5000).toISOString(); return r; });   // the window started before the restart
+    const r = await a2.runTurn({ prompt: 'p', msgId: id, meta: {} });
+    assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1, 'no second pointer'); assert.equal(r.status, 'failed'); assert.equal(r.startedAt, null);
+    assert.equal(srv.threads.get(THREAD).queue.length, 0, 'retracted'); assert.equal(P.cd.get(id).state, 'retracted');
+  } finally { await srv.stop(); }
+});
+await t('retraction vs authenticated read: a read that lands at the deadline wins (started, never retracted); a read after retraction is refused', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(974); inboxPut(P, id); P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } });
+    const { rec, nonce } = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'hello');
+    P.cd.update(id, (r) => { r.state = 'queued'; r.submissionId = 'gone'; r.queuedAt = new Date().toISOString(); return r; });
+    assert.equal(mcpCall(P.project, 'a2a_read', { id: id.slice(0, 20), nonce }, { turnId: 'T-late' }).isError, false);   // the item already left the queue and the session read it
+    const a = mkAdapter(P); const c = await CodexRpc.connect(sock); const r = await a.retract(c, { threadId: THREAD, socket: sock }, rec, id, (o) => ({ status: 'failed', ...o }), null); c.close();
+    assert.equal(r.status, 'pending'); assert.equal(r.turnId, 'T-late'); assert.equal(P.cd.get(id).state, 'started');
+    const id2 = hex(975); inboxPut(P, id2); P.ib.stage(id2, 'classified'); P.ib.stage(id2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } });
+    const e2 = P.cd.ensure({ msgId: id2, threadId: THREAD, project: P.project }); writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id2}.txt`), 'x');
+    P.cd.update(id2, (r2) => { r2.state = 'retracted'; return r2; });
+    const late = mcpCall(P.project, 'a2a_read', { id: id2.slice(0, 20), nonce: e2.nonce }, { turnId: 'T2' }); assert.equal(late.isError, true);
+  } finally { await srv.stop(); }
+});
+await t('register: one identity per Codex thread (a second agent cannot bind the same thread); the printed MCP config escapes the project path', async () => {
+  const sock = newSock(); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} } });
+  try {
+    freeThread(THREAD); const A = mkProject({ register: false, wake: { harness: 'codex-session' } }); const B = mkProject({ register: false, wake: { harness: 'codex-session' } });
+    const r1 = await run([BRIDGE, 'register', '--harness', 'codex', '--project', A.project, '--thread-id', THREAD, '--socket', sock, '--no-start']); assert.equal(r1.status, 0, r1.stderr);
+    const toml = JSON.parse(r1.stdout).mcpConfig; assert.ok(toml.includes(`"--project", ${JSON.stringify(A.project)}`)); assert.match(toml, /env = \{ A2A_BRIDGE_DIR = /);
+    const r2 = await run([BRIDGE, 'register', '--harness', 'codex', '--project', B.project, '--thread-id', THREAD, '--socket', sock, '--no-start', '--takeover']); assert.equal(r2.status, 2); assert.match(r2.stderr, /already registered for another agent/);
+    assert.equal(new BridgeStore().entryFor(B.selfHex), null);
+  } finally { await srv.stop(); }
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');

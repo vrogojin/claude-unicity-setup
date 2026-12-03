@@ -42,12 +42,24 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
 * **Approvals are never answered.** Server requests are counted and ignored; the user's TUI owns them. A pointer turn that needs approval stays pending
   until the user answers (or the pointer window ends and it is retracted).
 * **Version gate**: the experimental `thread/queue/*` API is used only when the daemon reports exactly the pinned version (`0.163.0`, `codexSession.pinnedVersion`
-  to re-pin after re-verification). Unknown or different versions: `ready()` is not ok, messages stay durable and queued.
+  to re-pin after re-verification; `register` and `status` honour the same pin). Different versions: `ready()` is not ok, messages stay durable and queued.
+  `codexSession.strictVersion: false` relaxes only a *known* mismatch; an unknown version or a malformed pin never passes.
 * **One outstanding A2A item per bound session** (`busy` for the next message until the first is answered or closed); later messages keep their order.
 * **Daemon down / session not loaded**: nothing is lost; the worker defers. There is no headless fallback; a headless worker answers only if the owner
   configures `harness: codex` for that identity.
-* **No duplicate pointer**: a delivery in an unknown state (crash around `queue/add`) is looked up in the thread queue and turns first; only a pointer that
-  provably never reached the daemon is re-sent (new nonce).
+* **No duplicate pointer**: a delivery in an unknown state (crash around `queue/add`) is looked up in the thread queue first, then in the turns (that order
+  sees an item that moves from the queue into a turn between the two reads). A failed lookup is never read as "absent" (nothing is sent; retry later).
+  A pointer found nowhere is re-sent with the **same** nonce and `clientUserMessageId` (rotating the nonce would break the original pointer's reads if it
+  did land). A previously *accepted* item that left the queue without visible start evidence is never re-sent before its delivery window ends.
+* **Restart**: only an observed start is resumed as "awaiting the answer". A queued pointer is re-dispatched: the adapter finds it in the queue (no second
+  `queue/add`), keeps start detection, and retracts it if it never starts. The delivery window runs from queue acceptance, not from the restart.
+* **Ownership**: the worker passes an ownership check; a stopped or fenced-out worker never adds or deletes a queue item (it leaves a queued one for the
+  next owner). A retraction and an authenticated read take the same lock: if the session read at the deadline, the read wins.
+* **One identity per Codex thread**: `register` refuses a thread that another agent already registered.
+* **Transport**: the socket must be a unix socket owned by the current user. The WebSocket client fails the connection on masked server frames, RSV bits,
+  unknown opcodes, fragmented or >125-byte control frames, more than 4096 fragments, or a message above 16 MiB. Started detection polls the cheap
+  `thread/queue/list` and reads the thread history (which can be large) only once the item has left the queue, with backoff.
+* **Unregister** retracts this agent's still-queued pointers (best effort). A stray pointer is harmless: its read is refused.
 
 ## Caller identity (the A2A MCP server)
 
@@ -87,6 +99,7 @@ command cannot reach it, spike S6).
 | 0.173 self-updating daemon can drift from the pin (its update loop survived `daemon stop`; kill by PID) | version gate fails closed |
 | **Unverified**: server-side dedupe of `clientUserMessageId`; ordering when the human types while an item is queued; idle thread unload time; Desktop; daemon start failure; `thread/read` exposing `clientId` on user items in every state; real MCP `_meta` on all versions | the adapter does not rely on server dedupe (local create-once + look-before-send); live gate to confirm the rest |
 | Codex 0.163.0's `thread/read` without `includeTurns` status field names | used `status.type`, as recorded in the spike logs |
+| A very long thread's history can exceed the 16 MiB message cap | start detection then relies on the authenticated `a2a_read` (checked first on every poll); the history read just fails and is retried with backoff |
 
 ## Prior art: reused and rejected
 

@@ -20,11 +20,11 @@ function frame(text) {
   return Buffer.concat([h, p]);
 }
 
-export async function startFakeAppServer({ socket, version = '0.163.0', threads = {}, onTurnStart = null, startDelayMs = 20, autoStart = true, rejectDuplicateCuid = false, addError = null } = {}) {
+export async function startFakeAppServer({ socket, version = '0.163.0', threads = {}, onTurnStart = null, startDelayMs = 20, autoStart = true, rejectDuplicateCuid = false, addError = null, loadedPageSize = 0 } = {}) {
   try { rmSync(socket, { force: true }); } catch {}
   const T = new Map(); for (const [id, o] of Object.entries(threads)) T.set(id, { id, status: o.status || 'idle', ephemeral: !!o.ephemeral, queue: [], turns: [], seen: new Set() });
   const calls = []; const forbidden = []; const clientAnswers = []; const conns = new Set(); let loaded = null;
-  const api = { calls, forbidden, clientAnswers, socket, threads: T, version, setLoaded: (l) => { loaded = l; } };
+  const api = { calls, forbidden, clientAnswers, socket, threads: T, version, setLoaded: (l) => { loaded = l; }, listError: null };
   const loadedList = () => loaded || [...T.keys()];
   const startNext = (th) => {
     if (th.status !== 'idle' || !th.queue.length) return;
@@ -46,7 +46,10 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
     if (!ALLOWED.has(m.method)) { forbidden.push({ method: m.method, params: m.params }); return err(-32601, `method not allowed in this test: ${m.method}`); }
     const p = m.params || {};
     if (m.method === 'initialize') { c.experimental = !!p.capabilities?.experimentalApi; return ok({ userAgent: `fake/${version} (Linux; x86_64) fake (${p.clientInfo?.name}; ${p.clientInfo?.version})`, codexHome: '/fake', platformFamily: 'unix', platformOs: 'linux' }); }
-    if (m.method === 'thread/loaded/list') return ok({ data: loadedList(), nextCursor: null });
+    if (m.method === 'thread/loaded/list') {
+      const all = loadedList(); if (!loadedPageSize) return ok({ data: all, nextCursor: null });
+      const from = Number(p.cursor || 0); const next = from + loadedPageSize < all.length ? String(from + loadedPageSize) : null; return ok({ data: all.slice(from, from + loadedPageSize), nextCursor: next });
+    }
     const th = T.get(p.threadId); if (!th) return err(-32600, 'thread not found');
     if (m.method === 'thread/read') return ok({ thread: { id: th.id, ephemeral: th.ephemeral, status: { type: th.status === 'active' ? 'active' : th.status, ...(th.status === 'active' ? { activeFlags: [] } : {}) }, ...(p.includeTurns ? { turns: th.turns } : {}) } });
     if (!c.experimental) return err(-32600, 'experimental API not enabled');
@@ -58,7 +61,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
       const q = { id: randomUUID(), input: p.input, clientUserMessageId: p.clientUserMessageId }; th.queue.push(q);
       ok({ queuedSubmission: q }); if (autoStart) setTimeout(() => startNext(th), startDelayMs); return;
     }
-    if (m.method === 'thread/queue/list') return ok({ data: th.queue, nextCursor: null });
+    if (m.method === 'thread/queue/list') { if (api.listError) return err(-32000, api.listError); return ok({ data: th.queue, nextCursor: null }); }
     if (m.method === 'thread/queue/delete') { const i = th.queue.findIndex((q) => q.id === p.queuedSubmissionId); if (i >= 0) th.queue.splice(i, 1); return ok({ deleted: i >= 0 }); }
   }
 
