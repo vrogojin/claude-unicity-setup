@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* **Harness-neutral A2A MCP server (hermetic tests only; non-Codex config shapes unverified against real binaries).** `lib/a2a-mcp.mjs` now serves `a2a_read/reply/ack` plus `a2a_share_upload|extract|fetch`
+  (wrapping the real `a2a-share.mjs` CLI: same SSRF/size/hash/quarantine guards; project-only uploads, no credentials/URL/out-dir arguments). Caller authentication is pluggable
+  (`lib/a2a-mcp-auth.mjs`): Codex turn metadata + nonce (unchanged), or a per-session launch binding (one-time nonce file consumed at startup, tied to the registered session record) for ACP/OpenCode/Goose/Gemini/Cline-style harnesses;
+  everything else is refused. Print-only config blocks: `a2a-wake.sh mcp-config <harness>`, `a2a-doctor.mjs --mcp-config`. New skill `a2a-mcp` (+ AGENTS.md snippet). `a2a_reply` now rejects non-string text. Design and prior art: [`docs/a2a-mcp.md`](docs/a2a-mcp.md).
+  Validation fixes: JSON-RPC conformance (notifications never executed/answered, client responses ignored, `-32700`/`-32600` with `id: null`, version negotiation, streaming 1 MiB line cap), sharing children killed on stdin close/SIGTERM and EPIPE-safe exit; launch bindings: trusted-directory check, `O_NOFOLLOW` re-check after the claim, id/file-name match, garbled expiry = expired, revoke under the consume lock (+ `a2a-mcp.mjs revoke`); upload: case-insensitive, wider credential denylist and `policy: public` behind `share.mcp.allow_public_upload`; Cline block no longer auto-approves upload/fetch; bridge Codex block pins `--auth codex`.
+* **Interactive Codex wake (C2), opt-in, hermetic tests only, not yet verified against a real Codex.** New `codex-session` worker harness: an
+  authorized DM puts a pointer-only message into the bound Codex thread's queue on the shared Codex App Server daemon (`thread/queue/add` with
+  `threadId` + `clientUserMessageId` only; never `turn/start|steer|interrupt`, never override fields, approvals never answered, version-gated to the pinned
+  0.163.0). The session reads/answers through the new stdio MCP server `lib/a2a-mcp.mjs`, authenticated by Codex's own turn metadata (thread id, turn id) plus a
+  per-message nonce. Register inside the session with `a2a-bridge.sh register --harness codex` (or `a2a-wake.sh enable --harness codex-session`); doctor rows
+  added. Wire, ledger stages and reply path unchanged. Design, risks, prior art: [`docs/a2a-codex-session.md`](docs/a2a-codex-session.md). Live gate:
+  `test/a2a-codex-session-live.mjs` (not in CI, not yet run).
 * **A2A file sharing** ([`docs/a2a-sharing.md`](docs/a2a-sharing.md)): large files and binaries as Markdown links plus an optional `a2a-attachments` manifest (JSON Schema `schemas/a2a-attachments.schema.json`); wire formats unchanged.
   Per-file policy `public` / `encrypted` (streaming AES-256-GCM, key only in the manifest) / `credentialed`; backends Kubo IPFS, Google Drive (API or command mode), generic HTTP / presigned PUT, same-host local dir.
   `hooks/a2a-share.sh` (`upload`, `extract`, `fetch`, `verify`, `backends`, `schema`) and skill `/a2a-share`. Fetch is explicit, size-capped, hash-verified, into a quarantine dir behind an SSRF guard

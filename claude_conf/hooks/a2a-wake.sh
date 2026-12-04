@@ -2,8 +2,10 @@
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh status [--json]    read-only health (a2a-doctor)
+#   a2a-wake.sh mcp-config H       print the MCP config block of harness H (opencode|goose|gemini|cline|generic|codex); edits nothing (docs/a2a-mcp.md)
 #   a2a-wake.sh install-units      systemd --user units: start at boot/login, restart on failure (Linux/WSL)
 #   a2a-wake.sh uninstall-units    stop + remove the units
 #   a2a-wake.sh supervise          portable restart-loop for hosts without systemd (macOS, WSL1)
@@ -81,11 +83,20 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""
     while [ $# -gt 0 ]; do case "$1" in
+      --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
-    case "$H" in claude|codex) ;; *) err "--harness claude|codex required"; exit 2;; esac
+    if [ "$H" = codex-session ]; then
+      # interactive Codex session: the bridge owns registration + supervision (same semantics as `a2a-bridge.sh register`)
+      export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+      set -- register --harness codex --project "$PROJECT"
+      [ -n "$TID" ] && set -- "$@" --thread-id "$TID"
+      [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
+      exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
+    case "$H" in claude|codex) ;; *) err "--harness claude|codex|codex-session required"; exit 2;; esac
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
@@ -118,6 +129,9 @@ case "${1:-}" in
     "$NODE" "$LIB/a2a-worker.mjs" rollback --project "$PROJECT"
     echo "wake DISABLED. Queued items were converted to ordinary work items for /process-agent-requests; nothing was deleted."
     echo "In-flight/ambiguous/needs_approval items remain in the ledger (see: a2a-wake.sh status). Re-enable any time with: a2a-wake.sh enable …" ;;
+  mcp-config)   # print-only: the MCP server config block for one harness (opencode|goose|gemini|cline|generic|codex); never edits a user config
+    shift; [ -n "${1:-}" ] || { err "usage: a2a-wake.sh mcp-config opencode|goose|gemini|cline|generic|codex"; exit 2; }
+    exec "$NODE" "$LIB/a2a-mcp.mjs" config "$1" --project "$PROJECT" ;;
   status) shift; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" "$@" ;;
   install-units) cmd_install_units ;;
   uninstall-units) cmd_uninstall_units ;;
