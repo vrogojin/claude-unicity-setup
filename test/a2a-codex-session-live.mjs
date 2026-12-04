@@ -32,9 +32,12 @@ if (!/0\.163\.0/.test(ver.stdout)) { console.error(`BLOCKER: codex is ${ver.stdo
 
 const ROOT = mkdtempSync(join(tmpdir(), 'a2a-cs-live-')); const procs = new Set();
 const killAll = () => { for (const p of procs) { try { p.kill('SIGTERM'); } catch {} } };
-process.on('exit', () => { killAll(); try { rmSync(ROOT, { recursive: true, force: true }); } catch {} }); process.on('SIGINT', () => process.exit(130));
 const PORT = 19900 + Math.floor(Math.random() * 90); const RELAY = `ws://127.0.0.1:${PORT}`; const BR = join(ROOT, 'bridge'); mkdirSync(BR, { recursive: true });
 const env0 = { ...process.env, NODE_PATH: join(REPO, 'node_modules'), TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs'), A2A_BRIDGE_DIR: BR };
+// the bridge (and the receiver daemon + worker it supervises) is detached: stop it on EVERY exit path, not only on success
+process.on('exit', () => { try { spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'stop'], { env: env0, timeout: 20000 }); } catch {} killAll();
+  // children (hooks the sender daemon spawned, Codex's MCP children) can still be writing for a moment after SIGTERM: wait, then remove twice
+  for (let i = 0; i < 2; i++) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500); try { rmSync(ROOT, { recursive: true, force: true }); } catch {} } }); process.on('SIGINT', () => process.exit(130));
 procs.add(spawn('node', [join(HERE, 'lib/mini-relay.mjs'), '--port', String(PORT), '--store', join(ROOT, 'relay.json')], { stdio: 'ignore' }));
 
 function mkAgent(name) {
