@@ -250,9 +250,124 @@ await t('recordInFlight persists the announced attempt ONLY on a record we still
   const { recordInFlight } = await import('../lib/a2a-thread-runtime.mjs');
   const mk = (x) => ({ rec: x, outboxUpdate(id, fn) { this.rec = fn(this.rec); } });
   const a = { eventId: '6'.repeat(64), relay: 'ws://fake', ts: 'x', outcome: 'unknown', reason: 'in_flight' };
-  const mine = mk({ state: 'sending', claimToken: 'T' }); recordInFlight(mine, 'o', 'T', a); assert.equal(mine.rec.sendAttempts.length, 1);
-  const lost = mk({ state: 'sending', claimToken: 'OTHER' }); recordInFlight(lost, 'o', 'T', a); assert.equal(lost.rec.sendAttempts, undefined);
-  const done = mk({ state: 'sent', claimToken: 'T' }); recordInFlight(done, 'o', 'T', a); assert.equal(done.rec.sendAttempts, undefined);
+  const mine = mk({ state: 'sending', claimToken: 'T' }); assert.equal(recordInFlight(mine, 'o', 'T', a), true); assert.equal(mine.rec.sendAttempts.length, 1);
+  const lost = mk({ state: 'sending', claimToken: 'OTHER' }); assert.equal(recordInFlight(lost, 'o', 'T', a), false); assert.equal(lost.rec.sendAttempts, undefined);
+  const done = mk({ state: 'sent', claimToken: 'T' }); assert.equal(recordInFlight(done, 'o', 'T', a), false); assert.equal(done.rec.sendAttempts, undefined);
+  // a persistence failure is NOT swallowed: it propagates so relaySend withholds the publish ACK
+  assert.throws(() => recordInFlight({ outboxUpdate() { throw new Error('EIO: disk gone'); } }, 'o', 'T', a), /EIO/);
+});
+
+console.log('\n── publish gated on the durable in_flight record (review 2, P1) ──');
+const relayIds = (r) => new Set(r.events().filter((e) => e.ev === 'EVENT').map((e) => e.id));
+const announced = (s) => (/A2A_PUBLISHING ([0-9a-f]{64})/.exec(s) || [])[1] || null;
+await t('send-dm --ack-fd 3 with no ACK (pipe left open): waits, then exit 4 not_published, published=false, the relay never sees the event', async () => {
+  setMode({ ack: 'ok' });
+  const p = spawn('node', [HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url, '--ack-fd', '3', '--ack-wait-ms', '600'], { env: env0, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] }); procs.add(p);
+  let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; }); p.stdin.end(BODY);
+  const code = await new Promise((r) => p.on('close', r)); procs.delete(p);
+  const j = JSON.parse(out); const id = announced(err);
+  assert.equal(code, 4, out + err); assert.equal(j.status, 'not_published'); assert.equal(j.published, false); assert.match(j.reason, /no_persist_ack: timeout/); assert.equal(j.event_id, id);
+  assert.ok(!relayIds(rl).has(id), 'nothing published');
+});
+await t('send-dm --ack-fd 3: EOF on the ack pipe (parent gone) or a wrong-id ACK -> not published; the exact ACK -> published and accepted', async () => {
+  setMode({ ack: 'ok' });
+  const run = (answer) => new Promise((res) => {
+    const p = spawn('node', [HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url, '--ack-fd', '3'], { env: env0, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] }); procs.add(p);
+    let out = ''; let err = ''; let answered = false; p.stdout.on('data', (d) => { out += d; }); p.stdio[3].on('error', () => {});
+    p.stderr.on('data', (d) => { err += d; const id = announced(err); if (id && !answered) { answered = true; answer(p.stdio[3], id); } });
+    p.stdin.end(BODY); p.on('close', (code) => { procs.delete(p); res({ code, j: JSON.parse(out), id: announced(err) }); });
+  });
+  const eof = await run((s) => s.end()); assert.equal(eof.code, 4); assert.match(eof.j.reason, /eof/); assert.ok(!relayIds(rl).has(eof.id));
+  const wrong = await run((s) => s.end(`ACK ${'0'.repeat(64)}\n`)); assert.equal(wrong.code, 4); assert.ok(!relayIds(rl).has(wrong.id));
+  const good = await run((s, id) => s.end(`ACK ${id}\n`)); assert.equal(good.code, 0, JSON.stringify(good.j)); assert.equal(good.j.outcome, 'accepted'); assert.ok(relayIds(rl).has(good.id));
+});
+await t('relaySend: onAttempt THROWS (outboxUpdate failed) -> nothing published, ok:false persist_failed, no further relay tried', async () => {
+  setMode({ ack: 'ok' }); const before = relayIds(rl).size; const seen = [];
+  const r = await relaySend({ helper: HELPER, identityFile: idFile, relays: [rl.url, rl2.url], to: R.public_key.slice(2), body: BODY, onAttempt: (a) => { seen.push(a); throw new Error('EIO: write failed'); } });
+  assert.equal(r.ok, false); assert.equal(r.outcome, 'unknown'); assert.match(r.error, /^persist_failed: EIO/); assert.equal(seen.length, 1, 'stopped after the first relay');
+  assert.equal(relayIds(rl).size, before); assert.ok(!relayIds(rl).has(seen[0].eventId)); assert.ok(!relayIds(rl2).has(seen[0].eventId));
+});
+await t('relaySend: claim lost (recordInFlight -> false) -> nothing published; a real recordInFlight on our claim -> published + accepted', async () => {
+  const { recordInFlight } = await import('../lib/a2a-thread-runtime.mjs');
+  setMode({ ack: 'ok' });
+  const mk = (x) => ({ rec: x, outboxUpdate(id, fn) { this.rec = fn(structuredClone(this.rec)); return this.rec; } });
+  const lost = mk({ state: 'sending', claimToken: 'OTHER' });
+  let lostId = null;
+  const a = await relaySend({ helper: HELPER, identityFile: idFile, relays: [rl.url], to: R.public_key.slice(2), body: BODY, onAttempt: (x) => { lostId = x.eventId; return recordInFlight(lost, 'o', 'T', x); } });
+  assert.equal(a.ok, false); assert.match(a.error, /persist_failed: not_recorded/); assert.match(lostId, HEX); assert.ok(!relayIds(rl).has(lostId)); assert.equal(lost.rec.sendAttempts, undefined);
+  const mine = mk({ state: 'sending', claimToken: 'T' });
+  const b = await relaySend({ helper: HELPER, identityFile: idFile, relays: [rl.url], to: R.public_key.slice(2), body: BODY, onAttempt: (x) => recordInFlight(mine, 'o', 'T', x) });
+  assert.equal(b.ok, true, JSON.stringify(b)); assert.equal(mine.rec.sendAttempts[0].eventId, b.eventId); assert.equal(mine.rec.sendAttempts[0].reason, 'in_flight'); assert.ok(relayIds(rl).has(b.eventId));
+});
+await t('CRASH BOUNDARY: the sending process is SIGKILLed inside onAttempt (before the ACK) -> the surviving helper never publishes and exits', async () => {
+  setMode({ ack: 'ok' }); const idf = join(ROOT, 'crash-id.txt'); const drv = join(ROOT, 'crash-driver.mjs');
+  writeFileSync(drv, `import { relaySend } from ${JSON.stringify(join(REPO, 'lib/a2a-thread-runtime.mjs'))}; import { writeFileSync } from 'node:fs';
+    await relaySend({ helper: ${JSON.stringify(HELPER)}, identityFile: ${JSON.stringify(idFile)}, relays: [${JSON.stringify(rl.url + '/crash-' + process.pid)}], to: ${JSON.stringify(R.public_key.slice(2))}, body: 'x',
+      onAttempt: (a) => { writeFileSync(${JSON.stringify(idf)}, a.eventId); process.kill(process.pid, 'SIGKILL'); } });`);
+  const r = spawnSync('node', [drv], { env: env0, encoding: 'utf-8', timeout: 30000 });
+  assert.equal(r.signal, 'SIGKILL', `driver ${r.status} ${r.signal} ${r.stderr}`); const id = readFileSync(idf, 'utf-8').trim(); assert.match(id, HEX);
+  await sleep(2500);
+  assert.ok(!relayIds(rl).has(id), 'the announced-but-unacknowledged id was published');
+  const ps = spawnSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf-8' }).stdout; assert.ok(!ps.includes(`crash-${process.pid}`), 'helper still running');
+});
+
+console.log('\n── stale auth-required after a re-send / hostile reason fields (review 2, P2) ──');
+await t('stale auth-required after the authenticated re-send, then silence (relay stored it): NOT rejected -> read-back finds it (accepted)', () => {
+  setMode({ ack: 'silent', store: true, auth: true, dupAuthRequired: true });
+  const r = sendDm(rl.url); assert.notEqual(r.j.outcome, 'rejected', r.out); assert.equal(r.code, 0, r.out); assert.equal(r.j.outcome, 'accepted'); assert.equal(r.j.evidence, 'readback');
+});
+await t('same with --no-readback: unknown (exit 2, retryable + re-checkable by id), never rejected', () => {
+  setMode({ ack: 'silent', store: true, auth: true, dupAuthRequired: true });
+  const r = sendDm(rl.url, ['--no-readback']); assert.equal(r.code, 2, r.out); assert.equal(r.j.outcome, 'unknown'); assert.equal(r.j.published, true);
+  setMode({ ack: 'ok' });
+});
+await t('hostile OK reason object ["OK", id, false, {"toString":null}]: no crash, a clean rejected verdict', () => {
+  setMode({ ack: 'reject', reason: { toString: null } });
+  const r = sendDm(rl.url); assert.doesNotMatch(r.out, /TypeError|primitive value/); assert.equal(r.code, 3, r.out); assert.equal(r.j.outcome, 'rejected'); assert.equal(typeof r.j.reason, 'string');
+  setMode({ ack: 'reject', reason: ['auth-required: x'] });
+  const q = sendDm(rl.url); assert.equal(q.code, 3, q.out); assert.equal(q.j.outcome, 'rejected');
+});
+await t('hostile AUTH refusal reason object (auth-failed interpolation): no crash, a clean rejected verdict', () => {
+  setMode({ ack: 'ok', auth: true, authBad: true, authReason: { toString: null } });
+  const r = sendDm(rl.url, ['--no-readback']); assert.doesNotMatch(r.out, /TypeError|primitive value/); assert.equal(r.code, 3, r.out); assert.equal(r.j.outcome, 'rejected'); assert.match(r.j.reason, /^auth-(failed|required)/);
+  setMode({ ack: 'ok' });
+});
+
+console.log('\n── supervisor timeout kills the whole helper (review 2, P2: Node 20 re-exec grandchild) ──');
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+await t('relaySend timeout with a stalled helper whose child holds the pipes: resolves within the deadline, the grandchild is killed', async () => {
+  const gp = join(ROOT, 'gc.pid'); const stall = join(ROOT, 'stall-helper.mjs');
+  writeFileSync(stall, `import { spawn } from 'node:child_process'; import { writeFileSync, readFileSync } from 'node:fs'; readFileSync(0);
+    const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); writeFileSync(${JSON.stringify(gp)}, String(c.pid));
+    process.stderr.write('[sphere-helper] A2A_PUBLISHING ${'5'.repeat(64)} ws://fake\\n'); await new Promise((r) => setTimeout(r, 60000));`);
+  const t0 = Date.now(); const r = await relaySend({ helper: stall, identityFile: idFile, relays: ['ws://fake'], to: TO, body: BODY, timeoutMs: 800 }); const ms = Date.now() - t0;
+  assert.ok(ms < 3500, `took ${ms} ms`); assert.equal(r.ok, false); assert.equal(r.attempts[0].eventId, '5'.repeat(64));
+  const pid = parseInt(readFileSync(gp, 'utf-8'), 10); await sleep(300); assert.ok(!alive(pid), `grandchild ${pid} survived`);
+});
+const nodeOptOk = spawnSync('node', ['-e', '0'], { env: { ...env0, NODE_OPTIONS: '--no-experimental-websocket' } }).status === 0;
+await t('Node 20 emulation through relaySend: the real re-exec grandchild is killed at the deadline (silent relay), and the ack pipe passes through the re-exec', async () => {
+  if (!nodeOptOk) { console.log('        (skipped: --no-experimental-websocket not allowed in NODE_OPTIONS on this node)'); return; }
+  const saved = { o: process.env.NODE_OPTIONS, a: process.env.A2A_RELAY_ACK_TIMEOUT_MS };
+  try {
+    process.env.NODE_OPTIONS = '--no-experimental-websocket'; process.env.A2A_RELAY_ACK_TIMEOUT_MS = '30000';
+    setMode({ ack: 'silent', store: false }); const tag = `n20-${process.pid}`;
+    const t0 = Date.now(); const r = await relaySend({ helper: HELPER, identityFile: idFile, relays: [`${rl.url}/${tag}`], to: R.public_key.slice(2), body: BODY, timeoutMs: 2500 }); const ms = Date.now() - t0;
+    assert.ok(ms < 5500, `took ${ms} ms (blocked on the grandchild's pipes)`); assert.equal(r.ok, false);
+    await sleep(300); const ps = spawnSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf-8' }).stdout; assert.ok(!ps.includes(tag), 'a re-exec process survived');
+    setMode({ ack: 'ok' }); const seen = [];
+    const g = await relaySend({ helper: HELPER, identityFile: idFile, relays: [rl.url], to: R.public_key.slice(2), body: BODY, onAttempt: (a) => { seen.push(a); return true; } });
+    assert.equal(g.ok, true, JSON.stringify(g)); assert.equal(seen[0].eventId, g.eventId);
+  } finally { if (saved.o === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved.o; if (saved.a === undefined) delete process.env.A2A_RELAY_ACK_TIMEOUT_MS; else process.env.A2A_RELAY_ACK_TIMEOUT_MS = saved.a; setMode({ ack: 'ok' }); }
+});
+await t('Node 20 emulation, direct invocation: SIGKILL of the wrapper -> the re-exec child notices it was orphaned and exits', async () => {
+  setMode({ ack: 'silent', store: false }); const tag = `orph-${process.pid}`;
+  const p = spawn('node', ['--no-experimental-websocket', HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', `${rl.url}/${tag}`, '--ack-timeout-ms', '30000'], { env: { ...env0, NODE_OPTIONS: '' }, stdio: ['pipe', 'ignore', 'ignore'] });
+  p.stdin.end(BODY); await sleep(1500);
+  const list = () => spawnSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf-8' }).stdout.split('\n').filter((l) => l.includes(tag));
+  assert.ok(list().length >= 2, `expected wrapper + child, saw ${list().length}`);
+  p.kill('SIGKILL'); await sleep(1200);
+  assert.equal(list().length, 0, `survivors: ${list().join(' | ')}`);
+  setMode({ ack: 'ok' });
 });
 
 rl.stop(); rl2.stop();

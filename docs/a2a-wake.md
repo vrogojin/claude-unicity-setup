@@ -124,14 +124,19 @@ Shell callers (`a2a dm`, `a2a verify`, `team_emit`, `rc_emit`) treat any non-zer
 
 Edge rules: the FIRST final verdict for the id wins (a later contradictory `OK` is ignored); only the LATEST NIP-42 challenge is answered and counts (answers to a
 replaced challenge are ignored); an AUTH the relay refuses makes a pending `auth-required` send `rejected` at once (also when the socket closes or the deadline passes with only
-that refused send outstanding); an `auth-required` arriving after the authenticated re-send may be a stale duplicate, so it is final only if no `OK true` follows by the deadline;
-hostile non-array frames are ignored; relay reason text loses URL credentials, query strings and fragments. The helper exits as soon as its verdict is flushed (a relay
+that refused send outstanding); an `auth-required` arriving after the authenticated re-send may be a stale duplicate, so it never proves rejection: without an `OK true`
+by the deadline the outcome stays `unknown` (read-back and later `relay-has` re-checks still apply);
+hostile frames are ignored (non-array frames, and a non-string OK reason counts as empty, so e.g. `{"toString":null}` cannot crash the parser); relay reason text loses
+URL credentials, query strings and fragments. The helper exits as soon as its verdict is flushed (a relay
 that never completes the close handshake cannot hang a shell `$(...)`), and on Node 20/21 it re-runs itself with `--experimental-websocket` (the WebSocket global is
-unflagged only from Node 22; the SDK's `ws` fallback is not installed).
+unflagged only from Node 22; the SDK's `ws` fallback is not installed). The re-run child exits as soon as its wrapper is gone (it polls its parent pid), and
+`relaySend` runs the helper in its own process group: its deadline SIGKILLs the whole group and drops the pipes, so a stalled grandchild cannot block the worker pump.
 
-Crash safety: before publishing, `send-dm` prints `A2A_PUBLISHING <outer id> <relay>` on stderr (id and redacted relay only). The worker / thread outbox persist it at once as an
-`unknown` attempt with `reason: "in_flight"` on the record they still hold (`recordInFlight`), replaced by the verdict when it arrives; so a crash of the helper or of the
-sender still leaves the exact id to re-check. A complete `accepted` verdict counts even if the helper was killed afterwards. Re-checks cover every retained ambiguous id
+Crash safety: before publishing, `send-dm` prints `A2A_PUBLISHING <outer id> <relay>` on stderr (id and redacted relay only). The worker / thread outbox persist it as an
+`unknown` attempt with `reason: "in_flight"` on the record they still hold (`recordInFlight`, fsync'd), replaced by the verdict when it arrives. The publish is GATED on that
+save: `relaySend` starts the helper with `--ack-fd 3` and answers `ACK <id>` on that pipe only after the record is durable; the helper publishes nothing on EOF (sender
+killed), a wrong ACK, or no ACK within `--ack-wait-ms` / `A2A_PUBLISH_ACK_WAIT_MS` (default 10 s; result `status: not_published`, exit 4). A persistence failure or a lost
+claim stops the send (`persist_failed: ...`, outcome `unknown`, no further relay tried). So every id that can reach a relay is already on the record to re-check. A complete `accepted` verdict counts even if the helper was killed afterwards. Re-checks cover every retained ambiguous id
 (up to 20), one `relay-has <id>...` request per relay; `relay-has` reports `found_ids`, and `complete:false` when the relay never finished answering (not found then
 means "could not check").
 

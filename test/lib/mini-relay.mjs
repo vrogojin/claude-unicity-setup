@@ -24,6 +24,7 @@
 //   ack "rejectthenok" = OK false then OK true for the same id (contradictory frames: the FIRST verdict must win).
 //   authReplace  send a SECOND challenge right after the first (only the latest is valid).   dupAuthRequired  an authed EVENT first draws a stale
 //   duplicate ["OK", id, false, "auth-required: ..."], then OK true.   closeOnAuthRequired  close the socket right after an auth-required.
+//   authReason  raw JSON value sent as the reason of a refused AUTH (hostile-field tests; `reason` is likewise sent raw for ack reject).
 //   noClose  ignore the client's close frame and keep the TCP socket open (a relay that never completes the close handshake).
 // Without --mode-file behaviour is unchanged.
 //
@@ -82,7 +83,7 @@ server.on('upgrade', (req, socket) => {
       const ae = m[1]; const tg = (k) => ((ae && ae.tags) || []).find((t) => t[0] === k)?.[1];
       const good = !modeCfg().authBad && ae && ae.kind === 22242 && c.challenge && tg('challenge') === c.challenge && typeof tg('relay') === 'string' && idOf(ae) === ae.id;
       if (good) c.authed = true; log({ ev: 'AUTH', id: ae?.id, ok: !!good });
-      return send(['OK', ae?.id || '', !!good, good ? '' : 'invalid: bad auth event']);
+      return send(['OK', ae?.id || '', !!good, good ? '' : (modeCfg().authReason !== undefined ? modeCfg().authReason : 'invalid: bad auth event')]);
     }
     if (m[0] === 'EVENT') {
       const ev = m[1]; if (!ev || !ev.id) return send(['OK', ev?.id || '', false, 'invalid']);
