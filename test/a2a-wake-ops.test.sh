@@ -92,5 +92,23 @@ SUP2=$!; sleep 3; kill -TERM "$SUP2" 2>/dev/null; sleep 2
 chk "stopping supervise does NOT remove a marker it did not create" '[ -f "$P/.claude/agent/a2a/managed-by-service" ]'
 rm -f "$P/.claude/agent/a2a/managed-by-service"
 
+echo "── allow-peer: add one authorized peer to the wake list ──"
+OTHER="$(printf 'c%.0s' $(seq 1 64))"; NOCHAT="$(printf 'd%.0s' $(seq 1 64))"
+bash "$P/.claude/hooks/agent-registry.sh" upsert-pending --pubkey "$OTHER" --name other --intro hi >/dev/null 2>&1
+bash "$P/.claude/hooks/agent-registry.sh" authorize "$OTHER" chat >/dev/null 2>&1
+bash "$P/.claude/hooks/agent-registry.sh" upsert-pending --pubkey "$NOCHAT" --name nochat --intro hi >/dev/null 2>&1
+bash "$P/.claude/hooks/agent-registry.sh" authorize "$NOCHAT" consult >/dev/null 2>&1
+printf '{"version":1,"enabled":true,"harness":"session","workspace":"%s","session":"a2a-main","peers":["%s"],"thread":{"enabled":true},"bridge":{}}' "$WS" "$PEER" > "$P/.claude/agent/a2a-wake.json"
+chk "allow-peer by registry name adds the key, keeps the old one and every other field" '$W allow-peer other --no-restart >/dev/null 2>&1 && [ "$(jq -c ".peers|sort" "$P/.claude/agent/a2a-wake.json")" = "$(printf "[\"%s\",\"%s\"]" "$PEER" "$OTHER")" ] && [ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = session ] && [ "$(jq -r .thread.enabled "$P/.claude/agent/a2a-wake.json")" = true ]'
+chk "allow-peer keeps a backup of the previous file"        '[ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json.bak-allow-peer")" = "[\"$PEER\"]" ]'
+chk "allow-peer is idempotent"                              '$W allow-peer "$OTHER" --no-restart >/dev/null 2>&1 && [ "$(jq ".peers|length" "$P/.claude/agent/a2a-wake.json")" = 2 ]'
+chk "allow-peer without --no-restart reports the worker step (no worker running is not an error)" '$W allow-peer "$OTHER" 2>&1 | grep -qiE "worker (stopped|restarted)|NOT restarted"'
+chk "allow-peer rejects a 63-char key"                      '! $W allow-peer "${OTHER:1}" --no-restart >/dev/null 2>&1'
+chk "allow-peer rejects an unknown name"                    '! $W allow-peer nobody-here --no-restart >/dev/null 2>&1'
+WARN_OUT="$($W allow-peer nochat --no-restart 2>&1)"
+chk "allow-peer warns when the peer lacks chat"             'printf "%s" "$WARN_OUT" | grep -q "capability"'
+printf '{"version":1,"enabled":true,"harness":"session","workspace":"%s","session":"a2a-main","peers":[],"bridge":{}}' "$WS" > "$P/.claude/agent/a2a-wake.json"
+chk "allow-peer never turns an open (empty) list into a restriction" '$W allow-peer "$OTHER" --no-restart >/dev/null 2>&1 && [ "$(jq ".peers|length" "$P/.claude/agent/a2a-wake.json")" = 0 ]'
+
 echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"
