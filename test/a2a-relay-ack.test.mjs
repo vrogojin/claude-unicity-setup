@@ -344,6 +344,18 @@ await t('relaySend timeout with a stalled helper whose child holds the pipes: re
   assert.ok(ms < 3500, `took ${ms} ms`); assert.equal(r.ok, false); assert.equal(r.attempts[0].eventId, '5'.repeat(64));
   const pid = parseInt(readFileSync(gp, 'utf-8'), 10); await sleep(300); assert.ok(!alive(pid), `grandchild ${pid} survived`);
 });
+await t('review 3: the publish marker is found after megabytes of stderr noise (e.g. NODE_DEBUG) and split across chunks; the ACK is still sent and the send succeeds', async () => {
+  const noisy = join(ROOT, 'noisy-helper.mjs'); const id = '6'.repeat(64);
+  writeFileSync(noisy, `import { readFileSync, createReadStream } from 'node:fs'; readFileSync(0);
+    const chunk = 'x'.repeat(65536) + '\\n'; for (let i = 0; i < 40; i++) process.stderr.write(chunk);   // ~2.6 MB of diagnostics first
+    process.stderr.write('[sphere-helper] A2A_PUBLI'); await new Promise((r) => setTimeout(r, 50)); process.stderr.write('SHING ${id} ws://fake\\n');
+    let got = ''; const rl = createReadStream(null, { fd: 3, encoding: 'utf8' }); const verdict = await new Promise((res) => { const to = setTimeout(() => res('timeout'), 4000); rl.on('data', (d) => { got += d; if (got.includes('ACK ${id}\\n')) { clearTimeout(to); res('acked'); } }); rl.on('end', () => { clearTimeout(to); res('eof'); }); rl.on('error', () => res('error')); });
+    if (verdict !== 'acked') { console.log(JSON.stringify({ status: 'not_published', published: false })); process.exit(4); }
+    console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', event_id: '${id}', relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true }));`);
+  let announcedId = null;
+  const r = await relaySend({ helper: noisy, identityFile: idFile, relays: ['ws://fake'], to: TO, body: BODY, timeoutMs: 15000, onAttempt: (a) => { announcedId = a.eventId; } });
+  assert.equal(announcedId, id, 'onAttempt must be called with the announced id'); assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.eventId, id);
+});
 const nodeOptOk = spawnSync('node', ['-e', '0'], { env: { ...env0, NODE_OPTIONS: '--no-experimental-websocket' } }).status === 0;
 await t('Node 20 emulation through relaySend: the real re-exec grandchild is killed at the deadline (silent relay), and the ack pipe passes through the re-exec', async () => {
   if (!nodeOptOk) { console.log('        (skipped: --no-experimental-websocket not allowed in NODE_OPTIONS on this node)'); return; }
