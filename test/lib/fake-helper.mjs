@@ -17,7 +17,7 @@ if (cmd === 'send-dm') {
   console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', to, event_id: evid, relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true })); process.exit(0);
 }
 // relay-has: FAKE_HELPER_HAS=1 -> the prior ambiguous event IS on the relay (exit 0), else not found (exit 2); every call is logged to FAKE_HELPER_LOG.has (kept apart so send counters never see it)
-if (cmd === 'relay-has') { const f = process.env.FAKE_HELPER_HAS === '1'; if (process.env.FAKE_HELPER_LOG) appendFileSync(process.env.FAKE_HELPER_LOG + '.has', JSON.stringify({ relayHas: process.argv[3] }) + '\n'); console.log(JSON.stringify({ found: f })); process.exit(f ? 0 : 2); }
+if (cmd === 'relay-has') { const f = process.env.FAKE_HELPER_HAS === '1'; if (process.env.FAKE_HELPER_LOG) appendFileSync(process.env.FAKE_HELPER_LOG + '.has', JSON.stringify({ relayHas: process.argv[3], ids: process.argv.slice(3).filter((x) => /^[0-9a-f]{64}$/.test(x)) }) + '\n'); const ids = process.argv.slice(3).filter((x) => /^[0-9a-f]{64}$/.test(x)); const only = process.env.FAKE_HELPER_HAS_ID; const hit = f ? ids.filter((x) => !only || x === only) : []; console.log(JSON.stringify({ found: hit.length > 0, found_ids: hit })); process.exit(hit.length ? 0 : 2); }
 if (cmd === 'check-messages') process.stdout.write('{"messages":[],"complete":true}');
 // signing-key: hermetic stand-in for `sphere-helper signing-key` — returns the throwaway key in FAKE_SIGNING_PRIV (64 hex).
 if (cmd === 'signing-key') {

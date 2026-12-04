@@ -20,6 +20,11 @@
 //   auth     NIP-42: send ["AUTH", challenge] on connect; an EVENT from a connection that has not answered with a valid kind-22242 event
 //            (matching challenge, id hash verified) gets ["OK", id, false, "auth-required: ..."] and is not stored.
 //   withholdIds  a lookup by `ids` never returns kind-1059 events (access-controlled relay hiding wraps from non-recipients).
+//   authBad  every AUTH answer is refused (["OK", authId, false, ...]).      junk  send hostile non-array frames (null, 42, "x") before every reply.
+//   ack "rejectthenok" = OK false then OK true for the same id (contradictory frames: the FIRST verdict must win).
+//   authReplace  send a SECOND challenge right after the first (only the latest is valid).   dupAuthRequired  an authed EVENT first draws a stale
+//   duplicate ["OK", id, false, "auth-required: ..."], then OK true.   closeOnAuthRequired  close the socket right after an auth-required.
+//   noClose  ignore the client's close frame and keep the TCP socket open (a relay that never completes the close handshake).
 // Without --mode-file behaviour is unchanged.
 //
 // Test controls: SIGUSR1 → drop every client connection (events are kept), simulating a relay
@@ -69,25 +74,28 @@ server.on('upgrade', (req, socket) => {
   const c = { socket, subs: new Map(), buf: Buffer.alloc(0), frag: '', authed: false, challenge: null };
   clients.add(c);
   const send = (arr) => { try { socket.write(frame(JSON.stringify(arr))); } catch {} };
-  if (modeCfg().auth) { c.challenge = randomBytes(16).toString('hex'); send(['AUTH', c.challenge]); }
+  if (modeCfg().auth) { c.challenge = randomBytes(16).toString('hex'); send(['AUTH', c.challenge]); if (modeCfg().authReplace) { c.challenge = randomBytes(16).toString('hex'); send(['AUTH', c.challenge]); } }
   const handle = (msg) => {
     let m; try { m = JSON.parse(msg); } catch { return; }
+    if (modeCfg().junk) { try { for (const j of ['null', '42', '"x"', '{}']) socket.write(frame(j)); } catch {} }
     if (m[0] === 'AUTH') {
       const ae = m[1]; const tg = (k) => ((ae && ae.tags) || []).find((t) => t[0] === k)?.[1];
-      const good = ae && ae.kind === 22242 && c.challenge && tg('challenge') === c.challenge && typeof tg('relay') === 'string' && idOf(ae) === ae.id;
+      const good = !modeCfg().authBad && ae && ae.kind === 22242 && c.challenge && tg('challenge') === c.challenge && typeof tg('relay') === 'string' && idOf(ae) === ae.id;
       if (good) c.authed = true; log({ ev: 'AUTH', id: ae?.id, ok: !!good });
       return send(['OK', ae?.id || '', !!good, good ? '' : 'invalid: bad auth event']);
     }
     if (m[0] === 'EVENT') {
       const ev = m[1]; if (!ev || !ev.id) return send(['OK', ev?.id || '', false, 'invalid']);
       const mode = modeCfg(); const ack = mode.ack || 'ok';
-      if (mode.auth && !c.authed) { log({ ev: 'AUTH_REQUIRED', id: ev.id }); return send(['OK', ev.id, false, 'auth-required: please authenticate']); }
+      if (mode.auth && !c.authed) { log({ ev: 'AUTH_REQUIRED', id: ev.id }); send(['OK', ev.id, false, 'auth-required: please authenticate']); if (mode.closeOnAuthRequired) { try { socket.destroy(); } catch {} } return; }
+      if (mode.auth && mode.dupAuthRequired) send(['OK', ev.id, false, 'auth-required: stale duplicate']);
       if (ack !== 'ok' || mode.store === false) {
         log({ ev: 'EVENT', id: ev.id, kind: ev.kind, ack, p: (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]) });
         if (ack === 'reject') return send(['OK', ev.id, false, mode.reason || 'blocked: not allowed']);
         if (mode.store !== false) events.set(ev.id, ev);
         if (ack === 'silent') return;
         if (ack === 'wrongid') return send(['OK', '0'.repeat(64), true, '']);
+        if (ack === 'rejectthenok') { send(['OK', ev.id, false, 'blocked: first verdict']); return send(['OK', ev.id, true, '']); }
         return send(['OK', ev.id, true, '']);
       }
       const dc = dropCfg(); const lossy = dc.dropTo; const pt = (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]);
@@ -111,7 +119,7 @@ server.on('upgrade', (req, socket) => {
       let payload = b.subarray(off + (masked ? 4 : 0), need);
       if (masked) { const mk = b.subarray(off, off + 4); payload = Buffer.from(payload.map((x, i) => x ^ mk[i % 4])); }
       c.buf = b.subarray(need);
-      if (op === 8) { try { socket.end(); } catch {} return; }
+      if (op === 8) { if (modeCfg().noClose) return; try { socket.end(); } catch {} return; }
       if (op === 9) { try { socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); } catch {} continue; }
       if (op === 1 || op === 0) { c.frag += payload.toString(); if (fin) { const t = c.frag; c.frag = ''; handle(t); } }
     }

@@ -11,6 +11,13 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
+// Node 20/21 (CI pins 20): the WebSocket global needs --experimental-websocket. This file imports publishEventRaw in-process and spawns SDK probes,
+// so re-run once with the flag in NODE_OPTIONS (children inherit it). sphere-helper re-execs itself the same way when run directly.
+if (typeof globalThis.WebSocket === 'undefined' && !process.env.RELAY_ACK_TEST_REEXEC) {
+  const r = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: 'inherit', env: { ...process.env, RELAY_ACK_TEST_REEXEC: '1', NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --experimental-websocket`.trim() } });
+  process.exit(r.status ?? 1);
+}
+
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const ROOT = mkdtempSync(join(tmpdir(), 'a2a-relay-ack-'));
 const env0 = { ...process.env, NODE_PATH: join(REPO, 'node_modules') };
@@ -150,6 +157,102 @@ await t('a rejected prior attempt is NOT re-checked (explicit no): straight to t
   const log = join(ROOT, 'f4.log'); fenv({ FAKE_HELPER_HAS: '1', FAKE_HELPER_LOG: log });
   const b = await rs({ priorAttempts: [{ eventId: 'e'.repeat(64), relay: 'ws://fake', ts: 'x', outcome: 'rejected' }] });
   assert.equal(b.ok, true); assert.equal(b.evidence, 'ok'); assert.ok(!existsSync(`${log}.has`));
+});
+
+
+console.log('\n── hardening (validator round) ──');
+await t('hostile non-array frames (null, 42, "x") during publish AND read-back never crash the helper: verdict still reported', () => {
+  setMode({ ack: 'silent', store: true, junk: true });
+  const r = sendDm(rl.url); assert.equal(r.code, 0, r.out); assert.equal(r.j.outcome, 'accepted'); assert.equal(r.j.evidence, 'readback');
+  assert.doesNotMatch(r.out, /TypeError|Cannot read/);
+});
+await t('contradictory OK frames (OK false then OK true for the same id): the FIRST verdict wins -> rejected, never accepted', () => {
+  setMode({ ack: 'rejectthenok' });
+  const r = sendDm(rl.url); assert.equal(r.code, 3, r.out); assert.equal(r.j.outcome, 'rejected'); assert.match(r.j.reason, /first verdict/);
+});
+await t('AUTH refused by the relay: explicit rejection right away (auth-failed / auth-required), NOT a wait for the full ack timeout', () => {
+  setMode({ ack: 'ok', auth: true, authBad: true });
+  const t0 = Date.now(); const r = spawnSync('node', [HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url, '--ack-timeout-ms', '6000', '--no-readback'], { input: BODY, encoding: 'utf-8', env: env0 });
+  const j = JSON.parse(r.stdout); assert.equal(r.status, 3, r.stdout + r.stderr); assert.equal(j.outcome, 'rejected'); assert.match(j.reason, /^auth-(failed|required)/);
+  assert.ok(Date.now() - t0 < 5500, `took ${Date.now() - t0} ms`);
+  setMode({ ack: 'ok' });
+});
+await t('send-dm announces the exact outer id on stderr BEFORE publishing (id + redacted relay only, never the body)', () => {
+  setMode({ ack: 'ok' });
+  const r = spawnSync('node', [HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url.replace('ws://', 'ws://user:pw@')], { input: BODY, encoding: 'utf-8', env: env0 });
+  const m = /A2A_PUBLISHING ([0-9a-f]{64}) (\S+)/.exec(r.stderr); assert.ok(m, r.stderr); assert.equal(m[1], JSON.parse(r.stdout).event_id);
+  assert.ok(!r.stderr.includes('pw@') && !r.stderr.includes(BODY));
+});
+await t('relaySend: a helper KILLED mid-publish (no verdict) still yields an unknown attempt with its announced id; the retry re-checks it first', async () => {
+  const hang = join(ROOT, 'hang-helper.mjs'); const id = '7'.repeat(64);
+  writeFileSync(hang, `import { readFileSync } from 'node:fs'; if (process.argv[2] === 'send-dm') { readFileSync(0); process.stderr.write('[sphere-helper] A2A_PUBLISHING ${id} ws://fake\\n'); await new Promise((r) => setTimeout(r, 30000)); }`);
+  fenv({});
+  const a = await relaySend({ helper: hang, identityFile: idFile, relays: ['ws://fake'], to: TO, body: BODY, timeoutMs: 800 });
+  assert.equal(a.ok, false); assert.equal(a.outcome, 'unknown'); assert.equal(a.attempts.length, 1); assert.equal(a.attempts[0].eventId, id); assert.equal(a.attempts[0].outcome, 'unknown');
+  const log = join(ROOT, 'f5.log'); fenv({ FAKE_HELPER_HAS: '1', FAKE_HELPER_LOG: log });
+  const b = await rs({ priorAttempts: a.attempts }); assert.equal(b.ok, true); assert.equal(b.evidence, 'recheck'); assert.equal(b.eventId, id); assert.equal(sends(log), 0, 'no re-publish');
+});
+await t('relay-has reports complete=false when the relay never answered (not found != the relay lacks it)', () => {
+  const b = spawnSync('node', [HELPER, 'relay-has', 'd'.repeat(64), '--relay', 'ws://127.0.0.1:1'], { encoding: 'utf-8', env: env0 });
+  const j = JSON.parse(b.stdout); assert.equal(b.status, 2); assert.equal(j.found, false); assert.equal(j.complete, false);
+});
+
+await t('NIP-42 replacement challenge: only the LATEST challenge is answered/valid -> accepted (an obsolete AUTH result is ignored)', () => {
+  setMode({ ack: 'ok', auth: true, authReplace: true });
+  const r = sendDm(rl.url); assert.equal(r.code, 0, r.out); assert.equal(r.j.outcome, 'accepted'); assert.equal(r.j.authenticated, true);
+});
+await t('stale duplicate auth-required after the authenticated re-send does not defeat the re-send\'s OK true -> accepted', () => {
+  setMode({ ack: 'ok', auth: true, dupAuthRequired: true });
+  const r = sendDm(rl.url); assert.equal(r.code, 0, r.out); assert.equal(r.j.outcome, 'accepted'); assert.equal(r.j.evidence, 'ok');
+});
+await t('socket closed right after auth-required (no re-send happened): rejected, not unknown', () => {
+  setMode({ ack: 'ok', auth: true, closeOnAuthRequired: true });
+  const r = sendDm(rl.url, ['--no-readback']); assert.equal(r.code, 3, r.out); assert.equal(r.j.outcome, 'rejected'); assert.match(r.j.reason, /^auth-required/);
+});
+await t('a relay that never completes the close handshake does not keep the helper alive after its verdict', () => {
+  setMode({ ack: 'ok', noClose: true });
+  const t0 = Date.now(); const r = spawnSync('node', [HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url, '--ack-timeout-ms', '1500'], { input: BODY, encoding: 'utf-8', env: env0, timeout: 20000 });
+  assert.equal(r.status, 0, `status ${r.status} signal ${r.signal} after ${Date.now() - t0} ms`); assert.ok(Date.now() - t0 < 10000, `took ${Date.now() - t0} ms`);
+  setMode({ ack: 'ok' });
+});
+await t('relay reason text never carries URL credentials or query tokens', () => {
+  setMode({ ack: 'reject', reason: 'blocked: see wss://user:pw@relay.example/x?token=SECRETTOKEN and https://h/p#frag-SECRET2' });
+  const r = sendDm(rl.url); assert.equal(r.code, 3); assert.ok(!/SECRETTOKEN|SECRET2|pw@/.test(r.out), r.j.reason); assert.match(r.j.reason, /relay\.example\/x/);
+  setMode({ ack: 'ok' });
+});
+await t('Node 20 emulation (WebSocket global absent): the helper re-execs itself with --experimental-websocket and still gets a verdict', () => {
+  setMode({ ack: 'ok' });
+  const r = spawnSync('node', ['--no-experimental-websocket', HELPER, 'send-dm', R.npub, '--identity', idFile, '--relay', rl.url], { input: BODY, encoding: 'utf-8', env: { ...env0, NODE_OPTIONS: '' } });
+  assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(JSON.parse(r.stdout).outcome, 'accepted');
+});
+await t('relaySend re-checks EVERY retained ambiguous id (5 prior, only the OLDEST is on the relay) in one relay-has call -> accepted, no re-publish', async () => {
+  const log = join(ROOT, 'f6.log'); const prior = [1, 2, 3, 4, 5].map((n) => ({ eventId: String(n).repeat(64), relay: 'ws://fake', ts: 'x', outcome: 'unknown' }));
+  fenv({ FAKE_HELPER_HAS: '1', FAKE_HELPER_HAS_ID: '1'.repeat(64), FAKE_HELPER_LOG: log });
+  const b = await rs({ priorAttempts: prior }); assert.equal(b.ok, true); assert.equal(b.eventId, '1'.repeat(64)); assert.equal(b.evidence, 'recheck'); assert.equal(sends(log), 0);
+  const calls = readFileSync(`${log}.has`, 'utf-8').trim().split('\n').map((l) => JSON.parse(l)); assert.equal(calls.length, 1); assert.equal(calls[0].ids.length, 5);
+});
+await t('relaySend onAttempt: the announced id is handed over as an in_flight attempt BEFORE the verdict; mergeSendAttempts replaces it with the verdict', async () => {
+  const id = '9'.repeat(64); const slow = join(ROOT, 'slow-ok-helper.mjs');
+  writeFileSync(slow, `import { readFileSync } from 'node:fs'; readFileSync(0); process.stderr.write('[sphere-helper] A2A_PUBLISHING ${id} ws://fake\\n'); await new Promise((r) => setTimeout(r, 400)); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', event_id: '${id}', relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true }));`);
+  fenv({}); const seen = [];
+  const r = await relaySend({ helper: slow, identityFile: idFile, relays: ['ws://fake'], to: TO, body: BODY, onAttempt: (a) => seen.push({ ...a, done: false }) });
+  assert.equal(r.ok, true); assert.equal(seen.length, 1); assert.equal(seen[0].eventId, id); assert.equal(seen[0].reason, 'in_flight'); assert.equal(seen[0].outcome, 'unknown');
+  const rec = mergeSendAttempts({ sendAttempts: [seen[0]] }, r); assert.equal(rec.sendAttempts.length, 1); assert.equal(rec.sendAttempts[0].outcome, 'accepted');
+});
+await t('relaySend: a complete accepted verdict counts even if the helper is then killed (hung on socket close)', async () => {
+  const id = '8'.repeat(64); const hang2 = join(ROOT, 'hang-after-ok.mjs');
+  writeFileSync(hang2, `import { readFileSync } from 'node:fs'; readFileSync(0); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', event_id: '${id}', relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true })); await new Promise((r) => setTimeout(r, 30000));`);
+  const r = await relaySend({ helper: hang2, identityFile: idFile, relays: ['ws://fake'], to: TO, body: BODY, timeoutMs: 800 });
+  assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.eventId, id);
+});
+
+await t('recordInFlight persists the announced attempt ONLY on a record we still hold (state sending + our claim token)', async () => {
+  const { recordInFlight } = await import('../lib/a2a-thread-runtime.mjs');
+  const mk = (x) => ({ rec: x, outboxUpdate(id, fn) { this.rec = fn(this.rec); } });
+  const a = { eventId: '6'.repeat(64), relay: 'ws://fake', ts: 'x', outcome: 'unknown', reason: 'in_flight' };
+  const mine = mk({ state: 'sending', claimToken: 'T' }); recordInFlight(mine, 'o', 'T', a); assert.equal(mine.rec.sendAttempts.length, 1);
+  const lost = mk({ state: 'sending', claimToken: 'OTHER' }); recordInFlight(lost, 'o', 'T', a); assert.equal(lost.rec.sendAttempts, undefined);
+  const done = mk({ state: 'sent', claimToken: 'T' }); recordInFlight(done, 'o', 'T', a); assert.equal(done.rec.sendAttempts, undefined);
 });
 
 rl.stop(); rl2.stop();

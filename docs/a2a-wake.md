@@ -119,7 +119,21 @@ Otherwise the normal re-send policy applies with the same logical message id ins
 (access control) can never confirm a wrap to its sender, so its sends stay `unknown` and a retry publishes a second, differently-encrypted wrap (new event id) of the same message.
 
 Shell callers (`a2a dm`, `a2a verify`, `team_emit`, `rc_emit`) treat any non-zero exit as not sent and print `relay accepted`, `submitted, relay NOT confirmed (do not blindly re-send)` or `REJECTED by relay: <reason>` (`_tc_dm_verdict`).
-`sent` is printed only on exit 0. Configurable bound: `--ack-timeout-ms` / `A2A_RELAY_ACK_TIMEOUT_MS` (default 8000).
+`sent` is printed only on exit 0. Configurable bound: `--ack-timeout-ms` / `A2A_RELAY_ACK_TIMEOUT_MS` (default 8000, capped at 30000 so a verdict always lands inside
+`relaySend`'s 60 s helper budget).
+
+Edge rules: the FIRST final verdict for the id wins (a later contradictory `OK` is ignored); only the LATEST NIP-42 challenge is answered and counts (answers to a
+replaced challenge are ignored); an AUTH the relay refuses makes a pending `auth-required` send `rejected` at once (also when the socket closes or the deadline passes with only
+that refused send outstanding); an `auth-required` arriving after the authenticated re-send may be a stale duplicate, so it is final only if no `OK true` follows by the deadline;
+hostile non-array frames are ignored; relay reason text loses URL credentials, query strings and fragments. The helper exits as soon as its verdict is flushed (a relay
+that never completes the close handshake cannot hang a shell `$(...)`), and on Node 20/21 it re-runs itself with `--experimental-websocket` (the WebSocket global is
+unflagged only from Node 22; the SDK's `ws` fallback is not installed).
+
+Crash safety: before publishing, `send-dm` prints `A2A_PUBLISHING <outer id> <relay>` on stderr (id and redacted relay only). The worker / thread outbox persist it at once as an
+`unknown` attempt with `reason: "in_flight"` on the record they still hold (`recordInFlight`), replaced by the verdict when it arrives; so a crash of the helper or of the
+sender still leaves the exact id to re-check. A complete `accepted` verdict counts even if the helper was killed afterwards. Re-checks cover every retained ambiguous id
+(up to 20), one `relay-has <id>...` request per relay; `relay-has` reports `found_ids`, and `complete:false` when the relay never finished answering (not found then
+means "could not check").
 
 ## Authorization & safety
 
