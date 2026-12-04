@@ -110,17 +110,20 @@ influence the text of a message, which never travels to the server.
 
 ### Flow
 
-1. The worker stores the prompt locally (0600) and creates one delivery record (create-once) with a message id **derived** from the
-   A2A message id (`msg_` + 26 chars), a one-time nonce (hash kept for checking) and the cycle number.
+1. The worker stores the prompt locally (0600) and creates one delivery record (create-once) with a one-time nonce (hash kept for
+   checking) and the cycle number. The OpenCode message id is minted later, at the cycle's first POST, in OpenCode's own ascending
+   shape (`msg_` + 12 hex of `ms*4096+counter` + 14 base62), so the pointer sorts after everything the human typed while the item waited
+   (the TUI orders a transcript by id).
 2. Gate, evaluated by the worker, not by OpenCode: no other A2A item of this session is outstanding in our own records
    (`sending|posted|started`, unanswered, ledger still open), **and** `GET /session/status` has no entry for the session, **and**
    `GET /permission` shows nothing pending for it. Otherwise the message stays queued in the worker (`busy`, retried every 5 s, no
-   attempt consumed). OpenCode itself would accept a prompt while busy and merge it into the running turn (verified in the 2026-12-03
+   dispatch attempt consumed). OpenCode itself would accept a prompt while busy and merge it into the running turn (verified in the 2026-12-03
    spike: both user messages stored, one answer for the last), so nothing relies on its queue.
-3. `POST /session/{id}/prompt_async` with the derived message id and a pointer only: sender key prefix, message id, nonce and the
+3. `POST /session/{id}/prompt_async` with that message id and a pointer only: sender key prefix, message id, nonce and the
    command line `node <lib>/a2a-session.mjs read|reply <id> --nonce N`. The event stream (`GET /event`) is opened before the POST.
 4. `204` is not "started". Started is an event (`message.updated`/`message.part.updated`) for our message id, the id in
-   `GET /session/{id}/message`, or an authenticated read. Not observed within `deliveryTimeoutSec` (default 60) is a retryable failure
+   history (`GET /session/{id}/message?limit=50`, paged newest-first with the server's `X-Next-Cursor`, stopping at messages older than
+   the first POST; an unpaged GET would return the whole transcript), or an authenticated read. Not observed within `deliveryTimeoutSec` (default 60) is a retryable failure
    that never counts as seen.
 5. The session reads (`a2a-session.mjs read <id> --nonce N`, untrusted-text framing, marks started) and answers once
    (`reply`, create-once answer file). The worker turns the answer into the normal relay-confirmed reply. No answer within
@@ -129,11 +132,18 @@ influence the text of a message, which never travels to the server.
 ### Unknown outcomes
 
 The delivery record is made durable before the POST. A crash, timeout or connection reset around the POST leaves `sending`/`posted`.
-The next attempt reads the history first: our id present means started (no second POST). A history that cannot be read is never read as
-"absent" (nothing is sent). A readable history that, after `settleMs` (default 4 s), still lacks the id means the POST never took
-effect, and only then the **same** message id and nonce are posted again (a server cannot hold two messages for one id). A closed
+The next attempt reads the history first: our id present means started (no second POST). A history that cannot be read (server down,
+bad page cursor, more than 2000 messages since the first POST) is never read as "absent" (nothing is sent). A readable history that,
+`settleMs` (default 4 s) after the last POST could still have been in flight (5 s client timeout), still lacks the id means the POST never
+took effect, and only then the **same** message id and nonce are posted again. This matters: OpenCode **upserts** a re-posted id (it
+appends the parts to that message and runs the loop again; verified on 1.19.6), so a blind re-post would be a second turn. A closed
 delivery that an operator requeues starts a new cycle (new id, new nonce, tombstone cleared). `reconcile` is read-only: only an
 observed start is "pending".
+
+Registration moves (`register --takeover`) to another OpenCode session: a pointer the old session was observed to receive is never sent
+again (`ambiguous`; the old session can no longer answer, the hook requires the registered session); an unobserved one is re-bound as a
+fresh cycle, so its old nonce stops working. The bridge restarts the supervised worker when an identity moves between the Claude and the
+OpenCode harness, and drops (does not hold forever) a Claude pointer still queued for an identity that moved to OpenCode.
 
 ### Read/reply hook
 
@@ -156,9 +166,11 @@ answers permission requests); without it the session waits in the TUI for the hu
 * The HTTP client has a route allow-list: the only write is `prompt_async` of the bound session. `/permission/*/reply`, `/abort`,
   sync prompts, session creation and any other session are unreachable. Permission requests are only **observed**: the item waits,
   `a2a-doctor` says `opencode_waiting_for_permission`.
-* Loopback `http:` origins only (`127.x`, `::1`, `localhost`, explicit port, no credentials or path in the URL); no redirects.
+* Loopback `http:` origins only (`127.x`, `::1`, `localhost`, explicit port, no credentials or path in the URL); no redirects;
+  `localhost` is connected as `127.0.0.1`, so no resolver or hosts file is consulted. Responses are capped at 8 MB, the event stream
+  buffer at 4 MB (overflow closes it; history polling still sees the start).
 * Password: a file that must be regular, not a symlink, owned by you, mode 0600 (re-checked on every use), or an environment variable
-  NAME. The value never appears in argv, logs, records, status output or error text. A server without a password still registers, with a
+  NAME (the bridge-supervised worker only sees that variable if the bridge was started with it; prefer the file). The value never appears in argv, logs, records, status output or error text. A server without a password still registers, with a
   warning and the doctor code `opencode_server_unauthenticated`.
 * Config refuses `password`, `serverUrl`, `sessionId`, `permission*`, `model`, `agent`, `bin`. The version gate is advisory by default
   (`harness_version_untested`; tested 1.19.6), `strictVersion: true` refuses any other.
@@ -166,11 +178,18 @@ answers permission requests); without it the session waits in the TUI for the hu
 
 ### What is verified and what is not
 
-Hermetic only (`node test/a2a-opencode-session.test.mjs`, fake server `test/lib/fake-opencode.mjs`). Verified against a real OpenCode
+Hermetic tests (`node test/a2a-opencode-session.test.mjs`, fake server `test/lib/fake-opencode.mjs`). Verified against a real OpenCode
 1.19.6 in the spike: password auth, `prompt_async` 204, `/session/status`, `session.status` and `message.part.updated` events, merge when
-busy, persistence across restart. **Not verified live**: that the server accepts a client-chosen `messageID` of the form
-`msg_<12 hex><14 base62>`, the exact `message.updated` and `GET /permission` shapes, `GET /session/{id}/message` pagination on very long
-sessions, and the TUI's behaviour when a pointer arrives mid-typing. Run one real turn (a free model is enough) before relying on it.
+busy, persistence across restart. Verified on 2026-12-04 against a real `opencode serve` 1.19.6 on loopback **without any model turn**
+(`noReply: true` prompts, no provider call): 401 without the password; `/session/status` is `{}` when idle; a client-chosen `messageID`
+is accepted if it starts with `msg` (400 otherwise) and our minted id sorts last; a re-posted id is upserted (parts appended,
+`time.created` moved); `GET /session/{id}/message` returns everything unpaged, `?limit=N` returns the newest N ascending with
+`X-Next-Cursor`/`Link` for older pages, and our client pages it correctly; SSE frames are `{id, type, properties:{sessionID, ...}}` with
+`message.updated.properties.info.id` and `message.part.updated.properties.part.messageID`, plus `server.heartbeat`; `GET /permission`
+is `[{id:"per_…", sessionID, permission, patterns, metadata, always, tool?}]` (schema; no live request was raised); the
+`/permission/*/reply` route exists and is unreachable from the client; 1.19.6's prompt loop picks the latest user message by
+`time.created`, then id. **Not verified live**: a real busy turn's status shape beyond `{type:"busy"}`, a real pending permission
+request, and the TUI's behaviour when a pointer arrives mid-typing. Run one real turn (a free model is enough) before relying on it.
 
 ## Command adapter
 

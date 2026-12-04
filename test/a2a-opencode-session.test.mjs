@@ -211,7 +211,9 @@ console.log('\n── wake semantics through the real Worker ──');
     const txt = srv.posts[0].text; assert.ok(!/IGNORE|rm -rf|SECRET-IN-BODY|peer-bee|CHALLENGE/.test(txt), txt);
     assert.match(txt, /untrusted peer text/); assert.match(txt, /--nonce [0-9a-f]{24}/); assert.match(txt, /authorized peer aaaaaaaa\.\.\./);
     assert.deepEqual(srv.posts[0].body.parts.map((p) => p.type), ['text']); assert.match(srv.posts[0].body.messageID, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-    assert.equal(srv.posts[0].body.messageID, oc.ocMessageId(hex(1), 1));
+    const rec = new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(1)); assert.equal(srv.posts[0].body.messageID, rec.ocId);
+    // time-shaped like OpenCode's own ascending ids, minted at the first POST (not when the delivery record was created)
+    const ms = oc.ocIdTimeMs(rec.ocId); assert.ok(Math.abs(ms - Date.parse(rec.firstSendingAt)) < 2000, `${ms} vs ${rec.firstSendingAt}`);
   });
   await t('the peer text reaches the model ONLY through the authenticated read, framed as untrusted', () => {
     const rd = ag.log[0].read; assert.equal(rd.code, 0, rd.err); assert.match(rd.out, /SECRET-IN-BODY/); assert.match(rd.out, /untrusted|UNTRUSTED/i);
@@ -279,14 +281,16 @@ console.log('\n── unknown outcomes are never blind-replayed ──');
   await t('connection reset right after the server recorded the POST (outcome unknown): busy, then found by message id — still one POST', async () => {
     await idle(srv); openRec(P, 22); srv.ctl.mode = 'dropAfterRecord'; const a = mkAdapter(P);
     const r1 = await turn(a, hex(22)); assert.equal(r1.status, 'busy'); assert.equal(r1.startedAt, null);
-    srv.ctl.mode = 'ok'; await sleep(srv.ctl.turnMs + 50); const r2 = await turn(a, hex(22)); assert.equal(r2.status, 'pending'); assert.equal(srv.posts.filter((p) => p.messageID === oc.ocMessageId(hex(22), 1)).length, 1);
+    srv.ctl.mode = 'ok'; await sleep(srv.ctl.turnMs + 50); const r2 = await turn(a, hex(22)); assert.equal(r2.status, 'pending');
+    const id22 = new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(22)).ocId; assert.equal(srv.posts.filter((p) => p.messageID === id22).length, 1);
+    assert.equal(srv.upserts || 0, 0, 'the server never saw our id twice');
   });
   await t('204 but never visible (lost): not started; the retry re-posts the SAME message id and the SAME nonce only after a readable history lacks it', async () => {
     await idle(srv); openRec(P, 23); srv.ctl.mode = 'hide'; const a = mkAdapter(P, { deliveryTimeoutSec: 1 });
     const r1 = await turn(a, hex(23)); assert.equal(r1.status, 'failed'); assert.equal(r1.startedAt, null); assert.match(r1.error, /pointer_not_observed/);
     assert.equal(new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(23)).state, 'posted');
     srv.ctl.mode = 'ok'; await sleep(srv.ctl.turnMs + 50); const t0 = Date.now(); const r2 = await turn(a, hex(23)); assert.equal(r2.status, 'pending');
-    const ps = srv.posts.filter((p) => p.messageID === oc.ocMessageId(hex(23), 1)); assert.equal(ps.length, 2);
+    const ps = srv.posts.filter((p) => p.messageID === new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(23)).ocId); assert.equal(ps.length, 2);
     assert.equal(/nonce ([0-9a-f]{24})/.exec(ps[0].text)[1], /nonce ([0-9a-f]{24})/.exec(ps[1].text)[1], 'same nonce');
   });
   await t('a lookup failure is never read as "absent": nothing is re-posted while the history cannot be read', async () => {
@@ -367,12 +371,85 @@ console.log('\n── answer window, ambiguity, ownership, merge ──');
     const a = mkAdapter(P); const r = await turn(a, hex(61), { owned: () => false }); assert.equal(r.startedAt, null); assert.equal(srv.posts.length, 0);
   });
   await t('merge behaviour of the server is respected: a human prompt that starts a turn blocks our post, so no input is ever merged', async () => {
-    srv.ctl.turnMs = 1500; const sid = [...srv.sessions.keys()][0]; const human = oc.ocMessageId('human', 1);
+    srv.ctl.turnMs = 1500; const sid = [...srv.sessions.keys()][0]; const human = oc.ocMessageId();
     await fetch(`${srv.url}/session/${sid}/prompt_async`, { method: 'POST', headers: { authorization: `Basic ${Buffer.from(`opencode:${PW}`).toString('base64')}`, 'content-type': 'application/json' }, body: JSON.stringify({ messageID: human, parts: [{ type: 'text', text: 'human typing' }] }) });
     const a = mkAdapter(P); const r = await turn(a, hex(61)); assert.equal(r.status, 'busy'); assert.equal(srv.posts.filter((p) => p.wasBusy).length, 0, 'no post was ever sent to a busy session');
     await sleep(1600); const r2 = await turn(a, hex(61)); assert.equal(r2.status, 'pending'); assert.equal(srv.posts.filter((p) => p.wasBusy).length, 0);
   });
 }
+
+console.log('\n── real-server shapes: history paging, id minting, re-post upsert (validator round) ──');
+{
+  const srv = await newServer({ password: PW }); const P = mkProject({ srv }); await registerP(P, srv); const sid = [...srv.sessions.keys()][0];
+  await t('history is never fetched unpaged; a pointer buried under 300 newer messages is still found after a restart — no second POST', async () => {
+    openRec(P, 71); const a1 = mkAdapter(P); assert.equal((await turn(a1, hex(71))).status, 'pending'); a1.close();
+    srv.addHistory(sid, 300, Date.now() + 5); await idle(srv);
+    const a2 = mkAdapter(P); const r = await turn(a2, hex(71)); assert.equal(r.status, 'pending');
+    assert.equal(srv.posts.length, 1); assert.equal(srv.upserts || 0, 0); assert.equal(srv.fullHistoryReads || 0, 0, 'no whole-transcript GET');
+    const d = new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(71)); assert.equal(d.state, 'started');
+  });
+  await t('a lost POST under a history longer than the page bound is NOT "absent": nothing is re-posted', async () => {
+    await idle(srv); openRec(P, 72); srv.ctl.mode = 'hide'; const a = mkAdapter(P, { deliveryTimeoutSec: 1 }); await turn(a, hex(72)); srv.ctl.mode = 'ok';
+    srv.addHistory(sid, oc.HISTORY_PAGE * oc.HISTORY_MAX_PAGES + 10, Date.now() + 5); await idle(srv); const n0 = srv.posts.length;
+    const r = await turn(a, hex(72)); assert.equal(r.startedAt, null); assert.match(r.error, /history_too_long|lookup_failed/); assert.equal(srv.posts.length, n0);
+    srv.sessions.get(sid).messages.splice(-(oc.HISTORY_PAGE * oc.HISTORY_MAX_PAGES + 10));
+  });
+  await t('a malformed paging cursor from the server is an error, never "absent"', async () => {
+    await idle(srv); openRec(P, 73); srv.ctl.mode = 'hide'; const a = mkAdapter(P, { deliveryTimeoutSec: 1 }); await turn(a, hex(73)); srv.ctl.mode = 'ok';
+    srv.addHistory(sid, 120, Date.now() + 5); srv.ctl.badCursor = true; await idle(srv); const n0 = srv.posts.length;
+    const r = await turn(a, hex(73)); srv.ctl.badCursor = false; assert.equal(r.startedAt, null); assert.equal(srv.posts.length, n0);
+  });
+  await t('the OpenCode message id is minted at the first POST (after a busy wait), so it sorts after the human\'s messages of that wait', async () => {
+    await idle(srv); openRec(P, 74); srv.setBusy(sid, true); const a = mkAdapter(P);
+    assert.equal((await turn(a, hex(74))).status, 'busy'); const d0 = new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(74)); assert.equal(d0.ocId, null);
+    await sleep(1100); srv.addHistory(sid, 3, Date.now()); srv.setBusy(sid, false);
+    assert.equal((await turn(a, hex(74))).status, 'pending'); const d = new oc.OcDeliveries(inboxRootFor(P.project)).get(hex(74));
+    assert.ok(oc.ocIdTimeMs(d.ocId) >= Date.parse(d0.createdAt) + 1000, 'minted at post time, not record time');
+    const msgs = srv.sessions.get(sid).messages; const sorted = [...msgs].sort((x, y) => (x.info.id < y.info.id ? -1 : 1)); assert.equal(sorted[sorted.length - 1].info.id, d.ocId, 'our pointer sorts last by id');
+  });
+  await t('a busy wait does not consume dispatch attempts in the worker', async () => {
+    await idle(srv); openRec(P, 75); srv.setBusy(sid, true); const w = await mkWorker(P);
+    for (let i = 0; i < 8; i++) { await w.drain(); await sleep(60); }
+    assert.equal(state(P, 75), 'queued'); assert.equal(P.ib.get(hex(75)).attempts.dispatch || 0, 0); srv.setBusy(sid, false); w.stop();
+  });
+}
+{
+  const srvA = await newServer({ password: PW, sessions: ['ses_AAAAAAAA1111'] }); const srvB = await newServer({ password: PW, sessions: ['ses_BBBBBBBB2222'] });
+  const P = mkProject({ srv: srvA }); await registerP(P, srvA);
+  await t('takeover to another OpenCode session: an unobserved pointer is re-bound (new nonce, new id) — the old pointer becomes inert', async () => {
+    openRec(P, 81); srvA.ctl.mode = 'hide'; const a = mkAdapter(P, { deliveryTimeoutSec: 1 }); await turn(a, hex(81));
+    const old = /id ([0-9a-f]{20}), nonce ([0-9a-f]{24})/.exec(srvA.posts[0].text);
+    const r = await registerP(P, srvB, ['--takeover']); assert.equal(r.code, 0, r.err);
+    const r2 = await turn(mkAdapter(P), hex(81)); assert.equal(r2.status, 'pending'); assert.equal(srvB.posts.length, 1); assert.equal(srvA.posts.length, 1);
+    const neu = /id ([0-9a-f]{20}), nonce ([0-9a-f]{24})/.exec(srvB.posts[0].text); assert.notEqual(neu[2], old[2]);
+    assert.match((await sessionCli(['read', old[1], '--nonce', old[2]])).err, /no such message/);
+    assert.equal((await sessionCli(['read', neu[1], '--nonce', neu[2]])).code, 0);
+  });
+  await t('takeover after the OLD session observed the pointer: never re-sent anywhere → timeout (ambiguous)', async () => {
+    await idle(srvB); openRec(P, 82); const a = mkAdapter(P); assert.equal((await turn(a, hex(82))).status, 'pending');
+    assert.equal((await registerP(P, srvA, ['--takeover'])).code, 0); const n0 = srvA.posts.length + srvB.posts.length;
+    const r = await turn(mkAdapter(P), hex(82)); assert.equal(r.status, 'timeout'); assert.ok(r.startedAt); assert.equal(srvA.posts.length + srvB.posts.length, n0);
+  });
+  new BridgeStore().mutateRegistry((reg) => { delete reg.sessions[SELF]; });
+}
+await t('bridge: a registration that moves to another harness restarts the supervised worker; a queued Claude pointer is dropped, not held forever', async () => {
+  const { Bridge, bindingSig } = await import('../lib/a2a-bridge.mjs');
+  const P = mkProject({ password: null }); const store = new BridgeStore();
+  store.mutateRegistry((reg) => { reg.sessions[SELF] = { harness: 'claude', project: P.project, pid: 1, sessionId: 'x', receiverClass: 'auto' }; });
+  const b = new Bridge({ store }); const kills = []; b.ensure = (pk, c, kind) => { c[kind].proc = c[kind].proc || { fake: true }; }; b.killChild = (c, kind) => { kills.push(kind); c[kind].proc = null; };
+  b.reconcile(); assert.deepEqual(kills, []);
+  store.mutateRegistry((reg) => { reg.sessions[SELF] = { harness: 'opencode', project: P.project, baseUrl: 'http://127.0.0.1:1', sessionId: 'ses_ABCDEFGH1234' }; });
+  b.reconcile(); assert.deepEqual(kills, ['worker']); assert.equal(b.children.get(SELF).sig, bindingSig(store.entryFor(SELF)));
+  b.reconcile(); assert.deepEqual(kills, ['worker'], 'restarted once, not on every pass');
+  const put = store.putDelivery({ msgId: hex(91), pubkey: SELF, project: P.project, peer: PEER, kind: 'a2a.message' });
+  await b.deliver(put.rec); const d = store.getDelivery(put.rec.key); assert.equal(d.state, 'failed'); assert.match(d.lastError, /registration_moved:opencode/);
+  clearInterval(b.hb); store.mutateRegistry((reg) => { delete reg.sessions[SELF]; });
+});
+await t('client: `localhost` is connected as 127.0.0.1 (no resolver involved); the origin keeps the operator\'s spelling', async () => {
+  const p = oc.parseServerUrl('http://localhost:4096'); assert.equal(p.hostname, '127.0.0.1'); assert.equal(p.origin, 'http://localhost:4096');
+  const srv = await newServer(); const c = new oc.OcClient({ baseUrl: `http://localhost:${srv.port}`, sessionId: 'ses_ABCDEFGH1234' }); assert.equal((await c.health()).data.healthy, true);
+  for (const q of ['/session/ses_ABCDEFGH1234/message', '/session/ses_ABCDEFGH1234/message?limit=5&before=a/b', '/session/ses_ABCDEFGH1234/message?limit=5&x=1']) await assert.rejects(() => c._req('GET', q), (e) => e.code === 'FORBIDDEN_ROUTE', q);
+});
 
 console.log('\n── doctor ──');
 {

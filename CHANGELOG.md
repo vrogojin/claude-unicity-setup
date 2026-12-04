@@ -16,12 +16,14 @@
   --session-id ses_... [--password-file F]` binds an already-running `opencode serve` session (the one a TUI is attached to). The worker
   posts a pointer-only `prompt_async` (key prefix, id, nonce, our own command; never peer text) only when its own records show no A2A
   item outstanding for the session and the server shows it idle and without a pending permission request, because OpenCode silently
-  merges input sent while busy. Started means an observed event or history entry for our own derived message id, or an authenticated
+  merges input sent while busy. Started means an observed event or history entry for our own message id (minted at the first POST in OpenCode's ascending shape), or an authenticated
   read; an unknown POST outcome is resolved by history lookup and is never blindly replayed. The session answers with
   `a2a-session.mjs read|reply <id> --nonce N` (create-once; the same verbs are exported from `lib/a2a-opencode-lib.mjs` for an MCP tool or
   plugin). Loopback only, password from a 0600 file (never argv, logs or records), permission requests are observed and never answered,
-  `a2a-doctor` reports registration, auth, unobserved pointers and waiting permissions. Hermetic tests against a fake server only;
-  see [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md).
+  `a2a-doctor` reports registration, auth, unobserved pointers and waiting permissions. History is read paged (`?limit=` +
+  `X-Next-Cursor`), never whole. Route, event, id, paging and upsert shapes were checked against a real `opencode serve` 1.19.6 without
+  a model turn; busy waits no longer consume worker dispatch attempts; the bridge restarts a worker whose identity moved between the
+  Claude and OpenCode harness. See [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md).
 
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 
