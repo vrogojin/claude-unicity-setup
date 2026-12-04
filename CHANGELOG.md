@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+* **A2A file sharing** ([`docs/a2a-sharing.md`](docs/a2a-sharing.md)): large files and binaries as Markdown links plus an optional `a2a-attachments` manifest (JSON Schema `schemas/a2a-attachments.schema.json`); wire formats unchanged.
+  Per-file policy `public` / `encrypted` (streaming AES-256-GCM, key only in the manifest) / `credentialed`; backends Kubo IPFS, Google Drive (API or command mode), generic HTTP / presigned PUT, same-host local dir.
+  `hooks/a2a-share.sh` (`upload`, `extract`, `fetch`, `verify`, `backends`, `schema`) and skill `/a2a-share`. Fetch is explicit, size-capped, hash-verified, into a quarantine dir behind an SSRF guard
+  (resolved-address vetting, pinned connection, re-vetted redirects, credentials only to the original origin). Credentials inside messages are covered by the outbound content guard (see the threat model).
+
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 
 Upgrade with **[`docs/a2a-upgrade.md`](docs/a2a-upgrade.md)**: snapshot, stop every supervisor/worker/daemon, pull, `setup.sh`, verify,

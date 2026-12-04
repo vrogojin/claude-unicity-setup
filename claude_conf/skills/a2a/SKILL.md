@@ -75,6 +75,10 @@ Escape hatch for any other verb (`work.intent`, `area.claim`, `peer.announce`,
 bash "$A2A" emit <kind> --to <peer|--to-all-peers> --payload '<json>' [--consult <cid>] [--area <id>]
 ```
 
+## Files and binaries
+
+Large or binary payloads travel as Markdown links plus an optional `a2a-attachments` manifest: use `/a2a-share` (`bash .claude/hooks/a2a-share.sh upload|extract|fetch|verify|backends`).
+
 ## Peers & authorization (default-deny)
 
 ```bash

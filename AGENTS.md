@@ -29,6 +29,11 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
 | `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
 | `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
+| `a2a-share.mjs` | file-sharing CLI (`upload`, `extract`, `fetch`, `verify`, `backends`, `schema`); run by `hooks/a2a-share.sh` and skill `a2a-share`; never part of the wire | a2a-sharing.md |
+| `a2a-share-lib.mjs` | PURE: manifest validation/extraction/compose, streaming AEAD (`EncryptStream`, `DecryptStream`), `Tap`, `sanitizeFilename`, `redactText`, `LIMITS`; `schemas/a2a-attachments.schema.json` must agree | a2a-sharing.md |
+| `a2a-share-net.mjs` | SSRF-guarded `guardedGet` (vetted, pinned address, manual redirects) and plain `request` for backends | a2a-sharing.md section 6 |
+| `a2a-share-xfer.mjs` | `uploadFile` and `fetchEntry` (quarantine, verify, decrypt) | a2a-sharing.md |
+| `a2a-share-backends/{kubo,gdrive,http,local,index}.mjs` | one upload backend each (common contract in `index.mjs`) + `loadShareConfig` | a2a-sharing.md |
 | `a2a-doctor.mjs` | READ-ONLY health report (`--project`, exit 0/4/3); never writes or prints bodies | a2a-wake.md |
 | `a2a-outbound-guard.mjs` | the one outbound content-guard check (sync + async, breaker); `outboundGuardCheck[Async]`, `guardOutboxRecord`, `guardEnabled`, `GUARD_*_REASON`; used by runtime, worker, thread-cli, a2a-send, service (injected) | a2a-wake.md "Outbound content guard" |
 | `a2a-thread.mjs` | PURE protocol: `strictParse`, `commitOf`, `midOf`, `validateEnvelope`, `validateControl`, `ThreadGraph`, `planParents`, `outboxIdFor`, `LIMITS` | a2a-threads.md, a2a-threads-design.md |
@@ -49,7 +54,7 @@ docs/                       specs and operator guides (see the "Spec" column)
   (default-deny registry, locked mutations) -> capability processors `a2a`, `team-coord`, `remote-coord`, `ticket`, `onboard-teammate`.
 * **Egress:** `sif-guard` (content guard; exit 0 only on a clean pass); `a2a.sh dm`, `team-coord.sh` (`team_emit`) and `remote-coord.sh` (`rc_emit`) all call
   `_tc_sif_outbound_allows` in `team-coord.sh` (one shell contract; HTTP-response parsing stays inside `sif-guard.sh`).
-* **Operator entry points:** `a2a.sh`, `a2a-wake.sh`, `a2a-bridge.sh`, `a2a-thread.sh`, `daemon-session.sh`, `a2a-queue-watch.sh`.
+* **Operator entry points:** `a2a.sh`, `a2a-wake.sh`, `a2a-bridge.sh`, `a2a-thread.sh`, `a2a-share.sh`, `daemon-session.sh`, `a2a-queue-watch.sh`.
 * Specs: agent-coordination.md (registry/authorization), team-coordination.md (teams), onboarding-ticket-design.md + TEAMMATE-ONBOARDING.md (tickets),
   serena-memory-hardening.md.
 
