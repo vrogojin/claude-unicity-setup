@@ -7,7 +7,7 @@
 //   node test/a2a-mcp.test.mjs
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync, readdirSync, chmodSync, copyFileSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
@@ -17,6 +17,7 @@ import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
 import { CodexDeliveries } from '../lib/a2a-codex-lib.mjs';
 import { issueBinding, grantMessage, revokeBinding, closeGrant, bindingsDir } from '../lib/a2a-mcp-auth.mjs';
 import { checkUploadPath } from '../lib/a2a-mcp-share.mjs';
+import { lineSplitter, handle, PROTOCOL_VERSIONS } from '../lib/a2a-mcp.mjs';
 import { configBlock, HARNESSES } from '../lib/a2a-mcp-config.mjs';
 
 const { t, done, tmp } = runner('a2a-mcp');
@@ -53,12 +54,12 @@ const answerOf = (P, id) => { try { return JSON.parse(readFileSync(join(inboxRoo
 // ---- real stdio MCP client ------------------------------------------------------------------------------------------------------------
 function client(args, { env = {} } = {}) {
   const c = spawn(process.execPath, [MCP, ...args], { env: { PATH: process.env.PATH, HOME: process.env.HOME, A2A_BRIDGE_DIR: BR, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
-  let buf = ''; let err = ''; const waiters = new Map(); let n = 0;
-  c.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); const m = JSON.parse(line); const w = waiters.get(m.id); if (w) { waiters.delete(m.id); w(m); } } });
+  let buf = ''; let err = ''; const waiters = new Map(); let n = 0; const others = [];
+  c.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); const m = JSON.parse(line); const w = waiters.get(m.id); if (w) { waiters.delete(m.id); w(m); } else others.push(m); } });
   c.stderr.on('data', (d) => { err += d; });
   const exited = new Promise((r) => c.on('close', (code) => r(code)));
   const api = {
-    err: () => err, exited,
+    err: () => err, exited, others,
     rpc: (method, params) => new Promise((res, rej) => { const id = ++n; const to = setTimeout(() => rej(new Error(`timeout ${method}`)), 30000); waiters.set(id, (m) => { clearTimeout(to); res(m); }); c.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`); }),
     raw: (line) => c.stdin.write(`${line}\n`),
     async init() { const r = await api.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } }); c.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`); return r; },
@@ -267,7 +268,7 @@ await t('upload argument validation: enums, text caps, ttl and email shapes; a h
   assert.equal((await c.call('a2a_share_upload', {})).isError, true); assert.equal((await c.call('a2a_share_upload', null)).isError, true); await c.close();
 });
 await t('fetch happens only on an explicit call, cannot be steered: out dir fixed, no private-host/token/yes arguments, bare links refused by default, SSRF guard intact', async () => {
-  const P = shareProject(); const { c } = launch(P); await c.init(); const gets0 = kubo.gets.length;
+  const P = shareProject({ mcp: { allow_public_upload: true } }); const { c } = launch(P); await c.init(); const gets0 = kubo.gets.length;
   const up = await c.call('a2a_share_upload', { file: 'docs/note.txt', backend: 'kubo', policy: 'public' }); const url = manifestOf(up.text).files[0].url;
   await c.call('a2a_share_extract', { text: up.text }); await c.call('a2a_read', { id: 'x', nonce: 'y' }); assert.equal(kubo.gets.length, gets0, 'extract/read never fetch');
   for (const a of [{ url }, { url, yes: true }, { url: '--out=/tmp/evil' }, { url: 'file:///etc/passwd' }, {}, { text: 12 }, { text: up.text, index: -1 }, { text: up.text, index: 1.5 }, { text: up.text, index: '0' }, { text: up.text, index: 64 }, { text: 'no manifest here' }]) {
@@ -323,6 +324,77 @@ await t('a2a-wake.sh mcp-config and a2a-doctor --mcp-config print the same block
   const direct = execFileSync(process.execPath, [MCP, 'config', 'gemini', '--project', P.project], { encoding: 'utf-8', env });
   assert.equal(viaWake, direct); assert.equal(viaDoctor, direct);
   let code = 0; try { execFileSync('bash', [join(hooks, 'a2a-wake.sh'), 'mcp-config', 'bogus'], { stdio: 'pipe', env }); } catch (e) { code = e.status; } assert.equal(code, 2);
+});
+
+// =========================================================================================================================================
+console.log('\n── validator regressions: protocol conformance, binding hardening, upload guards ──');
+await t('JSON-RPC conformance: notifications never execute or answer, responses are ignored, batches/parse errors/oversize get spec errors, version negotiation', async () => {
+  const P = mkProject(); const id = mkMessage(P); const g = grantMessage({ project: P.project, msgId: id, sessionKey: 'sess-1' });
+  const { c } = launch(P); const i = await c.init(); assert.equal(i.result.protocolVersion, '2025-06-18');
+  const c2 = client(['--project', P.project, '--auth', 'launch']);
+  assert.equal((await c2.rpc('initialize', { protocolVersion: '1999-01-01' })).result.protocolVersion, PROTOCOL_VERSIONS[0], 'unknown revision -> the latest supported');
+  assert.equal((await c2.rpc('initialize', { protocolVersion: { evil: 1 } })).result.protocolVersion, PROTOCOL_VERSIONS[0]); await c2.close();
+  // a tools/call NOTIFICATION (no id) must not run: the message stays unread
+  c.raw(JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'a2a_read', arguments: { id: g.id, nonce: g.nonce } } }));
+  c.raw(JSON.stringify({ jsonrpc: '2.0', id: 4242, result: {} }));        // a response to nothing: ignored, NOT "method not found"
+  await c.rpc('ping');
+  assert.equal(new CodexDeliveries(inboxRootFor(P.project), 'mcp-deliveries').get(id).readTurnId, undefined, 'notification did not execute');
+  // unit level (no transport): exact error objects
+  assert.equal(handle({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'a2a_read', arguments: {} } }, P.project), null);
+  assert.equal(handle({ jsonrpc: '2.0', id: 1, result: {} }, P.project), null);
+  assert.deepEqual(handle([{ jsonrpc: '2.0', id: 1, method: 'ping' }], P.project).error.code, -32600);
+  assert.equal(handle({ jsonrpc: '2.0', id: { x: 1 }, method: 'ping' }, P.project).error.code, -32600);
+  assert.equal(handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: 'x' }, P.project).error.code, -32602);
+  assert.equal(handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'a2a_read', _meta: 'junk' } }, P.project).result.isError, true);
+  await c.close();
+  // over real stdio: parse error and oversize line answered with id null; the server keeps serving
+  const c3 = client(['--project', P.project, '--auth', 'launch']);
+  c3.raw('{not json'); c3.raw('y'.repeat((1 << 20) + 10)); c3.raw('[{"jsonrpc":"2.0","id":7,"method":"ping"}]');
+  assert.deepEqual((await c3.rpc('ping')).result, {}); assert.equal(await c3.close(), 0);
+  assert.deepEqual(c3.others.map((m) => [m.id, m.error.code]), [[null, -32700], [null, -32600], [null, -32600]]);
+  assert.deepEqual(c.others, [], 'the notification and the stray response produced no output');
+});
+await t('line framing: byte cap without buffering, CRLF, UTF-8 split across chunks', async () => {
+  const out = []; let over = 0; const feed = lineSplitter((l) => out.push(l), () => over++, 16);
+  const euro = Buffer.from('€\n'); feed(Buffer.from('ab')); feed(euro.subarray(0, 1)); feed(euro.subarray(1)); feed(Buffer.from('x\r\n'));
+  feed(Buffer.from('z'.repeat(10))); feed(Buffer.from('z'.repeat(10))); feed(Buffer.from('zz\nok\n'));
+  assert.deepEqual(out, ['ab€', 'x', 'ok']); assert.equal(over, 1);
+});
+await t('stdout carries only JSON-RPC: every line the server writes parses and has jsonrpc 2.0', async () => {
+  const P = mkProject(); const b = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store });
+  const r = execFileSync(process.execPath, [MCP, '--project', P.project, '--bind-file', b.bindFile], { input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\nbad\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n', env: { PATH: process.env.PATH, HOME: process.env.HOME, A2A_BRIDGE_DIR: BR }, encoding: 'utf-8' });
+  const ls = r.trim().split('\n'); assert.equal(ls.length, 3); for (const l of ls) assert.equal(JSON.parse(l).jsonrpc, '2.0');
+});
+await t('binding hardening: symlinked bind file, group-writable bindings dir, garbled expiry, id/file mismatch, revoke vs consume', async () => {
+  const P = mkProject(); const dir = bindingsDir(P.project);
+  { const b = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }); const real = join(ROOT, `real-${b.id}`); copyFileSync(b.bindFile, real); chmodSync(real, 0o600); unlinkSync(b.bindFile); symlinkSync(real, b.bindFile);
+    const c = client(['--project', P.project, '--bind-file', b.bindFile]); await c.init(); assert.match(c.err(), /0600|regular/); await c.close(); }
+  { const b = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }); const rf = join(dir, `${b.id}.json`); const rec = JSON.parse(readFileSync(rf, 'utf-8')); rec.expiresAt = 'garbage'; writeFileSync(rf, JSON.stringify(rec));
+    const c = client(['--project', P.project, '--bind-file', b.bindFile]); await c.init(); assert.match(c.err(), /expired/); await c.close(); }
+  { const b1 = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }); const b2 = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store });
+    writeFileSync(b1.bindFile, readFileSync(b2.bindFile), { mode: 0o600 });   // b2's secret under b1's name
+    const c = client(['--project', P.project, '--bind-file', b1.bindFile]); await c.init(); assert.match(c.err(), /malformed/); await c.close(); }
+  { const b = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }); assert.equal(revokeBinding(P.project, b.id), true); assert.equal(existsSync(b.bindFile), false, 'revoking an unconsumed binding removes its secret');
+    assert.equal(revokeBinding(P.project, '../../x'), false);
+    const b2 = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store });
+    assert.equal(JSON.parse(execFileSync(process.execPath, [MCP, 'revoke', '--project', P.project, '--id', b2.id], { encoding: 'utf-8', env: { ...process.env, A2A_BRIDGE_DIR: BR } })).revoked, true);
+    assert.equal(JSON.parse(readFileSync(join(dir, `${b2.id}.json`), 'utf-8')).state, 'revoked'); }
+  { const b = issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }); chmodSync(dir, 0o777);
+    const c = client(['--project', P.project, '--bind-file', b.bindFile]); await c.init(); assert.match(c.err(), /group\/world-writable/); await c.close();
+    assert.throws(() => issueBinding({ project: P.project, harness: 'opencode', sessionKey: 'sess-1', store: P.store }), /chmod 700/); chmodSync(dir, 0o700); }
+});
+await t('upload guards: denylist is case-insensitive (macOS) and covers more credential files; public uploads need operator opt-in', async () => {
+  const P = shareProject(); mkdirSync(join(P.project, '.GIT')); writeFileSync(join(P.project, '.GIT', 'config'), 'x'); mkdirSync(join(P.project, 'sub', '.Claude', 'agent'), { recursive: true }); writeFileSync(join(P.project, 'sub', '.Claude', 'agent', 'state.json'), 'x');
+  for (const f of ['.envrc', '.pgpass', '.vault-token', '.bash_history', 'credentials.toml', 'prod.tfstate', 'key.gpg', 'wallet.dat', 'kubeconfig', '.ENV']) writeFileSync(join(P.project, f), 'x');
+  for (const f of ['.GIT/config', 'sub/.Claude/agent/state.json', '.envrc', '.pgpass', '.vault-token', '.bash_history', 'credentials.toml', 'prod.tfstate', 'key.gpg', 'wallet.dat', 'kubeconfig', '.ENV']) assert.equal(checkUploadPath(P.project, f).ok, false, f);
+  assert.equal(checkUploadPath(P.project, 'docs/note.txt').ok, true);
+  const { c } = launch(P); await c.init(); const adds0 = kubo.adds.length;
+  const r = await c.call('a2a_share_upload', { file: 'docs/note.txt', backend: 'kubo', policy: 'public' }); assert.equal(r.isError, true); assert.match(r.text, /allow_public_upload/); assert.equal(kubo.adds.length, adds0);
+  await c.close();
+});
+await t('config blocks: cline auto-approves neither upload nor fetch; the bridge Codex block pins --auth codex', async () => {
+  const cl = JSON.parse(configBlock('cline', { project: '/p', node: '/n' }).body).mcpServers.a2a.autoApprove; assert.ok(!cl.includes('a2a_share_upload') && !cl.includes('a2a_share_fetch') && cl.includes('a2a_read'));
+  assert.match(readFileSync(join(REPO, 'lib', 'a2a-bridge.mjs'), 'utf-8'), /"--auth", "codex"\]\\ndefault_tools_approval_mode/);
 });
 
 await kubo.close();
