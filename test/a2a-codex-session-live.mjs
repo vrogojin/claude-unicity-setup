@@ -1,4 +1,4 @@
-// a2a-codex-session-live.mjs — OPT-IN LIVE acceptance gate for the interactive Codex wake (C2). NOT part of CI. NOT YET RUN against a real Codex.
+// a2a-codex-session-live.mjs — OPT-IN LIVE acceptance gate for the interactive Codex wake (C2). NOT part of CI. Run live once on codex 0.163.0 (disposable home, one host).
 //
 // Mirrors test/a2a-bridge-live.mjs. Nothing here is faked: private relay (mini-relay), two throwaway Nostr identities, the REAL bridge supervising the
 // receiver's REAL sphere-daemon + a2a-worker, a REAL `codex app-server` (pinned 0.163.0) on a private unix socket, and a real model turn per message.
@@ -70,10 +70,8 @@ await call('initialize', { clientInfo: { name: 'gate', version: '0' }, capabilit
 const th = await call('thread/start', { cwd: work }); const THREAD = th.result?.thread?.id; if (!THREAD) { console.error('BLOCKER: thread/start failed', JSON.stringify(th).slice(0, 300)); process.exit(3); }
 await call('turn/start', { threadId: THREAD, input: [{ type: 'text', text: 'Reply with the single word READY.', text_elements: [] }] }); await sleep(15000);   // priming turn (gate harness only)
 
-// Codex 0.163.0 publishes `--listen unix://PATH` as a SYMLINK to /tmp/codex-daemon-<uid>/<hash>; checkSocket() lstat()s and refuses a symlink
-// (not_a_socket — a product defect recorded in the live-gate report). The gate registers the resolved target so the rest can be exercised.
-const SOCK_REAL = realpathSync(SOCK);
-const reg = spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'register', '--harness', 'codex', '--project', R.project, '--thread-id', THREAD, '--socket', SOCK_REAL], { encoding: 'utf-8', env: env0 });
+// Codex 0.163.0 publishes the --listen path as a symlink into /tmp/codex-daemon-<uid>/; the product accepts an owner-checked symlink, so register the path as given.
+const reg = spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'register', '--harness', 'codex', '--project', R.project, '--thread-id', THREAD, '--socket', SOCK], { encoding: 'utf-8', env: env0 });
 if (reg.status !== 0) { console.error('register failed:', reg.stderr); process.exit(1); }
 procs.add(spawn('node', [join(REPO, 'lib/sphere-daemon.mjs'), 'start', '--project', S.project, '--live', '--interval', '5'], { env: S.env, stdio: 'ignore' }));
 for (let i = 0; i < 120; i++) { try { const ch = Object.values(JSON.parse(readFileSync(join(BR, 'bridge-status.json'), 'utf-8')).sessions || {})[0]; if (ch?.daemon?.pid && ch?.worker?.pid) break; } catch {} await sleep(250); }
@@ -94,17 +92,20 @@ async function exchange(i) {
   }
   if (!rec) { row.err = 'never_reached_receiver_spool'; return row; }
   rec = ibR.get(rec.id); const body = rep ? JSON.parse(rep.body) : null;
-  row.t = { sendToReadMs: msecs(new Inbox(inboxRootFor(S.project)).outboundGet(sj.id)?.stages?.publish_attempted, rec.sessionReadAt), wallMs: Date.now() - t0 };
+  const startedEv = (rec.events || []).find((e) => e.stage === 'started'); row.t = { sendToStartMs: msecs(new Inbox(inboxRootFor(S.project)).outboundGet(sj.id)?.stages?.publish_attempted, startedEv?.t),
+    sendToReadMs: msecs(new Inbox(inboxRootFor(S.project)).outboundGet(sj.id)?.stages?.publish_attempted, rec.sessionReadAt), wallMs: Date.now() - t0 };
   row.correlated = body?.correlationId === sj.id || body?.inReplyTo === sj.id; row.ok = !!rep && row.correlated && String(body.text).includes(want);
   if (!rep) row.err = 'no_reply'; else if (!row.ok) row.err = 'wrong_answer_or_uncorrelated'; return row;
 }
-const rows = []; for (let i = 1; i <= COUNT; i++) { const r = await exchange(i); rows.push(r); console.log(`  #${i} ${r.ok ? 'ok' : 'FAIL'} ${r.err || ''} read=${r.t?.sendToReadMs}ms wall=${r.t?.wallMs}ms`); }
+const rows = []; for (let i = 1; i <= COUNT; i++) { const r = await exchange(i); rows.push(r); console.log(`  #${i} ${r.ok ? 'ok' : 'FAIL'} ${r.err || ''} start=${r.t?.sendToStartMs}ms read=${r.t?.sendToReadMs}ms wall=${r.t?.wallMs}ms`); }
 const burst = await Promise.all([1, 2, 3].map((n) => exchange(1000 + n)));
 const replies = ibS.list((x) => { try { return JSON.parse(x.body).kind === 'a2a.reply'; } catch { return false; } });
-const lat = rows.slice(1).map((r) => r.t?.sendToReadMs).filter((x) => x != null).sort((x, y) => x - y);
-const checks = { allCorrectAndCorrelated: rows.every((r) => r.ok), burstAllCorrect: burst.every((r) => r.ok), wakeP95Le10s: (lat[Math.min(lat.length - 1, Math.ceil(0.95 * lat.length) - 1)] ?? Infinity) <= 10000,
+const pct = (a) => a[Math.min(a.length - 1, Math.ceil(0.95 * a.length) - 1)] ?? Infinity;
+const readLat = rows.slice(1).map((r) => r.t?.sendToReadMs).filter((x) => x != null).sort((x, y) => x - y);   // informational: includes the model's own think time
+const lat = rows.slice(1).map((r) => r.t?.sendToStartMs).filter((x) => x != null).sort((x, y) => x - y);
+const checks = { allCorrectAndCorrelated: rows.every((r) => r.ok), burstAllCorrect: burst.every((r) => r.ok), wakeP95Le10s: pct(lat) <= 10000,   // wake-to-turn-start (pointer sent -> started observed), expected ~3-4 s
   oneReplyPerMessage: new Set(replies.map((x) => JSON.parse(x.body).inReplyTo)).size === replies.length };
-const summary = { when: new Date().toISOString(), codex: ver.stdout.trim(), count: COUNT, passed: rows.filter((r) => r.ok).length, burstPassed: burst.filter((r) => r.ok).length, checks, passedAll: Object.values(checks).every(Boolean) };
+const summary = { when: new Date().toISOString(), codex: ver.stdout.trim(), count: COUNT, passed: rows.filter((r) => r.ok).length, burstPassed: burst.filter((r) => r.ok).length, checks, wakeToStartP95Ms: pct(lat), modelReadP95Ms: pct(readLat), passedAll: Object.values(checks).every(Boolean) };
 console.log(JSON.stringify(summary, null, 1));
 if (OUT) { mkdirSync(OUT, { recursive: true }); writeFileSync(join(OUT, 'summary.json'), JSON.stringify(summary, null, 1)); writeFileSync(join(OUT, 'timings.json'), JSON.stringify({ rows: rows.map((r) => ({ i: r.i, ok: r.ok, err: r.err, t: r.t })) }, null, 1)); }
 spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'stop'], { env: env0 }); ws.close();

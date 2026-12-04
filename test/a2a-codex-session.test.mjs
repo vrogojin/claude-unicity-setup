@@ -5,7 +5,8 @@
 // adapter/queue/auth/ledger logic; it does NOT prove a real Codex wakes — that is the opt-in live gate (test/a2a-codex-session-live.mjs).
 //
 //   node test/a2a-codex-session.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, readdirSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, readdirSync, symlinkSync, chmodSync, lstatSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -355,6 +356,39 @@ await t('ws client: a frame above the message cap is refused from its header; a 
 await t('socket check: a non-socket path or a missing path is refused before any connect (DAEMON_DOWN, so messages stay queued)', async () => {
   const f = join(TMP, 'not-a-socket'); writeFileSync(f, 'x'); assert.equal(checkSocket(f).reason, 'not_a_socket'); assert.equal(checkSocket('rel/x.sock').ok, false);
   await assert.rejects(CodexRpc.connect(f), (e) => e.code === 'DAEMON_DOWN' && /not_a_socket/.test(e.message));
+});
+await t('socket check: symlink to a user-owned socket in a private dir is accepted (Codex 0.163.0 layout) and resolves to the target; connect works through it', async () => {
+  const d = join(TMP, 'sl1'); mkdirSync(d, { mode: 0o700 }); chmodSync(d, 0o700); const real = join(d, 'real.sock'); const link = join(TMP, 'sl1.link');
+  const srv = await startFakeAppServer({ socket: real, threads: { [THREAD]: {} } });
+  try {
+    symlinkSync(real, link); const r = checkSocket(link); assert.equal(r.ok, true, r.reason); assert.equal(r.path, realpathSync(real));
+    const rel = join(TMP, 'sl1.rel'); symlinkSync(join('sl1', 'real.sock'), rel); assert.equal(checkSocket(rel).ok, true);   // relative link
+    const l2 = join(TMP, 'sl1.chain'); symlinkSync(link, l2); assert.equal(checkSocket(l2).ok, true);   // chain
+    const p = await probeThread({ socket: link, threadId: THREAD }); assert.equal(p.ok, true, p.reason);
+  } finally { await srv.stop(); }
+});
+await t('socket check: dangling symlink, symlink to a non-socket, long chain, and group/world-writable target dir are refused', async () => {
+  const dang = join(TMP, 'sl2.dangling'); symlinkSync(join(TMP, 'nope.sock'), dang); assert.equal(checkSocket(dang).ok, false);
+  const f = join(TMP, 'sl2.file'); writeFileSync(f, 'x'); const lf = join(TMP, 'sl2.tofile'); symlinkSync(f, lf); assert.equal(checkSocket(lf).reason, 'not_a_socket');
+  const d = join(TMP, 'sl2d'); mkdirSync(d, { mode: 0o700 }); const real = join(d, 's.sock'); const srv = net.createServer(); await new Promise((r) => srv.listen(real, r));
+  try {
+    let prev = real; for (let i = 0; i < 10; i++) { const l = join(TMP, `sl2.c${i}`); symlinkSync(prev, l); prev = l; } assert.equal(checkSocket(prev).reason, 'socket_symlink_chain_too_long');
+    const link = join(TMP, 'sl2.ok'); symlinkSync(real, link); assert.equal(checkSocket(link).ok, true);
+    chmodSync(d, 0o770); assert.equal(checkSocket(link).reason, 'socket_dir_unsafe'); chmodSync(d, 0o707); assert.equal(checkSocket(link).reason, 'socket_dir_unsafe'); chmodSync(d, 0o700);
+    assert.equal(checkSocket(link).ok, true);
+  } finally { srv.close(); }
+});
+await t('socket check: other-owner (injected stat) is refused for the link, the target and the directory', async () => {
+  const d = join(TMP, 'sl3d'); mkdirSync(d, { mode: 0o700 }); const real = join(d, 's.sock'); const link = join(TMP, 'sl3.link'); symlinkSync(real, link);
+  const srv = net.createServer(); await new Promise((r) => srv.listen(real, r));
+  try {
+    const me = process.getuid(); const asOther = (who) => (p) => { const s = lstatSync(p); return new Proxy(s, { get: (o, k) => (k === 'uid' && who(p) ? me + 1 : typeof o[k] === 'function' ? o[k].bind(o) : o[k]) }); };
+    assert.equal(checkSocket(link, { lstat: asOther((p) => p === link) }).reason, 'socket_symlink_not_owned_by_this_user');
+    assert.equal(checkSocket(link, { lstat: asOther((p) => p.endsWith('s.sock')) }).reason, 'socket_not_owned_by_this_user');
+    assert.equal(checkSocket(link, { lstat: asOther((p) => p === d) }).reason, 'socket_dir_unsafe');
+    assert.equal(checkSocket(real, { lstat: asOther((p) => p === real) }).reason, 'socket_not_owned_by_this_user');
+    assert.equal(checkSocket(link).ok, true);
+  } finally { srv.close(); }
 });
 await t('version gate: strictVersion:false never admits an UNKNOWN version; an invalid pinnedVersion is a config error and fails closed', async () => {
   assert.equal(versionGate('0.163.0', 'latest').ok, false); assert.match(validateConfig({ pinnedVersion: 'latest' }).join(), /pinnedVersion/); assert.match(validateConfig({ strictVersion: 'no' }).join(), /strictVersion/);
