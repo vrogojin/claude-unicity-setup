@@ -262,7 +262,7 @@ await t('stdio MCP server: initialize / tools/list / tools/call round trip with 
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'rm_everything', arguments: {} } }];
     const r = await run([join(REPO, 'lib/a2a-mcp.mjs'), '--project', P.project], { input: msgs.map((m) => JSON.stringify(m)).join('\n') + '\nnot json\n' });
     const out = r.stdout.trim().split('\n').map((l) => JSON.parse(l)); assert.equal(out.length, 4);
-    assert.equal(out[0].result.serverInfo.name, 'a2a'); assert.deepEqual(out[1].result.tools.map((x) => x.name).sort(), ['a2a_ack', 'a2a_read', 'a2a_reply']);
+    assert.equal(out[0].result.serverInfo.name, 'a2a'); assert.deepEqual(out[1].result.tools.map((x) => x.name).sort(), ['a2a_ack', 'a2a_read', 'a2a_reply', 'a2a_share_extract', 'a2a_share_fetch', 'a2a_share_upload']);
     assert.equal(out[2].result.isError, false); assert.match(out[2].result.content[0].text, /CHALLENGE:stdio/); assert.equal(out[3].error.code, -32602);
     void id;
   } finally { await srv.stop(); }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* **Harness-neutral A2A MCP server (hermetic tests only; non-Codex config shapes unverified against real binaries).** `lib/a2a-mcp.mjs` now serves `a2a_read/reply/ack` plus `a2a_share_upload|extract|fetch`
+  (wrapping the real `a2a-share.mjs` CLI: same SSRF/size/hash/quarantine guards; project-only uploads, no credentials/URL/out-dir arguments). Caller authentication is pluggable
+  (`lib/a2a-mcp-auth.mjs`): Codex turn metadata + nonce (unchanged), or a per-session launch binding (one-time nonce file consumed at startup, tied to the registered session record) for ACP/OpenCode/Goose/Gemini/Cline-style harnesses;
+  everything else is refused. Print-only config blocks: `a2a-wake.sh mcp-config <harness>`, `a2a-doctor.mjs --mcp-config`. New skill `a2a-mcp` (+ AGENTS.md snippet). `a2a_reply` now rejects non-string text. Design and prior art: [`docs/a2a-mcp.md`](docs/a2a-mcp.md).
 * **Interactive Codex wake (C2), opt-in, hermetic tests only, not yet verified against a real Codex.** New `codex-session` worker harness: an
   authorized DM puts a pointer-only message into the bound Codex thread's queue on the shared Codex App Server daemon (`thread/queue/add` with
   `threadId` + `clientUserMessageId` only; never `turn/start|steer|interrupt`, never override fields, approvals never answered, version-gated to the pinned
