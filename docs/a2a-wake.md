@@ -40,7 +40,7 @@ relay ─poll/replay┘   (cursor advances only after a COMPLETE poll whose mess
    fs.watch(spool) ──► worker.drain ──► recheck authz/cap/recipient ──► lease(session) ──► adapter.runTurn
                                                                                               │
                               outbox (persisted BEFORE send, stable id) ◄── final answer ◄────┘
-                                  │  send-dm --require-relay-ack (relay-confirmed or retried)
+                                  │  send-dm (accepted on a relay OK for the exact event id, else retried)
                                   ▼
                         peer: a2a.reply ─► its ledger ─► ITS worker wakes a turn that READS it (terminal)
 ```
@@ -88,9 +88,38 @@ Residual: a plain-text DM (no envelope) re-wrapped by a hostile relay can be del
 
 Plain-text DMs still work. `a2a:1` envelopes: `a2a.message{id,correlationId,receipts,text,skill?}`,
 `a2a.receipt{id,inReplyTo,stage:received|processing}`, `a2a.reply{id,correlationId,inReplyTo,text}`.
-Four facts are kept apart: **relay accepted** (sender ledger, relay returned the event) ≠ **durable receipt**
+Four facts are kept apart: **relay accepted** (sender ledger: the relay answered OK for the exact encrypted event id) ≠ **durable receipt**
 (`receipt received`) ≠ **processing** (`receipt processing`) ≠ **correlated reply**. Receipts never wake a model;
 a reply wakes one turn that is told it is terminal and must not respond ⇒ no automatic loops.
+
+## Relay acknowledgement (what "sent" means)
+
+`sphere-helper send-dm` builds the NIP-17 gift wrap, publishes THAT event over a raw socket (`publishEventRaw`, the one publisher also behind
+`relay-publish`) and reports what the relay said about its exact outer event id. There is no "skip confirmation" mode.
+
+| outcome | meaning | status / exit | JSON |
+|---|---|---|---|
+| `accepted` | relay sent `["OK", <id>, true]` (`evidence: "ok"`), or sent no OK but returned that exact id on a read-back (`evidence: "readback"`) | `sent` / 0 | `outcome, evidence, event_id, relay, ts, relay_confirmed:true` |
+| `rejected` | `["OK", <id>, false, reason]` (reason capped, control chars and URL credentials stripped) | `rejected` / 3 | `reason` |
+| `unknown` | timeout, no OK, OK for a *different* id, socket closed, relay unreachable (`published:false`) | `unconfirmed` / 2 | `reason`, `published` |
+
+NIP-42: an `AUTH` challenge is answered with a signed kind-22242 event and an `auth-required:` rejection is retried once after the relay accepts
+the AUTH; a relay that still refuses is `rejected`. A relay-side `["OK", id, true]` is the relay's word that it accepted the event; it says nothing about the recipient.
+
+Why not `NostrClient.sendPrivateMessage`: in nostr-js-sdk 0.6 `broadcastEvent` resolves successfully after 5 s when no OK arrives and never exposes the OK/reject text,
+so a silent or lossy relay still looked like "sent" (this is the defect seen on the 2026-12-04 WSL client; `test/a2a-relay-ack.test.mjs` pins it).
+
+**Separate states, none implies the next** (outbound ledger `.claude/agent/a2a/outbound/<id>.json`): `publish_attempted` -> `relay_accepted`
+(OK for the exact event id) -> `receipt_received` (the recipient's worker durably queued it) -> `processing` (its harness turn started) -> `reply_received`.
+A failed publish records `publish_failed` with `outcome: rejected|unknown` and `attemptEventId`, `relay`, `attemptTs` (never the body or keys). The outbox record keeps a bounded
+`sendAttempts` list (`eventId, relay, ts, outcome, reason?`) and, once accepted, `relayAck`.
+
+**Ambiguous sends are not re-published blindly.** Before any retry the outbox first re-checks every earlier `unknown` event id on its relay (`relay-has`); found = accepted, no second publish.
+Otherwise the normal re-send policy applies with the same logical message id inside the body, so receivers dedupe on it. Caveat: a relay that hides kind-1059 events from non-recipients
+(access control) can never confirm a wrap to its sender, so its sends stay `unknown` and a retry publishes a second, differently-encrypted wrap (new event id) of the same message.
+
+Shell callers (`a2a dm`, `a2a verify`, `team_emit`, `rc_emit`) treat any non-zero exit as not sent and print `relay accepted`, `submitted, relay NOT confirmed (do not blindly re-send)` or `REJECTED by relay: <reason>` (`_tc_dm_verdict`).
+`sent` is printed only on exit 0. Configurable bound: `--ack-timeout-ms` / `A2A_RELAY_ACK_TIMEOUT_MS` (default 8000).
 
 ## Authorization & safety
 

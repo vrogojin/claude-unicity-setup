@@ -75,9 +75,9 @@ and its actual role, so the remote knows who is reaching out and why.
    ```
    If the helper is not found there, try `"$CLAUDE_PROJECT_DIR/lib/sphere-helper.mjs"`.
 
-6. Confirm to the caller:
+6. Check the helper's exit code. Exit 0 (`status: sent`) = the relay accepted the exact event. Exit 3 (`rejected`) = refused by the relay (report `reason`). Exit 2 (`unconfirmed`) = submitted, relay never confirmed (may still be delivered; do not blindly re-send). Only on exit 0 confirm to the caller:
    ```
-   Sent to <name-or-npub-short>. (first-contact intro included / continuing thread)
+   Sent to <name-or-npub-short> (relay accepted). (first-contact intro included / continuing thread)
    ```
 
 ## Handshake & challenges

@@ -12,11 +12,21 @@
 // its publish — sphere-helper --require-relay-ack) and is invisible to every other REQ (#p / since / kinds) and never forwarded live: the
 // sender sees a confirmed publish while the recipient's subscription AND later polls never see it (a relay that acks then loses).
 //
+// --mode-file: JSON re-read on EVERY EVENT / connection (tests change it live) that scripts how the relay ANSWERS a publish (for relay-ack tests):
+//   {"ack":"ok"|"reject"|"silent"|"wrongid", "reason":"blocked: no", "store":true|false, "auth":true, "withholdIds":true}
+//   ack      ok (default) = ["OK", id, true, ""]; reject = ["OK", id, false, reason] and not stored; silent = no OK frame at all;
+//            wrongid = an OK for a DIFFERENT id (all zeros) instead of the real one.
+//   store    keep the event for REQ/lookup (default true except for reject). store:false with ack ok = a relay that acks then loses it.
+//   auth     NIP-42: send ["AUTH", challenge] on connect; an EVENT from a connection that has not answered with a valid kind-22242 event
+//            (matching challenge, id hash verified) gets ["OK", id, false, "auth-required: ..."] and is not stored.
+//   withholdIds  a lookup by `ids` never returns kind-1059 events (access-controlled relay hiding wraps from non-recipients).
+// Without --mode-file behaviour is unchanged.
+//
 // Test controls: SIGUSR1 → drop every client connection (events are kept), simulating a relay
 // outage/disconnect. Kill + restart with the same --store → events survive a relay restart.
 
 import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
 
 const a = process.argv.slice(2); const opt = {};
@@ -29,6 +39,8 @@ if (storeFile && existsSync(storeFile)) { try { for (const e of JSON.parse(readF
 const log = (o) => { if (logFile) appendFileSync(logFile, JSON.stringify({ t: Date.now(), ...o }) + '\n'); };
 const persist = () => { if (storeFile) writeFileSync(storeFile, JSON.stringify([...events.values()])); };
 const clients = new Set();
+const modeCfg = () => { const f = opt['mode-file']; if (!f) return {}; try { return JSON.parse(readFileSync(f, 'utf-8')) || {}; } catch { return {}; } };
+const idOf = (e) => createHash('sha256').update(JSON.stringify([0, e.pubkey, e.created_at, e.kind, e.tags, e.content])).digest('hex');
 
 function matches(ev, f) {
   if (f.ids && !f.ids.includes(ev.id)) return false;
@@ -54,13 +66,30 @@ const server = createServer((req, res) => { res.writeHead(426); res.end('websock
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'];
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')}\r\n\r\n`);
-  const c = { socket, subs: new Map(), buf: Buffer.alloc(0), frag: '' };
+  const c = { socket, subs: new Map(), buf: Buffer.alloc(0), frag: '', authed: false, challenge: null };
   clients.add(c);
   const send = (arr) => { try { socket.write(frame(JSON.stringify(arr))); } catch {} };
+  if (modeCfg().auth) { c.challenge = randomBytes(16).toString('hex'); send(['AUTH', c.challenge]); }
   const handle = (msg) => {
     let m; try { m = JSON.parse(msg); } catch { return; }
+    if (m[0] === 'AUTH') {
+      const ae = m[1]; const tg = (k) => ((ae && ae.tags) || []).find((t) => t[0] === k)?.[1];
+      const good = ae && ae.kind === 22242 && c.challenge && tg('challenge') === c.challenge && typeof tg('relay') === 'string' && idOf(ae) === ae.id;
+      if (good) c.authed = true; log({ ev: 'AUTH', id: ae?.id, ok: !!good });
+      return send(['OK', ae?.id || '', !!good, good ? '' : 'invalid: bad auth event']);
+    }
     if (m[0] === 'EVENT') {
       const ev = m[1]; if (!ev || !ev.id) return send(['OK', ev?.id || '', false, 'invalid']);
+      const mode = modeCfg(); const ack = mode.ack || 'ok';
+      if (mode.auth && !c.authed) { log({ ev: 'AUTH_REQUIRED', id: ev.id }); return send(['OK', ev.id, false, 'auth-required: please authenticate']); }
+      if (ack !== 'ok' || mode.store === false) {
+        log({ ev: 'EVENT', id: ev.id, kind: ev.kind, ack, p: (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]) });
+        if (ack === 'reject') return send(['OK', ev.id, false, mode.reason || 'blocked: not allowed']);
+        if (mode.store !== false) events.set(ev.id, ev);
+        if (ack === 'silent') return;
+        if (ack === 'wrongid') return send(['OK', '0'.repeat(64), true, '']);
+        return send(['OK', ev.id, true, '']);
+      }
       const dc = dropCfg(); const lossy = dc.dropTo; const pt = (ev.tags || []).filter((t) => t[0] === 'p').map((t) => t[1]);
       if (lossy.length && pt.some((x) => lossy.includes(x))) { log({ ev: 'DROPPED', id: ev.id, kind: ev.kind, p: pt }); if (dc.hidden) hidden.set(ev.id, ev); return send(['OK', ev.id, true, '']); }
       const dup = events.has(ev.id);
@@ -68,7 +97,7 @@ server.on('upgrade', (req, socket) => {
       send(['OK', ev.id, true, dup ? 'duplicate:' : '']);
     } else if (m[0] === 'REQ') {
       const [, sid, ...filters] = m; c.subs.set(sid, filters);
-      for (const f of filters) { let out = [...events.values(), ...(f.ids ? [...hidden.values()] : [])].filter((e) => matches(e, f)).sort((x, y) => x.created_at - y.created_at); if (f.limit) out = out.slice(-f.limit); for (const e of out) send(['EVENT', sid, e]); }
+      for (const f of filters) { let out = [...events.values(), ...(f.ids ? [...hidden.values()] : [])].filter((e) => matches(e, f) && !(f.ids && modeCfg().withholdIds && e.kind === 1059)).sort((x, y) => x.created_at - y.created_at); if (f.limit) out = out.slice(-f.limit); for (const e of out) send(['EVENT', sid, e]); }
       send(['EOSE', sid]); log({ ev: 'REQ', sid });
     } else if (m[0] === 'CLOSE') c.subs.delete(m[1]);
   };

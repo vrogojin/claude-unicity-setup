@@ -203,6 +203,23 @@ _tc_sif_required_enabled() {
   case "$en" in true|1|yes) ;; *) return 1;; esac
   case "$rq" in true|1|yes) return 0;; *) return 1;; esac
 }
+# ── send-dm verdict (shared by team_emit, rc_emit, a2a.sh) ───────────────────────────
+# `sphere-helper send-dm` prints one JSON line and exits 0 = relay ACCEPTED the exact event (OK for its id, or the id read back),
+# 3 = relay REJECTED it (explicit OK false), 2 = UNKNOWN (timeout / no OK / wrong id: the relay MAY still hold it), other = helper failure.
+# Relay acceptance is NOT recipient receipt. Callers treat any non-zero as "not delivered" but must SAY which: use this to label it.
+#   _tc_dm_verdict <helper-exit-code> <helper-stdout-json>  -> one-line label on stdout (never the message body)
+_tc_dm_verdict() {
+  local rc="$1" j="${2:-}" ev reason
+  ev="$(printf '%s' "$j" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"
+  reason="$(printf '%s' "$j" | jq -r '.reason // empty' 2>/dev/null | tr '\n\r' '  ' | cut -c1-80)"
+  case "$rc" in
+    0) printf 'relay accepted%s' "${ev:+ (event ${ev}...)}";;
+    3) printf 'REJECTED by relay%s%s' "${reason:+: $reason}" "${ev:+ (event ${ev}...)}";;
+    2) printf 'submitted, relay NOT confirmed%s%s (may still be delivered; do not blindly re-send)' "${reason:+: $reason}" "${ev:+ (event ${ev}...)}";;
+    *) printf 'send failed (transport)';;
+  esac
+}
+
 _tc_sif_outbound_allows() {
   local guard="$1" principal="$2" body="$3" cfg="${4:-}"
   if [ ! -f "$guard" ]; then _tc_sif_required_enabled "$cfg" && return 1; return 0; fi
@@ -850,10 +867,14 @@ team_emit() {
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     # SECURITY: pipe the envelope via STDIN, never argv, so a body is never exposed on
     # `ps` / /proc/<pid>/cmdline during the send window (matches rc_emit).
-    elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
-      printf 'sent → %s : %s\n' "$n" "$kind"; sent=$((sent+1))
     else
-      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; fail=$((fail+1)); [ -n "$target" ] && _tc_same_key "$n" "$target" && tfail=1
+      local _dmj _dmrc=0
+      _dmj="$(printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" 2>/dev/null)" || _dmrc=$?
+      if [ "$_dmrc" -eq 0 ]; then
+        printf 'sent → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict 0 "$_dmj")"; sent=$((sent+1))
+      else
+        printf 'FAILED send → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict "$_dmrc" "$_dmj")" >&2; fail=$((fail+1)); [ -n "$target" ] && _tc_same_key "$n" "$target" && tfail=1
+      fi
     fi
   done
   # Exit codes: 0 delivered (a PURE broadcast — cfp, heartbeat, kb.publish, snapshot — is a success when at least one send went out);
