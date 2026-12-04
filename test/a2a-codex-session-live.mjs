@@ -54,7 +54,9 @@ S.reg('upsert-pending', '--pubkey', R.hex, '--name', 'receiver', '--intro', 'hi'
 // ---- disposable Codex app-server on a private socket, a2a MCP injected by -c overrides ----
 const SOCK = join(ROOT, 'as.sock'); const work = join(ROOT, 'receiver-work'); mkdirSync(work, { recursive: true });
 const mcpArgs = JSON.stringify([join(REPO, 'lib/a2a-mcp.mjs'), '--project', R.project]);
-const srv = spawn('codex', ['app-server', '--listen', `unix://${SOCK}`, '-c', `mcp_servers.a2a.command="node"`, '-c', `mcp_servers.a2a.args=${mcpArgs}`, '-c', 'mcp_servers.a2a.default_tools_approval_mode="approve"'],
+// the MCP server must read the SAME bridge registry as `register` (A2A_BRIDGE_DIR), exactly like the block `register` prints
+const srv = spawn('codex', ['app-server', '--listen', `unix://${SOCK}`, '-c', `mcp_servers.a2a.command="node"`, '-c', `mcp_servers.a2a.args=${mcpArgs}`, '-c', 'mcp_servers.a2a.default_tools_approval_mode="approve"',
+  '-c', `mcp_servers.a2a.env={ A2A_BRIDGE_DIR = ${JSON.stringify(BR)} }`],
   { cwd: work, env: { ...process.env, CODEX_HOME: CHOME }, stdio: 'ignore' }); procs.add(srv);
 for (let i = 0; i < 100 && !existsSync(SOCK); i++) await sleep(100);
 if (!existsSync(SOCK)) { console.error('BLOCKER: codex app-server did not open its socket'); process.exit(3); }
