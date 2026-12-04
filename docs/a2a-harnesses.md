@@ -16,7 +16,7 @@ second input into a running turn would lose a message).
 
 | Class | Meaning | Who gets it |
 |---|---|---|
-| **A** | push into a live session a human is sitting in | Claude (bridge, `docs/a2a-bridge.md`). Planned: OpenCode (server), OpenClaw (gateway), Hermes (runs API), pi (RPC). Not in this change |
+| **A** | push into a live session a human is sitting in | Claude (bridge, `docs/a2a-bridge.md`). **OpenCode** (server, below). Planned: OpenClaw (gateway), Hermes (runs API), pi (RPC) |
 | **B** | headless worker turn per message in a dedicated workspace and a persisted session | Claude, Codex, **every ACP profile**, **every command profile** |
 | **C** | polling at human cadence (hooks, `/check-messages`) | everything else, e.g. Windsurf (no programmatic turn start exists) |
 
@@ -88,6 +88,90 @@ Behaviour:
 | `cline` | 3.0.76: `initialize`; `session/new` needs authentication first | prompt mode defaults to yolo, this profile only uses `--acp` and `--auto-approve` (true) is refused |
 | `hermes`, `grok`, `qwen` | not verified locally | docs only; `reconcile: none`; Grok Build (formerly Cursor CLI, renamed 2026-11-30) flags are in flux, pin the version |
 
+## OpenCode, class A (interactive session)
+
+`lib/a2a-adapters/opencode-session.mjs` wakes the OpenCode session a human is working in, when that session is served by
+`opencode serve` and the TUI is attached to the same server (`opencode attach <url> -s <session>`). It is the OpenCode counterpart of
+the Claude bridge: the session answers the message itself, so it has the session's context and tools. Use class B (`acp:opencode`)
+when you want a headless worker instead.
+
+```bash
+# server side (once, by you): password in a 0600 file, loopback only
+OPENCODE_SERVER_PASSWORD="$(cat ~/.config/a2a/oc.pw)" opencode serve --hostname 127.0.0.1 --port 4096
+# agent side
+bash .claude/hooks/a2a-wake.sh enable --harness opencode-session \
+  --server-url http://127.0.0.1:4096 --session-id ses_XXXXXXXX --password-file ~/.config/a2a/oc.pw
+```
+
+`enable` is `a2a-bridge.sh register --harness opencode ...`: it probes the server with the credential (health, then that exact
+session), records `{baseUrl, sessionId, passwordFile}` in the bridge registry (the bridge then supervises this project's daemon and
+worker), and writes `harness: "opencode-session"` to `a2a-wake.json`. Peers never choose the URL, the session or the file; they only
+influence the text of a message, which never travels to the server.
+
+### Flow
+
+1. The worker stores the prompt locally (0600) and creates one delivery record (create-once) with a message id **derived** from the
+   A2A message id (`msg_` + 26 chars), a one-time nonce (hash kept for checking) and the cycle number.
+2. Gate, evaluated by the worker, not by OpenCode: no other A2A item of this session is outstanding in our own records
+   (`sending|posted|started`, unanswered, ledger still open), **and** `GET /session/status` has no entry for the session, **and**
+   `GET /permission` shows nothing pending for it. Otherwise the message stays queued in the worker (`busy`, retried every 5 s, no
+   attempt consumed). OpenCode itself would accept a prompt while busy and merge it into the running turn (verified in the 2026-12-03
+   spike: both user messages stored, one answer for the last), so nothing relies on its queue.
+3. `POST /session/{id}/prompt_async` with the derived message id and a pointer only: sender key prefix, message id, nonce and the
+   command line `node <lib>/a2a-session.mjs read|reply <id> --nonce N`. The event stream (`GET /event`) is opened before the POST.
+4. `204` is not "started". Started is an event (`message.updated`/`message.part.updated`) for our message id, the id in
+   `GET /session/{id}/message`, or an authenticated read. Not observed within `deliveryTimeoutSec` (default 60) is a retryable failure
+   that never counts as seen.
+5. The session reads (`a2a-session.mjs read <id> --nonce N`, untrusted-text framing, marks started) and answers once
+   (`reply`, create-once answer file). The worker turns the answer into the normal relay-confirmed reply. No answer within
+   `answerTimeoutSec` (default 900) writes a tombstone and the message becomes `ambiguous`; it is never re-run.
+
+### Unknown outcomes
+
+The delivery record is made durable before the POST. A crash, timeout or connection reset around the POST leaves `sending`/`posted`.
+The next attempt reads the history first: our id present means started (no second POST). A history that cannot be read is never read as
+"absent" (nothing is sent). A readable history that, after `settleMs` (default 4 s), still lacks the id means the POST never took
+effect, and only then the **same** message id and nonce are posted again (a server cannot hold two messages for one id). A closed
+delivery that an operator requeues starts a new cycle (new id, new nonce, tombstone cleared). `reconcile` is read-only: only an
+observed start is "pending".
+
+### Read/reply hook
+
+Caller identity cannot come from Claude's messaging socket here. `lib/a2a-opencode-lib.mjs` exports the hook every caller uses:
+
+| Function | Meaning |
+|---|---|
+| `authorizeCall({project, id, nonce, callerSessionId?})` | `id` = 12-64 hex prefix from the pointer, `nonce` = 24 hex from the pointer. If `callerSessionId` is given (a host-provided session id: OpenCode plugin tool context, MCP session header) it must equal the registered session; the CLI has none, so there the nonce alone authenticates |
+| `readMessage(auth)` | returns the stored prompt, marks the delivery `started` (an authenticated read is start evidence) |
+| `replyMessage(auth, text, 'reply'\|'ack')` | create-once answer; refused before a read, after a window close, for a closed cycle, or a second time |
+
+Every refusal reads "no such message ... for this session" (wrong id, nonce, session or project look the same). The CLI fallback is
+`a2a-session.mjs read|reply|ack <id> --nonce N [--text-file -]` and is what the pointer tells the model to run. An MCP tool or an
+OpenCode plugin that knows the session id from its host can call the same three functions with `callerSessionId`; that is the stronger
+binding and needs no change in the adapter. Allow the `a2a-session.mjs` command in the OpenCode permission config (the waker never
+answers permission requests); without it the session waits in the TUI for the human.
+
+### Safety rules (each has a test)
+
+* The HTTP client has a route allow-list: the only write is `prompt_async` of the bound session. `/permission/*/reply`, `/abort`,
+  sync prompts, session creation and any other session are unreachable. Permission requests are only **observed**: the item waits,
+  `a2a-doctor` says `opencode_waiting_for_permission`.
+* Loopback `http:` origins only (`127.x`, `::1`, `localhost`, explicit port, no credentials or path in the URL); no redirects.
+* Password: a file that must be regular, not a symlink, owned by you, mode 0600 (re-checked on every use), or an environment variable
+  NAME. The value never appears in argv, logs, records, status output or error text. A server without a password still registers, with a
+  warning and the doctor code `opencode_server_unauthenticated`.
+* Config refuses `password`, `serverUrl`, `sessionId`, `permission*`, `model`, `agent`, `bin`. The version gate is advisory by default
+  (`harness_version_untested`; tested 1.19.6), `strictVersion: true` refuses any other.
+* One identity per OpenCode session and one outstanding item per session.
+
+### What is verified and what is not
+
+Hermetic only (`node test/a2a-opencode-session.test.mjs`, fake server `test/lib/fake-opencode.mjs`). Verified against a real OpenCode
+1.19.6 in the spike: password auth, `prompt_async` 204, `/session/status`, `session.status` and `message.part.updated` events, merge when
+busy, persistence across restart. **Not verified live**: that the server accepts a client-chosen `messageID` of the form
+`msg_<12 hex><14 base62>`, the exact `message.updated` and `GET /permission` shapes, `GET /session/{id}/message` pagination on very long
+sessions, and the TUI's behaviour when a pointer arrives mid-typing. Run one real turn (a free model is enough) before relying on it.
+
 ## Command adapter
 
 Config (`a2a-wake.json` -> `command`):
@@ -148,7 +232,7 @@ have no approval model (pi, Aider) must be given a restricted tool set by the op
 
 ## Tests
 
-Hermetic only: `node test/a2a-acp.test.mjs` (fake ACP agent in `test/lib/fake-acp.mjs`: streaming, permission, fs probe, cancel,
+Hermetic only: `node test/a2a-opencode-session.test.mjs` (OpenCode class A), `node test/a2a-acp.test.mjs` (fake ACP agent in `test/lib/fake-acp.mjs`: streaming, permission, fs probe, cancel,
 crash, malformed and oversized output, hang, replay) and `node test/a2a-command.test.mjs` (`test/lib/fake-cmd.mjs`). Both also run a
 message through the real Worker. `test/a2a-wake-ops.test.sh` covers `enable --harness acp:...|command`. The fakes prove failure-mode
 handling, not real agents. **No live gate exists yet**: run one real turn per profile (OpenCode needs no key) before trusting a profile

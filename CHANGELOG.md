@@ -12,6 +12,17 @@
   behind a symlink or wrapper such as `env`, `xargs`, `node -e`); ACP replay never "recovers" an answer it cannot prove complete; the
   command adapter's answer file is never read through a symlink.
 
+* **Interactive OpenCode wake (opt-in, class A).** `a2a-wake.sh enable --harness opencode-session --server-url http://127.0.0.1:PORT
+  --session-id ses_... [--password-file F]` binds an already-running `opencode serve` session (the one a TUI is attached to). The worker
+  posts a pointer-only `prompt_async` (key prefix, id, nonce, our own command; never peer text) only when its own records show no A2A
+  item outstanding for the session and the server shows it idle and without a pending permission request, because OpenCode silently
+  merges input sent while busy. Started means an observed event or history entry for our own derived message id, or an authenticated
+  read; an unknown POST outcome is resolved by history lookup and is never blindly replayed. The session answers with
+  `a2a-session.mjs read|reply <id> --nonce N` (create-once; the same verbs are exported from `lib/a2a-opencode-lib.mjs` for an MCP tool or
+  plugin). Loopback only, password from a 0600 file (never argv, logs or records), permission requests are observed and never answered,
+  `a2a-doctor` reports registration, auth, unobserved pointers and waiting permissions. Hermetic tests against a fake server only;
+  see [`docs/a2a-harnesses.md`](docs/a2a-harnesses.md).
+
 ## 1.1.0 — A2A: durable intake, wake, bridge, threads (2026-12)
 
 Upgrade with **[`docs/a2a-upgrade.md`](docs/a2a-upgrade.md)**: snapshot, stop every supervisor/worker/daemon, pull, `setup.sh`, verify,

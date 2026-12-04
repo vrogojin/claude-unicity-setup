@@ -4,6 +4,8 @@
 #   a2a-wake.sh enable  --harness claude|codex|acp:<profile>|command --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #                       [--harness-config '<json>']   acp: {"profile":..} extras or {"bin":..,"args":[..]} (profile generic);  command: {"argv":[..],"answer":..}
 #                       (see docs/a2a-harnesses.md)
+#   a2a-wake.sh enable  --harness opencode-session --server-url http://127.0.0.1:PORT --session-id ses_... [--password-file F]   wake the INTERACTIVE OpenCode session
+#                       (docs/a2a-harnesses.md; the bridge owns registration + supervision, like `a2a-bridge.sh register --harness opencode`)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh status [--json]    read-only health (a2a-doctor)
 #   a2a-wake.sh install-units      systemd --user units: start at boot/login, restart on failure (Linux/WSL)
@@ -85,10 +87,23 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; HC=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; HC=""; OCURL=""; OCSID=""; OCPW=""; OCPWENV=""; OCUSER=""
     while [ $# -gt 0 ]; do case "$1" in
+      --server-url) OCURL="$2"; shift 2;; --session-id) OCSID="$2"; shift 2;; --password-file) OCPW="$2"; shift 2;;
+      --password-env) OCPWENV="$2"; shift 2;; --username) OCUSER="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) PEERS="$2"; shift 2;; --harness-config) HC="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    if [ "$H" = opencode-session ]; then
+      # interactive OpenCode session: registration + supervision belong to the bridge (same code as `a2a-bridge.sh register --harness opencode`).
+      # The password travels as a FILE PATH (or an env var NAME), never as an argument value.
+      [ -n "$OCURL" ] && [ -n "$OCSID" ] || { err "--harness opencode-session needs --server-url http://127.0.0.1:PORT and --session-id ses_..."; exit 2; }
+      export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+      set -- register --harness opencode --project "$PROJECT" --server-url "$OCURL" --session-id "$OCSID"
+      [ -n "$OCPW" ] && set -- "$@" --password-file "$OCPW"
+      [ -n "$OCPWENV" ] && set -- "$@" --password-env "$OCPWENV"
+      [ -n "$OCUSER" ] && set -- "$@" --username "$OCUSER"
+      exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
     # acp:<profile> -> harness "acp" + {profile}; command needs {argv:[..]}; acp:generic needs {bin,args}
     SK=""; SJ=""; BIN="$H"; [ -n "$HC" ] || HC='{}'
     case "$H" in
@@ -101,7 +116,7 @@ case "${1:-}" in
       command) SK=command; SJ="$(printf '%s' "$HC" | jq -c . 2>/dev/null)" || SJ=""
         [ -n "$SJ" ] || { err "--harness-config is not valid JSON"; exit 2; }
         BIN="$(printf '%s' "$SJ" | jq -r '.argv[0] // empty')" ;;
-      *) err "--harness claude|codex|acp:<profile>|command required"; exit 2;; esac
+      *) err "--harness claude|codex|acp:<profile>|command|opencode-session required"; exit 2;; esac
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
