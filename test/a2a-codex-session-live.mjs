@@ -12,7 +12,7 @@
 // Pass criteria (docs/a2a-codex-handoff.md C2): idle thread woken within ~10 s, 20/20 correlated relay-confirmed replies, one reply per message,
 // burst while the human turn is busy delivered in order without interrupting. Exit: 0 passed · 1 a check failed · 3 codex unavailable / not confirmed.
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, mkdtempSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, cpSync, rmSync, mkdtempSync, existsSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -67,7 +67,10 @@ await call('initialize', { clientInfo: { name: 'gate', version: '0' }, capabilit
 const th = await call('thread/start', { cwd: work }); const THREAD = th.result?.thread?.id; if (!THREAD) { console.error('BLOCKER: thread/start failed', JSON.stringify(th).slice(0, 300)); process.exit(3); }
 await call('turn/start', { threadId: THREAD, input: [{ type: 'text', text: 'Reply with the single word READY.', text_elements: [] }] }); await sleep(15000);   // priming turn (gate harness only)
 
-const reg = spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'register', '--harness', 'codex', '--project', R.project, '--thread-id', THREAD, '--socket', SOCK], { encoding: 'utf-8', env: env0 });
+// Codex 0.163.0 publishes `--listen unix://PATH` as a SYMLINK to /tmp/codex-daemon-<uid>/<hash>; checkSocket() lstat()s and refuses a symlink
+// (not_a_socket — a product defect recorded in the live-gate report). The gate registers the resolved target so the rest can be exercised.
+const SOCK_REAL = realpathSync(SOCK);
+const reg = spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'register', '--harness', 'codex', '--project', R.project, '--thread-id', THREAD, '--socket', SOCK_REAL], { encoding: 'utf-8', env: env0 });
 if (reg.status !== 0) { console.error('register failed:', reg.stderr); process.exit(1); }
 procs.add(spawn('node', [join(REPO, 'lib/sphere-daemon.mjs'), 'start', '--project', S.project, '--live', '--interval', '5'], { env: S.env, stdio: 'ignore' }));
 for (let i = 0; i < 120; i++) { try { const ch = Object.values(JSON.parse(readFileSync(join(BR, 'bridge-status.json'), 'utf-8')).sessions || {})[0]; if (ch?.daemon?.pid && ch?.worker?.pid) break; } catch {} await sleep(250); }
