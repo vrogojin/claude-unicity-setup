@@ -876,10 +876,14 @@ rc_emit() {
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"
     # SECURITY: the envelope may carry a ticket SECRET (ticket.redeem) — pipe it via STDIN,
     # never argv, so it can't be read from `ps` / /proc/<pid>/cmdline during the send window.
-    elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
-      printf 'sent → %s : %s\n' "$n" "$kind"
     else
-      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; rc=1
+      local _dmj _dmrc=0
+      _dmj="$(printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" 2>/dev/null)" || _dmrc=$?
+      if [ "$_dmrc" -eq 0 ]; then
+        printf 'sent → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict 0 "$_dmj")"
+      else
+        printf 'FAILED send → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict "$_dmrc" "$_dmj")" >&2; rc=1
+      fi
     fi
   done
   return $rc

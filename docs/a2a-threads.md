@@ -593,7 +593,8 @@ With threads enabled, a plain send (no `--thread`/`--new-thread`/`--legacy`) exi
 * A thread with more than two participants requires every other participant to be thread-capable (they have sent a valid
   thread header, or `a2a-thread.sh peer <x> --capable`); error code `participants_not_capable`. A two-party thread may start
   with an unknown or legacy peer.
-* Output: `{"mid","tid","topic"?,"recipients":[{"to","relayAccepted","relayEventId"?,"error"?}],"merges":[...]}`. Exit `0` if every
+* Output: `{"mid","tid","topic"?,"recipients":[{"to","relayAccepted","relayEventId"?,"outcome"?,"error"?}],"merges":[...]}`. `relayAccepted` is true only on a relay OK for the exact
+  encrypted event id (see [`a2a-wake.md`](a2a-wake.md) "Relay acknowledgement"); `outcome` is `rejected` (relay said no) or `unknown` (no OK: it may still hold the event; an earlier `unknown` is re-checked by event id before any re-publish). Exit `0` if every
   recipient is relay-accepted, `2` otherwise (refusal or partial delivery; errors are also printed to stderr as `a2a-send: ...`).
   The unsent remainder is durable: `a2a-thread.sh pending` / `resend`.
 * Refusals (exit 2): threads disabled; `--new-thread` without `--topic`/`--to`; unknown or ambiguous `--thread`/`--reply-to`

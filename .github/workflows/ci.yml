@@ -73,7 +73,7 @@ jobs:
             test/a2a-daemon-lifecycle.test.sh \
             test/team-coordination.test.sh \
             test/onboarding-ticket.test.sh \
-            test/a2a-share-hook.test.sh; do
+            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
@@ -95,7 +95,7 @@ jobs:
                    test/a2a-thread-prompt.test.mjs test/a2a-inbox-lock.test.mjs \
                    test/a2a-thread-races.test.mjs test/a2a-core-races.test.mjs test/a2a-daemon-races.test.mjs \
                    test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs test/a2a-scale.test.mjs \
-                   test/a2a-share-crypto.test.mjs test/a2a-share-manifest.test.mjs test/a2a-share-ssrf.test.mjs test/a2a-share-backends.test.mjs test/a2a-share-fetch.test.mjs test/a2a-share-cli.test.mjs test/a2a-share-kubo-real.test.mjs; do
+                   test/a2a-share-crypto.test.mjs test/a2a-share-manifest.test.mjs test/a2a-share-ssrf.test.mjs test/a2a-share-backends.test.mjs test/a2a-share-fetch.test.mjs test/a2a-share-cli.test.mjs test/a2a-share-kubo-real.test.mjs test/a2a-relay-ack.test.mjs; do
             echo "== $t =="
             if [ ! -f "$t" ]; then echo "  MISSING $t"; rc=1; continue; fi
             if node "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi

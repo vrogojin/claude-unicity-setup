@@ -786,7 +786,7 @@ await t('21a. claim heartbeat: touchClaim refreshes ONLY our live claim, so a sl
 await t('21b. relaySend heartbeats before EVERY relay attempt (3 slow relays) and the worker send() does too', async () => {
   const P = mkProject({ authorize: [P1] });
   const slow = join(P.base, 'slow-helper.mjs');
-  writeFileSync(slow, `import { readFileSync } from 'node:fs'; readFileSync(0); await new Promise((r) => setTimeout(r, 250)); console.log(JSON.stringify({ status: 'unconfirmed', relay_confirmed: false })); process.exit(2);`);
+  writeFileSync(slow, `import { readFileSync } from 'node:fs'; readFileSync(0); await new Promise((r) => setTimeout(r, 250)); console.log(JSON.stringify({ status: 'unconfirmed', outcome: 'unknown', relay_confirmed: false })); process.exit(2);`);
   let beats = 0;
   const r = await relaySend({ helper: slow, identityFile: 'x', relays: ['r1', 'r2', 'r3'], to: P1.hex, body: '{}', onHeartbeat: () => { beats++; } });
   assert.equal(r.ok, false); assert.equal(beats, 3, 'one heartbeat per relay attempt');
@@ -951,7 +951,7 @@ await t('R14-3. stampReplied gives up after a bounded number of failures (single
 // ---------------------------------------------------------------------------------------------------- round 24
 await t('R24-L4 relaySend: a synchronous spawn failure on one relay tries the next; credentials in a relay URL never reach the error text', async () => {
   const P = mkProject({ authorize: [P1] });
-  const ok = join(P.base, 'ok-helper.mjs'); writeFileSync(ok, `import { readFileSync } from 'node:fs'; readFileSync(0); console.log(JSON.stringify({ status: 'sent', relay_confirmed: true, event_id: 'e'.repeat(64) }));`);
+  const ok = join(P.base, 'ok-helper.mjs'); writeFileSync(ok, `import { readFileSync } from 'node:fs'; readFileSync(0); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', relay_confirmed: true, event_id: 'e'.repeat(64) }));`);
   const r = await relaySend({ helper: ok, identityFile: 'x', relays: ['bad\0relay', 'wss://relay.example'], to: P1.hex, body: '{}' });   // a NUL byte makes spawn() throw synchronously
   assert.equal(r.ok, true, JSON.stringify(r));
   const bad = join(P.base, 'bad-helper.mjs'); writeFileSync(bad, `import { readFileSync } from 'node:fs'; readFileSync(0); console.error('connect wss://u:s3cret@relay.example failed'); process.exit(1);`);
