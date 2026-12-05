@@ -220,6 +220,30 @@ console.log('\n── crash between dispatch and completion: reconcile, never bl
   await t('a `leased` orphan (never reached the harness) is simply re-queued', () => assert.equal(state(D.P, 4), 'replied'));
 }
 
+console.log('\n── rebind between crash and recovery: reconcile against the ORIGINAL session ──');
+{
+  const OLD = '11111111-1111-4111-8111-111111111111';
+  const mkR = (n, { execSession = true } = {}) => { const P = mkProject(); P.ctl({});
+    const bf = join(P.project, '.claude/agent/binding.json');
+    writeFileSync(bf, JSON.stringify({ id: SELF, state: 'active', epoch: 1, native_ref: 'native-A', adapter: 'claude-headless' }));
+    const id = queue(P, n, env(`rb${n}`, 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+    if (execSession) P.ib.update(id, (r) => { r.execSession = { harness: 'claude', sessionId: OLD, created: true }; return r; });
+    mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', OLD), '1');
+    // the turn COMPLETED in the old session (history shows it), then: crash, rebind to another native session, harness session invalidated
+    const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${OLD}.jsonl`), [{ type: 'user', message: { content: `[a2a-msg:${hex(n).slice(0, 16)}] hi` } }, { type: 'assistant', uuid: 't1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'DONE-IN-OLD' }] } }].map((l) => JSON.stringify(l)).join('\n'));
+    writeFileSync(bf, JSON.stringify({ id: SELF, state: 'active', epoch: 2, native_ref: 'native-B', adapter: 'claude-headless' }));
+    P.ib.sessionPut('a2a-test', { invalidated: new Date().toISOString(), reason: 'binding_rebound' });
+    return { P, id }; };
+  const A = mkR(1); await run(A.P);
+  await t('turn completed in the OLD session, crash, rebind: recovery uses the old session — answer recovered, NOT requeued/replayed', () => {
+    assert.equal(A.P.invokes(), 0); assert.equal(state(A.P, 1), 'replied');
+    assert.equal(JSON.parse(A.P.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').body).text, 'DONE-IN-OLD');
+  });
+  const B = mkR(2, { execSession: false }); await run(B.P);
+  await t('legacy record (no execSession) after a session replacement => ambiguous, never absent->requeue', () => { assert.equal(B.P.invokes(), 0); assert.equal(state(B.P, 2), 'ambiguous'); });
+}
+
 console.log('\n── review findings: regression tests ──');
 {
   // absence of evidence is not proof of absence
