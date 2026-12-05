@@ -282,6 +282,18 @@ if (!buf.includes('ACK ${id}')) process.exit(4); writeFileSync(${JSON.stringify(
   const r = await relaySend({ helper, identityFile: join(D, 'x'), relays: ['ws://fake', 'ws://fake2'], to: 'b'.repeat(64), body: '{}', timeoutMs: 8000, gate: () => !revoked, onAttempt: () => { revoked = true; return true; } });
   assert.equal(r.ok, false); assert.equal(r.bindingHeld, true); assert.equal(r.error, 'binding_held'); assert.equal(existsSync(pubfile), false, 'the ACK was withheld: nothing published');
 });
+await t('7: a2a-send held by the binding AFTER an earlier relay returned an unknown verdict does NOT claim "nothing was published"; the ledger says publish_failed', async () => {
+  const P = ok(run(['create', ...sess('send-unk', WS1)])); const D = mkdtempSync(join(TMP, 'unk-')); const id = 'f'.repeat(64);
+  writeFileSync(join(P.state_root, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1', 'ws://127.0.0.1:2'] } }));
+  const bf = join(P.state_root, '.claude/agent/binding.json');
+  const helper = fakeHelper(D, 'h.mjs', `import { readFileSync, writeFileSync, createReadStream } from 'node:fs'; readFileSync(0);
+process.stderr.write('[h] A2A_PUBLISHING ${id} ws://127.0.0.1:1\\n'); const buf = await new Promise((r) => { let b = ''; const s = createReadStream(null, { fd: 3 }); s.on('data', (d) => { b += d; }); s.on('end', () => r(b)); s.on('error', () => r(b)); });
+if (!buf.includes('ACK ${id}')) process.exit(4); const b = JSON.parse(readFileSync(${JSON.stringify(bf)}, 'utf-8')); b.state = 'revoked'; writeFileSync(${JSON.stringify(bf)}, JSON.stringify(b));
+console.log(JSON.stringify({ status: 'sent', outcome: 'unknown', published: true, relay_confirmed: false, event_id: '${id}', relay: 'ws://127.0.0.1:1', ts: new Date().toISOString(), reason: 'timeout' }));`);
+  const r = spawnSync('node', [join(REPO, 'lib/a2a-send.mjs'), '--project', P.state_root, '--to', 'c'.repeat(64), '--text', 'hello', '--native-ref', 'send-unk'], { encoding: 'utf-8', env: { ...baseEnv, TEAM_SPHERE_HELPER: helper } });
+  assert.equal(r.status, 2, r.stderr + r.stdout); assert.ok(!/nothing was published/.test(r.stderr), r.stderr); assert.match(r.stderr, /UNKNOWN verdict/); assert.equal(JSON.parse(r.stdout).earlierAttemptUnknown, true);
+  const { inboxRootFor: irf } = await import('../lib/a2a-inbox.mjs'); const ib = new Inbox(irf(P.state_root)); const o = ib.outboundGet(JSON.parse(r.stdout).id); assert.ok(o.stages.publish_attempted && o.stages.publish_failed, 'ledger: publish_attempted then publish_failed');
+});
 await t('3: reply started BEFORE a rebind and fed stdin AFTER it is refused: no answer recorded (a previous owner\'s answer is refused by recovery)', async () => {
   const SESS = join(TMP, 'sessions-3'); mkdirSync(SESS, { recursive: true }); const sleeper = spawn('sleep', ['120'], { stdio: 'ignore' });
   const putS = (pid, sessionId, name) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: WS1, kind: 'interactive' }));
