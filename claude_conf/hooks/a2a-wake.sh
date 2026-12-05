@@ -128,8 +128,8 @@ case "${1:-}" in
     [ -f "$CFG" ] || { err "no $CFG: enable wake first (a2a-wake.sh enable ...)"; exit 2; }
     ENTRY=""
     # a hex-looking argument must be a COMPLETE key: the registry matches key PREFIXES, so a mistyped 63-char key would silently pick a peer
-    if [[ "$WHO" =~ ^[0-9a-f]+$ ]] && [ "${#WHO}" -ne 64 ]; then err "'$WHO' looks like a pubkey but has ${#WHO} characters (need 64): copy the full key from a2a.sh peers"; exit 2; fi
-    if [[ "$WHO" =~ ^[0-9a-f]{64}$ ]]; then HEX="$WHO"
+    if [[ "$WHO" =~ ^[0-9a-fA-F]+$ ]] && [ "${#WHO}" -ne 64 ]; then err "'$WHO' looks like a pubkey but has ${#WHO} characters (need 64): copy the full key from a2a.sh peers"; exit 2; fi
+    if [[ "$WHO" =~ ^[0-9a-fA-F]{64}$ ]]; then HEX="$(printf '%s' "$WHO" | tr 'A-F' 'a-f')"
     else
       ENTRY="$(CLAUDE_PROJECT_DIR="$PROJECT" bash "$AW_HOOK_DIR/agent-registry.sh" get "$WHO" 2>/dev/null)"
       HEX="$(printf '%s' "$ENTRY" | jq -r '.pubkey // empty' 2>/dev/null)"
@@ -150,8 +150,16 @@ case "${1:-}" in
     fi
     if [ "$RESTART" = 1 ]; then
       if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user restart "unicity-a2a-worker-$KEY.service" && echo "a2a-wake: worker restarted (systemd)"
-      elif stop_worker; then echo "a2a-wake: worker stopped; the bridge / supervise loop respawns it within ~30s with the new list (check: a2a-wake.sh status)"
-      else err "worker did not stop; restart it yourself, the new peer list is only read at worker start"; exit 3; fi
+      else
+        _wpid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
+        if [ -z "$_wpid" ] || ! kill -0 "$_wpid" 2>/dev/null; then
+          echo "a2a-wake: no worker is running; the new peer list takes effect when you start it (a2a-wake.sh status)"
+        elif [ ! -e "$MARK" ]; then
+          # a hand-started worker has no supervisor: stopping it would leave the agent unwakeable
+          err "worker pid $_wpid is not supervised (no bridge/service marker), so it was NOT stopped; restart it yourself: the new peer list is only read at worker start"; exit 3
+        elif stop_worker; then echo "a2a-wake: worker stopped; the bridge / supervise loop respawns it within ~30s with the new list (check: a2a-wake.sh status)"
+        else err "worker did not stop; restart it yourself, the new peer list is only read at worker start"; exit 3; fi
+      fi
     else echo "a2a-wake: NOT restarted: the worker reads peers only at start; restart it before testing"; fi ;;
   status) shift; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" "$@" ;;
   install-units) cmd_install_units ;;

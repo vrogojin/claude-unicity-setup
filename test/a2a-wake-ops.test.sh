@@ -102,8 +102,9 @@ printf '{"version":1,"enabled":true,"harness":"session","workspace":"%s","sessio
 chk "allow-peer by registry name adds the key, keeps the old one and every other field" '$W allow-peer other --no-restart >/dev/null 2>&1 && [ "$(jq -c ".peers|sort" "$P/.claude/agent/a2a-wake.json")" = "$(printf "[\"%s\",\"%s\"]" "$PEER" "$OTHER")" ] && [ "$(jq -r .harness "$P/.claude/agent/a2a-wake.json")" = session ] && [ "$(jq -r .thread.enabled "$P/.claude/agent/a2a-wake.json")" = true ]'
 chk "allow-peer keeps a backup of the previous file"        '[ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json.bak-allow-peer")" = "[\"$PEER\"]" ]'
 chk "allow-peer is idempotent"                              '$W allow-peer "$OTHER" --no-restart >/dev/null 2>&1 && [ "$(jq ".peers|length" "$P/.claude/agent/a2a-wake.json")" = 2 ]'
-chk "allow-peer without --no-restart reports the worker step (no worker running is not an error)" '$W allow-peer "$OTHER" 2>&1 | grep -qiE "worker (stopped|restarted)|NOT restarted"'
+chk "allow-peer without --no-restart reports the worker step (no worker running is not an error)" '$W allow-peer "$OTHER" 2>&1 | grep -qiE "worker (stopped|restarted)|NOT restarted|no worker is running|not supervised"'
 chk "allow-peer rejects a 63-char key"                      '! $W allow-peer "${OTHER:1}" --no-restart >/dev/null 2>&1'
+chk "allow-peer rejects an uppercase 8-char hex prefix"       '! $W allow-peer ABCDEF12 --no-restart >/dev/null 2>&1'
 chk "allow-peer rejects an unknown name"                    '! $W allow-peer nobody-here --no-restart >/dev/null 2>&1'
 WARN_OUT="$($W allow-peer nochat --no-restart 2>&1)"
 chk "allow-peer warns when the peer lacks chat"             'printf "%s" "$WARN_OUT" | grep -q "capability"'
