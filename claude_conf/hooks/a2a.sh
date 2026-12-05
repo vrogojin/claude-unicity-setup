@@ -406,6 +406,7 @@ a2a.sh — one turnkey entry point for every A2A operation. All resolution is ba
   a2a check [--since EPOCH|--all]    drain inbound NOW: poll+merge+route (ticket ingest + coordination queue)
   a2a verify [--peer NPUB] [--timeout N]   end-to-end round-trip self-test, loud diagnosis
   a2a daemon {status|start|stop|restart}   session-managed message daemon
+  a2a wake-allow <peer-name|64-hex> [--no-restart]   let one more authorized peer wake this agent (edits a2a-wake.json, restarts the worker)
 
   # one-time invite tickets (mutual auto-authorization)
   a2a issue [--caps c,c] [--ttl 15m] [--bind NPUB] [--name L] [--v1]
@@ -438,6 +439,7 @@ _a2a_cli() {
     check)         a2a_check "$@";;
     verify)        a2a_verify "$@";;
     daemon)        a2a_daemon "$@";;
+    wake-allow)    bash "$A2A_HOOK_DIR/a2a-wake.sh" allow-peer "$@";;   # let one more authorized peer wake this agent (+ worker restart)
     issue)         a2a_issue "$@";;
     redeem)        a2a_redeem "$@";;
     revoke)        a2a_revoke "$@";;

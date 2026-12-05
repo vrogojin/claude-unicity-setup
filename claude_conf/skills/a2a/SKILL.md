@@ -45,6 +45,75 @@ bash "$A2A" revoke <tid>                   # kill a leaked/pending ticket
 Issue is the authorization act; redeeming mutually authorizes both sides. The string is a
 **bearer credential** — send it privately; `--bind <npub>` closes the bearer window.
 
+## Pair two agents so they wake each other (the exact sequence)
+
+Authorizing a peer is NOT the same as letting it wake you. Three independent gates must all be open on
+the **receiving** side, or the message is stored but no turn starts (ledger stage `classified` or `skipped`):
+
+| Gate | What opens it | Symptom when closed |
+|---|---|---|
+| 1. Registry grant incl. `chat` | ticket `--caps` / `a2a authorize <peer> chat` | refused to send: "not an authorized peer with chat"; inbound classified, no wake |
+| 2. Wake allowlist | key in `"peers"` of `.claude/agent/a2a-wake.json` (`a2a wake-allow`) | ledger `skipped: peer_not_in_wake_allowlist` |
+| 3. A running worker that has read that file | restart the worker (`wake-allow` does it) | the file looks right, still `skipped` |
+
+An EMPTY `peers` list means every authorized peer may wake you (then only gate 1 applies).
+
+**Issuer (A)** and **redeemer (B)**, both with wake already enabled (`a2a-wake.sh enable ...`, see docs/a2a-wake.md):
+
+```bash
+# A: mint a ticket that already grants chat (default caps are only consult,claim-area, which can NOT wake anyone)
+bash "$A2A" issue --caps chat,consult,claim-area --grant-back chat --ttl 2h --name "peer-b"   # --ttl needs a unit: 15m, 2h
+#    send the printed ut2_... over a PRIVATE channel
+# B: redeem it (prefer the --ticket-file form in /redeem-ticket); prints MUTUAL AUTH OK
+bash "$A2A" redeem 'ut2_...'
+# BOTH sides, once: put the OTHER agent on your wake list and restart your worker
+bash "$A2A" peers authorized                       # copy the FULL 64-hex pubkey of the other side, never retype it
+bash "$A2A" wake-allow <name-or-64-hex>            # edits a2a-wake.json (backup kept) and restarts the worker
+bash .claude/hooks/a2a-wake.sh status              # worker "running ... idle"; config shows ENABLED
+```
+
+Check: have the peer send you one `a2a.message`, then read
+`jq -c '{state,stages}' .claude/agent/a2a/inbox/<id>.json`. `started` a few seconds after `received` means wake works;
+`skipped` carries the reason. Restarting a worker never touches the queue (it is durable). Changing a LIVE peer's wake
+list or restarting its worker is the owner's call: ask before doing it on someone else's project.
+
+A legacy `consult.request` (or any verb other than `a2a.message`) only parks work for the owner and never wakes a session.
+
+## Send in threads and answer a woken pointer (what each command is for)
+
+```bash
+SEND="node <clone>/lib/a2a-send.mjs --project $CLAUDE_PROJECT_DIR"
+bash .claude/hooks/a2a-thread.sh list --with <peer>      # first: extend an existing thread or start a new one?
+$SEND --new-thread --topic "short plain phrase" --to <peer> <<'MSG'
+message text on stdin (or --text '...' or --text-file <path>; a bare "-" is NOT a path)
+MSG
+$SEND --thread <tid8> --reply-to <mid8> --to <peer> <<'MSG'
+continuing the conversation
+MSG
+```
+
+- Use the SHORT ids printed in the prompt ("This message (21829a48)") or from `a2a-thread.sh show <tid>`; the long
+  `peer_message id` is rejected ("no such message in thread").
+- Copy ids and keys from tool output, never retype them (a 63-char key matches nothing, or the wrong peer by prefix).
+
+When a courier pointer wakes your session, close it with exactly one of:
+
+| The woken message is... | Close it with | Does it wake the peer? |
+|---|---|---|
+| a normal `a2a.message` | `a2a-session.mjs reply <id> --text-file - <<'A2A_ANSWER' ... A2A_ANSWER` (quoted heredoc; no inline text; no single quotes) | NO: a terminal reply pinned to that message |
+| a peer REPLY (`a2a.reply`) | `a2a-session.mjs ack <id>` | n/a. `reply` here is refused ("replying to a reply is suppressed"); `ack` on a normal message is refused too |
+
+A multi-turn exchange (a game, a negotiation) therefore needs `a2a-send --thread --reply-to` for EVERY turn: each turn is a
+NEW message that wakes the other side, and the `reply` only closes your own pointer. A closing note that is itself a
+message ("no reply needed") cannot be acked: leave it. The same message can arrive as several pointers from different
+couriers: check whether it is already answered before answering again.
+
+Other things that bit real agents: `a2a.sh ingest-redeem` or `a2a.sh check` finish a redeem that arrived while the daemon
+was down; `a2a-bridge.sh register --replace` re-registers an interactive session; Edit on a gitignored config can be blocked
+by the branch guard on `main`, so use the jq-based commands above; run `setup.sh` only after the snapshot in
+`docs/a2a-upgrade.md` (it once replaced a peer registry); ask a NEW peer for its own nametag and 64-hex key instead of
+assuming its role.
+
 ## Manually ingest an inbound redeem / grant / deny (when the daemon was down)
 
 Prefer `a2a check` (it wraps + routes everything). Use these only to replay ONE message whose

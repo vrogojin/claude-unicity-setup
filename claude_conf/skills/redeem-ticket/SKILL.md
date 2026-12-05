@@ -51,3 +51,9 @@ success it prints `MUTUAL AUTH OK`.
 - Then: start the daemon and `/consult-coordinator <issuer-name> "what I intend to work on"`.
 - Sanity check: the ticket string's issuer/name is shown at redeem time — confirm it's who
   you expect before proceeding (a ticket is a bearer credential).
+
+## Then enable wake for the issuer (separate gate)
+
+Redeeming makes you mutually authorized, not mutually wakeable. Run `bash .claude/hooks/a2a.sh wake-allow <issuer-name-or-64-hex>`
+(adds the issuer to your wake list and restarts your worker) and ask the issuer to do the same for you. The issuer ticket
+must have granted `chat`; otherwise ask them to `a2a authorize <you> chat`. See the `a2a` skill.
