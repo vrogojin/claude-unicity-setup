@@ -334,6 +334,20 @@ await t('6: the shim\'s persisted harness session is tied to the NATIVE session:
   const A2 = mk('native-A'); await A2.sh.submit(args(2, pf(2))); assert.equal(A2.seen[0].sessionId, 's-native-A', 'same owner resumes');
   const B = mk('native-B'); await B.sh.submit(args(3, pf(3))); assert.equal(B.seen[0].sessionId, 's-native-B', 'a rebind provisions a fresh session');
 });
+await t('6: a previous owner\'s answer after a rebind is STALE: not "answered" for the bridge, quarantined so the new owner can answer', async () => {
+  const { answerKind, quarantineStaleAnswer, createOnceFile } = await import('../lib/a2a-bridge-lib.mjs');
+  const proj = join(TMP, 'stale-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true });
+  const bf = join(proj, '.claude/agent/binding.json'); const af = join(TMP, 'stale-answer.json');
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 1, native_ref: 'native-A' }));
+  writeFileSync(af, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1, via: 'reply' }));
+  assert.equal(answerKind(af, proj), 'answer', 'the current owner\'s answer counts');
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 2, native_ref: 'native-B' }));
+  assert.equal(answerKind(af, proj), 'stale'); assert.equal(answerKind(af), 'answer', 'no project => legacy behaviour');
+  assert.equal(quarantineStaleAnswer(af, proj), true); assert.equal(existsSync(af), false);
+  assert.equal(createOnceFile(af, JSON.stringify({ text: 'new', owner: 'native-B', epoch: 2 })), true, 'the new owner can answer');
+  assert.equal(answerKind(af, proj), 'answer'); assert.equal(quarantineStaleAnswer(af, proj), false, 'a current answer is never moved');
+  const legacy = join(TMP, 'legacy-proj'); mkdirSync(join(legacy, '.claude/agent'), { recursive: true }); assert.equal(answerKind(af, legacy), 'answer', 'legacy root: no binding, unchanged');
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
