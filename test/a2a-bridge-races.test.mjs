@@ -204,4 +204,13 @@ await t('R6-b: a crash AFTER the `sending` stamp (before the re-check) does not 
   const b2 = await startBridge(); b2.kick(); await sleep(100); b2.stop(); assert.ok(st.getDelivery(put2.rec.key).attempts >= 1, 'an active binding keeps the counted attempt');
 });
 
+await t('R8-7: a CORRUPT binding is labelled binding_corrupt (never binding_undefined) and gives the counted attempt back like any non-active binding', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, {}); writeFileSync(join(P.project, '.claude/agent/binding.json'), '{"id":"not a binding"');   // exists but unparseable -> corrupt (fail closed)
+  const st = new BridgeStore(); const put = st.putDelivery({ msgId: hex(904), pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
+  const b = await startBridge(); b.kick(); await sleep(100); b.stop();
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'given back'); assert.equal(d.waitingFor, 'binding_corrupt'); assert.equal(pointers().length, 0, 'nothing sent');
+  assert.ok(d.events.some((e) => e.stage === 'recovered_from_sending' && e.attemptReturned && e.binding === 'corrupt'));
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED'); process.exit(failed ? 1 : 0);

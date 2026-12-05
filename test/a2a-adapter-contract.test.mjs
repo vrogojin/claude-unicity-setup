@@ -602,17 +602,17 @@ await t('R6-3: falsy malformed records (null/false/0/"") are EXISTING records: E
 await t('R6-4: every rename in the identity/bridge libraries is followed by a parent-directory fsync (static check)', () => {
   for (const f of ['a2a-identity.mjs', 'a2a-bridge-lib.mjs', 'a2a-session.mjs']) {
     const src = readFileSync(join(HERE, '..', 'lib', f), 'utf-8'); let i = -1;
-    while ((i = src.indexOf('renameSync(', i + 1)) >= 0) { const line = src.slice(i, src.indexOf('\n', i)); assert.match(src.slice(i, i + 400), /fsyncDir\(/, `${f}: ${line.slice(0, 80)} lacks fsyncDir`); }
+    while ((i = src.indexOf('renameSync(', i + 1)) >= 0) { const line = src.slice(i, src.indexOf('\n', i)); assert.match(src.slice(i, i + 400), /fsyncDir\(|_dirSync\(|fsyncDirSafe\(|dirDurable\(/, `${f}: ${line.slice(0, 80)} lacks fsyncDir`); }
   }
-  const idsrc = readFileSync(join(HERE, '..', 'lib', 'a2a-identity.mjs'), 'utf-8'); assert.match(idsrc, /fsyncTree\(stage\); renameSync\(stage, final\); fsyncDir\(this\.root\)/, 'profile publication');
+  const idsrc = readFileSync(join(HERE, '..', 'lib', 'a2a-identity.mjs'), 'utf-8'); assert.match(idsrc, /fsyncTree\(stage\); renameSync\(stage, final\); this\._note\(dirDurable\(this\.root\)\)/, 'profile publication');
 });
 await t('R6-c: the .closed marker means CLOSED everywhere: readAnswer/reconcile/answerKind ignore an answer file under it', async () => {
-  const { answerKind, closedMarkerOf } = await import('../lib/a2a-bridge-lib.mjs');
+  const { answerKind, closedMarkerOf, answerWindowClosed } = await import('../lib/a2a-bridge-lib.mjs');
   process.env.A2A_BRIDGE_DIR = join(TMP, 'r6c-bridge'); const proj = join(TMP, 'r6c-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true });
   const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') }); const af = ad.answerPath(MSG(73));
   writeFileSync(af, JSON.stringify({ text: 'late answer of a re-attached owner' })); assert.equal(ad.readAnswer(MSG(73)).text, 'late answer of a re-attached owner'); assert.equal(answerKind(af, proj), 'answer');
   writeFileSync(closedMarkerOf(af), JSON.stringify({ closedAt: 'x' }));
-  assert.equal(ad.readAnswer(MSG(73)).tombstone, true); assert.equal(answerKind(af, proj), 'tombstone');
+  assert.equal(ad.readAnswer(MSG(73)).tombstone, true); assert.equal(answerKind(af, proj), 'answer', 'answerKind describes the FILE; the marker is a separate fact'); assert.equal(answerWindowClosed(af), true);
   const rc = ad.reconcile({ msgId: MSG(73) }); assert.deepEqual([rc.found, rc.completed], [true, false], 'closed, not completed');
 });
 await t('R6-d: publishAnswerOnce runs its check INSIDE the answer lock, adjacent to the publish; a failing check publishes nothing (null)', async () => {
