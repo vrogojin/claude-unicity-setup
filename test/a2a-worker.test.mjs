@@ -242,6 +242,19 @@ console.log('\n── rebind between crash and recovery: reconcile against the O
   });
   const B = mkR(2, { execSession: false }); await run(B.P);
   await t('legacy record (no execSession) after a session replacement => ambiguous, never absent->requeue', () => { assert.equal(B.P.invokes(), 0); assert.equal(state(B.P, 2), 'ambiguous'); });
+  // review round 4: the replacement marker is durable until recover() has resolved EVERY affected record
+  const C = mkR(3, { execSession: false });
+  { const lc = loadWakeConfig(C.P.project); const w1 = new Worker({ project: C.P.project, cfg: lc.cfg, log: () => {} });
+    w1.recover = async () => { throw new Error('simulated crash between session replacement and recovery'); };
+    await assert.rejects(w1.start(), /simulated crash/); w1.stop(); }
+  await t('crash between session replacement and recovery: the replacement marker is still durable in the session record', () => {
+    const cur = C.P.ib.sessionGet('a2a-test'); assert.ok(cur.sessionId && !cur.invalidated, 'the new session was stored'); assert.ok(cur.replaced && cur.replaced.reason, 'replaced marker survives the crash');
+  });
+  await run(C.P);
+  await t('...restart: a record WITHOUT execSession stays ambiguous (never requeued against the new empty session); marker cleared after recovery', () => {
+    assert.equal(C.P.invokes(), 0); assert.equal(state(C.P, 3), 'ambiguous');
+    assert.ok(!C.P.ib.sessionGet('a2a-test').replaced, 'cleared only after recover() resolved every record');
+  });
 }
 
 console.log('\n── review findings: regression tests ──');

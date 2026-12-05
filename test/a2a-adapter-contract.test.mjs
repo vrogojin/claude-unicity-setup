@@ -1,7 +1,8 @@
 // a2a-adapter-contract.test.mjs — the adapter contract (lib/a2a-adapter-contract.mjs): validators, the reconcile-before-retry policy,
 // the configurable fake harness, and the existing claude/codex/session adapters through the thin shim. Hermetic (fake harnesses).
 //   node test/a2a-adapter-contract.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -347,6 +348,94 @@ await t('6: a previous owner\'s answer after a rebind is STALE: not "answered" f
   assert.equal(createOnceFile(af, JSON.stringify({ text: 'new', owner: 'native-B', epoch: 2 })), true, 'the new owner can answer');
   assert.equal(answerKind(af, proj), 'answer'); assert.equal(quarantineStaleAnswer(af, proj), false, 'a current answer is never moved');
   const legacy = join(TMP, 'legacy-proj'); mkdirSync(join(legacy, '.claude/agent'), { recursive: true }); assert.equal(answerKind(af, legacy), 'answer', 'legacy root: no binding, unchanged');
+});
+
+console.log('== review round 4: reconcile against the executing session, durable claims, corrupt state, answer lock ==');
+const runChild = (script, argv) => new Promise((res, rej) => { const c = spawn(process.execPath, [join(HERE, 'lib', script), ...argv], { stdio: ['ignore', 'pipe', 'pipe'] }); let o = '', e = ''; c.stdout.on('data', (d) => { o += d; }); c.stderr.on('data', (d) => { e += d; }); c.on('close', (code) => (code === 0 ? res(o.trim()) : rej(new Error(`child exit ${code}: ${e}`)))); });
+await t('R4-2: owner A runs M and crashes; owner B (fresh session) retrying M cannot query A\'s session => ambiguous, M never runs again', async () => {
+  const runs = []; const mk = (owner, script) => ({ name: 'x', async provision() { return { sessionId: `s-${owner}` }; }, async runTurn(o) { runs.push(`${owner}:${o.msgId.slice(-2)}`); return script(o); }, async reconcile() { return { found: false, verified: true }; }, close() {} });
+  const f = join(TMP, 'shim-owner.json'); const st = { load: () => (existsSync(f) ? JSON.parse(readFileSync(f, 'utf-8')) : null), save: (o) => writeFileSync(f, JSON.stringify(o)) };
+  writeFileSync(pf(7), 'x');
+  const A = legacyShim(mk('A', () => ({ status: 'crashed' })), { readFile: rf, markerFor, state: st, nativeRef: 'native-A' });
+  assert.equal((await A.submit(args(7, pf(7)))).ambiguous, true);
+  const B = legacyShim(mk('B', () => ({ status: 'completed', startedAt: 'x', turnId: 't' })), { readFile: rf, markerFor, state: st, nativeRef: 'native-B' });
+  const r = await B.submit(args(7, pf(7))); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true, 'ambiguous, not absent');
+  assert.equal((await B.reconcile({ identity: ID, message_ref: MSG(7) })).result, 'unknown');
+  assert.deepEqual(runs, ['A:a7'], 'M ran exactly once (A); B never ran it');
+  const A2 = legacyShim(mk('A', () => ({ status: 'completed', startedAt: 'x' })), { readFile: rf, markerFor, state: st, nativeRef: 'native-A' });
+  assert.equal((await A2.reconcile({ identity: ID, message_ref: MSG(7) })).result, 'absent', 'the SAME owner can query the recorded session: verified absent');
+});
+await t('R4-3: two fileState handles on one file: exactly ONE harness submit (the claim is durable, not per JS object)', async () => {
+  const f = join(TMP, 'claim-two-handles.json'); const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const s1 = fileState(f); const s2 = fileState(f);
+  const h = new FakeAdapterHarness({ idempotent: false, busyWhileRunning: false }); const slow = h.submit.bind(h); h.submit = async (a) => { await sleepMs(80); return slow(a); };
+  h.reconcile = async () => ({ result: 'absent' });
+  const [r1, r2] = await Promise.all([durableSubmit(h, dargs(21), s1), durableSubmit(h, dargs(21), s2)]);
+  assert.equal(h.submitCalls, 1, 'one harness submit'); assert.ok([r1, r2].some((r) => r.duplicate || r.outcome === 'in_progress'));
+});
+await t('R4-3: two REAL processes on one state file: exactly ONE harness submit', async () => {
+  const f = join(TMP, 'claim-procs.json'); const cnt = join(TMP, 'claim-procs.count'); writeFileSync(cnt, '');
+  const outs = await Promise.all([runChild('durable-child.mjs', [f, cnt, '400']), runChild('durable-child.mjs', [f, cnt, '400'])]);
+  assert.equal(readFileSync(cnt, 'utf-8').trim().split('\n').filter(Boolean).length, 1, `one submit across processes (${outs.join(' ')})`);
+  for (const o of outs) assert.ok(['accepted', 'in_progress'].includes(JSON.parse(o).outcome), o);
+});
+await t('R4-3: a live holder keeps its claim (second claimant: in_progress, nothing submitted); a dead owner\'s claim is stolen', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const f = join(TMP, 'claim-live.json'); const s1 = fileState(f); const s2 = fileState(f); const D = 'e'.repeat(64);
+  const c = await s1.claim(D); assert.ok(c.ok);
+  assert.equal((await s2.claim(D, { waitMs: 100 })).ok, false, 'a live holder is never robbed');
+  const h = new FakeAdapterHarness({ busyWhileRunning: false }); const orig = s2.claim; s2.claim = (d) => orig(d, { waitMs: 100 });
+  const r = await durableSubmit(h, { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, s2); assert.equal(r.outcome, 'in_progress'); assert.equal(h.submitCalls, 0, 'no submit while another claimant holds the delivery');
+  const cf = readdirSync(TMP).find((x) => x.startsWith('.claim-live.json.claim.')); const cur = JSON.parse(readFileSync(join(TMP, cf), 'utf-8'));
+  writeFileSync(join(TMP, cf), JSON.stringify({ ...cur, pid: 2147483646, st: null, token: 'dead-owner' }));
+  const c2 = await s2.claim(D, { waitMs: 100 }); assert.equal(c2.ok, true, 'a dead owner\'s claim is stolen'); c2.release();
+  c.release(); assert.ok(readdirSync(TMP).some((x) => x.startsWith('.claim-live.json.claim.')) === false, 'releasing a claim that was stolen never removes the new holder\'s claim, and none is left');
+});
+await t('R4-5/6: fileState rejects a state file that is not the expected shape (never treated as empty), keeps a .corrupt copy; only an ABSENT file is empty', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs');
+  for (const [i, bad] of ['[]', '42', 'null', '"x"', '{not json', JSON.stringify({ [MSG(1)]: 'oops' }), JSON.stringify({ [MSG(1)]: { state: 'weird' } })].entries()) {
+    const f = join(TMP, `corrupt-${i}.json`); writeFileSync(f, bad); const s = fileState(f);
+    assert.throws(() => s.load(), (e) => e.code === 'E_STATE_CORRUPT', `load refuses ${bad}`);
+    assert.throws(() => s.update((o) => { o.x = 1; }), (e) => e.code === 'E_STATE_CORRUPT');
+    assert.equal(readFileSync(f, 'utf-8'), bad, 'the corrupt file is NOT overwritten');
+    assert.ok(readdirSync(TMP).some((x) => x.startsWith(`corrupt-${i}.json.corrupt-`)), 'a copy is kept for the operator');
+  }
+  assert.deepEqual(fileState(join(TMP, 'absent-ok.json')).load(), {});
+});
+await t('R4-4: answer publication is ONE locked step: a held answer lock blocks another process; two concurrent writers: one winner, the winner is never moved aside', async () => {
+  const { answerKind, withAnswerLock } = await import('../lib/a2a-bridge-lib.mjs');
+  const proj = join(TMP, 'lock-proj'); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true });
+  const dirA = join(proj, '.claude/agent/a2a/session-answers'); const af = join(dirA, `${MSG(1)}.json`);
+  writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 2, native_ref: 'native-B' }));
+  writeFileSync(af, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1 }));
+  let seen = null;
+  const pending = withAnswerLock(proj, af, () => { const c = runChild('answer-child.mjs', [proj, af, 'native-B']); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700); seen = JSON.parse(readFileSync(af, 'utf-8')).owner; return c; });
+  assert.equal(seen, 'native-A', 'the other process could not touch the file while the lock was held'); assert.equal(JSON.parse(await pending).created, true);
+  assert.equal(JSON.parse(readFileSync(af, 'utf-8')).owner, 'native-B'); assert.equal(answerKind(af, proj), 'answer');
+  for (let i = 0; i < 6; i++) {
+    const f = join(dirA, `${MSG(10 + i)}.json`); writeFileSync(f, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1 }));
+    const outs = (await Promise.all([runChild('answer-child.mjs', [proj, f, 'native-B']), runChild('answer-child.mjs', [proj, f, 'native-B'])])).map((o) => JSON.parse(o).created);
+    assert.deepEqual(outs.slice().sort(), [false, true], `round ${i}: exactly one winner`); assert.equal(JSON.parse(readFileSync(f, 'utf-8')).owner, 'native-B', 'the new owner\'s answer is in place');
+    assert.equal(readdirSync(dirA).filter((x) => x.startsWith(`${MSG(10 + i)}.json.stale-`)).length, 1, 'only the exact stale file was quarantined');
+  }
+});
+await t('R4-8: a RELEASED/revoked/corrupt binding never causes quarantine (only an owner mismatch against an ACTIVE binding does)', async () => {
+  const { quarantineStaleAnswer, ownerMismatch } = await import('../lib/a2a-bridge-lib.mjs');
+  const proj = join(TMP, 'rel-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); const af = join(TMP, 'rel-answer.json');
+  const bf = join(proj, '.claude/agent/binding.json'); writeFileSync(af, JSON.stringify({ text: 'mine', owner: 'native-B', epoch: 2 }));
+  for (const state of ['released', 'revoked']) { writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state, epoch: 2, native_ref: 'native-B' })); assert.equal(quarantineStaleAnswer(af, proj), false, state); assert.equal(existsSync(af), true); }
+  writeFileSync(bf, '{corrupt'); assert.equal(quarantineStaleAnswer(af, proj), false, 'corrupt binding'); assert.equal(existsSync(af), true);
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' })); assert.equal(ownerMismatch(proj, JSON.parse(readFileSync(af, 'utf-8'))), false);
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-C' })); assert.equal(quarantineStaleAnswer(af, proj), true, 'active binding, different owner: quarantined');
+});
+await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
+  const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
+  const proj = join(TMP, 'win-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'win-bridge');
+  const af = join(inboxRoot, 'session-answers', `${MSG(1)}.json`); writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 2, native_ref: 'native-B' }));
+  writeFileSync(af, JSON.stringify({ text: 'late-from-A', owner: 'native-A', epoch: 1 }));
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
+  const r = await ad.awaitAnswer({ msgId: MSG(1), timeoutMs: 150 });
+  assert.equal(r.status, 'timeout', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
+  assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 })), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
+  assert.ok(readdirSync(join(inboxRoot, 'session-answers')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
