@@ -530,9 +530,9 @@ await t('R5-E: quarantine/answer-lock errors (missing ctx.project, 5 s lock time
   const proj = join(TMP, 'e-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true });
   const noCtx = new SessionAdapter({}, proj, { selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
   const r1 = await noCtx.runTurn({ prompt: 'hi', msgId: MSG(8), meta: {} }); assert.equal(r1.status, 'spawn_failed'); assert.match(r1.error, /answer slot/);
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') }); let pr;
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') }); let pr; ad.store.ensureDelivery({ msgId: MSG(9), pubkey: 'b'.repeat(64), project: proj, peer: 'cc', kind: 'a2a.message' });   // an EXISTING record: its reopen decision takes the answer lock (a new record needs none)
   withAnswerLock(proj, join(inboxRoot, 'session-answers', `${MSG(9)}.json`), () => { pr = ad.runTurn({ prompt: 'hi', msgId: MSG(9), meta: {} }); });   // the lock is held by US while runTurn tries to take it
-  const r2 = await pr; assert.equal(r2.status, 'spawn_failed'); assert.match(r2.error, /answer slot.*lock timeout/);
+  const r2 = await pr; assert.equal(r2.status, 'spawn_failed'); assert.match(r2.error, /cannot queue delivery.*lock timeout/);
 });
 
 console.log('== review round 6: guard at the irreversible boundary, reconcile/submit serialization, falsy records, durability ==');
