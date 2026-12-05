@@ -137,6 +137,10 @@ node test/a2a-bridge-live.mjs --count 20      # LIVE: real relay, real bridge/da
 node test/a2a-bridge-live.mjs --count 8 --receiver-mode bypassPermissions   # live class learning
 ```
 
+## Sandbox: the session CLI never needs a write outside the project
+
+The deployed `settings.local.json` enables the Claude Code sandbox (`autoAllowBashIfSandboxed`), and the pointer tells the SESSION to run `a2a-session.mjs read|reply|ack` through its Bash tool. A sandboxed session can write inside the project but NOT under `~/.local/state/unicity-a2a-bridge`, where the delivery lock lives. So the CLI is written to need only project-local writes: `read` and all validation are read-only against the bridge dir; `reply` first tries the locked publish and, if the bridge lock cannot be created (EACCES/EPERM/EROFS...), queues a create-once `session-answer-requests/<id>.json` (0600) inside the project and exits 0 printing `{"ok":true,"queued":true}` ("the bridge will publish it"). The worker (unsandboxed) promotes it under the same locks with full revalidation (binding owner/epoch, registration, delivery cycle, inbox not terminal, window open) or rejects it with a recorded reason (`session-answer-requests/rejected/`). Exit codes: 0 ok/queued, 2 usage/not yours, 3 closed, 4 already answered/queued, 5 BUSY (a lock is held; nothing recorded; retry in ~5 s). Lock claims: `casDelivery` takes `d-<key>` only; the monitor's answer-state read holds no lock (read-only); every answer-window mutation takes d-<key> then the answer lock. `register`/`unregister`/`status` write under the bridge dir and must run outside the sandbox (one-time operator actions). Not exercised in a real sandboxed Claude session in the hermetic suite (simulated by an unwritable lock dir).
+
 ## Known limits
 
 * Needs a running Claude Code session; it cannot start one (that is inherent: nothing can).

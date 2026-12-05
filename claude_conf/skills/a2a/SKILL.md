@@ -121,6 +121,8 @@ When a courier pointer wakes your session, close it with exactly one of:
 | a normal `a2a.message` | `a2a-session.mjs reply <id> --text-file - <<'A2A_ANSWER' ... A2A_ANSWER` (quoted heredoc; no inline text; no single quotes) | NO: a terminal reply pinned to that message |
 | a peer REPLY (`a2a.reply`) | `a2a-session.mjs ack <id>` | n/a. `reply` here is refused ("replying to a reply is suppressed"); `ack` on a normal message is refused too |
 
+**Sandbox:** your Bash tool is sandboxed, so `a2a-session.mjs` needs ONLY writes inside the project (never under `~/.local/state`). If `reply` prints `{"ok":true,"queued":true}` (exit 0) the answer was queued inside the project and the bridge's worker publishes it shortly: nothing more to do, do NOT re-run it. Exit 5 = BUSY (a lock is held; nothing recorded): wait ~5 s and run the same command again. Exit 3 = the answer window ended (tell the operator); exit 4 = already answered/queued.
+
 A multi-turn exchange (a game, a negotiation) therefore needs `a2a-send --thread --reply-to` for EVERY turn: each turn is a
 NEW message that wakes the other side, and the `reply` only closes your own pointer. A closing note that is itself a
 message ("no reply needed") cannot be acked: leave it. The same message can arrive as several pointers from different
