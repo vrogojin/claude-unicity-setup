@@ -113,7 +113,7 @@ await t('R8-6: an EIO from the directory fsync AFTER link()/rename() is a durabi
     const f = join(TMP, 'once.json'); const r = createOnceFileEx(f, '{"a":1}'); assert.deepEqual([r.created, r.durable], [true, false]); assert.ok(r.warning); assert.ok(existsSync(f));
     assert.equal(createOnceFileEx(f, '{"a":2}').created, false, 'a retry sees EEXIST - which is why the first call must have reported success');
     const proj = mkProject(); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(14)}.json`);
-    const p = publishAnswerOnceEx(af, proj, '{"text":"x"}'); assert.equal(p.result, true); assert.equal(p.durable, false);
+    const p = publishAnswerOnceEx(af, proj, '{"text":"x"}', () => true); assert.equal(p.result, true); assert.equal(p.durable, false);
     const st = mkStore(); const put = st.putDelivery({ msgId: MSG(15), pubkey: PK, project: proj, ...D }); assert.equal(put.status, 'new'); assert.equal(put.durable, false);
     st.updateDelivery(put.rec.key, (x) => { x.state = 'delivered'; return x; }); assert.equal(st.getDelivery(put.rec.key).state, 'delivered', 'rename-based writes do not throw either');
   } finally { _setDirSyncForTest(old); }

@@ -128,7 +128,7 @@ await t('R9-H: reply while active, release, worker closes the window on a stale 
   const first = ad.store.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); ad.store.updateDelivery(first.rec.key, (r) => { r.state = 'delivered'; return r; });
   writeFileSync(af, JSON.stringify({ text: 'REAL ANSWER', owner: 'sid-A', epoch: 1 }));
   setBinding(proj, { native_ref: 'sid-A', state: 'released', epoch: 2 });
-  assert.equal(closeAnswerWindow(af, proj), false); assert.ok(existsSync(closedMarkerOf(af)), 'the worker wrote the marker on a stale view');
+  assert.equal(closeAnswerWindow(af, proj, () => true), false); assert.ok(existsSync(closedMarkerOf(af)), 'the worker wrote the marker on a stale view');
   setBinding(proj, { native_ref: 'sid-A', state: 'active', epoch: 3 });
   const r = await ad.runTurn({ prompt: 'p', msgId });
   assert.equal(existsSync(closedMarkerOf(af)), false, 'marker released'); assert.equal(r.status, 'pending', `got ${r.status}: ${r.error}`);

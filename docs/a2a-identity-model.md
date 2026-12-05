@@ -264,3 +264,34 @@ Common root of the delivery findings (A-D): a delivery record could be mutated b
 * **`held` after publication (H).** The session adapter marks the late `held` (delivery record already exists) `ambiguous`; the shim keeps the intent unresolved and reports `ambiguous`, instead of "nothing ran".
 * **Writers of a delivery record and their fence:** creation (`putDelivery`) is create-once (`gen` 1); `ensureDelivery`/`resetDelivery` run under `d-<key>` and bump `gen`; the bridge claim, hold, hold-after-persist, completion, failure/retry, recovery-from-sending and monitor writes are `casDelivery` on `gen` (+ `state`, + `owner` after the claim); the pruner re-reads and re-decides under the lock.
 * Tests: `test/a2a-round10.test.mjs` (R10-A..H; all ten fail on the round-9 code). CI lists (`.github/workflows/ci.yml`, `test/ci-macos-emulation/run-ci.sh`) now include round8/9/10. Unverified: a real multi-process interleaving (the tests inject the restart at the lock boundary); a real `claude -p` courier outliving a rebind.
+
+## Review round 10 (implemented)
+
+Root of the round-10 findings: the `(gen, owner, state)` fence was not a unique per-ATTEMPT token (a recovery or a replacement bridge re-claimed the very same `gen`/`owner`, so a courier of the earlier attempt still passed), a pruned-and-recreated record restarted its generation namespace at 1, and some writers (answer-window close, prune, reopen, prompt write) sat outside the fence.
+
+* **Fence = `(inc, gen, tok, owner)`** (`fenceOf` / `sameAttempt` / `sameCycle` / `sameGen` in `lib/a2a-bridge-lib.mjs`). `inc` is a random INCARNATION id minted when a record is created (it survives nothing a prune removes: a recreated record can never equal an old observation, whatever its `gen`); `gen` is the monotonic cycle (`restartCycle`); `tok` is a per-ATTEMPT claim token (monotonic `tokSeq` + random id) regenerated at EVERY transition into `pending` or `sending`: claim, recovery (`recovered_from_sending`), retry, hold-after-persist, owner-moved requeue, class fallback, restart. Courier/claim/monitor writers use `sameAttempt` (all four); answer-window waiters, which span several attempts, use `sameCycle` (`inc`, `gen`, `owner`).
+* **Answer-window close carries the delivery.** `awaitAnswer` takes the cycle fence runTurn returned (a recovery wait snapshots the current record); `closeAnswerWindow(file, project, expect)` judges `expect()` UNDER the answer lock on a fresh read of the delivery record. A restarted/re-owned/recreated delivery (or a closed adapter) drops the close and the waiter throws `E_FENCE` (the worker discards it like a claim takeover). `SessionAdapter.close()` cancels every outstanding wait.
+* **Every answer-file/marker/prompt mutation takes the answer lock AND a fence.** `quarantineStaleAnswer`, `publishAnswerOnce[Ex]`, `closeAnswerWindow`, `reopenAnswerWindow` now REQUIRE an `expect`/`check` function (TypeError otherwise). The reply CLI's check also re-reads the delivery under the lock (same `inc`/`gen`, no other owner). The prompt file is written by `ensureDelivery` inside `d-<key>` + answer lock after the guard (not by `runTurn` before the locks), and `prune` takes both locks, re-checks the SAME incarnation is still terminal/aged/inbox-terminal, deletes files first and the record last.
+* **Crash-ordered restart.** `ensureDelivery` plans the reopen purely (`reopenLocked(..., dry)`), writes the restarted record FIRST and removes the tombstone/marker/quarantines AFTER. A crash in between leaves a `pending` record next to the old window state; the retry sees the window still reopenable and restarts again (pointer sent), never `dup` forever.
+* **Worker: `held, ambiguous:true`** (binding changed while awaiting an already-published delivery) is no longer a definite refusal: no rollback, no dispatch-budget restore, no requeue until `reconcile` proves absence (found/completed -> reply, pending -> keep waiting, proven absent -> rollback, else `ambiguous`).
+* **Null-owner completion.** A legacy (no-binding) send whose binding became active mid-flight is re-queued (`owner_moved_after_send`), not recorded as delivered. The unfenced, unused `resetDelivery` was removed; `updateDelivery` is a documented test-only seam (no production caller).
+
+Writers and their fence (all in `lib/`; `d` = `d-<key>` lock, `A` = answer lock):
+
+| Writer | Target | Locks | Fence |
+|---|---|---|---|
+| `putDelivery` (inside `ensureDelivery`) | delivery record (create) | d + A + guard x2 | create-once link; fresh `inc`, `gen` 1, fresh `tok`; owner = current active owner |
+| `ensureDelivery` restart | delivery record | d + A + guard x2 | fresh read in both locks; `gen`+1, new `tok`; record written BEFORE window state is removed |
+| bridge recovery `sending`->`pending` | delivery record | d (casDelivery) | state `sending` + `(inc,gen,tok,owner)` of the observation; mints new `tok` |
+| bridge claim (`pending`->`sending` / skip / closed-msg / hold) | delivery record | d | state `pending` + `(inc,gen,tok,owner)` of the observation; mints new `tok`; stamps owner |
+| `holdPending` | delivery record | d | state `pending` + `(inc,gen,tok,owner)` |
+| hold-after-persist, completion (delivered / owner-moved requeue), failure/retry/failed | delivery record | d | state `sending` + the claim's `(inc,gen,tok,owner)`; completion also needs `ownerNow() === claim owner` (null included) |
+| monitor `classChecked`, class fallback | delivery record | d | state `delivered` + `(inc,gen,tok,owner)` of the snapshot; fallback mints new `tok` |
+| `prune` | record + prompt + answer + marker | d + A | same `inc`, terminal, aged, inbox terminal (re-read inside both locks) |
+| `ensureDelivery` prompt write | `session-prompts/<id>.txt` | d + A + guard | create-once, after the guard, before the record is visible |
+| reply CLI (`publishAnswerOnceEx`, incl. its quarantine) | answer file | A | `check()`: binding active + owner + epoch, registration, delivery `(inc,gen)` unchanged and no other owner; marker refuses |
+| `closeAnswerWindow` (tombstone, marker, quarantine) | answer file / marker | A | `expect()`: delivery still `sameCycle(inc,gen,owner)` as waited on; adapter not closed |
+| `reopenLocked` via `ensureDelivery` (tombstone/marker removal, quarantine) | answer file / marker | d + A + guard x2 | after the restarted record is durable; plan decided from the same fresh read |
+| `reopenAnswerWindow`, `quarantineStaleAnswer` (exported, no production caller) | answer file | A | caller-supplied `expect` REQUIRED |
+
+Tests: `test/a2a-round11.test.mjs` (R11-1, 2, 4..8) and R11-3 in `test/a2a-worker.test.mjs`; all fail on the round-10 code. CI lists include the new file. Unverified: a real multi-process crash (SIGKILL) between the two ensureDelivery steps (injected throw only); the reply CLI's new delivery check has no dedicated test.

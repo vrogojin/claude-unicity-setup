@@ -344,9 +344,9 @@ await t('6: a previous owner\'s answer after a rebind is STALE: not "answered" f
   assert.equal(answerKind(af, proj), 'answer', 'the current owner\'s answer counts');
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 2, native_ref: 'native-B' }));
   assert.equal(answerKind(af, proj), 'stale'); assert.equal(answerKind(af), 'answer', 'no project => legacy behaviour');
-  assert.equal(quarantineStaleAnswer(af, proj), true); assert.equal(existsSync(af), false);
+  assert.equal(quarantineStaleAnswer(af, proj, () => true), true); assert.equal(existsSync(af), false);
   assert.equal(createOnceFile(af, JSON.stringify({ text: 'new', owner: 'native-B', epoch: 2 })), true, 'the new owner can answer');
-  assert.equal(answerKind(af, proj), 'answer'); assert.equal(quarantineStaleAnswer(af, proj), false, 'a current answer is never moved');
+  assert.equal(answerKind(af, proj), 'answer'); assert.equal(quarantineStaleAnswer(af, proj, () => true), false, 'a current answer is never moved');
   const legacy = join(TMP, 'legacy-proj'); mkdirSync(join(legacy, '.claude/agent'), { recursive: true }); assert.equal(answerKind(af, legacy), 'answer', 'legacy root: no binding, unchanged');
 });
 
@@ -421,10 +421,10 @@ await t('R4-8: a RELEASED/revoked/corrupt binding never causes quarantine (only 
   const { quarantineStaleAnswer, ownerMismatch } = await import('../lib/a2a-bridge-lib.mjs');
   const proj = join(TMP, 'rel-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); const af = join(TMP, 'rel-answer.json');
   const bf = join(proj, '.claude/agent/binding.json'); writeFileSync(af, JSON.stringify({ text: 'mine', owner: 'native-B', epoch: 2 }));
-  for (const state of ['released', 'revoked']) { writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state, epoch: 2, native_ref: 'native-B' })); assert.equal(quarantineStaleAnswer(af, proj), false, state); assert.equal(existsSync(af), true); }
-  writeFileSync(bf, '{corrupt'); assert.equal(quarantineStaleAnswer(af, proj), false, 'corrupt binding'); assert.equal(existsSync(af), true);
+  for (const state of ['released', 'revoked']) { writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state, epoch: 2, native_ref: 'native-B' })); assert.equal(quarantineStaleAnswer(af, proj, () => true), false, state); assert.equal(existsSync(af), true); }
+  writeFileSync(bf, '{corrupt'); assert.equal(quarantineStaleAnswer(af, proj, () => true), false, 'corrupt binding'); assert.equal(existsSync(af), true);
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' })); assert.equal(ownerMismatch(proj, JSON.parse(readFileSync(af, 'utf-8'))), false);
-  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-C' })); assert.equal(quarantineStaleAnswer(af, proj), true, 'active binding, different owner: quarantined');
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-C' })); assert.equal(quarantineStaleAnswer(af, proj, () => true), true, 'active binding, different owner: quarantined');
 });
 await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
   const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
@@ -434,7 +434,7 @@ await t('R4-7: a stale previous-owner answer never stops the window-close tombst
   const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
   const r = await ad.awaitAnswer({ msgId: MSG(1), timeoutMs: 150 });
   assert.equal(r.status, 'timeout', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
-  assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 })), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
+  assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 }), () => true), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
   assert.ok(readdirSync(join(inboxRoot, 'session-answers')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator');
 });
 
@@ -506,7 +506,7 @@ await t('R5-C: ONE canonical binding validator: an incomplete binding is corrupt
   const bad = [{ state: 'active', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', epoch: 'x', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', epoch: 2 }, [], 'x'];
   for (const b of bad) {
     writeFileSync(bf, JSON.stringify(b)); assert.equal(bindingOf(proj).corrupt, true, JSON.stringify(b)); assert.equal(bindingGate(proj, null).reason, 'binding_corrupt');
-    assert.equal(ownerMismatch(proj, { owner: 'A' }), false); assert.equal(staleOwnerAnswer(proj, { owner: 'A' }), true, 'readers ignore it (held)'); assert.equal(quarantineStaleAnswer(af, proj), false); assert.equal(existsSync(af), true, 'never moved');
+    assert.equal(ownerMismatch(proj, { owner: 'A' }), false); assert.equal(staleOwnerAnswer(proj, { owner: 'A' }), true, 'readers ignore it (held)'); assert.equal(quarantineStaleAnswer(af, proj, () => true), false); assert.equal(existsSync(af), true, 'never moved');
   }
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 1, native_ref: 'B' })); assert.equal(bindingOf(proj).corrupt, undefined);
 });
@@ -515,15 +515,15 @@ await t('R5-D: window close ALWAYS records "closed", even when the binding is re
   for (const state of ['released', 'revoked']) {
     const proj = join(TMP, `d-${state}`); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true }); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(5)}.json`); const bf = join(proj, '.claude/agent/binding.json');
     writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state, epoch: 2, native_ref: 'native-B' })); writeFileSync(af, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1 }));
-    assert.equal(closeAnswerWindow(af, proj), false); assert.equal(answerWindowClosed(af), true, `${state}: closed marker written`); assert.equal(existsSync(af), true, 'the answer was NOT moved (binding not active: nothing proven)');
+    assert.equal(closeAnswerWindow(af, proj, () => true), false); assert.equal(answerWindowClosed(af), true, `${state}: closed marker written`); assert.equal(existsSync(af), true, 'the answer was NOT moved (binding not active: nothing proven)');
     writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' }));   // a new owner attaches
-    assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B', owner: 'native-B', epoch: 3 })), false, `${state}: the new owner's late reply is refused`);
+    assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B', owner: 'native-B', epoch: 3 }), () => true), false, `${state}: the new owner's late reply is refused`);
     assert.equal(JSON.parse(readFileSync(af, 'utf-8')).owner, 'native-A', 'nothing was overwritten');
   }
   const proj = join(TMP, 'd-none'); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true }); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(6)}.json`);
   writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: 'native-B' }));
-  assert.equal(closeAnswerWindow(af, proj), true); assert.equal(answerKind(af, proj), 'tombstone', 'no answer file: the tombstone is written whatever the binding state');
-  assert.equal(publishAnswerOnce(af, proj, '{"text":"late"}'), false);
+  assert.equal(closeAnswerWindow(af, proj, () => true), true); assert.equal(answerKind(af, proj), 'tombstone', 'no answer file: the tombstone is written whatever the binding state');
+  assert.equal(publishAnswerOnce(af, proj, '{"text":"late"}', () => true), false);
 });
 await t('R5-E: quarantine/answer-lock errors (missing ctx.project, 5 s lock timeout) never escape runTurn: spawn_failed with a clear message', async () => {
   const { withAnswerLock } = await import('../lib/a2a-bridge-lib.mjs'); process.env.A2A_BRIDGE_DIR = join(TMP, 'e-bridge');

@@ -624,6 +624,16 @@ console.log('\n-- review round 5: binding re-check after dispatch persistence, u
     const real = w.adapter.runTurn.bind(w.adapter); w.adapter.runTurn = (a) => { P.ib.update(id, (x) => { x.claim = { ...(x.claim || {}), token: 'someone-else' }; return x; }); return real(a); };
     await w.drain(); w.adapter.runTurn = real; assert.equal(P.invokes(), 0, 'the stale holder did not start the turn'); w.stop();
   });
+  await t('R11-3: the worker treats `held` + ambiguous:true (delivery already published) as UNRESOLVED: no rollback, no budget restore, reconcile first (unverifiable => ambiguous; proven absent => requeue with the budget restored)', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r113', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    let reconciled = 0; w.adapter.runTurn = async () => ({ status: 'held', ambiguous: true, error: 'late' }); w.adapter.reconcile = async () => { reconciled++; return { found: false, verified: false }; };
+    await w.drain(); const r = P.ib.get(id); assert.ok(reconciled >= 1, 'reconcile ran first'); assert.equal(r.state, 'ambiguous', `state ${r.state}`); assert.equal(r.attempts.dispatch, 1, 'the dispatch attempt is NOT restored while the outcome is unproven'); w.stop();
+    const P2 = mkProject(); P2.ctl({}); setBinding(P2, {}); const id2 = queue(P2, 1, env('r113b', 'hi'));
+    const w2 = new Worker({ project: P2.project, cfg: loadWakeConfig(P2.project).cfg, log: () => {} }); await w2.start();
+    w2.adapter.runTurn = async () => ({ status: 'held', ambiguous: true, error: 'late' }); w2.adapter.reconcile = async () => ({ found: false, verified: true });
+    await w2.drain(); const r2 = P2.ib.get(id2); assert.equal(r2.state, 'queued'); assert.equal(r2.attempts.dispatch || 0, 0, 'proven absent: now the budget is restored'); w2.stop();
+  });
   await t('R5-B: a harness-session record WITHOUT the `bound` stamp is never resumed by an owned binding (fresh session + durable replacement marker); a legacy root still resumes it', async () => {
     const OLD = '33333333-3333-4333-8333-333333333333';
     const P = mkProject(); P.ctl({}); setBinding(P, { native_ref: 'native-B', epoch: 2 }); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // A's conversation, never stamped
