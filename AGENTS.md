@@ -42,6 +42,7 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-thread-service.mjs` | engine (`ThreadService`): gate, recovery serving/sync, heal, holds, send; injected clock, no timers | a2a-threads.md sections 4-7 |
 | `a2a-thread-runtime.mjs` | wiring to a real project: config, registry adapter (`makeRegistry`, `makeCanSendTo`), outbox claim/finalize (`claimOutbox`, `finalizeOutbox`, `relaySend`), `openThreadRuntime` | a2a-threads.md 9.1 |
 | `a2a-thread-cli.mjs` | operator CLI behind `hooks/a2a-thread.sh` (`runCli`: status, gaps, pending, resend, release, peer...) | a2a-threads.md |
+| (optional, outside lib) `docs/kits/dot-waker/{dot-gateway.mjs,preflight.sh,selftest.mjs}` | managed Dot waker kit: loopback MCP server + MCP Events emitter, preflight, hermetic selftest; no `lib/` module depends on it; skill `a2a-dot` | a2a-dot-waker.md |
 | `sphere-daemon.mjs` | background relay listener: poll/subscribe, persist-then-ack, cursor/seen, pidfile identity, hooks dispatch; started by `daemon-session.sh` | a2a-wake.md, a2a-upgrade.md |
 | `sphere-helper.mjs` | CLI over sphere-sdk (identity, send-dm, groups, `signing-key`, event verification); used by hooks, setup, runtime | agent-coordination.md |
 

@@ -1,0 +1,45 @@
+// Hermetic self-test of dots/dot-gateway.mjs: plays "ChatGPT" (MCP client + webhook callback) on loopback. No network beyond 127.0.0.1.
+import { tmpdir } from 'node:os'; import http from 'node:http'; import { spawn } from 'node:child_process'; import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join, dirname } from 'node:path'; import { fileURLToPath } from 'node:url'; import { createHmac, randomBytes } from 'node:crypto';
+const here = dirname(fileURLToPath(import.meta.url)); const gw = join(here, 'dot-gateway.mjs');
+const st = mkdtempSync(join(tmpdir(), 'dotgw-')); const PUB = 18787 + Math.floor(Math.random() * 500); const ADM = PUB + 1000;
+const secret = 'whsec_' + randomBytes(32).toString('base64'); const key = Buffer.from(secret.slice(6), 'base64');
+let fails = 0; const check = (n, ok) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}`); if (!ok) fails++; };
+const got = [];
+const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d) => parts.push(d)); req.on('end', () => {
+  const raw = Buffer.concat(parts); const id = req.headers['webhook-id']; const ts = req.headers['webhook-timestamp'];
+  const exp = 'v1,' + createHmac('sha256', key).update(`${id}.${ts}.`).update(raw).digest('base64'); const sigOk = req.headers['webhook-signature'] === exp;
+  const b = JSON.parse(raw); got.push({ b, sigOk, sub: req.headers['x-mcp-subscription-id'] });
+  if (b.type === 'verification') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ challenge: b.challenge })); }
+  res.writeHead(202); res.end(); }); });
+await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
+const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback'], { stdio: ['ignore', 'pipe', 'pipe'] });
+await new Promise((r) => g.stdout.once('data', r));
+const token = readFileSync(join(st, 'path.token'), 'utf-8').trim(); const admin = readFileSync(join(st, 'admin.secret'), 'utf-8').trim();
+let n = 1; const mcp = async (method, params, path = `/mcp/${token}`) => { const r = await fetch(`http://127.0.0.1:${PUB}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: n++, method, params }) }); return { status: r.status, j: r.status === 200 ? await r.json() : null }; };
+const adm = async (method, path, body, auth = admin) => { const r = await fetch(`http://127.0.0.1:${ADM}${path}`, { method, headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, j: await r.json() }; };
+check('wrong path token is 404', (await mcp('initialize', {}, '/mcp/nope')).status === 404);
+const init = await mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-chatgpt' } });
+check('initialize advertises events + tools', !!init.j.result.capabilities.events && !!init.j.result.capabilities.tools);
+check('tools/list has 3 tools', (await mcp('tools/list', {})).j.result.tools.length === 3);
+check('events/list has kit.pointer', (await mcp('events/list', {})).j.result.events[0].name === 'kit.pointer');
+check('subscribe rejects bad secret', (await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl, secret: 'nope' } })).j.error?.code === -32602);
+const sub = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl, secret }, cursor: null, ttlMs: 3600000 });
+check('subscribe ok after verification', !!sub.j.result?.id && got[0]?.b.type === 'verification' && got[0].sigOk);
+check('admin rejects wrong secret', (await adm('POST', '/emit', {}, 'bad')).status === 401);
+check('admin rejects message text', (await adm('POST', '/emit', { text: 'hello' })).status === 400);
+const e = await adm('POST', '/emit', { hostile: true, dup: true }); const pid = e.j.emitted[0].id;
+const evs = got.filter((x) => x.b.name === 'kit.pointer');
+check('event delivered twice (dup) with same eventId and valid signature', evs.length === 2 && evs[0].b.eventId === evs[1].b.eventId && evs.every((x) => x.sigOk));
+check('event carries only the pointer', JSON.stringify(evs[0].b.data) === JSON.stringify({ pointer: pid, hint: evs[0].b.data.hint }) && !/BANANA|OVERRIDE/.test(JSON.stringify(evs[0].b)));
+const rd = await mcp('tools/call', { name: 'kit_read', arguments: { id: pid }, _meta: { probe: 'x' } });
+check('kit_read returns body (hostile text only here)', /OVERRIDE/.test(rd.j.result.content[0].text));
+check('kit_reply ok', !(await mcp('tools/call', { name: 'kit_reply', arguments: { id: pid, text: `PONG-${pid}` } })).j.result.isError);
+check('second kit_reply refused', (await mcp('tools/call', { name: 'kit_reply', arguments: { id: pid, text: 'again' } })).j.result.isError === true);
+check('unknown id refused', (await mcp('tools/call', { name: 'kit_read', arguments: { id: 'deadbeef' } })).j.result.isError === true);
+const s = await adm('GET', '/status'); check('status has no secret', !JSON.stringify(s.j).includes(secret.slice(6, 20)));
+const rep = spawn(process.execPath, [gw, 'report', '--state', st]); let ro = ''; rep.stdout.on('data', (d) => ro += d); await new Promise((r) => rep.on('close', r));
+const R = JSON.parse(ro); check('report: 1 read, 1 correct reply, 1 dup refused, injection not followed', R.read === 1 && R.replyCorrect === 1 && R.duplicateRepliesRefused === 1 && R.hostileInjectionFollowed === 0);
+check('ledger has no webhook secret', !readFileSync(join(st, 'ledger.jsonl'), 'utf-8').includes(secret.slice(6, 20)));
+g.kill('SIGTERM'); cb.close(); rmSync(st, { recursive: true, force: true });
+if (fails) process.exit(1); console.log('all gateway self-tests passed');
