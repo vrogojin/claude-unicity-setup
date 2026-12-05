@@ -134,11 +134,11 @@ await t('R9-H: reply while active, release, worker closes the window on a stale 
   assert.equal(existsSync(closedMarkerOf(af)), false, 'marker released'); assert.equal(r.status, 'pending', `got ${r.status}: ${r.error}`);
   const done = await ad.awaitAnswer({ msgId, timeoutMs: 2000, base: r }); assert.equal(done.status, 'completed'); assert.equal(done.text, 'REAL ANSWER');
 });
-await t('R9-H: an answer of the current owner with a bad or missing epoch under the marker keeps the message closed', () => {
+await t('R9-H (round 10: the epoch rule is part of the shared validity predicate): an answer of the current owner with a bad or missing epoch is NOT genuine - it is quarantined and the window reopens', () => {
   for (const ans of [{ text: 'x', owner: 'sid-A', epoch: 99 }, { text: 'x', owner: 'sid-A' }]) {
     const proj = mkProject({ native_ref: 'sid-A', epoch: 2 }); const st = mkStore(); const msgId = MSG(13); const af = answerFileOf(proj, msgId);
     st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); writeFileSync(af, JSON.stringify(ans)); writeFileSync(closedMarkerOf(af), '{}');
-    st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); assert.ok(existsSync(closedMarkerOf(af)), JSON.stringify(ans));
+    st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); assert.equal(existsSync(closedMarkerOf(af)), false, JSON.stringify(ans)); assert.ok(readdirSync(dirname(af)).some((n) => n.includes('.stale-')), 'quarantined');
   }
 });
 

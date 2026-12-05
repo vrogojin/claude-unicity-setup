@@ -186,9 +186,9 @@ const setBind = (P, o) => writeFileSync(join(P.project, '.claude/agent/binding.j
 await t('R6-b: a revoke between the `sending` stamp and the courier launch: no pointer is sent, the attempt is given back', async () => {
   resetFakes(); const P = mkProject(); setBind(P, {}); const st = new BridgeStore(); const id = hex(901);
   const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
-  const b = new Bridge({ store: st, log: () => {}, supervise: false }); const orig = st.updateDelivery.bind(st); let flipped = false;
-  st.updateDelivery = (k, fn) => { const r = orig(k, fn); if (!flipped && st.getDelivery(k)?.state === 'sending') { flipped = true; setBind(P, { state: 'revoked', epoch: 2 }); } return r; };   // the revoke lands in the gap after the stamp
-  await b.deliver(st.getDelivery(put.rec.key)); st.updateDelivery = orig;
+  const b = new Bridge({ store: st, log: () => {}, supervise: false }); const orig = st.casDelivery.bind(st); let flipped = false;
+  st.casDelivery = (k, ex, fn) => { const r = orig(k, ex, fn); if (!flipped && st.getDelivery(k)?.state === 'sending') { flipped = true; setBind(P, { state: 'revoked', epoch: 2 }); } return r; };   // the revoke lands in the gap after the stamp
+  await b.deliver(st.getDelivery(put.rec.key)); st.casDelivery = orig;
   assert.ok(flipped, 'revoke injected after the sending stamp'); assert.equal(pointers().length, 0, 'the courier was never launched');
   const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'the counted attempt was given back'); assert.match(String(d.waitingFor), /binding_revoked/);
 });
