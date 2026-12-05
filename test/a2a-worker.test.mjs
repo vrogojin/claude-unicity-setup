@@ -598,6 +598,32 @@ console.log('\n-- review round 5: binding re-check after dispatch persistence, u
     await w.drain(); await w.pump(); w.stop();
     assert.equal(P.invokes(), 1, 'dispatched exactly once after the binding is active again'); assert.equal(P.ib.get(id).attempts.dispatch, 1);
   });
+  await t('R6-a: a revoke that lands in the processing-receipt persistence (emit + status write) never reaches the harness; attempt not counted', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r6a', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    const orig = w.emit.bind(w); let revoked = false; w.emit = (...a) => { const r = orig(...a); if (a[1] === 'receipt' && a[2] === 'processing') { revoked = true; setBinding(P, { state: 'revoked', epoch: 2 }); } return r; };
+    await w.drain(); w.emit = orig; assert.ok(revoked, 'revoke injected after the receipt persisted'); assert.equal(P.invokes(), 0, 'the harness never saw the message');
+    const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0); w.stop();
+  });
+  for (const harness of ['claude', 'codex']) {
+    await t(`R6-1 (${harness}): a revoke landing INSIDE runTurn before the irreversible call is stopped by the adapter's own guard(): not sent, rolled back, attempt not counted`, async () => {
+      const P = mkProject({ harness }); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r61', 'hi'));
+      const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+      const real = w.adapter.runTurn.bind(w.adapter); let entered = false;
+      w.adapter.runTurn = (a) => { entered = true; setBinding(P, { state: 'revoked', epoch: 2 }); return real(a); };   // the worker's own pre-checks all passed; the revoke lands now
+      await w.drain(); w.adapter.runTurn = real;
+      assert.ok(entered, 'runTurn was entered (the worker pre-checks were already past)'); assert.equal(P.invokes(), 0, 'nothing reached the harness');
+      const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0, 'no attempt counted'); assert.ok(r.events.some((e) => /binding_held_at_harness/.test(e.reason || '')), 'rolled back by the adapter-held path');
+      setBinding(P, { state: 'active', epoch: 3 }); P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; }); await w.drain(); await w.pump(); w.stop();
+      assert.equal(P.invokes(), 1, 'runs exactly once after the binding is active again');
+    });
+  }
+  await t('R6-1: a holder whose claim was taken over while it was between its checks and the harness call sends nothing', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r61c', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    const real = w.adapter.runTurn.bind(w.adapter); w.adapter.runTurn = (a) => { P.ib.update(id, (x) => { x.claim = { ...(x.claim || {}), token: 'someone-else' }; return x; }); return real(a); };
+    await w.drain(); w.adapter.runTurn = real; assert.equal(P.invokes(), 0, 'the stale holder did not start the turn'); w.stop();
+  });
   await t('R5-B: a harness-session record WITHOUT the `bound` stamp is never resumed by an owned binding (fresh session + durable replacement marker); a legacy root still resumes it', async () => {
     const OLD = '33333333-3333-4333-8333-333333333333';
     const P = mkProject(); P.ctl({}); setBinding(P, { native_ref: 'native-B', epoch: 2 }); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // A's conversation, never stamped

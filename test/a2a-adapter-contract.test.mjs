@@ -535,5 +535,91 @@ await t('R5-E: quarantine/answer-lock errors (missing ctx.project, 5 s lock time
   const r2 = await pr; assert.equal(r2.status, 'spawn_failed'); assert.match(r2.error, /answer slot.*lock timeout/);
 });
 
+console.log('== review round 6: guard at the irreversible boundary, reconcile/submit serialization, falsy records, durability ==');
+await t('R6-1: codex suspended inside the idle check, binding/claim flips, resumes: turn/start is NEVER sent (control: guard true sends it)', async () => {
+  const base = mkEnv('r6-codex'); const ws = join(base, 'ws'); mkdirSync(ws, { recursive: true });
+  let release; const gate = new Promise((r) => { release = r; });
+  class Slow extends CodexAdapter { async isIdle(s) { const r = await super.isIdle(s); await gate; return r; } }
+  const ad = new Slow({ bin: join(HERE, 'lib/fake-codex.mjs') }, ws); const session = await ad.provision(null);
+  let ok = true; const pr = ad.runTurn({ prompt: 'p', msgId: MSG(61), session, guard: () => ok });
+  await new Promise((r) => setTimeout(r, 150)); ok = false; release();
+  const r = await pr; assert.equal(r.status, 'held'); assert.equal(fakeLog().filter((e) => e.ev === 'turn/start').length, 0, 'nothing was sent');
+  const ad2 = new CodexAdapter({ bin: join(HERE, 'lib/fake-codex.mjs') }, ws); const r2 = await ad2.runTurn({ prompt: 'p', msgId: MSG(62), session, guard: () => true }); assert.equal(r2.status, 'completed'); assert.equal(fakeLog().filter((e) => e.ev === 'turn/start').length, 1);
+  ad.close(); ad2.close();
+});
+await t('R6-1: claude refuses before the spawn AND after onSpawn (the persistence between spawn and the prompt write): the prompt is never written', async () => {
+  const base = mkEnv('r6-claude'); const ws = join(base, 'ws'); mkdirSync(ws, { recursive: true });
+  const ad = new ClaudeAdapter({ bin: join(HERE, 'lib/fake-claude.mjs'), projectsDir: join(base, 'projects') }, ws); const session = { sessionId: '11111111-1111-4111-8111-111111111111', created: false };
+  const r1 = await ad.runTurn({ prompt: 'p', msgId: MSG(63), session, guard: () => false }); assert.equal(r1.status, 'held'); assert.equal(fakeLog().length, 0, 'no process was started');
+  let ok = true; const r2 = await ad.runTurn({ prompt: 'p', msgId: MSG(64), session, guard: () => ok, onSpawn: () => { ok = false; } });   // revoke lands while the pid record is written
+  assert.equal(r2.status, 'held'); assert.equal(r2.text, '');
+  const r3 = await ad.runTurn({ prompt: 'p', msgId: MSG(65), session, guard: () => true }); assert.equal(r3.status, 'completed'); ad.close();
+});
+await t('R6-1: session adapter publishes nothing (no prompt file, no delivery record) when the guard refuses', async () => {
+  process.env.A2A_BRIDGE_DIR = join(TMP, 'r6s-bridge'); const proj = join(TMP, 'r6s-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true });
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
+  const r = await ad.runTurn({ prompt: 'hi', msgId: MSG(66), meta: {}, guard: () => false }); assert.equal(r.status, 'held');
+  assert.equal(existsSync(join(inboxRoot, 'session-prompts', `${MSG(66)}.txt`)), false); assert.equal(ad.store.getDelivery(ad.store.keyFor(MSG(66), 'b'.repeat(64))), null);
+  // the guard is consulted again immediately before the delivery record (the call the bridge acts on): flip it between the two checks
+  let n = 0; const r2 = await ad.runTurn({ prompt: 'hi', msgId: MSG(67), meta: {}, guard: () => ++n < 2 }); assert.equal(r2.status, 'held'); assert.equal(ad.store.getDelivery(ad.store.keyFor(MSG(67), 'b'.repeat(64))), null, 'no delivery record');
+});
+await t('R6-1: the shim hands ONE guard (claim + caller guard) to the adapter; a stolen-claim holder resuming sends nothing and gets a DEFINITE refusal', async () => {
+  const base = mkEnv('r6-shim'); const ws = join(base, 'ws'); mkdirSync(ws, { recursive: true });
+  let release; const gate = new Promise((r) => { release = r; });
+  class Slow extends CodexAdapter { async isIdle(s) { const r = await super.isIdle(s); await gate; return r; } }
+  const a = legacyShim(new Slow({ bin: join(HERE, 'lib/fake-codex.mjs') }, ws), { readFile: rf, markerFor }); let held = true;
+  const pr = a.submit(args(68, promptFile(base, 68)), { holds: () => held }); await new Promise((r) => setTimeout(r, 300)); held = false; release();
+  const r = await pr; assert.equal(r.accepted, false); assert.ok(!r.ambiguous, 'definite refusal'); assert.equal(fakeLog().filter((e) => e.ev === 'turn/start').length, 0);
+  held = true; const r2 = await a.submit(args(68, promptFile(base, 68)), { holds: () => held }); assert.equal(r2.accepted, true, 'a later holder runs it once'); assert.equal(fakeLog().filter((e) => e.ev === 'turn/start').length, 1); a.close();
+  const b2 = mkEnv('r6-shim2'); const w2 = join(b2, 'ws'); mkdirSync(w2, { recursive: true });
+  const c = legacyShim(new CodexAdapter({ bin: join(HERE, 'lib/fake-codex.mjs') }, w2), { readFile: rf, markerFor });
+  const r3 = await c.submit(args(69, promptFile(b2, 69)), { guard: () => false }); assert.equal(r3.accepted, false); assert.equal(fakeLog().filter((e) => e.ev === 'turn/start').length, 0); c.close();
+});
+await t('R6-2: a public reconcile that started BEFORE submit never deletes the NEW intent or reports absence over it; a restart then does not run M twice', async () => {
+  let runs = 0; const ran = new Set(); let relRec; const recGate = new Promise((r) => { relRec = r; }); let relRun; const runGate = new Promise((r) => { relRun = r; });
+  const ad = { name: 'x', provision: async () => ({ sessionId: 's' }), async runTurn({ msgId }) { runs++; ran.add(msgId); await runGate; return { status: 'completed', turnId: 't1', startedAt: new Date().toISOString(), text: 'ok' }; },
+    async reconcile({ msgId }) { const found = ran.has(msgId); await recGate; return found ? { found: true, completed: false, turnId: 't1' } : { found: false, verified: true }; }, close() {} };
+  let saved = null; const state = { load: () => (saved ? JSON.parse(saved) : null), save: (o) => { saved = JSON.stringify(o); } };
+  const mk = () => legacyShim(ad, { readFile: () => 'p', session: { sessionId: 's' }, state, identity: ID });
+  const a = mk(); const rcP = a.reconcile({ identity: ID, message_ref: MSG(70) });          // absence query in flight (sampled BEFORE the run)
+  const subP = a.submit({ identity: ID, message_ref: MSG(70), prompt_ref: '/p' }); await new Promise((r) => setTimeout(r, 50));
+  assert.ok(JSON.parse(saved).unresolved[MSG(70)], 'the new intent is persisted'); relRec();
+  const rc = await rcP; assert.notEqual(rc.result, 'absent', 'a stale absence verdict is never reported over a newer intent');
+  assert.ok(JSON.parse(saved).unresolved[MSG(70)], 'the NEW intent survives the old verdict');
+  // crash now (the submit never finishes): a restarted shim must reconcile (found) instead of executing M again
+  const b = mk(); const r = await b.submit({ identity: ID, message_ref: MSG(70), prompt_ref: '/p' }); assert.equal(runs, 1, 'never two executions'); assert.equal(r.accepted, true);
+  relRun(); await subP;
+});
+await t('R6-3: falsy malformed records (null/false/0/"") are EXISTING records: E_STATE_CORRUPT from durableSubmit, durableObserve and the shim, never a replay', async () => {
+  for (const v of [null, false, 0, '']) {
+    const h = new FakeAdapterHarness(); const store = { load: () => ({ [MSG(71)]: v }), save() { throw new Error('must not write'); } };
+    await assert.rejects(() => durableSubmit(h, args(71), store), (e) => e.code === 'E_STATE_CORRUPT', `submit ${JSON.stringify(v)}`); assert.equal(h.turns.length, 0, 'no turn started');
+    await assert.rejects(() => durableObserve(h, args(71), store), (e) => e.code === 'E_STATE_CORRUPT', `observe ${JSON.stringify(v)}`);
+    assert.throws(() => legacyShim(new FakeAdapterHarness(), { readFile: rf, state: { load: () => ({ identity: ID, turns: { [MSG(71)]: v } }), save() {} } }), (e) => e.code === 'E_STATE_CORRUPT', `shim ${JSON.stringify(v)}`);
+  }
+  const h = new FakeAdapterHarness(); assert.equal((await durableSubmit(h, args(72), { load: () => ({}), save() {} })).outcome, 'accepted', 'a truly absent record still submits');
+});
+await t('R6-4: every rename in the identity/bridge libraries is followed by a parent-directory fsync (static check)', () => {
+  for (const f of ['a2a-identity.mjs', 'a2a-bridge-lib.mjs', 'a2a-session.mjs']) {
+    const src = readFileSync(join(HERE, '..', 'lib', f), 'utf-8'); let i = -1;
+    while ((i = src.indexOf('renameSync(', i + 1)) >= 0) { const line = src.slice(i, src.indexOf('\n', i)); assert.match(src.slice(i, i + 400), /fsyncDir\(/, `${f}: ${line.slice(0, 80)} lacks fsyncDir`); }
+  }
+  const idsrc = readFileSync(join(HERE, '..', 'lib', 'a2a-identity.mjs'), 'utf-8'); assert.match(idsrc, /fsyncTree\(stage\); renameSync\(stage, final\); fsyncDir\(this\.root\)/, 'profile publication');
+});
+await t('R6-c: the .closed marker means CLOSED everywhere: readAnswer/reconcile/answerKind ignore an answer file under it', async () => {
+  const { answerKind, closedMarkerOf } = await import('../lib/a2a-bridge-lib.mjs');
+  process.env.A2A_BRIDGE_DIR = join(TMP, 'r6c-bridge'); const proj = join(TMP, 'r6c-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true });
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') }); const af = ad.answerPath(MSG(73));
+  writeFileSync(af, JSON.stringify({ text: 'late answer of a re-attached owner' })); assert.equal(ad.readAnswer(MSG(73)).text, 'late answer of a re-attached owner'); assert.equal(answerKind(af, proj), 'answer');
+  writeFileSync(closedMarkerOf(af), JSON.stringify({ closedAt: 'x' }));
+  assert.equal(ad.readAnswer(MSG(73)).tombstone, true); assert.equal(answerKind(af, proj), 'tombstone');
+  const rc = ad.reconcile({ msgId: MSG(73) }); assert.deepEqual([rc.found, rc.completed], [true, false], 'closed, not completed');
+});
+await t('R6-d: publishAnswerOnce runs its check INSIDE the answer lock, adjacent to the publish; a failing check publishes nothing (null)', async () => {
+  const { publishAnswerOnce, withAnswerLock } = await import('../lib/a2a-bridge-lib.mjs'); const proj = join(TMP, 'r6d-proj'); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true }); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(74)}.json`);
+  assert.equal(publishAnswerOnce(af, proj, '{"text":"x"}', () => false), null); assert.equal(existsSync(af), false);
+  let sawLock = false; assert.equal(publishAnswerOnce(af, proj, '{"text":"x"}', () => { try { withAnswerLock(proj, af, () => {}); } catch (e) { sawLock = /lock/i.test(e.message); } return true; }), true); assert.equal(sawLock, true, 'the check ran while the answer lock was held');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

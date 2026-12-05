@@ -182,4 +182,26 @@ await t('register does not steal a registration whose session liveness is uncert
   assert.equal(run().status, 0); assert.equal(new BridgeStore().entryFor(P.selfHex).pid, ME);
 });
 
+const setBind = (P, o) => writeFileSync(join(P.project, '.claude/agent/binding.json'), JSON.stringify({ id: 'c'.repeat(64), state: 'active', epoch: 1, native_ref: `sid-${ME}`, adapter: 'claude-headless', ...o }));
+await t('R6-b: a revoke between the `sending` stamp and the courier launch: no pointer is sent, the attempt is given back', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, {}); const st = new BridgeStore(); const id = hex(901);
+  const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  const b = new Bridge({ store: st, log: () => {}, supervise: false }); const orig = st.updateDelivery.bind(st); let flipped = false;
+  st.updateDelivery = (k, fn) => { const r = orig(k, fn); if (!flipped && st.getDelivery(k)?.state === 'sending') { flipped = true; setBind(P, { state: 'revoked', epoch: 2 }); } return r; };   // the revoke lands in the gap after the stamp
+  await b.deliver(st.getDelivery(put.rec.key)); st.updateDelivery = orig;
+  assert.ok(flipped, 'revoke injected after the sending stamp'); assert.equal(pointers().length, 0, 'the courier was never launched');
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'the counted attempt was given back'); assert.match(String(d.waitingFor), /binding_revoked/);
+});
+await t('R6-b: a crash AFTER the `sending` stamp (before the re-check) does not keep the counted attempt once recovery runs under a non-active binding', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, { state: 'revoked', epoch: 2 }); const st = new BridgeStore(); const id = hex(902);
+  const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });   // what the crashed bridge left
+  const b = await startBridge(); b.kick(); await sleep(100); b.stop();
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'attempt returned by the recovery'); assert.ok(d.events.some((e) => e.stage === 'recovered_from_sending' && e.attemptReturned)); assert.equal(pointers().length, 0);
+  // control: an ACTIVE binding keeps the count (the pointer may have gone out)
+  const P2 = mkProject(); setBind(P2, {}); const id2 = hex(903); const put2 = st.putDelivery({ msgId: id2, pubkey: P2.selfHex, project: P2.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put2.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
+  const b2 = await startBridge(); b2.kick(); await sleep(100); b2.stop(); assert.ok(st.getDelivery(put2.rec.key).attempts >= 1, 'an active binding keeps the counted attempt');
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED'); process.exit(failed ? 1 : 0);
