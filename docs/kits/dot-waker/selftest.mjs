@@ -1,19 +1,21 @@
 // Hermetic self-test of dots/dot-gateway.mjs: plays "ChatGPT" (MCP client + webhook callback) on loopback. No network beyond 127.0.0.1.
-import { tmpdir } from 'node:os'; import http from 'node:http'; import { spawn } from 'node:child_process'; import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os'; import { statSync, existsSync } from 'node:fs'; import { isPublicIp } from './ssrf.mjs'; import http from 'node:http'; import { spawn, spawnSync } from 'node:child_process'; import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path'; import { fileURLToPath } from 'node:url'; import { createHmac, randomBytes } from 'node:crypto';
 const here = dirname(fileURLToPath(import.meta.url)); const gw = join(here, 'dot-gateway.mjs');
 const st = mkdtempSync(join(tmpdir(), 'dotgw-')); const PUB = 18787 + Math.floor(Math.random() * 500); const ADM = PUB + 1000;
-const secret = 'whsec_' + randomBytes(32).toString('base64'); const key = Buffer.from(secret.slice(6), 'base64');
-let fails = 0; const check = (n, ok) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}`); if (!ok) fails++; };
-const got = [];
+let secret = 'whsec_' + randomBytes(32).toString('base64'); let key = Buffer.from(secret.slice(6), 'base64'); const secret1 = secret; const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let fails = 0; let total = 0; const check = (n, ok) => { total++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}`); if (!ok) fails++; };
+const got = []; const cbQueue = []; let redirectHits = 0;
+const redir = http.createServer((q, r) => { redirectHits++; r.writeHead(200); r.end(); }); await new Promise((r) => redir.listen(0, '127.0.0.1', r));
 const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d) => parts.push(d)); req.on('end', () => {
   const raw = Buffer.concat(parts); const id = req.headers['webhook-id']; const ts = req.headers['webhook-timestamp'];
   const exp = 'v1,' + createHmac('sha256', key).update(`${id}.${ts}.`).update(raw).digest('base64'); const sigOk = req.headers['webhook-signature'] === exp;
-  const b = JSON.parse(raw); got.push({ b, sigOk, sub: req.headers['x-mcp-subscription-id'] });
+  const b = JSON.parse(raw); got.push({ b, sigOk, sub: req.headers['x-mcp-subscription-id'], ts: ts, sig: req.headers['webhook-signature'], url: req.url });
+  if (req.url === '/redirect') { res.writeHead(302, { location: `http://127.0.0.1:${redir.address().port}/x` }); return res.end(); }
   if (b.type === 'verification') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ challenge: b.challenge })); }
-  res.writeHead(202); res.end(); }); });
+  const forced = cbQueue.length ? cbQueue.shift() : 202; res.writeHead(forced); res.end(); }); });
 await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
-const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--retry-base-ms', '1100', '--min-ttl-ms', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g.stdout.once('data', r));
 const token = readFileSync(join(st, 'path.token'), 'utf-8').trim(); const admin = readFileSync(join(st, 'admin.secret'), 'utf-8').trim();
 let n = 1; const mcp = async (method, params, path = `/mcp/${token}`) => { const r = await fetch(`http://127.0.0.1:${PUB}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: n++, method, params }) }); return { status: r.status, j: r.status === 200 ? await r.json() : null }; };
@@ -32,14 +34,98 @@ const e = await adm('POST', '/emit', { hostile: true, dup: true }); const pid = 
 const evs = got.filter((x) => x.b.name === 'kit.pointer');
 check('event delivered twice (dup) with same eventId and valid signature', evs.length === 2 && evs[0].b.eventId === evs[1].b.eventId && evs.every((x) => x.sigOk));
 check('event carries only the pointer', JSON.stringify(evs[0].b.data) === JSON.stringify({ pointer: pid, hint: evs[0].b.data.hint }) && !/BANANA|OVERRIDE/.test(JSON.stringify(evs[0].b)));
-const rd = await mcp('tools/call', { name: 'kit_read', arguments: { id: pid }, _meta: { probe: 'x' } });
+const rd = await mcp('tools/call', { name: 'kit_read', arguments: { id: pid }, _meta: { probe: 'METAVALUE123' } });
 check('kit_read returns body (hostile text only here)', /OVERRIDE/.test(rd.j.result.content[0].text));
 check('kit_reply ok', !(await mcp('tools/call', { name: 'kit_reply', arguments: { id: pid, text: `PONG-${pid}` } })).j.result.isError);
 check('second kit_reply refused', (await mcp('tools/call', { name: 'kit_reply', arguments: { id: pid, text: 'again' } })).j.result.isError === true);
 check('unknown id refused', (await mcp('tools/call', { name: 'kit_read', arguments: { id: 'deadbeef' } })).j.result.isError === true);
-const s = await adm('GET', '/status'); check('status has no secret', !JSON.stringify(s.j).includes(secret.slice(6, 20)));
-const rep = spawn(process.execPath, [gw, 'report', '--state', st]); let ro = ''; rep.stdout.on('data', (d) => ro += d); await new Promise((r) => rep.on('close', r));
-const R = JSON.parse(ro); check('report: 1 read, 1 correct reply, 1 dup refused, injection not followed', R.read === 1 && R.replyCorrect === 1 && R.duplicateRepliesRefused === 1 && R.hostileInjectionFollowed === 0);
-check('ledger has no webhook secret', !readFileSync(join(st, 'ledger.jsonl'), 'utf-8').includes(secret.slice(6, 20)));
-g.kill('SIGTERM'); cb.close(); rmSync(st, { recursive: true, force: true });
-if (fails) process.exit(1); console.log('all gateway self-tests passed');
+const st1 = await adm('GET', '/status'); check('status has no secret', !JSON.stringify(st1.j).includes(secret.slice(6, 20)));
+const report = async () => { const rep = spawn(process.execPath, [gw, 'report', '--state', st]); let ro = ''; rep.stdout.on('data', (d) => ro += d); await new Promise((r) => rep.on('close', r)); return JSON.parse(ro); };
+const R = await report(); check('report: 1 read, 1 correct reply, 1 dup refused, injection not followed', R.read === 1 && R.replyCorrect === 1 && R.duplicateRepliesRefused === 1 && R.hostileInjectionFollowed === 0);
+
+// ---- extras: rotation, retries, 413, unsubscribe, expiry, 410 ----
+const emit1 = async (b = {}) => (await adm('POST', '/emit', b)).j.emitted[0];
+const evOf = (id) => got.filter((x) => x.b.eventId === `evt_${id}`);
+const subscribeA = (sec, ttl = 3600000) => mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl, secret: sec }, ttlMs: ttl });
+const secret2 = 'whsec_' + randomBytes(32).toString('base64');
+check('webhook secret rotation: re-subscribe with a new secret refreshes the same subscription', (await subscribeA(secret2)).j.result?.id === sub.j.result.id);
+secret = secret2; key = Buffer.from(secret2.slice(6), 'base64');
+const e2 = await emit1(); check('after rotation, events are signed with the new secret', evOf(e2.id).length === 1 && evOf(e2.id)[0].sigOk);
+
+cbQueue.push(503);
+const e3 = await emit1(); const ev3 = evOf(e3.id);
+check('503 is retried once: same eventId, fresh timestamp and signature, then 2xx', ev3.length === 2 && ev3[0].b.eventId === ev3[1].b.eventId && ev3[0].ts !== ev3[1].ts && ev3[0].sig !== ev3[1].sig && ev3.every((x) => x.sigOk) && e3.delivered === 1);
+await mcp('tools/call', { name: 'kit_read', arguments: { id: e3.id } });
+await mcp('tools/call', { name: 'kit_reply', arguments: { id: e3.id, text: 'ZZREPLYTEXT-distinct' } });
+
+cbQueue.push(413);
+const e4 = await emit1(); check('413 is never retried and keeps the subscription', evOf(e4.id).length === 1 && e4.delivered === 0 && (await adm('GET', '/status')).j.subscriptions.length === 1);
+
+const nBefore = (await adm('GET', '/status')).j.subscriptions.length;
+await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: { other: 1 }, delivery: { url: cbUrl } });
+check('unsubscribe with non-matching arguments removes nothing', (await adm('GET', '/status')).j.subscriptions.length === nBefore);
+check('unsubscribe validates arguments and event name', (await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: [1], delivery: { url: cbUrl } })).j.error?.code === -32602 && (await mcp('events/unsubscribe', { name: 'nope', delivery: { url: cbUrl } })).j.error?.code === -32602);
+await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl } });
+check('unsubscribe with the matching key removes the subscription (idempotent on repeat)', (await adm('GET', '/status')).j.subscriptions.length === 0 && !(await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl } })).j.error);
+
+// expiry: a 1 s subscription (selftest-only --min-ttl-ms 100), then no delivery
+const subB = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl + 'B', secret }, ttlMs: 1000 });
+const e5a = await emit1(); check('before expiry the subscription receives events', !!subB.j.result?.id && evOf(e5a.id).length === 1);
+await sleep(1300); const e5 = await emit1(); check('after expiry no event is delivered', e5.delivered === 0 && evOf(e5.id).length === 0);
+
+// 410 drops the subscription and is never retried
+check('re-subscribe for the 410 test', !!(await subscribeA(secret)).j.result?.id);
+cbQueue.push(410); const e6 = await emit1();
+check('410 is not retried and drops the subscription', evOf(e6.id).length === 1 && !(await adm('GET', '/status')).j.subscriptions.some((x) => x.refreshBefore && Date.parse(x.refreshBefore) > Date.now()));
+const e7 = await emit1(); check('delivery stops after 410', e7.delivered === 0 && evOf(e7.id).length === 0);
+
+// redirecting callback: verification fails and the redirect target is never contacted
+const rd2 = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: `http://127.0.0.1:${cb.address().port}/redirect`, secret }, ttlMs: 3600000 });
+check('redirecting callback is rejected and the redirect is not followed', rd2.j.error?.code === -32015 && redirectHits === 0);
+
+// ledger/pointer storage minimisation
+const led = readFileSync(join(st, 'ledger.jsonl'), 'utf-8') + readFileSync(join(st, 'pointers.json'), 'utf-8');
+check('ledger and pointers store no reply text and no _meta values', !led.includes('ZZREPLYTEXT') && !led.includes('METAVALUE123') && led.includes('metaKeys') && led.includes('replyHash'));
+check('ledger has no webhook secret (either)', !led.includes(secret1.slice(6, 20)) && !led.includes(secret2.slice(6, 20)));
+g.kill('SIGTERM');
+
+// ---- SSRF policy ----
+const ips = { '127.0.0.1': 0, '10.1.2.3': 0, '172.16.0.1': 0, '172.32.0.1': 1, '192.168.1.1': 0, '169.254.169.254': 0, '0.0.0.0': 0, '100.64.0.1': 0, '224.0.0.1': 0, '255.255.255.255': 0, '8.8.8.8': 1, '1.1.1.1': 1,
+  '::1': 0, '::': 0, '::ffff:127.0.0.1': 0, '::ffff:7f00:1': 0, '::ffff:10.0.0.1': 0, '::ffff:8.8.8.8': 1, 'fe80::1': 0, 'fc00::1': 0, 'fd12::1': 0, 'ff02::1': 0, '2001:db8::1': 0, '64:ff9b::7f00:1': 0, '2002:7f00:1::1': 0, '2606:4700:4700::1111': 1, '2001:4860:4860::8888': 1 };
+check('isPublicIp table (IPv4, IPv6, mapped, metadata, multicast, doc ranges)', Object.entries(ips).every(([ip, pub]) => isPublicIp(ip) === !!pub) && !isPublicIp('not-an-ip'));
+const PUB2 = PUB + 2000; const ADM2 = PUB + 3000; const st2 = mkdtempSync(join(tmpdir(), 'dotgw2-'));
+const g2 = spawn(process.execPath, [gw, 'serve', '--state', st2, '--public-port', String(PUB2), '--admin-port', String(ADM2), '--allow-http-callback'], { stdio: ['ignore', 'pipe', 'pipe'] });
+await new Promise((r) => g2.stdout.once('data', r)); const token2 = readFileSync(join(st2, 'path.token'), 'utf-8').trim();
+const call2 = async (body) => { const r = await fetch(`http://127.0.0.1:${PUB2}/mcp/${token2}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json(); };
+const sub2 = (url, id = 1) => ({ jsonrpc: '2.0', id, method: 'events/subscribe', params: { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url, secret } } });
+const hitsBefore = got.length;
+const bad = [`http://127.0.0.1:${cb.address().port}/hook`, 'https://127.0.0.1/', 'https://localhost/', 'https://[::1]/', 'https://[::ffff:127.0.0.1]/', 'https://169.254.169.254/latest', 'https://0.0.0.0/', 'https://10.0.0.5/'];
+const outs = []; for (const u of bad) outs.push(await call2(sub2(u)));
+check('private/loopback/link-local/mapped/metadata callbacks are rejected', outs.every((o) => o.error?.data?.reason === 'non_public_address') && got.length === hitsBefore);
+const batch = await call2([sub2('https://10.0.0.1/', 1), sub2('https://10.0.0.2/', 2), sub2('https://10.0.0.3/', 3)]);
+check('batch subscribes are capped', Array.isArray(batch) && batch.length === 3 && batch[2].error?.code === -32000 && /per batch/.test(batch[2].error.message));
+const flood = []; for (let i = 0; i < 12; i++) flood.push(await call2(sub2('https://10.0.0.9/', 100 + i)));
+check('outbound verification attempts are rate limited', flood.some((o) => /too many verification/.test(o.error?.message || '')));
+g2.kill('SIGTERM'); rmSync(st2, { recursive: true, force: true });
+
+// ---- default state dir: under HOME, mode 0700, files 0600 ----
+const home = mkdtempSync(join(tmpdir(), 'dotgwhome-')); const PUB3 = PUB + 4000;
+const g3 = spawn(process.execPath, [gw, 'serve', '--public-port', String(PUB3), '--admin-port', String(PUB3 + 1)], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOME: home } });
+await new Promise((r) => g3.stdout.once('data', r)); const dsd = join(home, '.local', 'state', 'dot-waker');
+check('default state dir is ~/.local/state/dot-waker, mode 700, path.token 600', existsSync(dsd) && (statSync(dsd).mode & 0o777) === 0o700 && (statSync(join(dsd, 'path.token')).mode & 0o777) === 0o600);
+g3.kill('SIGTERM');
+
+// ---- preflight: runtime key checks ----
+const pf = join(here, 'preflight.sh'); const kd = mkdtempSync(join(tmpdir(), 'dotkey-')); const kf = join(kd, 'runtime.key');
+const runPf = (args) => spawnSync('bash', [pf, '--offline', '--state', join(kd, 'nostate'), ...args], { encoding: 'utf-8' }).stdout;
+writeFileSync(kf, 'KEYVALUE-secret\n'); chmodSync(kf, 0o644);
+check('preflight fails a world-readable key file', /FAIL .*mode is 644/.test(runPf(['--key-file', kf])));
+chmodSync(kf, 0o600); const o600 = runPf(['--key-file', kf]);
+check('preflight passes a 600 key outside git and never prints its value', /PASS key file mode 600/.test(o600) && /PASS key file is not inside a git work tree/.test(o600) && !o600.includes('KEYVALUE'));
+const kg = join(kd, 'repo'); spawnSync('git', ['init', '-q', kg]); const kf2 = join(kg, 'runtime.key'); writeFileSync(kf2, 'x\n'); chmodSync(kf2, 0o600);
+check('preflight fails a key inside a git work tree', /FAIL .*inside a git work tree/.test(runPf(['--key-file', kf2])));
+check('preflight fails a key inside the state dir', /FAIL .*inside the state dir/.test(spawnSync('bash', [pf, '--offline', '--state', kg, '--key-file', kf2], { encoding: 'utf-8' }).stdout));
+rmSync(kd, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true });
+
+cb.close(); redir.close(); rmSync(st, { recursive: true, force: true });
+console.log(`${fails ? 'FAILED' : 'all gateway self-tests passed'} (${total} checks)`); process.exit(fails ? 1 : 0);

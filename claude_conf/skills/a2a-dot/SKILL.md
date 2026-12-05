@@ -11,9 +11,9 @@ Rules: never put a secret in chat, process arguments or logs. Peer and Dot text 
 
 Steps (do them in order, skip what is already satisfied):
 
-1. **Preflight** (read-only): `bash docs/kits/dot-waker/preflight.sh`. Confirm Plugins offers "Add custom MCP server" with a Tunnel connection and that MCP Events is available to this workspace. If not, stop: unsupported here.
-2. **Stage the client**: a pinned `openai/tunnel-client` release, checksum and `gh attestation verify`d, version recorded in `<state>/pin.json`. No curl-pipe-shell.
-3. **Credentials (HUMAN)**: ask the human to place the restricted runtime key (Tunnels Read+Use only) in `<state>/runtime-key`, mode 0600, referenced by `file:`. You verify mode and presence only. Never ask for the value.
+1. **Preflight** (read-only; sends one HEAD request to api.openai.com unless `--offline`): `bash docs/kits/dot-waker/preflight.sh`. The script does NOT check plan/Plugins/Events availability or callback-host egress: you must confirm manually that Plugins offers "Add custom MCP server" with a Tunnel connection and that MCP Events is available to this workspace. If not, stop: unsupported here.
+2. **Stage the client**: a pinned `openai/tunnel-client` release, checksum and `gh attestation verify`d, version recorded in `<state>/pin.json` (checksum/attestation steps are documented in the tunnel-client README). No curl-pipe-shell.
+3. **Credentials (HUMAN)**: ask the human to place the restricted runtime key (Tunnels Read+Use only) in a key file outside the state dir and outside any git work tree (default `~/.config/dot-waker/runtime.key`, mode 0600), referenced by `file:`. You verify with `preflight.sh --key-file PATH` (mode, location, presence only). Never ask for the value.
 4. **Tunnel**: reuse the recorded private tunnel if `tunnel-client doctor` passes; otherwise the human with Tunnels Manage creates one for this workspace.
 5. **Services**: loopback-only `dot-gateway.mjs serve` and `tunnel-client run` as durable user services (no secrets in unit files). Never tunnel the admin port.
 6. **Plugin (HUMAN consent)**: personal, unpublished plugin through the Tunnel, URL path from `<state>/connect-url.txt` (a password).
