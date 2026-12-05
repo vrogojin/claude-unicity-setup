@@ -272,6 +272,16 @@ if (!buf.includes('ACK ${id}')) process.exit(4); writeFileSync(${JSON.stringify(
   let n = 0; const res = await sendOutboxRecord({ inbox: ib, store: { markRecipient() {} }, o, helper, identityFile: join(D, 'x'), relays: ['ws://fake'], gate: () => ++n < 2, send: (a) => relaySend({ ...a, timeoutMs: 8000 }) });
   const after = ib.outboxGet(oid); assert.equal(after.state, 'pending'); assert.equal(after.attempts || 0, 0); assert.equal(after.lastError, 'binding_held'); assert.ok(!after.claimToken); assert.equal(existsSync(pubfile), false); assert.equal(res.relayAccepted, false); assert.equal(res.error, 'binding_held');
 });
+await t('4b: a revoke DURING the persistence callback (outbox lock wait) is seen: no ACK, nothing published, held for the binding', async () => {
+  const { relaySend } = await import('../lib/a2a-thread-runtime.mjs');
+  const D = mkdtempSync(join(TMP, 'rs2-')); const id = 'e'.repeat(64); const pubfile = join(D, 'published');
+  const helper = fakeHelper(D, 'helper.mjs', `import { readFileSync, writeFileSync, createReadStream } from 'node:fs'; readFileSync(0);
+process.stderr.write('[h] A2A_PUBLISHING ${id} ws://fake\\n'); const buf = await new Promise((r) => { let b = ''; const s = createReadStream(null, { fd: 3 }); s.on('data', (d) => { b += d; }); s.on('end', () => r(b)); s.on('error', () => r(b)); });
+if (!buf.includes('ACK ${id}')) process.exit(4); writeFileSync(${JSON.stringify(pubfile)}, '1'); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', event_id: '${id}', relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true }));`);
+  let revoked = false;
+  const r = await relaySend({ helper, identityFile: join(D, 'x'), relays: ['ws://fake', 'ws://fake2'], to: 'b'.repeat(64), body: '{}', timeoutMs: 8000, gate: () => !revoked, onAttempt: () => { revoked = true; return true; } });
+  assert.equal(r.ok, false); assert.equal(r.bindingHeld, true); assert.equal(r.error, 'binding_held'); assert.equal(existsSync(pubfile), false, 'the ACK was withheld: nothing published');
+});
 await t('3: reply started BEFORE a rebind and fed stdin AFTER it is refused: no answer recorded (a previous owner\'s answer is refused by recovery)', async () => {
   const SESS = join(TMP, 'sessions-3'); mkdirSync(SESS, { recursive: true }); const sleeper = spawn('sleep', ['120'], { stdio: 'ignore' });
   const putS = (pid, sessionId, name) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: WS1, kind: 'interactive' }));
