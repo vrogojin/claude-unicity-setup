@@ -581,5 +581,45 @@ await t('pump: a hold that came back unchanged (a live sender owns the record) s
   const r = P.ib.outboxGet(oid); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, live.claimToken);
 });
 
+console.log('\n-- review round 5: binding re-check after dispatch persistence, unowned sessions, malformed replaced marker --');
+{
+  const BID = 'c'.repeat(64);
+  const bindFile = (P) => join(P.project, '.claude/agent/binding.json');
+  const setBinding = (P, o) => writeFileSync(bindFile(P), JSON.stringify({ id: BID, state: 'active', epoch: 1, native_ref: 'native-A', adapter: 'claude-headless', ...o }));
+  await t('R5-A: a revoke that lands INSIDE the dispatch persistence (record-lock wait) never reaches the harness; the record returns to queued WITHOUT counting a dispatch attempt', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('ra1', 'hi'));
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+    const orig = w.ib.update.bind(w.ib); let revoked = false;
+    w.ib.update = (rid, fn, o) => { const r = orig(rid, fn, o); if (!revoked && r && r.attempts && r.attempts.dispatch === 1 && r.execSession) { revoked = true; setBinding(P, { state: 'revoked', epoch: 2 }); } return r; };   // revoke inside the wait
+    await w.drain(); w.ib.update = orig;
+    assert.ok(revoked, 'the revoke was injected inside the dispatch update'); assert.equal(P.invokes(), 0, 'the harness never saw the message');
+    const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0, 'a refused dispatch is not an attempt'); assert.ok(!r.execSession && !r.claim && !r.stages.dispatched, 'rolled back to its prior pending state');
+    setBinding(P, { state: 'active', epoch: 3 }); P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; });
+    await w.drain(); await w.pump(); w.stop();
+    assert.equal(P.invokes(), 1, 'dispatched exactly once after the binding is active again'); assert.equal(P.ib.get(id).attempts.dispatch, 1);
+  });
+  await t('R5-B: a harness-session record WITHOUT the `bound` stamp is never resumed by an owned binding (fresh session + durable replacement marker); a legacy root still resumes it', async () => {
+    const OLD = '33333333-3333-4333-8333-333333333333';
+    const P = mkProject(); P.ctl({}); setBinding(P, { native_ref: 'native-B', epoch: 2 }); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // A's conversation, never stamped
+    const id = queue(P, 1, env('rb1', 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');   // an orphan with no execSession
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); let captured = null; w.recover = async function () { captured = this.replacedMark; return false; };
+    await w.start(); w.stop();
+    const cur = P.ib.sessionGet('a2a-test'); assert.notEqual(cur.sessionId, OLD, 'A\'s conversation is not resumed'); assert.equal(cur.bound.native_ref, 'native-B'); assert.equal(captured && captured.reason, 'harness_session_unbound_unknown'); assert.ok(cur.replaced, 'marker durable in the same write');
+    const L = mkProject(); L.ctl({}); L.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // legacy root: no binding.json
+    const wl = new Worker({ project: L.project, cfg: loadWakeConfig(L.project).cfg, log: () => {} }); await wl.start(); wl.stop();
+    assert.equal(L.ib.sessionGet('a2a-test').sessionId, OLD, 'legacy root: resumed as before');
+    const M = mkProject(); M.ctl({}); setBinding(M, { native_ref: 'native-B', epoch: 2 }); M.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true, bound: 'garbage' });
+    const wm = new Worker({ project: M.project, cfg: loadWakeConfig(M.project).cfg, log: () => {} }); await wm.start(); wm.stop(); assert.notEqual(M.ib.sessionGet('a2a-test').sessionId, OLD, 'a malformed bound stamp is not an ownership proof');
+  });
+  await t('R5-F: ANY `replaced` value (even malformed) is an outstanding marker: never stripped silently', async () => {
+    for (const bad of ['garbage', 7, [], null, { at: 5 }]) {
+      const P = mkProject(); P.ctl({}); setBinding(P, {}); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '44444444-4444-4444-8444-444444444444', created: true, bound: { id: BID, native_ref: 'native-A' }, replaced: bad });
+      const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); let captured; w.recover = async function () { captured = this.replacedMark; return false; };
+      await w.start(); w.stop();
+      assert.ok(captured && typeof captured === 'object', `marker kept for ${JSON.stringify(bad)}`); assert.ok(P.ib.sessionGet('a2a-test').replaced, 'and re-stamped durably');
+    }
+  });
+}
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

@@ -438,5 +438,102 @@ await t('R4-7: a stale previous-owner answer never stops the window-close tombst
   assert.ok(readdirSync(join(inboxRoot, 'session-answers')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator');
 });
 
+console.log('== review round 5 ==');
+const sleepT = (ms) => new Promise((r) => setTimeout(r, ms));
+const R5HELD = (execs) => (gate) => ({
+  name: 'r5', async submit(a, ctx) { if (gate) await gate; if (ctx && typeof ctx.holds === 'function' && !ctx.holds()) return { accepted: false, error: 'claim_lost' }; execs.push(a.delivery_ref); return { accepted: true, native_turn_ref: `turn-${execs.length}` }; },
+  status() { return { status: 'unknown' }; }, async reconcile(a) { return execs.includes(a.delivery_ref) ? { result: 'found', native_turn_ref: 'turn-1' } : { result: 'absent' }; },
+  capabilities() { return { wake_loaded: 'yes', wake_busy: 'no', wake_unloaded: 'yes', wake_app_closed: 'no' }; },
+});
+await t('R5-G: a holder paused in submit past its lease loses the claim: at most ONE harness execution, the new owner\'s record is intact, the resumed holder submits/overwrites nothing', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const f = join(TMP, 'g-fence.json'); const D = '1'.repeat(64);
+  const sA = fileState(f, { liveHolderStaleMs: 200, heartbeatMs: 3600000 }); const sB = fileState(f, { liveHolderStaleMs: 200 });   // A's event loop is "frozen": no heartbeat
+  const execs = []; let release; const gate = new Promise((r) => { release = r; });
+  const pA = durableSubmit(R5HELD(execs)(gate), { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, sA); await sleepT(60);
+  const rB = await durableSubmit(R5HELD(execs)(null), { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, sB);
+  assert.ok(['accepted', 'adopted-resubmit'].includes(rB.outcome), `B ran it: ${JSON.stringify(rB)}`); assert.equal(execs.length, 1);
+  release(); const rA = await pA;
+  assert.equal(rA.outcome, 'ambiguous', `the resumed holder reports ambiguous: ${JSON.stringify(rA)}`); assert.match(rA.reason, /claim lost/);
+  assert.equal(execs.length, 1, 'at most one harness execution'); const rec = JSON.parse(readFileSync(f, 'utf-8'))[D]; assert.equal(rec.state, 'accepted'); assert.equal(rec.native_turn_ref, 'turn-1', 'B\'s record intact');
+});
+await t('R5-G: a LIVE holder with a fresh heartbeat is never stolen while its submit runs; a contender waits and then sees a duplicate', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const f = join(TMP, 'g-heartbeat.json'); const D = '2'.repeat(64);
+  const sA = fileState(f, { liveHolderStaleMs: 400, heartbeatMs: 100 }); const sB = fileState(f, { liveHolderStaleMs: 400 });
+  const execs = []; const slow = { ...R5HELD(execs)(null), async submit(a, ctx) { await sleepT(1300); if (ctx && !ctx.holds()) return { accepted: false, error: 'claim_lost' }; execs.push(a.delivery_ref); return { accepted: true, native_turn_ref: 'turn-1' }; } };
+  const pA = durableSubmit(slow, { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, sA); await sleepT(50);
+  const rB = await durableSubmit(R5HELD(execs)(null), { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, sB); const rA = await pA;
+  assert.equal(rA.outcome, 'accepted'); assert.equal(rB.duplicate, true, `contender saw the finished record: ${JSON.stringify(rB)}`); assert.equal(execs.length, 1);
+});
+await t('R5-G: the default claim lease exceeds the shim submit timeout', async () => {
+  const { DEFAULT_CLAIM_LEASE_MS, SHIM_DEFAULT_TIMEOUT_MS } = await import('../lib/a2a-adapter-contract.mjs'); assert.ok(DEFAULT_CLAIM_LEASE_MS > SHIM_DEFAULT_TIMEOUT_MS);
+});
+await t('R5-J: a claim whose PID looks alive (reused pid, no start token) is stolen only after the bounded no-heartbeat window; a renewing one never is; other hosts by lease expiry', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const { bootId, pidNs } = await import('../lib/a2a-inbox.mjs'); const { createHash } = await import('node:crypto'); const { hostname } = await import('node:os');
+  const f = join(TMP, 'j-reuse.json'); const D = '3'.repeat(64); const s = fileState(f, { liveHolderStaleMs: 300 });
+  const cp = join(TMP, `.j-reuse.json.claim.${createHash('sha256').update(D).digest('hex').slice(0, 32)}`);
+  const mk = (o) => writeFileSync(cp, JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), pidns: pidNs(), st: null, token: 'reused', at: Date.now(), beat: 0, leaseMs: 1e9, ...o }));
+  mk({}); assert.equal((await s.claim(D, { waitMs: 120 })).ok, false, 'inside the bound: not stolen');
+  const c = await s.claim(D, { waitMs: 1500 }); assert.equal(c.ok, true, 'beyond the bound with no heartbeat: stolen (a delivery cannot block forever)'); c.release();
+  let n = 0; mk({ token: 'renewing' }); const iv = setInterval(() => mk({ token: 'renewing', beat: ++n }), 80);   // a live holder renewing
+  assert.equal((await s.claim(D, { waitMs: 900 })).ok, false, 'a fresh heartbeat is never stolen'); clearInterval(iv); rmSync(cp, { force: true });
+  mk({ host: 'some-other-host', at: Date.now(), leaseMs: 300 }); assert.equal((await s.claim(D, { waitMs: 100 })).ok, false, 'another host: fresh renewal, not stolen');
+  mk({ host: 'some-other-host', at: Date.now() - 5000, leaseMs: 300 }); const c2 = await s.claim(D, { waitMs: 200 }); assert.equal(c2.ok, true, 'another host: lease expired since the last renewal'); c2.release();
+});
+await t('R5-I: an ACCEPTED record without a turn ref or queue receipt (and any malformed record) fails closed with E_STATE_CORRUPT, never suppresses delivery', async () => {
+  const { fileState, durableStateProblem } = await import('../lib/a2a-adapter-contract.mjs'); const D = '4'.repeat(64);
+  assert.ok(durableStateProblem({ [D]: { state: 'accepted' } }), 'file validator'); assert.ok(durableStateProblem({ [D]: { state: 'accepted', native_turn_ref: '' } }));
+  assert.equal(durableStateProblem({ [D]: { state: 'accepted', queue_receipt: 'q1' } }), null);
+  const f = join(TMP, 'i-bad.json'); writeFileSync(f, JSON.stringify({ [D]: { state: 'accepted' } }));
+  await assert.rejects(durableSubmit(new FakeAdapterHarness(), { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, fileState(f)), (e) => e.code === 'E_STATE_CORRUPT');
+  const mem = { o: { [D]: { state: 'accepted' } }, load() { return this.o; }, save(o) { this.o = o; } }; const h = new FakeAdapterHarness();   // a plain {load,save} state has no file validator
+  await assert.rejects(durableSubmit(h, { identity: ID, delivery_ref: D, prompt_ref: '/tmp/p.txt' }, mem), (e) => e.code === 'E_STATE_CORRUPT'); assert.equal(h.submitCalls, 0);
+  await assert.rejects(durableObserve(h, { identity: ID, delivery_ref: D }, mem), (e) => e.code === 'E_STATE_CORRUPT');
+});
+await t('R5-H: public reconcile(M) while submit(M) is in flight never deletes the intent (unknown, never absent); a lost response after harness accept leaves the unresolved record and a restarted shim adopts, never re-runs', async () => {
+  const executed = new Set(); let runs = 0; let release; const gate = new Promise((r) => { release = r; }); let lose = false;
+  const fake = { name: 'r5', async provision() { return { sessionId: 's1' }; }, async runTurn({ msgId, session }) { await gate; runs++; executed.add(msgId); if (lose) throw new Error('response lost'); return { status: 'completed', turnId: `t-${msgId.slice(0, 4)}`, text: 'ok', startedAt: new Date().toISOString(), session }; },
+    async reconcile({ msgId }) { return executed.has(msgId) ? { found: true, completed: true, turnId: `t-${msgId.slice(0, 4)}` } : { found: false, verified: true }; } };
+  const pf = join(TMP, 'h-prompt.txt'); writeFileSync(pf, 'hello'); let saved = null; const state = { load: () => saved, save: (o) => { saved = JSON.parse(JSON.stringify(o)); } };
+  const mkShim = () => legacyShim(fake, { readFile: (p) => readFileSync(p, 'utf-8'), markerFor, identity: ID, state, nativeRef: 'native-A' }); const M = MSG(77); const a = { identity: ID, delivery_ref: M, prompt_ref: pf };
+  const shim = mkShim(); const sub = shim.submit(a); await sleepT(40);
+  const rc = await shim.reconcile({ identity: ID, delivery_ref: M }); assert.equal(rc.result, 'unknown', 'a submit is in flight: absence is unprovable'); assert.ok(saved.unresolved[M], 'the intent was not deleted by the public reconcile');
+  lose = true; release(); await assert.rejects(sub, /response lost/); assert.equal(runs, 1); assert.ok(saved.unresolved[M], 'lost response after accept: the unresolved record remains');
+  const restarted = mkShim(); const r2 = await restarted.submit(a); assert.equal(r2.accepted, true, 'restarted shim reconciles first and adopts'); assert.equal(runs, 1, 'NEVER a second execution');
+});
+await t('R5-C: ONE canonical binding validator: an incomplete binding is corrupt for bindingOf, bindingGate, ownerMismatch, quarantine and the session adapter (never a quarantine; held)', async () => {
+  const { bindingOf, bindingGate } = await import('../lib/a2a-identity.mjs'); const { ownerMismatch, staleOwnerAnswer, quarantineStaleAnswer } = await import('../lib/a2a-bridge-lib.mjs');
+  const proj = join(TMP, 'c-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); const bf = join(proj, '.claude/agent/binding.json'); const af = join(TMP, 'c-answer.json'); writeFileSync(af, JSON.stringify({ text: 'x', owner: 'A' }));
+  const bad = [{ state: 'active', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', epoch: 'x', native_ref: 'B' }, { id: 'b'.repeat(64), state: 'active', epoch: 2 }, [], 'x'];
+  for (const b of bad) {
+    writeFileSync(bf, JSON.stringify(b)); assert.equal(bindingOf(proj).corrupt, true, JSON.stringify(b)); assert.equal(bindingGate(proj, null).reason, 'binding_corrupt');
+    assert.equal(ownerMismatch(proj, { owner: 'A' }), false); assert.equal(staleOwnerAnswer(proj, { owner: 'A' }), true, 'readers ignore it (held)'); assert.equal(quarantineStaleAnswer(af, proj), false); assert.equal(existsSync(af), true, 'never moved');
+  }
+  writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 1, native_ref: 'B' })); assert.equal(bindingOf(proj).corrupt, undefined);
+});
+await t('R5-D: window close ALWAYS records "closed", even when the binding is released/revoked and the stale answer cannot be moved: a later owner\'s reply is refused, never ok-but-unsent', async () => {
+  const { closeAnswerWindow, publishAnswerOnce, answerWindowClosed, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
+  for (const state of ['released', 'revoked']) {
+    const proj = join(TMP, `d-${state}`); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true }); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(5)}.json`); const bf = join(proj, '.claude/agent/binding.json');
+    writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state, epoch: 2, native_ref: 'native-B' })); writeFileSync(af, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1 }));
+    assert.equal(closeAnswerWindow(af, proj), false); assert.equal(answerWindowClosed(af), true, `${state}: closed marker written`); assert.equal(existsSync(af), true, 'the answer was NOT moved (binding not active: nothing proven)');
+    writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' }));   // a new owner attaches
+    assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B', owner: 'native-B', epoch: 3 })), false, `${state}: the new owner's late reply is refused`);
+    assert.equal(JSON.parse(readFileSync(af, 'utf-8')).owner, 'native-A', 'nothing was overwritten');
+  }
+  const proj = join(TMP, 'd-none'); mkdirSync(join(proj, '.claude/agent/a2a/session-answers'), { recursive: true }); const af = join(proj, '.claude/agent/a2a/session-answers', `${MSG(6)}.json`);
+  writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: 'native-B' }));
+  assert.equal(closeAnswerWindow(af, proj), true); assert.equal(answerKind(af, proj), 'tombstone', 'no answer file: the tombstone is written whatever the binding state');
+  assert.equal(publishAnswerOnce(af, proj, '{"text":"late"}'), false);
+});
+await t('R5-E: quarantine/answer-lock errors (missing ctx.project, 5 s lock timeout) never escape runTurn: spawn_failed with a clear message', async () => {
+  const { withAnswerLock } = await import('../lib/a2a-bridge-lib.mjs'); process.env.A2A_BRIDGE_DIR = join(TMP, 'e-bridge');
+  const proj = join(TMP, 'e-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true });
+  const noCtx = new SessionAdapter({}, proj, { selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
+  const r1 = await noCtx.runTurn({ prompt: 'hi', msgId: MSG(8), meta: {} }); assert.equal(r1.status, 'spawn_failed'); assert.match(r1.error, /answer slot/);
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') }); let pr;
+  withAnswerLock(proj, join(inboxRoot, 'session-answers', `${MSG(9)}.json`), () => { pr = ad.runTurn({ prompt: 'hi', msgId: MSG(9), meta: {} }); });   // the lock is held by US while runTurn tries to take it
+  const r2 = await pr; assert.equal(r2.status, 'spawn_failed'); assert.match(r2.error, /answer slot.*lock timeout/);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
