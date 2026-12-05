@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **A2A per-session identities** ([`docs/a2a-identity-model.md`](docs/a2a-identity-model.md)): `a2a.sh identity create|attach|fork|show|list|release|revoke|root` (`lib/a2a-identity.mjs`, `hooks/a2a-identity.sh`). One NEW keypair per new session in a self-contained profile (`~/.unicity-a2a/identities/<id8>/`, usable as `--project`); attach refuses when continuity cannot be proven unless `--confirm-rebind`; fork always mints a new ID; legacy project identities stay untouched and read-only. The bridge never supervises or delivers for a released/revoked/mismatched binding. Test: `test/a2a-identity-cli.test.mjs`.
+
 * **Fix: A2A DMs were reported "sent" without relay acceptance.** `send-dm` used `NostrClient.sendPrivateMessage`, whose `broadcastEvent` resolves successfully after 5 s even when no relay `OK` arrives, and it discarded the OK/reject text.
   Now the helper publishes the exact gift wrap itself and reports `outcome` `accepted` (OK true for that event id, or that id read back) / `rejected` (OK false + reason, exit 3) / `unknown` (timeout, no OK, wrong-id OK, closed; exit 2) with `event_id`, `relay`, `ts`; confirmation is no longer optional.
   NIP-42 AUTH challenges are answered. The outbox records per-attempt `eventId/relay/ts/outcome` (never bodies) and re-checks an ambiguous attempt by event id before re-publishing; the shell callers say "submitted, relay NOT confirmed" vs "REJECTED". New `relay-has` helper command; new tests `test/a2a-relay-ack.test.mjs`, `test/a2a-dm-exit-codes.test.sh`; docs: `docs/a2a-wake.md` "Relay acknowledgement".

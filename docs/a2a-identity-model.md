@@ -1,6 +1,6 @@
 # A2A identity model: one Unicity ID per persistent session (v1 design)
 
-Status: design, owner decision 2026-12-05: **one ID per new session; legacy IDs are kept.** Agreed scope with the Codex/Unibro developer:
+Status: gap 1 (profiles, bindings, create/attach/fork/show/list/release/revoke/root) and the bridge gate are implemented (`lib/a2a-identity.mjs`); see Usage at the end. Design, owner decision 2026-12-05: **one ID per new session; legacy IDs are kept.** Agreed scope with the Codex/Unibro developer:
 direct messages and replies only; the recipient ID selects the session; the conversation (thread) ID is for history and reply
 correlation, never for wake routing; no subscriptions or thread fan-out in v1.
 
@@ -75,3 +75,18 @@ Adapters get opaque references, never message text on the command line; text is 
 5. Codex adapters (Unibro): CLI interactive/headless, local Desktop, Desktop Remote SSH, against the fixture.
 
 Out of scope for v1: Dots, managed cloud sessions, group fan-out, directories/roles, cross-host identity migration.
+
+## Usage (implemented)
+
+```
+a2a.sh identity create [--name N] [--register]       # inside the session; or --adapter A --native-ref R --workspace DIR
+a2a.sh identity attach [--id ID] [--confirm-rebind]
+a2a.sh identity fork   [--from ID] [--register]
+a2a.sh identity show|list|release|revoke|root
+```
+Layout: `~/.unicity-a2a/identities/<id8>/.claude/agent/{identity,config,daemon,a2a-wake,binding}.json` plus `a2a/` (0700/0600; `A2A_IDENTITY_ROOT` overrides);
+`.claude/hooks` is a symlink to the deployed hooks. `binding.json` is authoritative; `index.json` is a derived host-wide cache. `epoch` in the binding is the fencing
+counter (every change is a compare-and-set under one serialized lock, `Inbox.withLock`). `--register` runs `a2a-bridge.mjs register --project <state_root>` for
+claude-interactive; headless/Codex profiles enable the worker with `CLAUDE_PROJECT_DIR=<state_root> a2a-wake.sh enable`.
+The bridge skips a profile whose binding is not `active` and holds deliveries whose binding `native_ref` differs from the registered session.
+Limits: same-OS-user file permissions separate sessions, not hostile local processes; a new profile starts with an EMPTY peer registry (authorize peers per profile).
