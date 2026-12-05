@@ -3,7 +3,7 @@
 // No model, no public relay.
 //   node test/a2a-identity.test.mjs
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Bridge } from '../lib/a2a-bridge.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
 import { stateDirFor } from '../lib/sphere-daemon.mjs';
+import { bindingGate } from '../lib/a2a-identity.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const ROOT = mkdtempSync(join(tmpdir(), 'a2a-identity-iso-'));
@@ -112,7 +113,7 @@ await t('resume A (attach by native ref) keeps its ID and the next DM wakes the 
 let F;
 await t('fork A gives a NEW ID; A keeps its binding; a DM to the fork never reaches A or B', async () => {
   const before = readFileSync(join(A.state_root, '.claude/agent/binding.json'), 'utf-8'); const aTurns = A.turns().length; const bTurns = B.turns().length;
-  F = okj(idcli(['fork', '--from', A.id.slice(0, 8), '--adapter', 'claude-headless', '--native-ref', 'native-A-fork', '--workspace', join(ROOT, 'ws-prof-a')]));
+  F = okj(idcli(['fork', '--from', A.id.slice(0, 8), '--operator', '--adapter', 'claude-headless', '--native-ref', 'native-A-fork', '--workspace', join(ROOT, 'ws-prof-a')]));
   assert.notEqual(F.id, A.id); assert.equal(F.forked_from, A.id); assert.equal(readFileSync(join(A.state_root, '.claude/agent/binding.json'), 'utf-8'), before);
   assert.equal(sendTo(F.id, 'msg-for-fork').status, 0); await sleep(6000);
   assert.equal(A.turns().length, aTurns); assert.equal(B.turns().length, bTurns); assert.equal(textSeen(A, 'msg-for-fork') + textSeen(B, 'msg-for-fork'), 0);
@@ -128,8 +129,43 @@ await t('session A cannot resolve B (root/show/release) and gets the same answer
   assert.equal(idcli(['root', ...asA]).stdout.trim(), A.state_root);
 });
 await t('the profile directories are 0700 and the other profile\'s key never appears in A\'s state', () => {
-  const kb = JSON.parse(readFileSync(join(B.state_root, '.claude/agent/identity.json'), 'utf-8')); const blob = (d) => execFileSync('grep', ['-rl', kb.nsec, d], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  let leaked = ''; try { leaked = blob(A.state_root); } catch { leaked = ''; } assert.equal(leaked, '');
+  const kb = JSON.parse(readFileSync(join(B.state_root, '.claude/agent/identity.json'), 'utf-8'));
+  // in-process search (the secret never appears in any argv): B's key material must not occur in ANY file under A's state root
+  const secrets = [kb.nsec, kb.mnemonic, kb.private_key].filter((x) => typeof x === 'string' && x.length >= 16); assert.ok(secrets.length >= 1, 'B has key material to look for');
+  const walk = (d) => { const out = []; for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) out.push(...walk(p)); else if (e.isFile()) out.push(p); } return out; };
+  const files = walk(A.state_root); assert.ok(files.length > 3);
+  for (const f of files) { const txt = readFileSync(f, 'utf-8'); for (const sec of secrets) assert.ok(!txt.includes(sec), `B's key material leaked into ${f.replace(A.state_root, '<A>')}`); }
+});
+
+console.log('\n-- release/revoke is enforced by the standalone worker and the daemon (not only by the bridge) --');
+const C = mkProfile('prof-c', 'native-C'); const wsC = join(ROOT, 'ws-prof-c');
+const reattachC = () => okj(idcli(['attach', '--id', C.id, '--adapter', 'claude-headless', '--native-ref', 'native-C', '--workspace', wsC, '--operator', '--confirm-rebind']));
+const quiet = async (ms) => { await sleep(ms); };
+await t('worker: revoked binding => a queued message is NOT dispatched, no outbound is sent, both stay durable; resumes when re-attached', async () => {
+  const mid = 'f'.repeat(63) + '1'; const obId = 'ab'.repeat(16);
+  C.ib().put({ id: mid, type: 'dm', from: SENDER.hex, to: C.hex, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'envC1', correlationId: 'convC', receipts: false, text: 'held-by-binding' }), wrap_created_at: 1 }, { route: 'live' });
+  C.ib().stage(mid, 'classified'); C.ib().stage(mid, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false } });
+  C.ib().outboxPut({ id: obId, kind: 'plain-msg', to: SENDER.hex, convId: 'convC', msgId: mid, body: JSON.stringify({ text: 'out-held-by-binding' }) });
+  assert.equal(okj(idcli(['revoke', '--id', C.id, '--operator'])).state, 'revoked');
+  start(C, 'worker'); await quiet(8000);
+  assert.equal(C.turns().length, 0, 'no turn was started for a revoked identity'); assert.equal(C.ib().get(mid).state, 'queued', 'the message stays pending (durable)');
+  const ob = C.ib().outboxGet(obId); assert.equal(ob.state, 'pending'); assert.equal(ob.attempts, 0, 'no outbound send was attempted'); assert.ok(!ob.claimToken);
+  const st = JSON.parse(readFileSync(join(inboxRootFor(C.state_root), 'worker-status.json'), 'utf-8')); assert.ok(JSON.stringify(st).includes('binding_revoked'), 'the hold is visible in the worker status');
+  reattachC(); await waitFor(() => textSeen(C, 'held-by-binding') === 1, 40000); assert.equal(textSeen(C, 'held-by-binding'), 1);
+});
+await t('daemon: a revoked binding => the next DM is neither persisted nor acknowledged and no turn starts; after re-attach + restart it arrives exactly once', async () => {
+  const n0 = C.ib().list().length; assert.equal(okj(idcli(['revoke', '--id', C.id, '--operator'])).state, 'revoked');
+  start(C, 'daemon'); await sleep(3500);
+  assert.equal(sendTo(C.hex, 'daemon-held-text').status, 0); await quiet(8000);
+  assert.equal(recsWith(C, 'daemon-held-text').length, 0, 'nothing persisted while revoked'); assert.equal(C.ib().list().length, n0); assert.equal(textSeen(C, 'daemon-held-text'), 0);
+  reattachC(); await stop(C, 'daemon'); start(C, 'daemon');
+  await waitFor(() => textSeen(C, 'daemon-held-text') === 1, 60000); await sleep(2500); assert.equal(textSeen(C, 'daemon-held-text'), 1); assert.equal(recsWith(C, 'daemon-held-text').length, 1);
+});
+await t('worker: a rebind of the identity to ANOTHER native session stops this worker\'s dispatch (restart required); legacy roots are unaffected', async () => {
+  okj(idcli(['attach', '--id', C.id, '--adapter', 'claude-headless', '--native-ref', 'native-C-other', '--workspace', wsC, '--operator', '--confirm-rebind']));
+  const before = C.turns().length; assert.equal(sendTo(C.hex, 'after-rebind-text').status, 0); await quiet(9000);
+  assert.equal(C.turns().length, before, 'the old worker no longer dispatches for a rebound identity'); assert.equal(textSeen(C, 'after-rebind-text'), 0);
+  const L = join(ROOT, 'legacy-root'); mkdirSync(join(L, '.claude/agent'), { recursive: true }); assert.deepEqual(bindingGate(L, null), { ok: true, pin: null }, 'no binding.json => legacy behaviour');
 });
 
 console.log('\n-- revoked / unknown / mismatched binding never falls back --');
@@ -152,7 +188,7 @@ await t('bridge: revoked binding holds the delivery (nothing sent to ANY session
   const dB = (queueRec(B, 1), mk(1, B.hex, B.state_root));
   await br.deliver(dB); let cur = store.getDelivery(dB.key); assert.equal(cur.state, 'pending'); assert.equal(cur.waitingFor, 'binding_session_mismatch'); assert.equal(sentTo(), 0, 'nothing was sent to the live session');
   // revoke B: still held, still nothing sent
-  okj(idcli(['revoke', '--id', B.id])); await br.deliver(store.getDelivery(dB.key)); cur = store.getDelivery(dB.key); assert.equal(cur.waitingFor, 'binding_revoked'); assert.equal(sentTo(), 0);
+  okj(idcli(['revoke', '--id', B.id, '--operator'])); await br.deliver(store.getDelivery(dB.key)); cur = store.getDelivery(dB.key); assert.equal(cur.waitingFor, 'binding_revoked'); assert.equal(sentTo(), 0);
   // unknown pubkey (no registry entry): held as not_registered, never routed
   const U = 'e'.repeat(64); const dU = mk(2, U, A.state_root); await br.deliver(dU); cur = store.getDelivery(dU.key); assert.equal(cur.state, 'pending'); assert.equal(sentTo(), 0);
   // A (bound to native-A, registered to native-A) IS delivered, to session-A only

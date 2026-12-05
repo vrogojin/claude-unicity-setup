@@ -82,34 +82,60 @@ Out of scope for v1: Dots, managed cloud sessions, group fan-out, directories/ro
 a2a.sh identity create [--name N] [--register]       # inside the session; or --adapter A --native-ref R --workspace DIR
 a2a.sh identity attach [--id ID] [--confirm-rebind]
 a2a.sh identity fork   [--from ID] [--register]
-a2a.sh identity show|list|release|revoke|root
+a2a.sh identity show|list|release|root
+a2a.sh identity revoke --id ID                        # the owner session, or --operator
+a2a.sh identity attach --id ID --operator --confirm-rebind   # rebind to another native session / re-attach a revoked ID (same-user local operator decision)
 ```
 Layout: `~/.unicity-a2a/identities/<id8>/.claude/agent/{identity,config,daemon,a2a-wake,binding}.json` plus `a2a/` (0700/0600; `A2A_IDENTITY_ROOT` overrides);
 `.claude/hooks` is a symlink to the deployed hooks. `binding.json` is authoritative; `index.json` is a derived host-wide cache. `epoch` in the binding is the fencing
-counter (every change is a compare-and-set under one serialized lock, `Inbox.withLock`). `--register` runs `a2a-bridge.mjs register --project <state_root>` for
+counter: every change takes the one serialized lock (`Inbox.withLock`), RE-READS the binding under it, re-validates ownership, state, continuity and
+"one active ID per native session" there, and refuses (writing nothing) when the epoch/state the command observed has moved (a real compare-and-set; a delayed
+`release` can never release an identity another session owns by then, an `attach` racing a `revoke` never un-revokes). `--register` runs `a2a-bridge.mjs register --project <state_root>` for
 claude-interactive; headless/Codex profiles enable the worker with `CLAUDE_PROJECT_DIR=<state_root> a2a-wake.sh enable`.
-The bridge skips a profile whose binding is not `active` and holds deliveries whose binding `native_ref` differs from the registered session.
+**Who may do what (`--operator`).** Cross-identity operations are refused unless the caller session OWNS the ID (its native session ref equals the binding's) or passes
+`--operator`: `root|release|revoke|attach --id X`, `fork --from X`, rebinding an ID to a different native session, re-attaching a revoked ID (`--operator --confirm-rebind`),
+and the full view of `show --id X` / `list` (others get public facts only). A caller with no detectable session (plain shell, `--pid 1`, headless, Codex) and no `--operator` is
+treated as a stranger: there is NO "nobody detected, so allowed". A non-owner gets exactly the answer for an unknown id (including `fork --from`: unknown and not-yours are
+indistinguishable). `--operator` is same-OS-user LOCAL operator privilege, deliberately explicit and auditable; it is NOT an OS boundary: any process of the same user can pass it.
+One native session owns at most one ACTIVE ID (checked inside the lock by create and attach).
+
+**Enforcement is in every component, not only the bridge.** `bindingGate` (`lib/a2a-identity.mjs`) is consulted from disk before each action:
+* `a2a-worker.mjs`: before each dispatch (before claiming and again right before the harness sees the prompt) and before each outbound claim/send. A released, revoked, corrupt or missing
+  binding, or an epoch move to a DIFFERENT native session, holds everything (`degraded: binding_*` in `worker-status.json`); the inbound message stays `queued`, the outbox record stays
+  `pending`, nothing is dropped. Same-session release+attach re-pins and resumes; after a deliberate rebind restart the worker.
+* `sphere-daemon.mjs`: a non-active binding means no spool write, no seen-mark, no cursor advance and no hook; the relay keeps the backlog and a poll after re-attach delivers it once.
+* `a2a-session.mjs read|reply|ack`: the CURRENT binding must be active and owned by the calling session, on top of the bridge registration and the pointer recipient, so a session that lost
+  the ID by rebind can neither read nor answer an outstanding prompt. A rebind (`attach --operator --confirm-rebind`) also drops the old session's bridge registration; the bridge drops a stale one
+  it finds, and `a2a-bridge register` refuses a session that is not the binding's active owner.
+* The bridge skips a profile whose binding is not `active` and holds deliveries whose binding `native_ref` differs from the registered session.
+
+Creation mints the key under a private `.new-<pid>-<rand>` staging dir WITHOUT the global lock (key generation takes seconds); the lock is taken only to re-check and publish the dir. Abandoned staging dirs
+(owner pid dead, or older than an hour; they hold keys) are removed by the next create/list. A lock timeout (`A2A_IDENTITY_LOCK_TIMEOUT_MS`, default 15 s) fails with an actionable message (exit 3).
 Limits: same-OS-user file permissions separate sessions, not hostile local processes; a new profile starts with an EMPTY peer registry (authorize peers per profile).
 
 ## Adapter contract (implemented)
 
 `lib/a2a-adapter-contract.mjs` is the executable form of section 4: validators (`validateSubmitResult`, `validateStatusResult`, `validateReconcileResult`,
-`validateCapabilities`, `validateAdapter`), the retry policy `submitWithReconcile`, and `legacyShim(adapter, {readFile, markerFor})` that exposes the existing
-claude/codex/session adapters through it. Documented deviations/additions: `status` also has `queued` (accepted, not yet started: a queue id is not a wake);
+`validateCapabilities`, `validateAdapter`), the retry policy `submitWithReconcile`, and `legacyShim(adapter, {readFile, markerFor, identity?, state?})` that exposes the existing
+claude/codex/session adapters through it. A shim is bound to ONE identity (the first it sees, or `identity:`): another identity's submit is refused (`identity_mismatch`) and its reconcile is
+`unknown`, so identical message refs of two identities never share a turn. A reconcile that finds a turn ADOPTS it (later submits return it, `runTurn` is never called again), and an ambiguous/unknown
+submit stays unresolved: every later delivery reconciles first and is never re-run blindly. Persistence: with `state: {load(), save(obj)}` the identity, turns (no prompt text) and unresolved set survive
+a restart; WITHOUT the hook this memory is in-memory only and a restarted shim has forgotten (the worker then relies on the ledger and `adapter.reconcile`, as the legacy worker always did). Documented deviations/additions: `status` also has `queued` (accepted, not yet started: a queue id is not a wake);
 `submit` may return `busy:true` for a definite refusal; `status.detail` carries `approval_wait` / `needs_approval`; `reconcile` returns `{result: found|absent|unknown}`.
 Build a new adapter against `test/lib/fake-adapter-harness.mjs` (options: busy, approvalWait, outage, ambiguousSubmit, ambiguousOnce, duplicateDelivery, idempotent,
 startDelayMs, turnMs, blindReconcile) and `test/a2a-adapter-contract.test.mjs`.
 Ledger: `adapter_accepted` and `peer_receipt` are MILESTONES in `lib/a2a-inbox.mjs` (`MILESTONES`): stamped like stages (`stages[name]`, an event) but they never change
-`state`, so old ledgers and old code are unaffected. Follow-up: the worker does not stamp them yet (legacy adapters report accepted == started), and the receipt
+`state`, so old ledgers and old code are unaffected. They honour the claim `fence` like any stage, and a `rewind` (retry) clears `adapter_accepted` (when rewinding before `started`) and `peer_receipt` (before `replied`). Follow-up: the worker does not stamp them yet (legacy adapters report accepted == started), and the receipt
 handler does not stamp `peer_receipt` yet; both are one-line `ib.stage(id, name)` calls once an adapter reports them.
 
 ## Isolation tests (implemented)
 
-* `node test/a2a-identity-cli.test.mjs` - profile/binding commands (17 checks, hermetic).
+* `node test/a2a-identity-cli.test.mjs` - profile/binding commands, the `--operator` gate, deterministic attach/release/revoke interleavings (test seam between pre-check and lock), one-active-per-session, keygen outside the lock, staging cleanup, lock-timeout message, `bindingGate`, rebind cutting the old session off (31 checks, hermetic).
 * `node test/a2a-identity.test.mjs` - two profiles on one host, real daemons and real DMs over `test/lib/mini-relay.mjs`, real wake workers on the fake claude harness:
   a DM to A wakes only A; resume keeps the ID; fork gets a new ID and the original binding is untouched; a session cannot resolve/read/release another identity (same
   answer as an unknown id); a replayed relay backlog starts one turn; a restart with pending messages resumes without cross-routing; revoked, mismatched and unknown
-  bindings are held by the bridge and never delivered to another session.
+  bindings are held by the bridge and never delivered to another session; a revoked binding holds the standalone worker (no dispatch, no outbound send, messages stay durable) and the daemon
+  (nothing persisted or acknowledged, delivered once after re-attach); a rebind stops the old worker.
 * `node test/a2a-identity-live.mjs [--count N]` - LIVE gate (exit 3 if the relay or sphere-sdk is unavailable): two disposable profiles in a temp dir on
   `wss://nostr-relay.testnet.unicity.network`, N (default 2, max 5) messages A to B plus one B to A; checks exactly-once receipt and no cross-delivery; deletes everything.
 Not covered by the hermetic tests: a real interactive Claude session registered under a profile (`--register`) and the real courier path (use `test/a2a-bridge-live.mjs` with a profile state root).

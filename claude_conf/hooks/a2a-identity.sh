@@ -7,7 +7,7 @@
 #   a2a-identity.sh show    [--id ID] [--json]           this session's ID (a legacy project identity is shown read-only as "legacy")
 #   a2a-identity.sh list    [--json]                     every profile on this host + legacy project defaults
 #   a2a-identity.sh release [--id ID]                    let go of the ID (keys, spool and grants are kept)
-#   a2a-identity.sh revoke  --id ID                      operator: stop all delivery for the ID
+#   a2a-identity.sh revoke  --id ID                      the owner or --operator: stop all delivery for the ID
 #   a2a-identity.sh root    [--id ID]                    print the state root this session may act as (e.g. CLAUDE_PROJECT_DIR=$(... root))
 # Adapters (detected inside Claude Code; otherwise pass --adapter + --native-ref): claude-interactive|claude-headless|codex-cli|codex-desktop|session|other
 # Profiles live in ~/.unicity-a2a/identities/<id8>/ (0700). Key material is never printed. Exit: 0 ok / 2 refusal or usage / 3 not found or unavailable.

@@ -86,12 +86,13 @@ A project's `identity.json` is the **legacy project default** (kept as is, one s
 ```bash
 bash "$A2A" identity create [--name N] [--register]   # NEW keypair bound to THIS session (keys never printed; --register wakes this interactive session via the bridge)
 bash "$A2A" identity attach                           # resume: re-bind this session to its ID by native session ref (refuses if workspace/OS user/ref differ)
-bash "$A2A" identity attach --id <id8> --confirm-rebind   # operator decision when continuity cannot be proven
+bash "$A2A" identity attach --id <id8> --operator --confirm-rebind   # operator decision: rebind to another native session / re-attach a revoked ID
 bash "$A2A" identity fork [--from <id8>]              # a forked session gets a NEW ID; the original stays bound to the original session
 bash "$A2A" identity show | list [--json]             # legacy project identities are shown read-only as "legacy"
-bash "$A2A" identity release | revoke --id <id8>      # release keeps keys/spool; revoke stops all delivery until an operator re-attaches
+bash "$A2A" identity release | revoke --id <id8>      # release keeps keys/spool; revoke (owner or --operator) stops all delivery until an operator re-attaches
 CLAUDE_PROJECT_DIR="$(bash "$A2A" identity root)" ...  # act as THIS session's ID (another session's ID is refused)
 ```
+Cross-identity commands (`--id` of an ID this session does not own, `fork --from`, rebind) are refused unless you pass `--operator` (same-user local privilege, not an OS boundary; with no detectable session you are a stranger). A rebind cuts the old session off at once.
 Outside Claude Code pass `--adapter claude-headless|codex-cli|codex-desktop|session|other --native-ref <ref> --workspace <dir>`.
 Profiles live in `~/.unicity-a2a/identities/<id8>/` (a state root: use it as `--project`). Each profile has its own registry, grants and
 spool, so authorize peers per profile. Design: `docs/a2a-identity-model.md`.
