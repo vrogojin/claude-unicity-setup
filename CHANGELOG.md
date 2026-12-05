@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **A2A adapter contract** (`lib/a2a-adapter-contract.mjs`): `submit/status/reconcile/capabilities` with validators, the reconcile-before-retry policy (`submitWithReconcile`: an ambiguous submit is reconciled, adopted if found, resubmitted at most once after a verified absence, otherwise surfaced as ambiguous) and a thin shim for the existing claude/codex/session adapters; configurable fake harness `test/lib/fake-adapter-harness.mjs` (busy, approval wait, outage, ambiguous submit, duplicate delivery, delayed start) for adapter authors. Ledger milestones `adapter_accepted` and `peer_receipt` (stamped like stages, never change `state`; existing ledgers load unchanged). Test: `test/a2a-adapter-contract.test.mjs`.
+
 * **A2A per-session identities** ([`docs/a2a-identity-model.md`](docs/a2a-identity-model.md)): `a2a.sh identity create|attach|fork|show|list|release|revoke|root` (`lib/a2a-identity.mjs`, `hooks/a2a-identity.sh`). One NEW keypair per new session in a self-contained profile (`~/.unicity-a2a/identities/<id8>/`, usable as `--project`); attach refuses when continuity cannot be proven unless `--confirm-rebind`; fork always mints a new ID; legacy project identities stay untouched and read-only. The bridge never supervises or delivers for a released/revoked/mismatched binding. Test: `test/a2a-identity-cli.test.mjs`.
 
 * **Fix: A2A DMs were reported "sent" without relay acceptance.** `send-dm` used `NostrClient.sendPrivateMessage`, whose `broadcastEvent` resolves successfully after 5 s even when no relay `OK` arrives, and it discarded the OK/reject text.

@@ -90,3 +90,15 @@ counter (every change is a compare-and-set under one serialized lock, `Inbox.wit
 claude-interactive; headless/Codex profiles enable the worker with `CLAUDE_PROJECT_DIR=<state_root> a2a-wake.sh enable`.
 The bridge skips a profile whose binding is not `active` and holds deliveries whose binding `native_ref` differs from the registered session.
 Limits: same-OS-user file permissions separate sessions, not hostile local processes; a new profile starts with an EMPTY peer registry (authorize peers per profile).
+
+## Adapter contract (implemented)
+
+`lib/a2a-adapter-contract.mjs` is the executable form of section 4: validators (`validateSubmitResult`, `validateStatusResult`, `validateReconcileResult`,
+`validateCapabilities`, `validateAdapter`), the retry policy `submitWithReconcile`, and `legacyShim(adapter, {readFile, markerFor})` that exposes the existing
+claude/codex/session adapters through it. Documented deviations/additions: `status` also has `queued` (accepted, not yet started: a queue id is not a wake);
+`submit` may return `busy:true` for a definite refusal; `status.detail` carries `approval_wait` / `needs_approval`; `reconcile` returns `{result: found|absent|unknown}`.
+Build a new adapter against `test/lib/fake-adapter-harness.mjs` (options: busy, approvalWait, outage, ambiguousSubmit, ambiguousOnce, duplicateDelivery, idempotent,
+startDelayMs, turnMs, blindReconcile) and `test/a2a-adapter-contract.test.mjs`.
+Ledger: `adapter_accepted` and `peer_receipt` are MILESTONES in `lib/a2a-inbox.mjs` (`MILESTONES`): stamped like stages (`stages[name]`, an event) but they never change
+`state`, so old ledgers and old code are unaffected. Follow-up: the worker does not stamp them yet (legacy adapters report accepted == started), and the receipt
+handler does not stamp `peer_receipt` yet; both are one-line `ib.stage(id, name)` calls once an adapter reports them.
