@@ -12,15 +12,16 @@ const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d
   const exp = 'v1,' + createHmac('sha256', key).update(`${id}.${ts}.`).update(raw).digest('base64'); const sigOk = req.headers['webhook-signature'] === exp;
   const b = JSON.parse(raw); got.push({ b, sigOk, sub: req.headers['x-mcp-subscription-id'], ts: ts, sig: req.headers['webhook-signature'], url: req.url });
   if (req.url === '/redirect') { res.writeHead(302, { location: `http://127.0.0.1:${redir.address().port}/x` }); return res.end(); }
-  if (b.type === 'verification') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ challenge: b.challenge })); }
+  if (b.type === 'verification') { const answer = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ challenge: b.challenge })); }; return req.url === '/hookslow' ? setTimeout(answer, 600) : answer(); }
   const forced = cbQueue.length ? cbQueue.shift() : 202; res.writeHead(forced); res.end(); }); });
 await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
-const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--retry-base-ms', '1100', '--min-ttl-ms', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g.stdout.once('data', r));
 const token = readFileSync(join(st, 'path.token'), 'utf-8').trim(); const admin = readFileSync(join(st, 'admin.secret'), 'utf-8').trim();
 let n = 1; const mcp = async (method, params, path = `/mcp/${token}`) => { const r = await fetch(`http://127.0.0.1:${PUB}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: n++, method, params }) }); return { status: r.status, j: r.status === 200 ? await r.json() : null }; };
 const adm = async (method, path, body, auth = admin) => { const r = await fetch(`http://127.0.0.1:${ADM}${path}`, { method, headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, j: await r.json() }; };
 check('wrong path token is 404', (await mcp('initialize', {}, '/mcp/nope')).status === 404);
+const tokUp = token.toUpperCase(); check('wrong-case/prefix paths are 404', (await mcp('initialize', {}, `/MCP/${token}`)).status === 404 && (await mcp('initialize', {}, `/${tokUp}`)).status === 404 && (await mcp('initialize', {}, `/mcp/${tokUp}`)).status === 404);
 const init = await mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-chatgpt' } });
 check('initialize advertises events + tools', !!init.j.result.capabilities.events && !!init.j.result.capabilities.tools);
 check('tools/list has 3 tools', (await mcp('tools/list', {})).j.result.tools.length === 3);
@@ -54,19 +55,23 @@ const e2 = await emit1(); check('after rotation, events are signed with the new 
 
 cbQueue.push(503);
 const e3 = await emit1(); const ev3 = evOf(e3.id);
-check('503 is retried once: same eventId, fresh timestamp and signature, then 2xx', ev3.length === 2 && ev3[0].b.eventId === ev3[1].b.eventId && ev3[0].ts !== ev3[1].ts && ev3[0].sig !== ev3[1].sig && ev3.every((x) => x.sigOk) && e3.delivered === 1);
+check('503 is retried once (default backoff): same eventId, fresh timestamp and signature, then 2xx', ev3.length === 2 && ev3[0].b.eventId === ev3[1].b.eventId && Number(ev3[1].ts) > Number(ev3[0].ts) && ev3[0].sig !== ev3[1].sig && ev3.every((x) => x.sigOk) && e3.delivered === 1);
 await mcp('tools/call', { name: 'kit_read', arguments: { id: e3.id } });
 await mcp('tools/call', { name: 'kit_reply', arguments: { id: e3.id, text: 'ZZREPLYTEXT-distinct' } });
 
 cbQueue.push(413);
 const e4 = await emit1(); check('413 is never retried and keeps the subscription', evOf(e4.id).length === 1 && e4.delivered === 0 && (await adm('GET', '/status')).j.subscriptions.length === 1);
 
-const nBefore = (await adm('GET', '/status')).j.subscriptions.length;
-await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: { other: 1 }, delivery: { url: cbUrl } });
-check('unsubscribe with non-matching arguments removes nothing', (await adm('GET', '/status')).j.subscriptions.length === nBefore);
-check('unsubscribe validates arguments and event name', (await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: [1], delivery: { url: cbUrl } })).j.error?.code === -32602 && (await mcp('events/unsubscribe', { name: 'nope', delivery: { url: cbUrl } })).j.error?.code === -32602);
-await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl } });
-check('unsubscribe with the matching key removes the subscription (idempotent on repeat)', (await adm('GET', '/status')).j.subscriptions.length === 0 && !(await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl } })).j.error);
+const nBefore = (await adm('GET', '/status')).j.subscriptions.length; const subId = sub.j.result.id; const unsub = (extra, args = {}, name = 'kit.pointer') => mcp('events/unsubscribe', { name, arguments: args, delivery: { url: cbUrl, ...(extra.secret ? { secret: extra.secret } : {}) }, ...(extra.id ? { id: extra.id } : {}) });
+const uNo = await unsub({ secret }, { other: 1 });
+check('unsubscribe with non-matching arguments errors and removes nothing', uNo.j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
+check('unsubscribe validates arguments and event name', (await unsub({ secret }, [1])).j.error?.code === -32602 && (await unsub({ secret }, {}, 'nope')).j.error?.code === -32602);
+check('subscribe validates arguments like unsubscribe', (await mcp('events/subscribe', { name: 'kit.pointer', arguments: [1], delivery: { mode: 'webhook', url: cbUrl, secret } })).j.error?.code === -32602);
+check('unsubscribe without secret or id is refused', (await unsub({})).j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
+check('unsubscribe with a wrong secret or wrong id is refused and removes nothing', (await unsub({ secret: secret1 })).j.error?.code === -32602 && (await unsub({ id: 'sub_wrong' })).j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
+check('unsubscribe with the matching secret removes the subscription', !(await unsub({ secret })).j.error && (await adm('GET', '/status')).j.subscriptions.length === 0);
+check('repeat unsubscribe of an unknown subscription is a clear error, not {}', (await unsub({ secret })).j.error?.code === -32602);
+const subC = await subscribeA(secret); check('unsubscribe with the matching subscription id works', !!subC.j.result?.id && !(await unsub({ id: subC.j.result.id })).j.error && (await adm('GET', '/status')).j.subscriptions.length === 0);
 
 // expiry: a 1 s subscription (selftest-only --min-ttl-ms 100), then no delivery
 const subB = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl + 'B', secret }, ttlMs: 1000 });
@@ -83,18 +88,25 @@ const e7 = await emit1(); check('delivery stops after 410', e7.delivered === 0 &
 const rd2 = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: `http://127.0.0.1:${cb.address().port}/redirect`, secret }, ttlMs: 3600000 });
 check('redirecting callback is rejected and the redirect is not followed', rd2.j.error?.code === -32015 && redirectHits === 0);
 
+// refresh racing a 410: the subscription is dropped while the refresh handshake is in flight; the refresh must not report success
+const slowUrl = cbUrl + 'slow'; const subSlow = (sec) => mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: slowUrl, secret: sec }, ttlMs: 3600000 });
+check('subscribe slow-verifying callback (setup for the 410 race)', !!(await subSlow(secret)).j.result?.id);
+const refreshing = subSlow(secret); await sleep(200); cbQueue.push(410); const e8 = await emit1(); const refreshed = await refreshing;
+check('refresh racing a 410 does not report success for the dropped subscription', e8.delivered === 0 && !!refreshed.j.error && !refreshed.j.result && !(await adm('GET', '/status')).j.subscriptions.some((x) => x.callbackHost && Date.parse(x.refreshBefore) > Date.now()));
+
 // ledger/pointer storage minimisation
 const led = readFileSync(join(st, 'ledger.jsonl'), 'utf-8') + readFileSync(join(st, 'pointers.json'), 'utf-8');
 check('ledger and pointers store no reply text and no _meta values', !led.includes('ZZREPLYTEXT') && !led.includes('METAVALUE123') && led.includes('metaKeys') && led.includes('replyHash'));
+check('404 paths are never logged raw (no token in any case in the ledger)', !led.toLowerCase().includes(token.toLowerCase()) && /public_404/.test(led) && /pathHash/.test(led));
 check('ledger has no webhook secret (either)', !led.includes(secret1.slice(6, 20)) && !led.includes(secret2.slice(6, 20)));
 g.kill('SIGTERM');
 
 // ---- SSRF policy ----
 const ips = { '127.0.0.1': 0, '10.1.2.3': 0, '172.16.0.1': 0, '172.32.0.1': 1, '192.168.1.1': 0, '169.254.169.254': 0, '0.0.0.0': 0, '100.64.0.1': 0, '224.0.0.1': 0, '255.255.255.255': 0, '8.8.8.8': 1, '1.1.1.1': 1,
-  '::1': 0, '::': 0, '::ffff:127.0.0.1': 0, '::ffff:7f00:1': 0, '::ffff:10.0.0.1': 0, '::ffff:8.8.8.8': 1, 'fe80::1': 0, 'fc00::1': 0, 'fd12::1': 0, 'ff02::1': 0, '2001:db8::1': 0, '64:ff9b::7f00:1': 0, '2002:7f00:1::1': 0, '2606:4700:4700::1111': 1, '2001:4860:4860::8888': 1 };
+  '::1': 0, '::': 0, '::ffff:127.0.0.1': 0, '::ffff:7f00:1': 0, '::ffff:10.0.0.1': 0, '::ffff:8.8.8.8': 1, 'fe80::1': 0, 'fc00::1': 0, 'fd12::1': 0, 'ff02::1': 0, '2001:db8::1': 0, '64:ff9b::7f00:1': 0, '2002:7f00:1::1': 0, '2606:4700:4700::1111': 1, '2001:4860:4860::8888': 1, '2001::1': 0, '2001:2::1': 0, '2001:10::1': 0, '2001:1ff::1': 0, '2001:200::1': 1 };
 check('isPublicIp table (IPv4, IPv6, mapped, metadata, multicast, doc ranges)', Object.entries(ips).every(([ip, pub]) => isPublicIp(ip) === !!pub) && !isPublicIp('not-an-ip'));
 const PUB2 = PUB + 2000; const ADM2 = PUB + 3000; const st2 = mkdtempSync(join(tmpdir(), 'dotgw2-'));
-const g2 = spawn(process.execPath, [gw, 'serve', '--state', st2, '--public-port', String(PUB2), '--admin-port', String(ADM2), '--allow-http-callback'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const g2 = spawn(process.execPath, [gw, 'serve', '--state', st2, '--public-port', String(PUB2), '--admin-port', String(ADM2), '--allow-http-callback', '--allow-callback-port'], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g2.stdout.once('data', r)); const token2 = readFileSync(join(st2, 'path.token'), 'utf-8').trim();
 const call2 = async (body) => { const r = await fetch(`http://127.0.0.1:${PUB2}/mcp/${token2}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json(); };
 const sub2 = (url, id = 1) => ({ jsonrpc: '2.0', id, method: 'events/subscribe', params: { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url, secret } } });
@@ -106,7 +118,31 @@ const batch = await call2([sub2('https://10.0.0.1/', 1), sub2('https://10.0.0.2/
 check('batch subscribes are capped', Array.isArray(batch) && batch.length === 3 && batch[2].error?.code === -32000 && /per batch/.test(batch[2].error.message));
 const flood = []; for (let i = 0; i < 12; i++) flood.push(await call2(sub2('https://10.0.0.9/', 100 + i)));
 check('outbound verification attempts are rate limited', flood.some((o) => /too many verification/.test(o.error?.message || '')));
+const userinfo = await call2(sub2('https://user:pw@example.com/hook', 50)); const userinfo2 = await call2(sub2('https://user@example.com/hook', 51));
+check('callback URL with userinfo is rejected at subscribe', userinfo.error?.code === -32602 && /credentials/.test(userinfo.error.message) && userinfo2.error?.code === -32602);
 g2.kill('SIGTERM'); rmSync(st2, { recursive: true, force: true });
+
+// ---- port rule (no --allow-callback-port) and overall request deadline / response cap (--req-deadline-ms) ----
+const PUB5 = PUB + 6000; const st5 = mkdtempSync(join(tmpdir(), 'dotgw5-')); const g5 = spawn(process.execPath, [gw, 'serve', '--state', st5, '--public-port', String(PUB5), '--admin-port', String(PUB5 + 1), '--allow-http-callback'], { stdio: ['ignore', 'pipe', 'pipe'] });
+await new Promise((r) => g5.stdout.once('data', r)); const token5 = readFileSync(join(st5, 'path.token'), 'utf-8').trim();
+const call5 = async (body) => { const r = await fetch(`http://127.0.0.1:${PUB5}/mcp/${token5}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json(); };
+const sub5 = (url, id) => ({ jsonrpc: '2.0', id, method: 'events/subscribe', params: { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url, secret } } });
+const p4 = await call5(sub5('https://example.com:8443/hook', 1)); const p4b = await call5(sub5('http://example.com/hook', 2));
+check('callback URL on a port other than 443 is rejected (override only via --allow-callback-port)', p4.error?.code === -32602 && /443/.test(p4.error.message) && p4b.error?.code === -32602);
+g5.kill('SIGTERM'); rmSync(st5, { recursive: true, force: true });
+const PUB4 = PUB + 5000; const st4 = mkdtempSync(join(tmpdir(), 'dotgw4-')); const g4 = spawn(process.execPath, [gw, 'serve', '--state', st4, '--public-port', String(PUB4), '--admin-port', String(PUB4 + 1), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--req-deadline-ms', '800'], { stdio: ['ignore', 'pipe', 'pipe'] });
+await new Promise((r) => g4.stdout.once('data', r)); const token4 = readFileSync(join(st4, 'path.token'), 'utf-8').trim();
+const call4 = async (body) => { const r = await fetch(`http://127.0.0.1:${PUB4}/mcp/${token4}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json(); };
+const sub4 = (url, id) => ({ jsonrpc: '2.0', id, method: 'events/subscribe', params: { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url, secret } } });
+let dripOpen = 0; const drip = http.createServer((req, res) => { req.resume(); req.on('end', () => { if (req.url === '/big') { res.writeHead(200); res.write('x'.repeat(20000)); return; } dripOpen++; res.writeHead(200, { 'content-type': 'application/json' }); const iv = setInterval(() => res.write(' '), 100); res.on('close', () => { clearInterval(iv); dripOpen--; }); }); });
+await new Promise((r) => drip.listen(0, '127.0.0.1', r)); const dport = drip.address().port;
+const t0 = Date.now(); const [d1, d2] = await Promise.all([call4(sub4(`http://127.0.0.1:${dport}/drip`, 3)), call4(sub4(`http://127.0.0.1:${dport}/drip2`, 4))]); const dripMs = Date.now() - t0;
+check('slow-drip callback is cut at the overall deadline (not held open by trickled bytes)', dripMs < 3000 && d1.error?.data?.reason === 'timeout' && d2.error?.data?.reason === 'timeout');
+await sleep(200); const d3 = await call4(sub4(`http://127.0.0.1:${dport}/drip3`, 5));
+check('the verification slots are freed after the deadline (next subscribe is not rate-limited) and the drip sockets are closed', d3.error?.code === -32015 && dripOpen <= 1);
+const t1 = Date.now(); const big = await call4(sub4(`http://127.0.0.1:${dport}/big`, 6));
+check('oversized response is cut at the byte cap, well before the deadline', big.error?.data?.reason === 'challenge_failed' && Date.now() - t1 < 700);
+drip.closeAllConnections?.(); drip.close(); g4.kill('SIGTERM'); rmSync(st4, { recursive: true, force: true });
 
 // ---- default state dir: under HOME, mode 0700, files 0600 ----
 const home = mkdtempSync(join(tmpdir(), 'dotgwhome-')); const PUB3 = PUB + 4000;

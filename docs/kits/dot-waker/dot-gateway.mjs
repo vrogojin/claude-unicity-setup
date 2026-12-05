@@ -16,7 +16,7 @@
 //   node dot-gateway.mjs status [--admin-port 8788] [--state DIR]
 //   node dot-gateway.mjs report [--state DIR]
 // DIR defaults to ~/.local/state/dot-waker (mode 0700, files 0600; it holds whsec_ secrets and the path token: keep it out of git).
-// SELF-TEST-ONLY flags (never in production): --allow-http-callback, --allow-private-callback, --retry-base-ms N, --min-ttl-ms N.
+// SELF-TEST-ONLY flags (never in production): --allow-http-callback, --allow-private-callback, --allow-callback-port (lifts the https-port-443-only rule), --retry-base-ms N, --req-deadline-ms N, --min-ttl-ms N.
 //
 // Callback policy (MCP Events page): https only; host resolved at connect time and every address must be public (IPv4/IPv6, incl. mapped,
 // metadata, loopback, link-local); we connect to the checked IP (no re-resolve); redirects are never followed; same rules for verification.
@@ -35,14 +35,15 @@ import { homedir } from 'node:os';
 import { resolvePublic } from './ssrf.mjs';
 
 const argv = process.argv.slice(2); const cmd = argv[0] && !argv[0].startsWith('--') ? argv.shift() : 'serve';
-const opt = {}; const BOOL = new Set(['--allow-http-callback', '--allow-private-callback', '--hostile', '--dup']);
+const opt = {}; const BOOL = new Set(['--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--hostile', '--dup']);
 for (let i = 0; i < argv.length; i++) { const a = argv[i]; if (BOOL.has(a)) opt[a] = true; else if (a.startsWith('--')) opt[a] = argv[++i]; }
 const STATE = resolve(opt['--state'] || join(homedir(), '.local', 'state', 'dot-waker')); const PUBLIC_PORT = Number(opt['--public-port'] || 8787); const ADMIN_PORT = Number(opt['--admin-port'] || 8788);
 const EVENT = 'kit.pointer'; const PROTOCOLS = ['2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28'];
 const MAX_BODY = 64 * 1024; const MAX_SUBS = 5; const DEFAULT_TTL = 24 * 3600e3; const MAX_TTL = 7 * 24 * 3600e3;
 const MIN_TTL = Number(opt['--min-ttl-ms'] || 60e3);
-const MAX_ATTEMPTS = 3; const RETRY_BASE_MS = Number(opt['--retry-base-ms'] || 500);
+const MAX_ATTEMPTS = 3; const RETRY_BASE_MS = Number(opt['--retry-base-ms'] || 1000);
 const MAX_SUBSCRIBE_PER_BATCH = 2; const MAX_VERIFY_INFLIGHT = 2; const MAX_VERIFY_PER_MIN = 10; const REQ_TIMEOUT_MS = 15000;
+const REQ_DEADLINE_MS = Number(opt['--req-deadline-ms'] || 15000); const MAX_RESP_BYTES = 4096; // fixed overall deadline per outbound request + response cap (an idle timeout alone is defeated by a slow drip)
 const now = () => new Date().toISOString();
 const rid = (n = 12) => randomBytes(n).toString('hex');
 const sha = (v) => createHash('sha256').update(String(v)).digest('hex').slice(0, 16);
@@ -65,19 +66,23 @@ function whsecKey(secret) {
 export function sign(secret, id, ts, body) { return `v1,${createHmac('sha256', whsecKey(secret)).update(`${id}.${ts}.`).update(body).digest('base64')}`; }
 // Every POST (verification AND delivery) goes through the address check; we connect to the checked IP only; redirects are never followed
 // (http.request does not follow them; a 3xx is just a non-2xx result). Fresh webhook-timestamp + signature on every call.
-async function postSigned(sub, id, bodyObj, timeoutMs = 10000) {
-  const body = Buffer.from(JSON.stringify(bodyObj)); const ts = Math.floor(Date.now() / 1000);
+async function postSigned(sub, id, bodyObj, timeoutMs = 10000, minTs = 0) {
+  const body = Buffer.from(JSON.stringify(bodyObj)); const ts = Math.max(Math.floor(Date.now() / 1000), minTs + 1); // strictly greater than the previous attempt's timestamp
   const u = new URL(sub.url); const lib = u.protocol === 'https:' ? https : http;
   let target;
   if (opt['--allow-private-callback']) target = null;
-  else { try { target = await resolvePublic(u.hostname); } catch (e) { return { status: 0, error: e.message, ms: 0 }; } }
+  else { try { target = await resolvePublic(u.hostname); } catch (e) { return { status: 0, error: e.message, ms: 0, ts }; } }
   const lookup = target ? (_h, o, cb) => (o && o.all ? cb(null, [{ address: target.address, family: target.family }]) : cb(null, target.address, target.family)) : undefined;
   return new Promise((res) => {
-    const t0 = Date.now();
-    const req = lib.request(u, { method: 'POST', timeout: timeoutMs, ...(lookup ? { lookup } : {}), headers: { 'content-type': 'application/json', 'content-length': body.length, 'webhook-id': id, 'webhook-timestamp': String(ts), 'webhook-signature': sign(sub.secret, id, ts, body), 'X-MCP-Subscription-Id': sub.id, 'user-agent': 'a2a-dot-kit-gateway/1' } }, (r) => {
-      let b = ''; r.on('data', (d) => { if (b.length < 4096) b += d; }); r.on('end', () => res({ status: r.statusCode, body: b, ms: Date.now() - t0 }));
+    const t0 = Date.now(); let done = false; let req; let deadline;
+    const finish = (o) => { if (done) return; done = true; clearTimeout(deadline); res({ ms: Date.now() - t0, ts, ...o }); try { req.destroy(); } catch {} };
+    req = lib.request(u, { method: 'POST', timeout: timeoutMs, ...(lookup ? { lookup } : {}), headers: { 'content-type': 'application/json', 'content-length': body.length, 'webhook-id': id, 'webhook-timestamp': String(ts), 'webhook-signature': sign(sub.secret, id, ts, body), 'X-MCP-Subscription-Id': sub.id, 'user-agent': 'a2a-dot-kit-gateway/1' } }, (r) => {
+      let b = ''; let n = 0;
+      r.on('data', (d) => { n += d.length; if (b.length < MAX_RESP_BYTES) b += d; if (n > MAX_RESP_BYTES) finish({ status: r.statusCode, body: b.slice(0, MAX_RESP_BYTES) }); });
+      r.on('end', () => finish({ status: r.statusCode, body: b })); r.on('error', (e) => finish({ status: 0, error: e.message }));
     });
-    req.on('timeout', () => { req.destroy(new Error('timeout')); }); req.on('error', (e) => res({ status: 0, error: e.message, ms: Date.now() - t0 })); req.end(body);
+    deadline = setTimeout(() => finish({ status: 0, error: 'timeout' }), REQ_DEADLINE_MS);
+    req.on('timeout', () => finish({ status: 0, error: 'timeout' })); req.on('error', (e) => finish({ status: 0, error: e.message })); req.end(body);
   });
 }
 
@@ -121,15 +126,28 @@ async function toolCall(name, args, meta, reqInfo) {
   return toolText(`unknown tool ${name}`, true);
 }
 
-async function subscribe(params) {
-  const name = params?.name; const d = params?.delivery || {};
-  if (name !== EVENT) return { error: { code: -32602, message: `unknown event ${name}` } };
-  if (d.mode !== 'webhook') return { error: { code: -32602, message: 'only webhook delivery is supported' } };
+// Shared parameter validation for subscribe and unsubscribe: event name, arguments (plain object), callback URL, userinfo, port.
+function parseSubParams(params, forSubscribe) {
+  const name = params?.name;
+  if (name !== EVENT) return { error: { code: -32602, message: `unknown event ${clip(name, 40)}` } };
+  const a = params.arguments === undefined ? {} : params.arguments;
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return { error: { code: -32602, message: 'arguments must be an object' } };
+  const d = params.delivery || {};
   let u; try { u = new URL(String(d.url)); } catch { return { error: { code: -32602, message: 'delivery.url invalid' } }; }
-  if (u.protocol !== 'https:' && !(opt['--allow-http-callback'] && u.protocol === 'http:')) return { error: { code: -32602, message: 'delivery.url must be https' } };
+  if (forSubscribe) {
+    if (u.protocol !== 'https:' && !(opt['--allow-http-callback'] && u.protocol === 'http:')) return { error: { code: -32602, message: 'delivery.url must be https' } };
+    if (u.username || u.password) return { error: { code: -32602, message: 'delivery.url must not contain credentials (userinfo)' } };
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    if (port !== '443' && !opt['--allow-callback-port']) return { error: { code: -32602, message: 'delivery.url must use port 443' } };
+  }
+  return { name, a, d, u, key: `${name}|${JSON.stringify(a)}|${u.href}` };
+}
+async function subscribe(params) {
+  const v = parseSubParams(params, true); if (v.error) return v;
+  const { name, a, d, u, key } = v;
+  if (d.mode !== 'webhook') return { error: { code: -32602, message: 'only webhook delivery is supported' } };
   if (!whsecKey(d.secret)) return { error: { code: -32602, message: 'delivery.secret must be whsec_ + base64 of 24..64 bytes' } };
-  const key = `${name}|${JSON.stringify(params.arguments || {})}|${u.href}`;
-  let s = subs.find((x) => x.key === key);
+  let s = subs.find((x) => x.key === key); const existed = !!s;
   if (!s && subs.filter((x) => Date.parse(x.refreshBefore) > Date.now()).length >= MAX_SUBS) return { error: { code: -32000, message: 'too many subscriptions on this experiment gateway' } };
   // verification handshake: signed {"type":"verification","challenge"} -> 2xx body echoing the challenge
   // Cap outbound verification POSTs (this gateway must not become a request cannon): concurrency and per-minute budget.
@@ -144,21 +162,24 @@ async function subscribe(params) {
   if (!ok) return { error: { code: -32015, message: 'callback endpoint verification failed', data: { reason: r.status ? 'challenge_failed' : (r.error === 'timeout' ? 'timeout' : r.error === 'non_public_address' ? 'non_public_address' : 'connection_failed') } } };
   const ttl = params.ttlMs === undefined ? DEFAULT_TTL : params.ttlMs === null ? MAX_TTL : Math.max(MIN_TTL, Math.min(Number(params.ttlMs) || DEFAULT_TTL, MAX_TTL));
   const refreshBefore = new Date(Date.now() + ttl).toISOString();
+  // Re-check existence synchronously with the update: a delivery 410 (or unsubscribe) may have dropped the subscription while we awaited the handshake.
+  s = subs.find((x) => x.key === key);
+  if (existed && !s) { record({ type: 'refresh_lost_race', subscription: probe.id }); return { error: { code: -32000, message: 'subscription was dropped while refreshing; subscribe again' } }; }
   if (s) { s.secret = d.secret; s.refreshBefore = refreshBefore; s.verifiedAt = now(); s.refreshes = (s.refreshes || 0) + 1; }
-  else { s = { id: probe.id, key, name, arguments: params.arguments || {}, url: u.href, secret: d.secret, createdAt: now(), verifiedAt: now(), refreshBefore }; subs.push(s); }
+  else { s = { id: probe.id, key, name, arguments: a, url: u.href, secret: d.secret, createdAt: now(), verifiedAt: now(), refreshBefore }; subs.push(s); }
   saveSubs(); record({ type: s.refreshes ? 'subscription_refreshed' : 'subscribed', subscription: s.id, callbackHost: u.host, refreshBefore, requestedTtlMs: params.ttlMs ?? 'default' });
   return { result: { resultType: 'complete', id: s.id, refreshBefore, cursor: null, truncated: false } };
 }
-// Unsubscribe matches on the same key as subscribe (event name + arguments + callback URL), as the MCP Events page describes; it is idempotent.
-// This gateway has ONE authenticated principal (the path-token holder), so the key is the subscriber identity here.
+// Unsubscribe matches on the same key as subscribe (event name + arguments + callback URL) AND requires proof of ownership: a constant-time match
+// on the subscription's delivery secret (params.delivery.secret) or its subscription id (params.id). Unknown or mismatching => explicit error, never `{}`.
 function unsubscribe(params) {
-  if (params?.name !== EVENT) return { error: { code: -32602, message: `unknown event ${clip(params?.name, 40)}` } };
-  const a = params.arguments === undefined ? {} : params.arguments;
-  if (!a || typeof a !== 'object' || Array.isArray(a)) return { error: { code: -32602, message: 'arguments must be an object' } };
-  let u; try { u = new URL(String(params?.delivery?.url)); } catch { return { error: { code: -32602, message: 'delivery.url invalid' } }; }
-  const key = `${EVENT}|${JSON.stringify(a)}|${u.href}`;
-  const before = subs.length; subs = subs.filter((x) => x.key !== key); if (subs.length !== before) saveSubs();
-  record({ type: 'unsubscribed', removed: before - subs.length }); return { result: {} };
+  const v = parseSubParams(params, false); if (v.error) return v;
+  const proofSecret = params.delivery?.secret; const proofId = params.id;
+  if (typeof proofSecret !== 'string' && typeof proofId !== 'string') return { error: { code: -32602, message: 'unsubscribe requires delivery.secret or id of the subscription' } };
+  const s = subs.find((x) => x.key === v.key && ((typeof proofSecret === 'string' && safeEq(proofSecret, x.secret)) || (typeof proofId === 'string' && safeEq(proofId, x.id))));
+  if (!s) { record({ type: 'unsubscribe_refused' }); return { error: { code: -32602, message: 'no matching subscription (check arguments, delivery.url and secret or id)' } }; }
+  subs = subs.filter((x) => x !== s); saveSubs();
+  record({ type: 'unsubscribed', subscription: s.id, removed: 1 }); return { result: {} };
 }
 
 async function rpc(m, reqInfo) {
@@ -187,9 +208,9 @@ const send = (res, code, obj, headers = {}) => { const b = obj === null ? '' : J
 // Bounded retries with exponential backoff; same eventId and same body bytes, fresh webhook-timestamp + signature each attempt (postSigned).
 // Retried: network error/timeout, 5xx, 408, 429. Never retried: 410 (subscription dropped), 413, other 3xx/4xx. Redirects are never followed.
 async function deliver(s, eventId, body) {
-  let r; let attempts = 0;
+  let r; let attempts = 0; let lastTs = 0;
   for (; attempts < MAX_ATTEMPTS;) {
-    r = await postSigned(s, eventId, body); attempts++;
+    r = await postSigned(s, eventId, body, 10000, lastTs); attempts++; lastTs = r.ts || lastTs;
     if (r.status >= 200 && r.status < 300) break;
     if (r.status === 410) { subs = subs.filter((x) => x.id !== s.id); saveSubs(); record({ type: 'subscription_dropped_410', subscription: s.id }); break; }
     const transient = r.status === 0 ? r.error !== 'non_public_address' : r.status >= 500 || r.status === 408 || r.status === 429;
@@ -223,7 +244,7 @@ function serve() {
   const pub = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     if (u.pathname === '/healthz') return send(res, 200, { ok: true });
-    if (!safeEq(u.pathname, `/mcp/${token}`)) { record({ type: 'public_404', path: clip(u.pathname.replace(/\/mcp\/.+/, '/mcp/<wrong-token>'), 80) }); return send(res, 404, { error: 'not found' }); }
+    if (!safeEq(u.pathname, `/mcp/${token}`)) { record({ type: 'public_404', pathHash: sha(u.pathname), pathLen: u.pathname.length, mcpPrefix: /^\/mcp\//i.test(u.pathname) }); return send(res, 404, { error: 'not found' }); }
     if (req.method === 'GET') return send(res, 405, { error: 'no SSE stream on this server' }, { allow: 'POST, DELETE' });
     if (req.method === 'DELETE') return send(res, 200, {});
     if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });

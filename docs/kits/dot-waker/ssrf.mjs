@@ -38,7 +38,7 @@ export function isPublicIPv6(ip) {
   if (g.slice(0, 6).every((x) => x === 0)) return false;                      // ::a.b.c.d (deprecated IPv4-compatible)
   if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return isPublicIPv4(embedded4(g[6], g[7])); // NAT64
   if (g[0] === 0x2002) return isPublicIPv4(embedded4(g[1], g[2]));            // 6to4
-  if (g[0] === 0x2001 && g[1] === 0) return false;                            // Teredo
+  if (g[0] === 0x2001 && g[1] < 0x200) return false;                         // 2001::/23 IETF special-purpose (Teredo, benchmarking, ORCHID, ...)
   if (g[0] === 0x2001 && g[1] === 0xdb8) return false;                        // documentation
   return (g[0] & 0xe000) === 0x2000;                                          // only global unicast 2000::/3 is allowed
 }
