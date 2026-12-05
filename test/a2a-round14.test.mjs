@@ -139,13 +139,12 @@ await t('R14-2: a symlink is never followed; a directory is moved aside once; an
   assert.equal(st.promoteAnswerRequest({ msgId: id2, pubkey: P.selfHex, project: P.project }).status, 'none', 'the directory entry is gone: not "busy" forever');
   const id3 = queueMsg(P, 13); deliverManually(P, id3); writeFileSync(BL.requestFileOf(P.project, id3), 'x'.repeat(2 * 1024 * 1024)); r = st.promoteAnswerRequest({ msgId: id3, pubkey: P.selfHex, project: P.project }); assert.equal(r.status, 'rejected'); assert.equal(r.reason, 'too_large');
 });
-await t('R14-2: the sweep is bounded per pass (max files) and fair across passes', () => {
+await t('R14-2: the sweep is bounded in time per pass and finishes a full (MAX_REQUESTS) queue within a few passes [adapted in round 15: the 32-file cap and the 300-junk scan were deleted with the unbounded-directory machinery]', () => {
   reset(); const P = mkWorkerProject({ binding: true }); const ad = adapterFor(P); mkdirSync(BL.requestsDirOf(P.project), { recursive: true });
-  const ids = []; for (let i = 0; i < 100; i++) { const id = hex(2000 + i); ids.push(id); writeFileSync(BL.requestFileOf(P.project, id), 'garbage-' + i); }
-  for (let i = 0; i < 300; i++) writeFileSync(join(BL.requestsDirOf(P.project), `junk-${i}.txt`), 'j');
-  const t0 = Date.now(); const n1 = ad.sweepRequests(); const dt = Date.now() - t0; const left1 = ids.filter((id) => existsSync(BL.requestFileOf(P.project, id))).length;
-  assert.ok(n1 <= 32 && left1 >= 100 - 32, `one pass handles at most 32 files (handled ${n1}, left ${left1})`); assert.ok(dt < 2000, `bounded time (${dt} ms)`);
-  for (let i = 0; i < 6; i++) ad.sweepRequests(); assert.equal(ids.filter((id) => existsSync(BL.requestFileOf(P.project, id))).length, 0, 'later passes finish the rest');
+  const ids = []; for (let i = 0; i < 60; i++) { const id = hex(2000 + i); ids.push(id); writeFileSync(BL.requestFileOf(P.project, id), 'garbage-' + i); }
+  const t0 = Date.now(); ad.sweepRequests(); const dt = Date.now() - t0;
+  assert.ok(dt < 2000, `bounded time (${dt} ms)`);
+  for (let i = 0; i < 10; i++) ad.sweepRequests(); assert.equal(ids.filter((id) => existsSync(BL.requestFileOf(P.project, id))).length, 0, 'later passes finish the rest');
 });
 await t('R14-11: a sweep over locked requests does not stall 1.5 s per file (one busy result shortens the lock wait of the rest of the pass)', async () => {
   reset(); const P = mkWorkerProject({ binding: true }); const ad = adapterFor(P); const hs = [];

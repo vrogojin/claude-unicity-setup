@@ -142,12 +142,10 @@ await t('R15-3: a rejection whose archive is not durable keeps the request; the 
 });
 
 console.log('== 4. the sweep covers the whole directory, cleans leftovers and has one hard budget ==');
-await t('R15-4: 3000 junk entries cannot hide orphan requests: repeated passes (persisted offset) handle every one', () => {
-  reset(); const P = mkWorkerProject({ binding: true }); const ad = adapterFor(P); mkdirSync(BL.requestsDirOf(P.project), { recursive: true });
+await t('R15-4: 3000 junk entries -> the sweep stays bounded and reports OVERLOADED (replaces the round-14 offset-streaming test: the offset/wrap machinery was deleted in round 15)', () => {
+  reset(); const P = mkWorkerProject({ binding: true }); const logs = []; const ad = new SessionAdapter({}, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib'), log: (m) => logs.push(m) }); mkdirSync(BL.requestsDirOf(P.project), { recursive: true });
   for (let i = 0; i < 3000; i++) writeFileSync(join(BL.requestsDirOf(P.project), `junk-${i}.txt`), 'j');
-  const ids = []; for (let i = 0; i < 60; i++) { const id = hex(4000 + i); ids.push(id); writeFileSync(BL.requestFileOf(P.project, id), 'garbage-' + i); }
-  for (let i = 0; i < 80; i++) { ad.sweepRequests(); if (!ids.some((id) => existsSync(BL.requestFileOf(P.project, id)))) break; }
-  assert.equal(ids.filter((id) => existsSync(BL.requestFileOf(P.project, id))).length, 0, 'every orphan request was reached');
+  const t0 = Date.now(); ad.sweepRequests(); assert.ok(Date.now() - t0 < 1500, 'bounded'); assert.ok(logs.some((m) => /OVERLOADED/.test(m)), logs.join('|')); assert.equal(ad.requestsOverloaded, 1);
 });
 await t('R15-4: stale .tmp.* and a stale .claim.* of a non-regular entry are cleaned; a fresh .tmp.* is kept', () => {
   reset(); const P = mkWorkerProject({ binding: true }); const ad = adapterFor(P); const dir = BL.requestsDirOf(P.project); mkdirSync(dir, { recursive: true });
