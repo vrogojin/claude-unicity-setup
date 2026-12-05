@@ -92,7 +92,7 @@ bash "$A2A" identity show | list [--json]             # legacy project identitie
 bash "$A2A" identity release | revoke --id <id8>      # release keeps keys/spool; revoke (owner or --operator) stops all delivery until an operator re-attaches
 CLAUDE_PROJECT_DIR="$(bash "$A2A" identity root)" ...  # act as THIS session's ID (another session's ID is refused)
 ```
-Cross-identity commands (`--id` of an ID this session does not own, `fork --from`, rebind) are refused unless you pass `--operator` (same-user local privilege, not an OS boundary; with no detectable session you are a stranger). A rebind cuts the old session off at once.
+Cross-identity commands (`--id` of an ID this session does not own, `fork --from`, rebind) are refused unless you pass `--operator` (same-user local privilege, not an OS boundary; with no detectable session you are a stranger). A rebind cuts the old session off at once. Sending (`a2a-send`, `a2a-thread resend`) from a profile root is refused unless this session owns the ACTIVE binding (or `--operator`); a worker outside the bridge must be restarted after a rebind, and a hold of days can outlive relay retention.
 Outside Claude Code pass `--adapter claude-headless|codex-cli|codex-desktop|session|other --native-ref <ref> --workspace <dir>`.
 Profiles live in `~/.unicity-a2a/identities/<id8>/` (a state root: use it as `--project`). Each profile has its own registry, grants and
 spool, so authorize peers per profile. Design: `docs/a2a-identity-model.md`.

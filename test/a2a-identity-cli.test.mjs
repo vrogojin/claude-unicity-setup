@@ -241,5 +241,97 @@ await t('lock: a stale owner lock is reclaimed (dead pid), live contention seria
   const ib = new Inbox(join(ROOT, '.state')); let n = 0; ib.withLock('identity-index', () => { n++; }); assert.equal(n, 1);
 });
 
+
+console.log('\n== round-2 review fixes ==');
+const fakeHelper = (dir, name, body) => { const f = join(dir, name); writeFileSync(f, body); return f; };
+await t('1: a2a-send refuses a profile root for a non-owner / released / revoked binding; legacy roots and --operator pass the gate', () => {
+  const P = ok(run(['create', ...sess('send-own', WS1)]));
+  const send = (extra, root = P.state_root) => spawnSync('node', [join(REPO, 'lib/a2a-send.mjs'), '--project', root, '--to', 'no-such-peer-name', '--text', 'hello', ...extra], { encoding: 'utf-8', env: baseEnv });
+  const refused = (r) => r.status === 2 && /refuses to send/.test(r.stderr);
+  assert.ok(refused(send(['--native-ref', 'someone-else'])), 'a holder of the root that does not own the binding is refused');
+  assert.ok(refused(send([])), 'no detectable session and no --operator is refused');
+  const own = send(['--native-ref', 'send-own']); assert.ok(!/refuses to send/.test(own.stderr) && /cannot resolve/.test(own.stderr), `owner passes the gate: ${own.stderr}`);
+  const opr = send(['--operator']); assert.ok(/cannot resolve/.test(opr.stderr), 'operator override passes the gate');
+  ok(run(['release', ...sess('send-own', WS1)])); assert.ok(refused(send(['--native-ref', 'send-own'])), 'released: the former owner is refused');
+  ok(run(['attach', ...sess('send-own', WS1)])); ok(run(['revoke', '--id', P.id, '--operator'])); assert.ok(refused(send(['--native-ref', 'send-own'])), 'revoked: refused');
+  const L = join(TMP, 'legacy-send'); mkdirSync(join(L, '.claude/agent'), { recursive: true }); const r = send(['--native-ref', 'anything'], L); assert.ok(!/refuses to send/.test(r.stderr), 'legacy root (no binding.json) is unchanged');
+  const T = spawnSync('node', [join(REPO, 'lib/a2a-send.mjs'), '--project', P.state_root, '--new-thread', '--topic', 'x', '--to', 'no-such', '--text', 'hi', '--native-ref', 'send-own'], { encoding: 'utf-8', env: baseEnv }); assert.ok(/refuses to send|binding/.test(T.stderr + T.stdout), 'the thread send path is gated too');
+});
+await t('4: relaySend gate: a revoke between announcement and ACK publishes NOTHING; the outbox record stays pending with no attempt counted', async () => {
+  const { relaySend, claimOutbox, sendOutboxRecord } = await import('../lib/a2a-thread-runtime.mjs');
+  const D = mkdtempSync(join(TMP, 'rs-')); const id = 'a'.repeat(64); const pubfile = join(D, 'published');
+  const helper = fakeHelper(D, 'helper.mjs', `import { readFileSync, writeFileSync, createReadStream } from 'node:fs'; if (process.argv[2] !== 'send-dm') process.exit(1); readFileSync(0);
+process.stderr.write('[h] A2A_PUBLISHING ${id} ws://fake\\n'); const buf = await new Promise((r) => { let b = ''; const s = createReadStream(null, { fd: 3 }); s.on('data', (d) => { b += d; }); s.on('end', () => r(b)); s.on('error', () => r(b)); });
+if (!buf.includes('ACK ${id}')) process.exit(4); writeFileSync(${JSON.stringify(pubfile)}, '1'); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', evidence: 'ok', event_id: '${id}', relay: 'ws://fake', ts: new Date().toISOString(), relay_confirmed: true }));`);
+  let calls = 0; const attempts = [];
+  const r = await relaySend({ helper, identityFile: join(D, 'x'), relays: ['ws://fake', 'ws://fake2'], to: 'b'.repeat(64), body: '{}', timeoutMs: 8000, gate: () => ++calls < 2, onAttempt: (a) => { attempts.push(a); return true; } });
+  assert.equal(r.ok, false); assert.equal(r.bindingHeld, true); assert.equal(existsSync(pubfile), false, 'nothing was published'); assert.equal(attempts.length, 0, 'no in-flight attempt was recorded either');
+  const ok1 = await relaySend({ helper, identityFile: join(D, 'x'), relays: ['ws://fake'], to: 'b'.repeat(64), body: '{}', timeoutMs: 8000, gate: () => true, onAttempt: () => true }); assert.equal(ok1.ok, true, 'control: with the gate open the same helper publishes'); rmSync(pubfile);
+  const ib = new Inbox(join(D, 'inbox')); const oid = 'cd'.repeat(16); ib.outboxPut({ id: oid, kind: 'plain-msg', to: 'b'.repeat(64), convId: 'c', msgId: 'm', body: JSON.stringify({ text: 't' }) });
+  const o = claimOutbox(ib, oid, { states: ['pending'] }); assert.ok(o);
+  let n = 0; const res = await sendOutboxRecord({ inbox: ib, store: { markRecipient() {} }, o, helper, identityFile: join(D, 'x'), relays: ['ws://fake'], gate: () => ++n < 2, send: (a) => relaySend({ ...a, timeoutMs: 8000 }) });
+  const after = ib.outboxGet(oid); assert.equal(after.state, 'pending'); assert.equal(after.attempts || 0, 0); assert.equal(after.lastError, 'binding_held'); assert.ok(!after.claimToken); assert.equal(existsSync(pubfile), false); assert.equal(res.relayAccepted, false); assert.equal(res.error, 'binding_held');
+});
+await t('3: reply started BEFORE a rebind and fed stdin AFTER it is refused: no answer recorded (a previous owner\'s answer is refused by recovery)', async () => {
+  const SESS = join(TMP, 'sessions-3'); mkdirSync(SESS, { recursive: true }); const sleeper = spawn('sleep', ['120'], { stdio: 'ignore' });
+  const putS = (pid, sessionId, name) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: WS1, kind: 'interactive' }));
+  putS(process.pid, 'sid-3-old', 'o'); putS(sleeper.pid, 'sid-3-new', 'n');
+  try {
+    const P = ok(run(['create', ...sess('sid-3-old', WS1, 'claude-interactive')]));
+    const { BridgeStore } = await import('../lib/a2a-bridge-lib.mjs'); const { inboxRootFor } = await import('../lib/a2a-inbox.mjs');
+    const store = new BridgeStore(BR); const pk = P.id; const now = new Date().toISOString();
+    store.mutateRegistry((r) => { r.sessions[pk] = { project: P.state_root, pid: process.pid, sessionId: 'sid-3-old', receiverClass: 'bypass', registeredAt: now }; });
+    const msgId = 'd'.repeat(64); const ib2 = new Inbox(inboxRootFor(P.state_root));
+    ib2.put({ id: msgId, type: 'dm', from: 'a'.repeat(64), to: pk, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e3', text: 'q' }), wrap_created_at: 1 }, { route: 'live' });
+    ib2.stage(msgId, 'classified'); ib2.stage(msgId, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); ib2.stage(msgId, 'dispatched');
+    mkdirSync(join(inboxRootFor(P.state_root), 'session-prompts'), { recursive: true }); writeFileSync(join(inboxRootFor(P.state_root), 'session-prompts', `${msgId}.txt`), 'q'); mkdirSync(join(inboxRootFor(P.state_root), 'session-answers'), { recursive: true });
+    store.putDelivery({ msgId, pubkey: pk, project: P.state_root, peer: 'a'.repeat(64), kind: 'a2a.message' });
+    store.updateDelivery(store.keyFor(msgId, pk), (r) => { r.state = 'delivered'; r.sessionId = 'sid-3-old'; r.deliveredAt = now; return r; });
+    const child = spawn('node', [join(REPO, 'lib/a2a-session.mjs'), 'reply', msgId.slice(0, 20), '--text-file', '-'], { env: { ...baseEnv, A2A_SESSIONS_DIR: SESS, CLAUDE_CODE_MESSAGING_SOCKET: `/x/${process.pid}.sock` }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = ''; child.stderr.on('data', (d) => { err += d; }); const exit = new Promise((r) => child.on('close', r));
+    await new Promise((r) => setTimeout(r, 1500));   // it has validated and is blocked reading stdin
+    ok(run(['attach', '--id', P.id, ...sess('sid-3-new', WS1, 'claude-interactive'), '--confirm-rebind', '--operator']));
+    child.stdin.end('late answer from the old owner'); const code = await exit;
+    assert.equal(code, 2, err); assert.ok(!existsSync(join(inboxRootFor(P.state_root), 'session-answers', `${msgId}.json`)), 'no answer was recorded');
+    const { SessionAdapter } = await import('../lib/a2a-adapters/session.mjs'); const ad = new SessionAdapter({}, WS1, { project: P.state_root, selfHex: pk, inboxRoot: inboxRootFor(P.state_root), lib: join(REPO, 'lib') });
+    const af = join(inboxRootFor(P.state_root), 'session-answers', `${msgId}.json`); mkdirSync(dirname(af), { recursive: true });
+    writeFileSync(af, JSON.stringify({ text: 'x', repliedAt: now, owner: 'sid-3-old', epoch: 1 })); assert.equal(ad.readAnswer(msgId), null, 'stamped by the previous owner: refused');
+    writeFileSync(af, JSON.stringify({ text: 'x', repliedAt: now })); assert.equal(ad.readAnswer(msgId), null, 'unstamped under a binding: refused');
+    writeFileSync(af, JSON.stringify({ text: 'x', repliedAt: now, owner: 'sid-3-new', epoch: 2 })); assert.equal(ad.readAnswer(msgId)?.text, 'x', 'the current owner\'s answer is accepted');
+  } finally { try { sleeper.kill('SIGKILL'); } catch {} }
+});
+await t('7: operator attach from a shell with NO native ref enforces one-active-per-session on the retained native ref', () => {
+  const Y = ok(run(['create', ...sess('uniq-ref', WS1)])); ok(run(['release', ...sess('uniq-ref', WS1)]));
+  const X = ok(run(['create', ...sess('uniq-ref', WS1)])); assert.equal(X.state, 'active');
+  const r = run(['attach', '--id', Y.id, '--operator', '--confirm-rebind']); assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /already owns the active identity/);
+  assert.equal(bindingOf(Y.state_root).state, 'released', 'nothing was changed');
+});
+await t('8: release --operator refuses a revoked identity (it must not turn revoked into released)', () => {
+  const R = ok(run(['create', ...sess('rel-rev', WS1)])); ok(run(['revoke', '--id', R.id, '--operator']));
+  const r = run(['release', '--id', R.id, '--operator']); assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /release applies only to an active identity/); assert.equal(bindingOf(R.state_root).state, 'revoked');
+  assert.notEqual(run(['attach', ...sess('rel-rev', WS1)]).status, 0, 'the owner cannot plain-attach it back');
+  const Q = ok(run(['create', ...sess('rel-act', WS1)])); assert.equal(ok(run(['release', '--id', Q.id, '--operator'])).state, 'released');
+});
+await t('9: a bridge-registry failure AFTER the rebind committed is a warning, not a failed command', () => {
+  const Z = ok(run(['create', ...sess('warn-old', WS1)]));
+  const r = run(['attach', '--id', Z.id, ...sess('warn-new', WS1), '--confirm-rebind', '--operator'], { A2A_BRIDGE_DIR: '/dev/null/not-a-dir' });
+  assert.equal(r.status, 0, r.stderr); const j = JSON.parse(r.stdout); assert.equal(j.rebound, true); assert.match(String(j.warning), /rebind succeeded/); assert.equal(bindingOf(Z.state_root).native_ref, 'warn-new');
+});
+await t('2: rebind invalidates the persisted harness session; a worker started inactive never adopts a new owner; a pinned worker holds on rebind', async () => {
+  const { inboxRootFor } = await import('../lib/a2a-inbox.mjs');
+  const H = ok(run(['create', ...sess('hs-old', WS1)])); const ibh = new Inbox(inboxRootFor(H.state_root)); const key = JSON.parse(readFileSync(join(H.state_root, '.claude/agent/a2a-wake.json'), 'utf-8')).session;
+  ibh.sessionPut(key, { harness: 'claude', sessionId: 'old-conversation', bound: { id: H.id, native_ref: 'hs-old' } });
+  ok(run(['attach', '--id', H.id, ...sess('hs-new', WS1), '--confirm-rebind', '--operator']));
+  const cur = ibh.sessionGet(key); assert.ok(!cur.sessionId && cur.invalidated, 'the old harness session mapping is gone');
+  ibh.sessionPut(key, { harness: 'claude', sessionId: 'new-conv' }); ok(run(['release', ...sess('hs-new', WS1)])); ok(run(['attach', ...sess('hs-new', WS1)])); assert.equal(ibh.sessionGet(key).sessionId, 'new-conv', 'same owner: mapping kept');
+  const { Worker } = await import('../lib/a2a-worker.mjs'); const mk = () => new Worker({ project: H.state_root, cfg: { harness: 'claude', workspace: WS1, session: key, claude: {}, leaseTtlMs: 5000, bridge: {} } });
+  const w = mk(); assert.deepEqual(w.stampBound({ sessionId: 's' }).bound, { id: H.id, native_ref: 'hs-new' }); assert.equal(w.startHold, null);
+  ok(run(['release', ...sess('hs-new', WS1)])); const w2 = mk(); assert.equal(w2.startHold, 'binding_released'); ok(run(['attach', ...sess('hs-new', WS1)]));
+  assert.equal(w2.bindingOk(), false, 'started inactive: stays held although the SAME binding is active again (restart required)'); assert.equal(w2.bindHeld, 'binding_restart_required:binding_released');
+  const w3 = mk(); assert.equal(w3.bindingOk(), true);
+  ok(run(['attach', '--id', H.id, ...sess('hs-newer', WS1), '--confirm-rebind', '--operator'])); assert.equal(w3.bindingOk(), false, 'a pinned worker does not adopt the new owner'); assert.equal(w2.bindingOk(), false, 'the inactive-at-start worker does not adopt B either');
+  for (const x of [w, w2, w3]) x.stop();
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

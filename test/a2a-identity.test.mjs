@@ -151,7 +151,9 @@ await t('worker: revoked binding => a queued message is NOT dispatched, no outbo
   assert.equal(C.turns().length, 0, 'no turn was started for a revoked identity'); assert.equal(C.ib().get(mid).state, 'queued', 'the message stays pending (durable)');
   const ob = C.ib().outboxGet(obId); assert.equal(ob.state, 'pending'); assert.equal(ob.attempts, 0, 'no outbound send was attempted'); assert.ok(!ob.claimToken);
   const st = JSON.parse(readFileSync(join(inboxRootFor(C.state_root), 'worker-status.json'), 'utf-8')); assert.ok(JSON.stringify(st).includes('binding_revoked'), 'the hold is visible in the worker status');
-  reattachC(); await waitFor(() => textSeen(C, 'held-by-binding') === 1, 40000); assert.equal(textSeen(C, 'held-by-binding'), 1);
+  reattachC(); await quiet(7000); assert.equal(textSeen(C, 'held-by-binding'), 0, 'a worker that STARTED while revoked never adopts the re-attached binding (restart required)');
+  assert.ok(JSON.stringify(JSON.parse(readFileSync(join(inboxRootFor(C.state_root), 'worker-status.json'), 'utf-8'))).includes('binding_restart_required'), 'the hold says a restart is required');
+  await stop(C, 'worker'); start(C, 'worker'); await waitFor(() => textSeen(C, 'held-by-binding') === 1, 40000); assert.equal(textSeen(C, 'held-by-binding'), 1);
 });
 await t('daemon: a revoked binding => the next DM is neither persisted nor acknowledged and no turn starts; after re-attach + restart it arrives exactly once', async () => {
   const n0 = C.ib().list().length; assert.equal(okj(idcli(['revoke', '--id', C.id, '--operator'])).state, 'revoked');

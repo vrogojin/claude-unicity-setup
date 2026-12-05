@@ -207,5 +207,30 @@ await t('H: with a persistence hook, idempotency, adoption and unresolved state 
   assert.ok(!blob.includes('p 1') && !blob.includes('hello'), 'no prompt text is persisted');
 });
 
+await t('5: the submission INTENT is durable before runTurn: a throw/crash after harness accept leaves an unresolved record; the next submit reconciles FIRST', async () => {
+  let blob = null; const state = { load: () => (blob ? JSON.parse(blob) : null), save: (o) => { blob = JSON.stringify(o); } };
+  let seenAtRun = null; const a1 = mkLegacy(); a1.runTurn = async () => { a1.runs++; seenAtRun = blob; throw new Error('process died after the harness accepted'); };
+  const s1 = legacyShim(a1, { readFile: rf, markerFor, state }); await assert.rejects(() => s1.submit(args(1, pf(1))));
+  assert.ok(seenAtRun && Object.keys(JSON.parse(seenAtRun).unresolved).includes(MSG(1)), 'the intent was persisted BEFORE runTurn was entered'); assert.ok(JSON.parse(seenAtRun).session, 'and so was the session it runs in');
+  assert.ok(Object.keys(JSON.parse(blob).unresolved).includes(MSG(1)), 'a failed runTurn leaves it unresolved');
+  const a2 = mkLegacy({ reconcile: () => ({ found: false, verified: false }) }); const s2 = legacyShim(a2, { readFile: rf, markerFor, state });   // restarted process
+  const r = await s2.submit(args(1, pf(1))); assert.deepEqual([r.accepted, r.ambiguous], [false, true]); assert.equal(a2.rec.length, 1, 'reconciled first'); assert.equal(a2.runs, 0, 'and never re-ran an unprovable message');
+  const a3 = mkLegacy({ reconcile: () => ({ found: true, turnId: 'native-X' }) }); const s3 = legacyShim(a3, { readFile: rf, markerFor, state });
+  assert.equal((await s3.submit(args(1, pf(1)))).native_turn_ref, 'native-X'); assert.equal(a3.runs, 0);
+});
+await t('6: 1 ambiguous + 2 concurrent retries => at most ONE new run (the reservation covers reconcile + resubmit)', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); let n = 0;
+  const a = mkLegacy({ reconcile: async () => ({ found: false, verified: true }) });
+  a.runTurn = async () => { a.runs++; n++; await sleep(60); return n === 1 ? { status: 'crashed', error: 'boom', startedAt: null } : { status: 'completed', startedAt: 'x', turnId: `t-${n}`, text: 'ok' }; };
+  const origRec = a.reconcile; a.reconcile = async (x) => { await sleep(40); return origRec(x); };
+  const sh = legacyShim(a, { readFile: rf, markerFor }); assert.equal((await sh.submit(args(1, pf(1)))).ambiguous, true);
+  const rs = await Promise.all([sh.submit(args(1, pf(1))), sh.submit(args(1, pf(1)))]);
+  assert.equal(a.runs, 2, `exactly one new run besides the ambiguous one (got ${a.runs})`); assert.ok(rs.every((r) => r.accepted === true || r.ambiguous === true));
+  assert.equal(rs.filter((r) => r.accepted).length >= 1, true); assert.equal((await sh.submit(args(1, pf(1)))).accepted, true); assert.equal(a.runs, 2, 'settled: no more runs');
+  // all three racing while still unresolved and reconcile cannot prove anything: ZERO new runs
+  const b = mkLegacy({ script: () => 'crash', reconcile: async () => { await sleep(30); return { found: false, verified: false }; } }); const sb = legacyShim(b, { readFile: rf, markerFor });
+  await sb.submit(args(2, pf(2))); await Promise.all([sb.submit(args(2, pf(2))), sb.submit(args(2, pf(2))), sb.submit(args(2, pf(2)))]); assert.equal(b.runs, 1);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

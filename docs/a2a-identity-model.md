@@ -108,6 +108,30 @@ One native session owns at most one ACTIVE ID (checked inside the lock by create
   the ID by rebind can neither read nor answer an outstanding prompt. A rebind (`attach --operator --confirm-rebind`) also drops the old session's bridge registration; the bridge drops a stale one
   it finds, and `a2a-bridge register` refuses a session that is not the binding's active owner.
 * The bridge skips a profile whose binding is not `active` and holds deliveries whose binding `native_ref` differs from the registered session.
+* `a2a-send.mjs` and `a2a-thread.sh resend` (the supported sending CLIs; `projectSendGate` in `lib/a2a-thread-runtime.mjs`): when `--project` is a profile root (it has `binding.json`) only the session
+  that owns the ACTIVE binding may send (caller = this Claude Code session, or `--native-ref`); a released, revoked, corrupt or foreign-owned binding is refused (exit 2, "refuses to send"); `--operator`
+  is the explicit same-user override; legacy roots without `binding.json` are unchanged. Holding the profile directory is therefore not enough to send as the identity through the CLIs. (Anything that
+  reads `identity.json` directly can still sign: same-OS-user files are not a security boundary.)
+* **In-flight sends.** `relaySend({gate})` re-checks the binding before every relay attempt and again at the pre-publication ACK boundary (after the helper announced its event id, before it may publish). A
+  revoke/rebind in that window withholds the ACK: nothing is published, no in-flight attempt is recorded, and the outbox record goes back to `pending` (`lastError: binding_held`, retry in 15 s, no attempt
+  counted, no claim kept), so it is neither lost nor double-sent and no fallback relay is tried. The worker pump, `sendOutboxRecord` and `a2a-send` all use the gate.
+* **Answer fence.** `a2a-session reply` validates, reads the answer (stdin may be slow) and then RE-CHECKS, immediately before the create-once write, that the binding is still active, owned by this session at
+  the same epoch, and that this session is still the registered one; the answer is stamped `owner`/`epoch`. The session adapter refuses (treats as absent) an answer whose `owner` is not the binding's current
+  owner, or that is unstamped under a binding, so a late answer from a previous owner is never turned into a relay reply.
+* **Worker pin and harness session.** The worker pins the binding it saw at start. A worker that STARTS while the binding is not active never adopts a later owner: it stays held
+  (`binding_restart_required`) until it is restarted (the bridge restarts the workers it supervises once the binding is active again). The persisted harness session (the thread/conversation the harness resumes)
+  is stamped `bound: {id, native_ref}`; `attach` to a DIFFERENT native session invalidates it (inside the lock) and the worker also refuses a stamped session of another owner at start, so the new owner never
+  resumes the old owner's conversation.
+* **Restarts after a rebind.** A worker that runs OUTSIDE the bridge (started by hand, systemd, `a2a-wake.sh`) is held by the rebind and must be restarted by whoever runs it; only bridge-supervised workers are
+  restarted automatically.
+* **Hold duration vs relay retention.** A hold keeps messages durable locally and the daemon does not advance its cursor, so the relay keeps the backlog; but relays have their own retention. A hold of days can outlive
+  it, and messages older than the relay's retention are lost (never delivered after re-attach). Re-attach or revoke promptly; the sender's own retry/outbox is the only other copy.
+* `show --id X` and `list` deliberately disclose the PUBLIC facts (id, state) of any existing profile to any same-user caller; they are NOT existence-hiding (unlike `root|release|revoke|attach|fork`, where
+  not-yours and unknown are indistinguishable). Keys, paths and native refs stay owner-only.
+* Operator edge cases: `attach --operator --confirm-rebind` enforces one-active-per-session on the EFFECTIVE destination native ref (a retained one included); `release --operator` refuses anything that is not
+  `active` (it can no longer turn `revoked` into `released`); if the bridge-registry cleanup fails after a rebind has committed, `attach` exits 0 with a `warning` (the old session is cut off by the binding anyway).
+* Adapter shim: the submission INTENT (and the session it runs in) is persisted before `runTurn` is entered, so a crash after the harness accepted leaves an unresolved record and the next submit reconciles first;
+  one in-flight reservation covers reconcile + resubmit, so concurrent duplicates of an unresolved message start at most one new run.
 
 Creation mints the key under a private `.new-<pid>-<rand>` staging dir WITHOUT the global lock (key generation takes seconds); the lock is taken only to re-check and publish the dir. Abandoned staging dirs
 (owner pid dead, or older than an hour; they hold keys) are removed by the next create/list. A lock timeout (`A2A_IDENTITY_LOCK_TIMEOUT_MS`, default 15 s) fails with an actionable message (exit 3).
