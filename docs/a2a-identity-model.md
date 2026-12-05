@@ -57,11 +57,18 @@ Polling (`a2a-session list|peek`) is read-only: it neither wakes nor consumes th
 ## 4. Adapter interface (shared with the Codex developer)
 
 ```
-submit({ identity, message_ref, prompt_ref })   -> { accepted: bool, native_turn_ref?, ambiguous?: bool }
-status({ native_turn_ref })                      -> started | running | completed | failed | unknown
-reconcile({ identity, message_ref })             -> found(native_turn_ref) | absent | unknown
+submit({ identity, delivery_ref, prompt_ref })   -> { accepted: bool, native_turn_ref?, queue_receipt?, ambiguous?: bool, busy?: bool }
+status({ native_turn_ref? | queue_receipt? })    -> queued | started | running | completed | failed | unknown   (+ native_turn_ref once observed)
+reconcile({ identity, delivery_ref })            -> found(native_turn_ref) | found({queued:true, queue_receipt}) | absent | unknown
 capabilities()                                   -> { wake_loaded, wake_busy, wake_unloaded, wake_app_closed } (each: yes|queue_only|no)
 ```
+
+`delivery_ref` (the relay event id of the inbound message) is the stable key of a submission; `message_ref` is accepted as an alias (equal if both given). Persisted records, dedup and reconcile
+use it. A harness that only queues returns `{accepted:true, queue_receipt}` with NO `native_turn_ref` (the validator accepts it; `accepted` still needs one of the two); `status({queue_receipt})`
+is `queued` and `reconcile` is `found {queued:true, queue_receipt}` until the turn is observed, after which both carry the `native_turn_ref`. `status` and `reconcile` therefore work BEFORE a turn exists.
+Ambiguous submissions are persisted across restarts: `durableSubmit(adapter, args, state)` saves the intent before calling the harness (the legacy shim does the same internally), reconciles first
+after any crash, adopts a found queue receipt/turn, surfaces `unknown`, and allows exactly ONE resubmit after a verified absence; `durableObserve` later stores the native turn ref. Conformance tests:
+receipt-before-turn and lost-response-after-acceptance, both across a simulated restart (`test/a2a-adapter-contract.test.mjs`, fake harness options `queueOnly`, `queueMs`, `ambiguousSubmit`, `crash()`).
 
 Adapters get opaque references, never message text on the command line; text is read by the session through
 `a2a-session read`. A fake-harness fixture lives in `test/lib/` so the Codex adapters can be built in parallel.

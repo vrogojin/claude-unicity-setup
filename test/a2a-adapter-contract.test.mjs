@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { validateAdapter, validateSubmitResult, validateStatusResult, validateReconcileResult, validateCapabilities, validateSubmitArgs, submitWithReconcile, legacyShim } from '../lib/a2a-adapter-contract.mjs';
+import { validateAdapter, validateSubmitResult, validateStatusResult, validateReconcileResult, validateCapabilities, validateSubmitArgs, submitWithReconcile, legacyShim, durableSubmit, durableObserve, deliveryRefOf } from '../lib/a2a-adapter-contract.mjs';
 import { FakeAdapterHarness } from './lib/fake-adapter-harness.mjs';
 import { ClaudeAdapter } from '../lib/a2a-adapters/claude.mjs';
 import { CodexAdapter } from '../lib/a2a-adapters/codex.mjs';
@@ -230,6 +230,60 @@ await t('6: 1 ambiguous + 2 concurrent retries => at most ONE new run (the reser
   // all three racing while still unresolved and reconcile cannot prove anything: ZERO new runs
   const b = mkLegacy({ script: () => 'crash', reconcile: async () => { await sleep(30); return { found: false, verified: false }; } }); const sb = legacyShim(b, { readFile: rf, markerFor });
   await sb.submit(args(2, pf(2))); await Promise.all([sb.submit(args(2, pf(2))), sb.submit(args(2, pf(2))), sb.submit(args(2, pf(2)))]); assert.equal(b.runs, 1);
+});
+
+console.log('== delivery_ref, queue receipts, durable submission across restarts ==');
+const memState = () => { let blob = null; return { load: () => (blob ? JSON.parse(blob) : null), save: (o) => { blob = JSON.stringify(o); }, raw: () => blob }; };
+const dargs = (n) => ({ identity: ID, delivery_ref: MSG(n), prompt_ref: '/tmp/prompt.txt' });
+await t('validators: delivery_ref (message_ref alias, must agree), accepted-queued with a receipt and NO native_turn_ref, found{queued,queue_receipt}', () => {
+  assert.deepEqual(validateSubmitArgs(dargs(1)), []); assert.deepEqual(validateSubmitArgs({ ...dargs(1), message_ref: MSG(1) }), []); assert.ok(validateSubmitArgs({ ...dargs(1), message_ref: MSG(2) }).length);
+  assert.ok(validateSubmitArgs({ identity: ID, prompt_ref: '/p' }).length, 'one of the two refs is required'); assert.equal(deliveryRefOf({ message_ref: 'x' }), 'x');
+  assert.deepEqual(validateSubmitResult({ accepted: true, queue_receipt: 'q1' }), []); assert.ok(validateSubmitResult({ accepted: true }).length); assert.ok(validateSubmitResult({ accepted: true, queue_receipt: '' }).length);
+  assert.deepEqual(validateReconcileResult({ result: 'found', queued: true, queue_receipt: 'q1' }), []); assert.ok(validateReconcileResult({ result: 'found', queued: true }).length); assert.deepEqual(validateReconcileResult({ result: 'found', native_turn_ref: 't' }), []);
+});
+await t('the legacy shim accepts delivery_ref and the message_ref alias interchangeably (one turn)', async () => {
+  const a = mkLegacy(); const sh = legacyShim(a, { readFile: rf, markerFor });
+  const r1 = await sh.submit({ identity: ID, delivery_ref: MSG(1), prompt_ref: pf(1) }); const r2 = await sh.submit({ identity: ID, message_ref: MSG(1), prompt_ref: pf(1) });
+  assert.equal(r1.accepted, true); assert.equal(r1.native_turn_ref, r2.native_turn_ref); assert.equal(a.runs, 1); assert.equal((await sh.reconcile({ identity: ID, delivery_ref: MSG(1) })).result, 'found');
+});
+await t('receipt-before-turn: queued with a receipt and no turn ref; a later observation fills native_turn_ref; never double-submitted, across a restart', async () => {
+  const h = new FakeAdapterHarness({ queueOnly: true, queueMs: 3000, turnMs: 500 }); const st = memState();
+  const r = await durableSubmit(h, dargs(1), st); assert.equal(r.outcome, 'accepted'); assert.ok(r.queue_receipt); assert.equal(r.native_turn_ref, undefined); assert.equal(h.turns.length, 0, 'no turn exists yet');
+  assert.deepEqual(await h.status({ queue_receipt: r.queue_receipt }), { status: 'queued' }); const rc = await h.reconcile(dargs(1)); assert.deepEqual([rc.result, rc.queued, rc.queue_receipt], ['found', true, r.queue_receipt]);
+  h.crash();   // the caller restarts: only the persisted state survives
+  const dup = await durableSubmit(h, dargs(1), memState === null ? null : { load: st.load, save: st.save }); assert.equal(dup.duplicate, true); assert.equal(dup.queue_receipt, r.queue_receipt); assert.equal(h.submitCalls, 1, 'never double-submitted');
+  assert.equal((await durableObserve(h, dargs(1), st)).status, 'queued'); assert.equal(JSON.parse(st.raw())[MSG(1)].native_turn_ref, undefined);
+  h.advance(3000); const s2 = await durableObserve(h, dargs(1), st); assert.equal(s2.status, 'started'); assert.ok(s2.native_turn_ref);
+  assert.equal(JSON.parse(st.raw())[MSG(1)].native_turn_ref, s2.native_turn_ref, 'the observed turn ref was persisted'); assert.equal(h.turns.length, 1);
+  assert.equal((await h.reconcile(dargs(1))).native_turn_ref, s2.native_turn_ref); h.advance(500); assert.equal((await durableObserve(h, dargs(1), st)).status, 'completed');
+  assert.equal((await durableSubmit(h, dargs(1), st)).native_turn_ref, s2.native_turn_ref); assert.equal(h.submitCalls, 1);
+});
+await t('lost-response-after-acceptance: reconcile finds queued, then started; no resubmit; survives a restart (queueing and turn-creating harnesses)', async () => {
+  for (const o of [{ queueOnly: true, queueMs: 500 }, { queueOnly: false, startDelayMs: 500 }]) {
+    const h = new FakeAdapterHarness({ ambiguousSubmit: 'delivered', ambiguousOnce: true, ...o }); const st = memState();
+    const r = await durableSubmit(h, dargs(1), st); assert.equal(r.outcome, 'adopted'); assert.equal(r.submits, 1); assert.equal(h.submitCalls, 1, 'no resubmit');
+    if (o.queueOnly) { assert.equal(r.queued, true); assert.ok(r.queue_receipt); assert.equal(r.native_turn_ref, undefined); } else assert.ok(r.native_turn_ref);
+    h.crash(); const again = await durableSubmit(h, dargs(1), { load: st.load, save: st.save }); assert.equal(again.duplicate, true); assert.equal(h.submitCalls, 1);
+    h.advance(600); const s = await durableObserve(h, dargs(1), st); assert.ok(['started', 'running'].includes(s.status), s.status); assert.ok(s.native_turn_ref || JSON.parse(st.raw())[MSG(1)].native_turn_ref); assert.equal(h.turns.length, 1);
+  }
+});
+await t('crash AFTER acceptance but before the response is saved: the persisted intent makes the restart reconcile first (found -> adopt), absent -> ONE resubmit only', async () => {
+  const h = new FakeAdapterHarness({ queueOnly: true }); const st = memState();
+  const orig = h.submit.bind(h); h.submit = async (a) => { await orig(a); throw new Error('caller process died after the harness accepted'); };
+  await assert.rejects(() => durableSubmit(h, dargs(1), st), /died/); assert.equal(JSON.parse(st.raw())[MSG(1)].state, 'intent', 'the intent survived the crash');
+  h.submit = orig; const r = await durableSubmit(h, dargs(1), { load: st.load, save: st.save }); assert.equal(r.outcome, 'adopted'); assert.equal(r.queued, true); assert.equal(h.submitCalls, 1, 'reconciled first: no second submit');
+  // absent: the call never reached the harness; exactly one resubmit is allowed, even across repeated crashes
+  const h2 = new FakeAdapterHarness({ queueOnly: true }); const st2 = memState(); let n = 0; const o2 = h2.submit.bind(h2); h2.submit = async (a) => { n++; throw new Error('died before the harness saw it'); };
+  await assert.rejects(() => durableSubmit(h2, dargs(1), st2)); h2.submit = async () => { n++; return { accepted: false, ambiguous: true, error: 'reply_lost' }; };
+  const r2 = await durableSubmit(h2, dargs(1), st2); assert.equal(r2.outcome, 'ambiguous'); assert.equal(n, 3 - 1, 'one failed call, then exactly one verified-absent resubmit');
+  const r3 = await durableSubmit(h2, dargs(1), st2); assert.equal(r3.outcome, 'ambiguous'); assert.equal(n, 2, 'no third attempt');
+  // reconcile that cannot tell never resubmits
+  const h3 = new FakeAdapterHarness({ ambiguousSubmit: 'lost', blindReconcile: true }); const r4 = await durableSubmit(h3, dargs(1), memState()); assert.equal(r4.outcome, 'ambiguous'); assert.equal(h3.submitCalls, 1);
+});
+await t('conformance: a queueing harness through submitWithReconcile (stateless policy) and a busy/refused submit leaves no durable record', async () => {
+  const h = new FakeAdapterHarness({ queueOnly: true }); const r = await submitWithReconcile(h, { identity: ID, message_ref: MSG(1), prompt_ref: '/p' }); assert.equal(r.outcome, 'accepted'); assert.ok(r.queue_receipt);
+  const hb = new FakeAdapterHarness({ busy: true }); const st = memState(); assert.equal((await durableSubmit(hb, dargs(1), st)).outcome, 'busy'); assert.deepEqual(JSON.parse(st.raw()), {});
+  const dup = new FakeAdapterHarness({ queueOnly: true, duplicateDelivery: true }); const a = await dup.submit(dargs(1)); assert.equal(dup.queue.size, 1); assert.ok(a.queue_receipt);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
