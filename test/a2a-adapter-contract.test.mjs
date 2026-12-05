@@ -286,5 +286,54 @@ await t('conformance: a queueing harness through submitWithReconcile (stateless 
   const dup = new FakeAdapterHarness({ queueOnly: true, duplicateDelivery: true }); const a = await dup.submit(dargs(1)); assert.equal(dup.queue.size, 1); assert.ok(a.queue_receipt);
 });
 
+console.log('== round-3 review: concurrency, adoption, refresh, native-session tie ==');
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+await t('3: two CONCURRENT durableSubmit calls with the same delivery_ref against a NON-deduping harness produce ONE harness turn', async () => {
+  const h = new FakeAdapterHarness({ idempotent: false, busyWhileRunning: false }); const st = memState();
+  const slow = h.submit.bind(h); h.submit = async (a) => { await sleepMs(30); return slow(a); };
+  const [r1, r2] = await Promise.all([durableSubmit(h, dargs(1), st), durableSubmit(h, dargs(1), st)]);
+  assert.equal(h.turns.length, 1, 'one turn'); assert.equal(h.submitCalls, 1); assert.equal(r1.native_turn_ref, r2.native_turn_ref); assert.equal(r2.duplicate, true);
+});
+await t('3: durableObserve re-reads the CURRENT map after its await: another delivery\'s record is neither deleted nor resurrected', async () => {
+  const h = new FakeAdapterHarness({ queueOnly: true, busyWhileRunning: false }); const st = memState();
+  await durableSubmit(h, dargs(1), st); h.advance(3000);
+  const orig = h.status.bind(h);
+  h.status = async (a) => { const r = await orig(a); const o = JSON.parse(st.raw()); delete o[MSG(1) + 'x']; o[MSG(2)] = { state: 'accepted', native_turn_ref: 'turn-other' }; st.save(o); return r; };   // another delivery lands during the slow status call
+  const s = await durableObserve(h, dargs(1), st); assert.ok(s.native_turn_ref);
+  const after = JSON.parse(st.raw()); assert.equal(after[MSG(2)].native_turn_ref, 'turn-other', 'the other delivery\'s record survived'); assert.equal(after[MSG(1)].native_turn_ref, s.native_turn_ref);
+  const o2 = JSON.parse(st.raw()); h.status = async (a) => { const r = await orig(a); const o = JSON.parse(st.raw()); delete o[MSG(2)]; st.save(o); return r; };
+  await durableObserve(h, dargs(1), st); assert.equal(JSON.parse(st.raw())[MSG(2)], undefined, 'a record deleted during the await is not resurrected'); void o2;
+});
+await t('3: fileState: atomic locked read-modify-write shared by concurrent users (no lost update), no key material/text in the file', async () => {
+  const { fileState } = await import('../lib/a2a-adapter-contract.mjs'); const f = join(TMP, 'dstate', 'durable.json'); const s1 = fileState(f); const s2 = fileState(f);
+  await Promise.all([1, 2, 3, 4].map(async (n) => { const h = new FakeAdapterHarness({ queueOnly: true, busyWhileRunning: false }); await durableSubmit(h, dargs(n), n % 2 ? s1 : s2); }));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f, 'utf-8'))).sort(), [1, 2, 3, 4].map(MSG).sort());
+});
+await t('4: an adopted turn keeps the completion native reconcile reported (final is not dropped)', async () => {
+  const a = mkLegacy({ script: () => 'crash', reconcile: () => ({ found: true, completed: true, turnId: 'native-done' }) }); const sh = legacyShim(a, { readFile: rf, markerFor });
+  assert.equal((await sh.submit(args(1, pf(1)))).ambiguous, true); const r = await sh.submit(args(1, pf(1))); assert.equal(r.accepted, true);
+  assert.equal((await sh.status({ native_turn_ref: r.native_turn_ref })).status, 'completed');
+});
+await t('4: a `pending` (session-style) turn is refreshed from reconcile until final, with a bounded cache; completion persists', async () => {
+  let answered = false; let recs = 0;
+  const a = { name: 'sess', async provision() { return { sessionId: 'b' }; }, async runTurn() { return { status: 'pending', startedAt: 'x', turnId: 'tp' }; }, async reconcile() { recs++; return answered ? { found: true, completed: true, text: 'x', turnId: 'tp' } : { found: true, completed: false, pending: true }; }, close() {} };
+  const sh = legacyShim(a, { readFile: rf, markerFor, refreshMs: 50 }); const r = await sh.submit(args(1, pf(1)));
+  assert.equal((await sh.status({ native_turn_ref: r.native_turn_ref })).status, 'started'); const n1 = recs;
+  await sh.status({ native_turn_ref: r.native_turn_ref }); assert.equal(recs, n1, 'bounded: no second reconcile within the refresh window');
+  answered = true; await sleepMs(70); assert.equal((await sh.status({ native_turn_ref: r.native_turn_ref })).status, 'completed');
+  const n2 = recs; await sh.status({ native_turn_ref: r.native_turn_ref }); assert.equal(recs, n2, 'final turns are never re-asked');
+});
+await t('5: a duplicate submit waiting on a first submit that got a DEFINITE refusal passes the refusal through (busy), not ambiguous', async () => {
+  const a = { name: 'b', async provision() { return { sessionId: 's' }; }, async runTurn() { await sleepMs(40); return { status: 'busy', startedAt: null }; }, async reconcile() { return { found: false, verified: true }; }, close() {} };
+  const sh = legacyShim(a, { readFile: rf, markerFor }); const [x, y] = await Promise.all([sh.submit(args(1, pf(1))), sh.submit(args(1, pf(1)))]);
+  assert.equal(x.busy, true); assert.equal(y.busy, true); assert.ok(!y.ambiguous);
+});
+await t('6: the shim\'s persisted harness session is tied to the NATIVE session: a different native owner never resumes it', async () => {
+  const state = memState(); const mk = (nativeRef) => { const a = mkLegacy(); const seen = []; const p = a.provision; a.runTurn = async ({ session }) => { seen.push(session); return { status: 'completed', startedAt: 'x', turnId: 't', text: 'ok' }; }; a.provision = async () => ({ sessionId: `s-${nativeRef}` }); return { sh: legacyShim(a, { readFile: rf, markerFor, state, nativeRef }), seen, p }; };
+  const A = mk('native-A'); await A.sh.submit(args(1, pf(1))); assert.equal(A.seen[0].sessionId, 's-native-A');
+  const A2 = mk('native-A'); await A2.sh.submit(args(2, pf(2))); assert.equal(A2.seen[0].sessionId, 's-native-A', 'same owner resumes');
+  const B = mk('native-B'); await B.sh.submit(args(3, pf(3))); assert.equal(B.seen[0].sessionId, 's-native-B', 'a rebind provisions a fresh session');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
