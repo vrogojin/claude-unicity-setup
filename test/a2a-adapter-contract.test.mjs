@@ -159,5 +159,53 @@ await t('adapter_accepted / peer_receipt are stamped without moving the state; i
   ib.stage(id, 'skipped'); ib.stage(id, 'peer_receipt', {}, { force: true }); assert.equal(ib.get(id).state, 'skipped');   // milestone never un-terminates
 });
 
+await t('G: milestones honour the claim fence; a rewind (retry) clears adapter_accepted / peer_receipt', () => {
+  const ib = new Inbox(join(TMP, 'ledger2')); const id = 'd'.repeat(64);
+  ib.put({ id, type: 'dm', from: 'a'.repeat(64), to: 'b'.repeat(64), body: 'x', wrap_created_at: 1 }, { route: 'live' }); ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: true } });
+  const claim = ib.claimOwned(id, { sessionKey: 's' }); ib.stage(id, 'dispatched', {}, { fence: claim.token });
+  assert.throws(() => ib.stage(id, 'adapter_accepted', {}, { fence: 'not-the-claim' }), (e) => e.code === 'E_FENCE'); assert.ok(!ib.get(id).stages.adapter_accepted, 'a stale claimant stamped nothing');
+  ib.stage(id, 'adapter_accepted', {}, { fence: claim.token }); assert.ok(ib.get(id).stages.adapter_accepted);
+  ib.rewind(id, 'queued', 'retry'); let r = ib.get(id); assert.equal(r.state, 'queued'); assert.ok(!r.stages.adapter_accepted, 'accepted by the previous attempt is not accepted now');
+  ib.stage(id, 'dispatched'); ib.stage(id, 'adapter_accepted'); ib.stage(id, 'started'); ib.rewind(id, 'started', 'x'); assert.ok(ib.get(id).stages.adapter_accepted, 'rewinding to started keeps what that attempt earned');
+  ib.stage(id, 'finished'); ib.stage(id, 'replied'); ib.stage(id, 'peer_receipt'); ib.rewind(id, 'finished', 'resend'); assert.ok(!ib.get(id).stages.peer_receipt, 'a receipt for the previous reply is gone');
+});
+
+console.log('== shim: adoption, ambiguity, identity binding, persistence (review H) ==');
+// a legacy-shaped adapter: runTurn counts; the first call "crashes" after the harness may have started; reconcile is scriptable
+const mkLegacy = (o = {}) => { const a = { name: 'legacy', runs: 0, rec: [], async provision() { return { sessionId: 's1' }; }, async runTurn({ msgId }) { a.runs++; const m = o.script ? o.script(a.runs) : 'ok'; if (m === 'crash') return { status: 'crashed', error: 'boom', startedAt: null }; return { status: 'completed', startedAt: 'x', turnId: `t-${a.runs}`, text: 'ok' }; }, async reconcile() { a.rec.push(1); return o.reconcile ? o.reconcile(a) : { found: false, verified: false }; }, close() {} }; return a; };
+const pf = (n) => { const f = join(TMP, `pf-${n}`); writeFileSync(f, `p ${n}`); return f; };
+await t('H: an adopted submit stays adopted: two runTurn calls become ONE (duplicate delivery after adoption never re-runs)', async () => {
+  const a = mkLegacy({ script: (n) => (n === 1 ? 'crash' : 'ok'), reconcile: () => ({ found: true, turnId: 'native-found' }) }); const sh = legacyShim(a, { readFile: rf, markerFor });
+  const r = await submitWithReconcile(sh, args(1, pf(1))); assert.equal(r.outcome, 'adopted'); assert.equal(r.native_turn_ref, 'native-found'); assert.equal(a.runs, 1);
+  const again = await submitWithReconcile(sh, args(1, pf(1))); assert.equal(again.outcome, 'accepted'); assert.equal(again.native_turn_ref, 'native-found'); assert.equal(a.runs, 1, 'no second runTurn');
+  assert.equal((await sh.status({ native_turn_ref: 'native-found' })).status, 'started'); assert.equal((await sh.reconcile({ identity: ID, message_ref: MSG(1) })).result, 'found');
+});
+await t('H: an unresolved (ambiguous/unknown) submit is reconciled first on every later delivery and is never blindly re-run', async () => {
+  const a = mkLegacy({ script: () => 'crash' }); const sh = legacyShim(a, { readFile: rf, markerFor });
+  assert.equal((await submitWithReconcile(sh, args(1, pf(1)))).outcome, 'ambiguous'); assert.equal(a.runs, 1);
+  for (let i = 0; i < 3; i++) { const r = await sh.submit(args(1, pf(1))); assert.deepEqual([r.accepted, r.ambiguous], [false, true]); }
+  assert.equal(a.runs, 1, 'runTurn is never called again while the first attempt is unresolved');
+  a.rec.length = 0; const live = mkLegacy({ script: () => 'crash', reconcile: () => ({ found: false, verified: true }) }); const sh2 = legacyShim(live, { readFile: rf, markerFor });
+  assert.equal((await sh2.submit(args(2, pf(2)))).ambiguous, true); const rr = await submitWithReconcile(sh2, args(2, pf(2)));   // verified absent: exactly one more attempt is allowed
+  assert.ok(['ambiguous', 'adopted-resubmit', 'accepted'].includes(rr.outcome)); assert.ok(live.runs <= 3);
+});
+await t('H: one shim = one identity: B\'s submit/reconcile with the same message_ref never returns A\'s turn', async () => {
+  const a = mkLegacy(); const sh = legacyShim(a, { readFile: rf, markerFor }); const B = '99999999';
+  const ra = await sh.submit({ identity: ID, message_ref: MSG(1), prompt_ref: pf(1) }); assert.equal(ra.accepted, true);
+  const rb = await sh.submit({ identity: B, message_ref: MSG(1), prompt_ref: pf(1) }); assert.equal(rb.accepted, false); assert.match(rb.error, /identity_mismatch/); assert.equal(rb.native_turn_ref, undefined);
+  assert.equal((await sh.reconcile({ identity: B, message_ref: MSG(1) })).result, 'unknown'); assert.equal(a.runs, 1);
+  const pre = legacyShim(mkLegacy(), { readFile: rf, markerFor, identity: ID.toUpperCase() + 'ffff' }); assert.equal((await pre.submit({ identity: B, message_ref: MSG(1), prompt_ref: pf(1) })).accepted, false, 'identity fixed at construction');
+});
+await t('H: with a persistence hook, idempotency, adoption and unresolved state survive a restart; foreign state is refused', async () => {
+  let blob = null; const state = { load: () => (blob ? JSON.parse(blob) : null), save: (o) => { blob = JSON.stringify(o); } };
+  const a1 = mkLegacy({ script: (n) => (n === 1 ? 'ok' : 'crash') }); const s1 = legacyShim(a1, { readFile: rf, markerFor, state });
+  const r1 = await s1.submit(args(1, pf(1))); assert.equal(r1.accepted, true); assert.equal((await s1.submit(args(2, pf(2)))).ambiguous, true); assert.equal(a1.runs, 2);
+  const a2 = mkLegacy(); const s2 = legacyShim(a2, { readFile: rf, markerFor, state });   // "restart"
+  assert.equal((await s2.submit(args(1, pf(1)))).native_turn_ref, r1.native_turn_ref); assert.equal((await s2.submit(args(2, pf(2)))).ambiguous, true); assert.equal(a2.runs, 0, 'a restarted shim never re-runs what the old one ran or left unresolved');
+  assert.equal((await s2.status({ native_turn_ref: r1.native_turn_ref })).status, 'completed');
+  assert.throws(() => legacyShim(mkLegacy(), { readFile: rf, markerFor, state, identity: '77777777' }), /belongs to identity/);
+  assert.ok(!blob.includes('p 1') && !blob.includes('hello'), 'no prompt text is persisted');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
