@@ -87,6 +87,12 @@ jobs:
           node test/a2a-bridge.test.mjs
           node test/a2a-bridge-races.test.mjs
 
+      - name: "A2A identities + adapter contract (hermetic - real keys, private mini-relay, fake harnesses)"
+        run: |
+          node test/a2a-identity-cli.test.mjs
+          node test/a2a-adapter-contract.test.mjs
+          node test/a2a-identity.test.mjs
+
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |
           rc=0

@@ -87,7 +87,7 @@ bash test/ci-macos-emulation/run-ci.sh       # CI steps under bash 3.2 / BSD use
 node lib/a2a-doctor.mjs --project .          # read-only A2A health
 ```
 
-Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`. Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
+Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `test/a2a-live.mjs`, `test/a2a-bridge-live.mjs`, `test/a2a-identity-live.mjs` (two disposable identities). Cost benchmark (not in CI): `test/a2a-scale-bench.mjs`. Real-relay hermetic-ish
 suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`.
 
 **CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists

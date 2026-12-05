@@ -102,3 +102,14 @@ startDelayMs, turnMs, blindReconcile) and `test/a2a-adapter-contract.test.mjs`.
 Ledger: `adapter_accepted` and `peer_receipt` are MILESTONES in `lib/a2a-inbox.mjs` (`MILESTONES`): stamped like stages (`stages[name]`, an event) but they never change
 `state`, so old ledgers and old code are unaffected. Follow-up: the worker does not stamp them yet (legacy adapters report accepted == started), and the receipt
 handler does not stamp `peer_receipt` yet; both are one-line `ib.stage(id, name)` calls once an adapter reports them.
+
+## Isolation tests (implemented)
+
+* `node test/a2a-identity-cli.test.mjs` - profile/binding commands (17 checks, hermetic).
+* `node test/a2a-identity.test.mjs` - two profiles on one host, real daemons and real DMs over `test/lib/mini-relay.mjs`, real wake workers on the fake claude harness:
+  a DM to A wakes only A; resume keeps the ID; fork gets a new ID and the original binding is untouched; a session cannot resolve/read/release another identity (same
+  answer as an unknown id); a replayed relay backlog starts one turn; a restart with pending messages resumes without cross-routing; revoked, mismatched and unknown
+  bindings are held by the bridge and never delivered to another session.
+* `node test/a2a-identity-live.mjs [--count N]` - LIVE gate (exit 3 if the relay or sphere-sdk is unavailable): two disposable profiles in a temp dir on
+  `wss://nostr-relay.testnet.unicity.network`, N (default 2, max 5) messages A to B plus one B to A; checks exactly-once receipt and no cross-delivery; deletes everything.
+Not covered by the hermetic tests: a real interactive Claude session registered under a profile (`--register`) and the real courier path (use `test/a2a-bridge-live.mjs` with a profile state root).

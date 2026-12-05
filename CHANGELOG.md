@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **A2A identity isolation tests**: `test/a2a-identity.test.mjs` (two profiles, real daemons/DMs over the mini-relay: routing, duplicate delivery, restart, resume, fork, no cross-identity access, revoked/unknown bindings held) and the live gate `test/a2a-identity-live.mjs` (two disposable identities on the testnet relay, exits 3 if unavailable).
+
 * **A2A adapter contract** (`lib/a2a-adapter-contract.mjs`): `submit/status/reconcile/capabilities` with validators, the reconcile-before-retry policy (`submitWithReconcile`: an ambiguous submit is reconciled, adopted if found, resubmitted at most once after a verified absence, otherwise surfaced as ambiguous) and a thin shim for the existing claude/codex/session adapters; configurable fake harness `test/lib/fake-adapter-harness.mjs` (busy, approval wait, outage, ambiguous submit, duplicate delivery, delayed start) for adapter authors. Ledger milestones `adapter_accepted` and `peer_receipt` (stamped like stages, never change `state`; existing ledgers load unchanged). Test: `test/a2a-adapter-contract.test.mjs`.
 
 * **A2A per-session identities** ([`docs/a2a-identity-model.md`](docs/a2a-identity-model.md)): `a2a.sh identity create|attach|fork|show|list|release|revoke|root` (`lib/a2a-identity.mjs`, `hooks/a2a-identity.sh`). One NEW keypair per new session in a self-contained profile (`~/.unicity-a2a/identities/<id8>/`, usable as `--project`); attach refuses when continuity cannot be proven unless `--confirm-rebind`; fork always mints a new ID; legacy project identities stay untouched and read-only. The bridge never supervises or delivers for a released/revoked/mismatched binding. Test: `test/a2a-identity-cli.test.mjs`.
