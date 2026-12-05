@@ -36,7 +36,7 @@ const putSession = (sessionId) => writeFileSync(join(SESS, `${ME}.json`), JSON.s
 const reset = () => { for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
 const pointers = () => (existsSync(FAKE_INBOX) ? readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').filter(Boolean).length : 0);
 let seq = 0; const iso = () => new Date().toISOString();
-const setBinding = (proj, b) => writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: BID, state: 'active', epoch: 1, native_ref: 'sid-A', adapter: 'claude-headless', ...b }));
+const setBinding = (proj, b) => { let id = BID; try { id = JSON.parse(readFileSync(join(proj, '.claude/agent/identity.json'), 'utf-8')).public_key.slice(2); } catch {} writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id, state: 'active', epoch: 1, native_ref: 'sid-A', adapter: 'claude-headless', ...b })); };
 const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 function mkWorkerProject({ binding = true, receiverClass = 'bypass', answerTimeoutSec = 2, closeLockMs } = {}) {
@@ -67,7 +67,7 @@ function queueMsg(P, n, text = 'CHALLENGE:x please answer') {
 async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); await b.start(); return b; }
 async function startWorker(P) { const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`); const w = new Worker({ project: P.project, cfg: lc.cfg, log: process.env.W_DEBUG ? (m) => console.error('  [worker]', m) : () => {} }); await w.start(); return w; }
 const stateOf = (P, id) => P.ib.get(id)?.state;
-const cli = (args, input, env = {}) => spawnSync('node', [join(REPO, 'lib/a2a-session.mjs'), ...args], { input, encoding: 'utf-8', env: { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: `/run/user/0/cc-socks/${ME}.sock`, ...env } });
+const cli = (args, input, env = {}) => spawnSync('node', [...(env.A2A_TEST_BRIDGE_LOCK_DENY === '1' ? ['--import', join(HERE, 'lib/lock-deny-preload.mjs')] : []), join(REPO, 'lib/a2a-session.mjs'), ...args], { input, encoding: 'utf-8', env: { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: `/run/user/0/cc-socks/${ME}.sock`, ...env } });
 const refOf = () => { const m = /\(id ([0-9a-f]{20}(?:\.[pb])?)\)/.exec(JSON.parse(readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').pop()).message); assert.ok(m, 'pointer text'); return m[1]; };
 const adapterFor = (P, cfg = {}) => new SessionAdapter(cfg, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib') });
 // a delivered record for a message of a worker project (no bridge / worker running): prompt + delivery created by the adapter's own step
@@ -93,7 +93,7 @@ await t('R13-1: the reply CLI with an UNWRITABLE bridge lock directory exits 0 "
     if (IS_ROOT) env = { A2A_TEST_BRIDGE_LOCK_DENY: '1' }; else chmodSync(locks, 0o500);   // the real thing: a lock dir the session cannot write (as a sandbox makes ~/.local/state)
     let r; try { r = cli(['reply', refOf()], 'ANSWER-from-sandbox', env); } finally { if (!IS_ROOT) chmodSync(locks, 0o700); }
     assert.equal(r.status, 0, `exit 0 expected, got ${r.status}: ${r.stderr}`);
-    const out = JSON.parse(r.stdout.trim().split('\n').pop()); assert.equal(out.ok, true); assert.equal(out.queued, true); assert.match(r.stderr, /queued/);
+    const out = JSON.parse(r.stdout.trim().split('\n').pop()); assert.equal(out.ok, true); assert.equal(out.queued, true); assert.equal(out.status, 'queued'); assert.equal(out.published, false); assert.match(r.stderr, /QUEUED/);
     assert.ok(existsSync(BL.requestFileOf(P.project, id)) || existsSync(answerFileOf(P.project, id)), 'a request was queued inside the project');
     await waitFor(() => ['finished', 'reply_queued', 'replied'].includes(stateOf(P, id)), 12000);
     assert.equal(JSON.parse(readFileSync(answerFileOf(P.project, id), 'utf-8')).text, 'ANSWER-from-sandbox'); assert.equal(existsSync(BL.requestFileOf(P.project, id)), false, 'the request is consumed');
@@ -111,14 +111,14 @@ await t('R13-1: a STALE request is rejected with a recorded reason and NEVER pub
   const mk = (n, mut) => {   // a request observed against the CURRENT state, then the state moves
     const id = queueMsg(P, 100 + n); const { st, key } = deliverManually(P, id); const rec = st.getDelivery(key);
     const observed = { owner: `sid-${ME}`, epoch: 1, fence: BL.fenceOf(rec), reg: { pid: ME, sessionId: `sid-${ME}` } };
-    const content = JSON.stringify({ text: 'late', owner: `sid-${ME}`, epoch: 1 }); BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content, observed, via: 'reply' });
+    const content = JSON.stringify({ text: 'late', repliedAt: iso(), readAt: null, via: 'reply', owner: `sid-${ME}`, epoch: 1 }); BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content, observed, via: 'reply' });
     mut(id, st, key); return id;
   };
   const cases = {
     rebind: [(id) => setBinding(P.project, { native_ref: 'sid-OTHER', epoch: 2 }), /binding_(owner|epoch)_changed/],
     cycle: [(id, st, key) => st.updateDelivery(key, (r) => restartCycle(r, 'restarted_after_owner_change', `sid-${ME}`)), /delivery_cycle_changed/],
     ambiguous: [(id) => { P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'ambiguous', { reason: 'timeout:x' }); }, /inbox_ambiguous/],
-    tampered: [(id) => { const f = BL.requestFileOf(P.project, id); const j = JSON.parse(readFileSync(f, 'utf-8')); j.content = JSON.stringify({ text: 'forged', owner: `sid-${ME}`, epoch: 1 }); writeFileSync(f, JSON.stringify(j)); }, /hash_mismatch/],
+    tampered: [(id) => { const f = BL.requestFileOf(P.project, id); const j = JSON.parse(readFileSync(f, 'utf-8')); j.content = JSON.stringify({ text: 'forged', repliedAt: iso(), readAt: null, via: 'reply', owner: `sid-${ME}`, epoch: 1 }); writeFileSync(f, JSON.stringify(j)); }, /hash_mismatch/],
   };
   for (const [name, [mut, re]] of Object.entries(cases)) {
     setBinding(P.project, { native_ref: `sid-${ME}`, epoch: 1 });
@@ -132,12 +132,12 @@ await t('R13-1: a VALID request is published exactly once (a second request / a 
   reset(); const P = mkWorkerProject({ binding: true }); const ad = adapterFor(P);
   const id = queueMsg(P, 7); const { st, key } = deliverManually(P, id); P.ib.stage(id, 'dispatched'); const rec = st.getDelivery(key);
   const observed = { owner: `sid-${ME}`, epoch: 1, fence: BL.fenceOf(rec), reg: { pid: ME, sessionId: `sid-${ME}` } };
-  const content = JSON.stringify({ text: 'ok-answer', owner: `sid-${ME}`, epoch: 1 });
+  const content = JSON.stringify({ text: 'ok-answer', repliedAt: iso(), readAt: null, via: 'reply', owner: `sid-${ME}`, epoch: 1 });
   assert.equal(BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content, observed, via: 'reply' }).created, true);
   assert.equal(BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content, observed, via: 'reply' }).created, false, 'create-once: a second request for the same message is refused');
   assert.equal(ad.promoteRequest(id).status, 'published'); assert.equal(JSON.parse(readFileSync(answerFileOf(P.project, id), 'utf-8')).text, 'ok-answer');
   BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content, observed, via: 'reply' });
-  assert.equal(ad.promoteRequest(id).status, 'rejected', 'the replay finds the answer already there'); assert.equal(JSON.parse(readFileSync(answerFileOf(P.project, id), 'utf-8')).text, 'ok-answer');
+  assert.equal(ad.promoteRequest(id).status, 'published', 'a byte-identical replay finds the SAME answer already there: consumed, nothing new published'); assert.equal(existsSync(BL.requestFileOf(P.project, id)), false); assert.equal(JSON.parse(readFileSync(answerFileOf(P.project, id), 'utf-8')).text, 'ok-answer');
   const id2 = queueMsg(P, 8); const d2 = deliverManually(P, id2); P.ib.stage(id2, 'dispatched'); const o2 = { ...observed, fence: BL.fenceOf(d2.st.getDelivery(d2.key)) };
   d2.st.withBoth({ msgId: id2, pubkey: P.selfHex, project: P.project }, ({ af, rec: r }) => writeFileSync(af, JSON.stringify({ tombstone: true, closedAt: iso(), inc: r.inc, gen: r.gen })));
   BL.queueAnswerRequest({ project: P.project, msgId: id2, pubkey: P.selfHex, content, observed: o2, via: 'reply' });
@@ -148,7 +148,7 @@ await t('R13-1: the worker\'s wait notices a queued request (no timeout while a 
   const id = queueMsg(P, 9); const { st, key } = deliverManually(P, id); P.ib.stage(id, 'dispatched'); const rec = st.getDelivery(key);
   const wait = ad.awaitAnswer({ msgId: id, timeoutMs: 8000 });
   await sleep(300);
-  BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content: JSON.stringify({ text: 'via-queue', owner: `sid-${ME}`, epoch: 1 }), observed: { owner: `sid-${ME}`, epoch: 1, fence: BL.fenceOf(rec), reg: { pid: ME, sessionId: `sid-${ME}` } }, via: 'reply' });
+  BL.queueAnswerRequest({ project: P.project, msgId: id, pubkey: P.selfHex, content: JSON.stringify({ text: 'via-queue', repliedAt: iso(), readAt: null, via: 'reply', owner: `sid-${ME}`, epoch: 1 }), observed: { owner: `sid-${ME}`, epoch: 1, fence: BL.fenceOf(rec), reg: { pid: ME, sessionId: `sid-${ME}` } }, via: 'reply' });
   const res = await wait; assert.equal(res.status, 'completed'); assert.equal(res.text, 'via-queue');
 });
 
@@ -195,7 +195,7 @@ await t('R13-3: `read` does not claim "window ended" for a STALE tombstone (olde
 console.log('== 4. a close that cannot lock leaves durable evidence; the publish rule also checks the inbox ==');
 await t('R13-4: the close-lock timeout (a CLI past its inbox check holds d) leaves a pending-close marker: a later reply is refused (exit 3), never "ok" for an answer nobody consumes', async () => {
   reset(); const P = mkWorkerProject({ binding: true, closeLockMs: 300 }); const id = queueMsg(P, 40); const { st, key } = deliverManually(P, id); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started');
-  const ad = adapterFor(P, { closeLockMs: 300 }); const h = await holdLock(`d-${key}`, 12000).up();
+  const ad = adapterFor(P, { closeLockMs: 300, closeMaxWaitMs: 1500 }); const h = await holdLock(`d-${key}`, 12000).up();
   let res; try { res = await ad.awaitAnswer({ msgId: id, timeoutMs: 200 }); } finally { await h.release(); }
   assert.equal(res.status, 'timeout', JSON.stringify(res));
   P.ib.stage(id, 'ambiguous', { reason: 'timeout:x' });   // what the worker does with a timeout

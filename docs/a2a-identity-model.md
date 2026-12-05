@@ -334,3 +334,27 @@ Root of the round-12 findings: the reply CLI runs INSIDE the (sandboxed) session
 * **`inc` for main-era records:** `restartCycle` and every `casDelivery` write initialize a random `inc` when absent, so later windows are stamped and interrupted restarts heal.
 * **Lock claims, exactly:** `ensureDelivery`, `closeWindow`, `publishAnswer`, `promoteAnswerRequest`, `prune` take `d-<key>` THEN the answer lock; the bridge's delivery-record transitions (`casDelivery`) take `d-<key>` ONLY; the bridge monitor's answer-state read and the CLI/doctor status reads hold NO lock (read-only, tolerate a torn read); `updateDelivery` is a test seam.
 * Tests: `test/a2a-round13.test.mjs`. Unverified: a REAL sandboxed Claude Code session (the sandbox is simulated by an unwritable lock directory / `A2A_TEST_BRIDGE_LOCK_DENY`), and whether the sandbox can read the bridge dir at all (assumed readable; if not, `read`/`reply` cannot find the message and the operator must allow reading it). `a2a-bridge.sh register`/`unregister` ALSO write under the bridge dir and need the sandbox exemption (they are one-time operator actions, not part of the reply path).
+
+## Review round 13 (implemented)
+
+Findings concentrated in the answer-request queue. Decisions:
+
+* **One decision point for publish vs close.** `BridgeStore.publishAnswer` stages its temp file (write + fsync) BEFORE taking d-<key> and the answer lock; under both it judges (`check`, window state, `.closing`, inbox state) and does the single create-once `link()`. A publisher that cannot get the locks publishes nothing. The closer (`SessionAdapter.awaitAnswer` -> `closeWindow`) concludes only UNDER the locks: when it cannot take them it writes a durable `.closing` marker (a failed marker write is logged), then retries with async sleeps until it holds the locks, the adapter closes, or `closeMaxWaitMs` (default 10 min) passes - only then `timeout` with "outcome UNKNOWN". "Published" and "closed/ambiguous" are therefore mutually exclusive.
+* **Request files are untrusted input** (malformed, stale, forged by mistake, FIFO, symlink, huge, duplicated). Project write access is NOT a security boundary against a hostile same-user process: a hostile process can write the answer file or the delivery record directly; these rules only make accidents harmless. Read: lstat, `O_NOFOLLOW|O_NONBLOCK`, fstat of the descriptor, 128 KiB cap, bounded read. Non-regular / oversized entries are renamed into `rejected/` once (count-limited retries). The sweep reads at most 2000 directory entries and handles at most 32 requests / 250 ms per pass from a rotating start; after one lock-busy result the rest of the pass waits 100 ms per lock.
+* **Answer validation** before publication: envelope, hash, `via` in {reply, ack}, plain-object answer with only `text/repliedAt/readAt/via/owner/epoch` (no tombstone), text <= 16000 (+ truncation marker), owner/epoch equal to `observed`; then `answerPublishable` compares observed with the current binding (`binding.id` = identity, owner, epoch), registration, delivery `(inc, gen)` and owner, and the inbox state.
+* **Finalization by exact incarnation**: rename-to-claim, verify device/inode/size/mtime/bytes against the snapshot decided about; a different file (a replacement) is linked back. Archive names are `<id>.<hash16>.json` (create-once: no repeated archiving); `rejected/` is capped at 100 files / 4 MiB (oldest first, also by age with the delivery TTL). A request stays until the published answer is durable (`published-pending-durable`); a crash between publish and delete is recognised by the answer's hash and recorded as published.
+* **CLI contract**: `status: published|queued` in the JSON (exit 0 for both); a doomed reply is refused before queueing (exit 3/4); `read` reports a queued and a rejected request; the worker logs every verdict.
+* The lock-deny test seam is `test/lib/lock-deny-preload.mjs` (`node --import`), not an environment switch in production code. A caller-supplied remaining window is an upper bound (`min`).
+
+State transitions of a request file:
+
+| Transition | Lock | Single decision point | Failure behavior |
+|---|---|---|---|
+| created (CLI, sandbox) | none (create-once link in the project) | `link()` EEXIST = already queued (exit 4), after the read-only refusal checks | project dir unwritable: exit 1, nothing recorded |
+| claimed/read (worker) | none (read-only, bounded) | `readBounded` verdict none/error/bad/ok | error: busy, retried; bad: quarantined once |
+| validated | none | `validateRequest` (pure) then `answerPublishable` inside the locks | reject with reason |
+| published | d-<key> then answer lock | `check` + window/closing checks + one `link()` under both | lock busy: request kept, retried; not durable: kept (`published-pending-durable`) |
+| rejected | finalize: rename-to-claim (atomic) | incarnation verified, deterministic archive record written, then claim removed | failure counted, gives up quietly after 5; archive name makes repeats no-ops |
+| deleted | rename-to-claim (atomic) | exact incarnation match; a replacement is linked back | crash leaves `.claim.*`, restored/archived by a later sweep |
+
+Tests: `test/a2a-round14.test.mjs`. Unverified: a real sandboxed Claude Code session; a real multi-process stall of a publisher between its check and link (the lock-held cases model it).
