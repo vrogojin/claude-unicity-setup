@@ -281,7 +281,7 @@ await t('R23-D: docs and comments match the code (current writer table, quaranti
   assert.match(d, /## Review round 22/); assert.match(d, /safeDebrisDir/);
   assert.doesNotMatch(d, /\| `BridgeStore\.publishAnswer` \(reply CLI\)/); assert.doesNotMatch(d, /\| `BridgeStore\.markClosing`/);
   assert.doesNotMatch(d, /quarantined \(`<id>\.json\.stale-<ts>`, atomic rename\) by `a2a-session reply`/);
-  const ch = readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'); const top = ch.split('\n* ')[1] || ''; assert.match(top, /review round 2[23]/i); /* round 24: the round-23 entry is now on top */ assert.match(top, /symlink/i);
+  const ch = readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'); const top = ch.split('\n* ').find((e) => /review round 22 - debris hardening/i.test(e)) || ''; assert.match(top, /review round 22/i); /* round 25: newer entries sit above it - find it by title */ assert.match(top, /symlink/i);
   const src = readFileSync(join(REPO, 'lib/a2a-bridge-lib.mjs'), 'utf-8'); assert.doesNotMatch(src, /simply restages/); assert.doesNotMatch(src, /at most PRUNE_SCAN_MAX record NAMES/);
   assert.match(readFileSync(join(REPO, 'docs/a2a-bridge.md'), 'utf-8'), /symlink/);
 });

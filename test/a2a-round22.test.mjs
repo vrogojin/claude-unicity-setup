@@ -245,13 +245,16 @@ await t('R22-6: .tmp.operator-notes / notes.json.stale-1-backup in the root surv
 });
 
 console.log('== 7. bounded cost; never from the poll path ==');
-await t('R22-7: the listing is requested with at most 500 entries per dir (opendir, no full readdir) and at most 50 removals happen per sweep', () => {
+// round 25 (item 5): the sweep reads a RETAINED directory stream (adapted from the round-22 skip-cursor listing): at most 500 names read per directory per sweep
+await t('R22-7: the listing reads at most 500 entries per dir per sweep (opendir stream, no full readdir) and at most 50 removals happen per sweep', () => {
   reset(); const P = mkWorkerProject(); const { af } = ready(P, 60); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   for (let i = 0; i < 1200; i++) wf(join(sdir(af), `f.1.${i.toString(16).padStart(12, '0')}`), 'x');
-  const { c, opts } = clocks(); const asked = []; let got = 0; const sw = new BL.DebrisSweeper({ ...opts, list: (d, max) => { asked.push(max); const r = BL.listDirCapped(d, max); got = Math.max(got, r.length); return r; } });
+  let reads = 0; const spy = (p) => { const d = fs.opendirSync(p); return { readSync: () => { reads++; return d.readSync(); }, closeSync: () => d.closeSync() }; };
+  const { c, opts } = clocks(); const sw = new BL.DebrisSweeper({ ...opts, opendir: spy }); const per = [];
   const rd = fs.readdirSync; let full = 0; fs.readdirSync = function () { full++; return rd.apply(this, arguments); }; syncBuiltinESMExports();
-  try { sw.sweep(BL.debrisDirsOf(dirname(af), null)); c.mono += TTL; assert.equal(sw.sweep(BL.debrisDirsOf(dirname(af), null)), 50); } finally { fs.readdirSync = rd; syncBuiltinESMExports(); }
-  assert.ok(asked.every((m) => m <= 500), `asked ${asked}`); assert.ok(got <= 500); assert.equal(full, 0, 'no full readdirSync'); assert.equal(sw.seen.size <= 500, true);
+  try { for (let i = 0; i < 4; i++) { reads = 0; const n = sw.sweep(BL.debrisDirsOf(dirname(af), null)); per.push([reads, n]); c.mono += TTL; } } finally { fs.readdirSync = rd; syncBuiltinESMExports(); }
+  assert.ok(per.every(([r]) => r <= 500), `reads per sweep ${JSON.stringify(per)}`); assert.ok(per.every(([, n]) => n <= 50), `removals per sweep ${JSON.stringify(per)}`);
+  assert.ok(per.some(([, n]) => n === 50), `removal never reached the quota: ${JSON.stringify(per)}`); assert.equal(full, 0, 'no full readdirSync');
   let rounds = 0; while (ls(sdir(af)).length && rounds < 100) { c.mono += TTL; sw.sweep(BL.debrisDirsOf(dirname(af), null)); rounds++; } assert.deepEqual(ls(sdir(af)), [], 'the cap never hides anything permanently');
 });
 await t('R22-7: the answer-poll path never sweeps (static + spy); the worker timer sweeps at most once a minute', async () => {

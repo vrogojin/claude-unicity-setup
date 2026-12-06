@@ -105,17 +105,14 @@ await t('R24-3a: listDirCapped checks the deadline INSIDE the traversal (skip ph
   const r = BL.listDirCapped(d, 500, { skip: 300, over: () => true });
   assert.equal(r.timedOut, true, 'the traversal ignored the deadline'); assert.ok(r.skipped < 300, `skipped ${r.skipped}`);
 });
-await t('R24-3b: the skip in front of the sweep cursor is bounded (a huge cursor wraps instead of re-reading 20000 names)', () => {
-  const d = join(TMP, `sk-${++seq}`, 'session-answers', '.staging'); mkDebris(d, ['a', 'b']); const skips = [];
-  const k = clocks({ list: (dir, max, o) => { skips.push(o.skip || 0); return sorted(dir, max, o); } }); const sw = new BL.DebrisSweeper(k.opts);
-  sw.cursor.set(d, 20000); sw.sweep([{ dir: d, root: dirname(dirname(d)) }]);
-  assert.ok(Math.max(...skips) <= 10000, `list called with skip ${Math.max(...skips)}`);
-});
-await t('R24-3c: a traversal that alone exhausts the budget still advances the cursor by what it read (never stuck)', () => {
-  const d = join(TMP, `tr-${++seq}`, 'session-answers', '.staging'); mkDebris(d, ['x']); const k = clocks();
-  const slow = (dir, max, o) => { k.c.mono += 10000; const r = Array.from({ length: 100 }, (_, i) => `n${i}`); r.end = false; r.timedOut = true; r.skipped = o.skip || 0; return r; };
-  const sw = new BL.DebrisSweeper({ ...k.opts, list: slow }); sw.sweep([{ dir: d, root: dirname(dirname(d)) }], { budgetMs: 2000 });
-  assert.equal(sw.cursor.get(d), 100, `cursor ${sw.cursor.get(d)}`);
+// R24-3b (bounded skip in front of the cursor) was REMOVED in round 25: the skip-count cursor no longer exists (retained directory stream, see a2a-round25 R25-5).
+// R24-3c adapted to the stream: a traversal whose reads alone exhaust the budget still advances (every entry is reached across sweeps, never stuck).
+await t('R24-3c: a traversal that alone exhausts the budget still advances (slow reads: every entry is reached across sweeps, never stuck)', () => {
+  const d = join(TMP, `tr-${++seq}`, 'session-answers', '.staging'); const names = Array.from({ length: 200 }, (_, i) => `n${i}`); mkDebris(d, names); const k = clocks();
+  const slow = (p) => { const h = fs.opendirSync(p); return { readSync: () => { k.c.mono += 100; return h.readSync(); }, closeSync: () => h.closeSync() }; };
+  const sw = new BL.DebrisSweeper({ ...k.opts, opendir: slow });
+  for (let i = 0; i < 40; i++) sw.sweep([{ dir: d, root: dirname(dirname(d)) }], { budgetMs: 2000 });
+  const seen = names.filter((n) => sw.seen.has(`${d}/${n}`)); assert.equal(seen.length, names.length, `only ${seen.length}/200 entries were ever examined`); sw.close();
 });
 
 console.log('== (4) prune: busy-lock retries cannot exhaust a pass ==');

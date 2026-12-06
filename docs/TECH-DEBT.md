@@ -36,3 +36,8 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - A generated CODEMAP plus a ratcheting size lint: generate `AGENTS.md`'s module map from the source, and fail CI when a file grows past its recorded size.
 - Round-test consolidation: `test/a2a-round*.test.mjs` are review-round snapshots. Fold them into subsystem test files (debris, prune, window, identity) without losing coverage.
 - Behaviour bugs found by the structure audit, each to be fixed in its own step and never folded into a refactor: (B1) thread-service `atomicWrite` has no fsync and a fixed temporary name; (B2) inbox `pidAlive(0)` returns true; (B3) inbox `npubToHex` lacks the padding check; (B4) `a2a-share.mjs` main detection is not realpath-based (it silently does nothing under a symlinked TMPDIR); (B5) `team_enqueue_event` has no create-once fallback (classify-inbound retries forever on filesystems without hard links); (B6) a personal home path is hard-coded in a deployed hook (`onboard-teammate.sh`).
+
+## Added after PR #93 review round 24
+
+- **Lock-path lstat then unlink/rename is not atomic.** `Inbox.withLock` lstat()s a lock path, grave or steal guard before descending into it (round 25), which defeats a STATICALLY planted symlink. A same-user process that swaps the path between the lstat and the unlink/rename can still redirect the `owner` unlink. Closing it needs `unlinkat` relative to a verified directory handle (same root cause as the handle-anchored walk above).
+- **Lock graves with contents are never emptied.** Only empty graves are removed once there are more than 32; graves holding planted files stay until the operator removes them (reported in worker/bridge status).
