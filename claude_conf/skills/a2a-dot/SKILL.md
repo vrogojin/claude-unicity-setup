@@ -22,4 +22,4 @@ Steps (do them in order, skip what is already satisfied):
 
 Production acceptance (proposal): bind one persistent identity to this Dot; the event carries only an opaque reference; correlate durable intake, webhook 2xx, Dot start, inbox processing and reply; pass the matrix (recipient, unauthorized sender, duplicates, restart/outage, revoke) and one measured cross-host Claude-Dot-Claude round trip before calling it production-supported.
 
-Hand off to the human ONLY for: browser sign-in, explicit app consent, credential provisioning. Rollback: unsubscribe (idempotent per the MCP Events page: always `{}`, never an error for unknown/expired subscriptions; do not treat success as proof it existed), disable services, delete plugin/tunnel/key.
+Hand off to the human ONLY for: browser sign-in, explicit app consent, credential provisioning. Rollback: unsubscribe (the MCP Events page asks for an empty result and idempotence; always returning `{}` with no error for unknown/expired subscriptions is this kit's own choice, the page is silent on that; do not treat success as proof it existed), disable services, delete plugin/tunnel/key.

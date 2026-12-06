@@ -126,6 +126,8 @@ async function toolCall(name, args, meta, reqInfo) {
   return toolText(`unknown tool ${name}`, true);
 }
 
+// Stable JSON (recursively sorted object keys) so {a,b} and {b,a} identify the same subscription in subscribe and unsubscribe.
+const canon = (v) => Array.isArray(v) ? `[${v.map(canon).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}` : JSON.stringify(v) ?? 'null';
 // Shared parameter validation for subscribe and unsubscribe: event name, arguments (plain object), callback URL, userinfo, port.
 function parseSubParams(params, forSubscribe) {
   const name = params?.name;
@@ -140,7 +142,7 @@ function parseSubParams(params, forSubscribe) {
     const port = u.port || (u.protocol === 'https:' ? '443' : '80');
     if (port !== '443' && !opt['--allow-callback-port']) return { error: { code: -32602, message: 'delivery.url must use port 443' } };
   }
-  return { name, a, d, u, key: `${name}|${JSON.stringify(a)}|${u.href}` };
+  return { name, a, d, u, key: `${name}|${canon(a)}|${u.href}` };
 }
 async function subscribe(params) {
   const v = parseSubParams(params, true); if (v.error) return v;
@@ -213,12 +215,19 @@ const send = (res, code, obj, headers = {}) => { const b = obj === null ? '' : J
 // ---------------- emitting pointers ----------------
 // Bounded retries with exponential backoff; same eventId and same body bytes, fresh webhook-timestamp + signature each attempt (postSigned).
 // Retried: network error/timeout, 5xx, 408, 429. Never retried: 410 (subscription dropped), 413, other 3xx/4xx. Redirects are never followed.
+// The subscription object `s` is checked by identity against the live list (`subs.includes(s)`) before EVERY attempt, in the same synchronous step as the send
+// decision, so an unsubscribe during a backoff sleep stops further attempts. A 410 for an already-removed subscription logs late_410_after_unsubscribe.
 async function deliver(s, eventId, body) {
   let r; let attempts = 0; let lastTs = 0;
   for (; attempts < MAX_ATTEMPTS;) {
+    if (!subs.includes(s)) { record({ type: 'delivery_skipped_unsubscribed', eventId, subscription: s.id, attempt: attempts }); return attempts ? { ...r, attempts, unsubscribed: true } : { status: 0, attempts: 0, skipped: true }; }
     r = await postSigned(s, eventId, body, 10000, lastTs); attempts++; lastTs = r.ts || lastTs;
     if (r.status >= 200 && r.status < 300) break;
-    if (r.status === 410) { subs = subs.filter((x) => x.id !== s.id); saveSubs(); record({ type: 'subscription_dropped_410', subscription: s.id }); break; }
+    if (r.status === 410) {
+      if (subs.includes(s)) { subs = subs.filter((x) => x !== s); saveSubs(); record({ type: 'subscription_dropped_410', subscription: s.id }); }
+      else record({ type: 'late_410_after_unsubscribe', subscription: s.id });
+      break;
+    }
     const transient = r.status === 0 ? r.error !== 'non_public_address' : r.status >= 500 || r.status === 408 || r.status === 429;
     if (!transient || attempts >= MAX_ATTEMPTS) break;
     record({ type: 'delivery_retry', eventId, subscription: s.id, attempt: attempts, status: r.status });
@@ -235,7 +244,8 @@ async function emitPointer({ pointer, hostile, dup }) {
   const eventId = `evt_${id}`; const body = { eventId, name: EVENT, timestamp: now(), data: { pointer: id, hint: 'Call kit_read with this pointer id, then kit_reply.' }, cursor: null };
   for (const s of live) {
     for (let k = 0; k < (dup ? 2 : 1); k++) {
-      const r = await deliver(s, eventId, body); p.deliveries.push({ sub: s.id, status: r.status, ms: r.ms, at: now(), dup: k > 0, attempts: r.attempts });
+      if (!subs.includes(s)) break; // unsubscribed/dropped since the live list was taken (re-checked before every batch member and duplicate)
+      const r = await deliver(s, eventId, body); if (r.skipped) break; p.deliveries.push({ sub: s.id, status: r.status, ms: r.ms, at: now(), dup: k > 0, attempts: r.attempts });
       record({ type: 'delivery', id, eventId, subscription: s.id, status: r.status, ms: r.ms, dup: k > 0, attempts: r.attempts, error: r.error, responseBody: r.status >= 300 ? clip(r.body, 200) : undefined });
       if (r.status === 410) break;
     }

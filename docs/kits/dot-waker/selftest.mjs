@@ -5,7 +5,7 @@ const here = dirname(fileURLToPath(import.meta.url)); const gw = join(here, 'dot
 const st = mkdtempSync(join(tmpdir(), 'dotgw-')); const PUB = 18787 + Math.floor(Math.random() * 500); const ADM = PUB + 1000;
 let secret = 'whsec_' + randomBytes(32).toString('base64'); let key = Buffer.from(secret.slice(6), 'base64'); const secret1 = secret; const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let fails = 0; let total = 0; const check = (n, ok) => { total++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}`); if (!ok) fails++; };
-const got = []; const cbQueue = []; let redirectHits = 0;
+const got = []; const cbQueue = []; let redirectHits = 0; let cbDelay = 0;
 const redir = http.createServer((q, r) => { redirectHits++; r.writeHead(200); r.end(); }); await new Promise((r) => redir.listen(0, '127.0.0.1', r));
 const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d) => parts.push(d)); req.on('end', () => {
   const raw = Buffer.concat(parts); const id = req.headers['webhook-id']; const ts = req.headers['webhook-timestamp'];
@@ -13,7 +13,7 @@ const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d
   const b = JSON.parse(raw); got.push({ b, sigOk, sub: req.headers['x-mcp-subscription-id'], ts: ts, sig: req.headers['webhook-signature'], url: req.url });
   if (req.url === '/redirect') { res.writeHead(302, { location: `http://127.0.0.1:${redir.address().port}/x` }); return res.end(); }
   if (b.type === 'verification') { const answer = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ challenge: b.challenge })); }; return req.url === '/hookslow' ? setTimeout(answer, 600) : answer(); }
-  const forced = cbQueue.length ? cbQueue.shift() : 202; res.writeHead(forced); res.end(); }); });
+  const forced = cbQueue.length ? cbQueue.shift() : 202; const fin = () => { res.writeHead(forced); res.end(); }; return cbDelay ? setTimeout(fin, cbDelay) : fin(); }); });
 await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
 const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100', '--verify-per-min', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g.stdout.once('data', r));
@@ -107,6 +107,24 @@ check('unsubscribe of an expired subscription returns the same {} success', JSON
 check('re-subscribe for the unsubscribe-vs-refresh race', !!(await subSlow(secret)).j.result?.id);
 const refreshing2 = subSlow(secret); await sleep(200); const uRace = await uSlow({ secret }); const refreshed2 = await refreshing2;
 check('unsubscribe racing a refresh succeeds with {}; the refresh reports the loss, not success', JSON.stringify(uRace.j.result) === '{}' && !!refreshed2.j.error && !refreshed2.j.result && !(await adm('GET', '/status')).j.subscriptions.some((x) => x.callbackHost && Date.parse(x.refreshBefore) > Date.now() && x.name));
+
+// unsubscribe while deliveries are pending: no further attempt, duplicate or batch member may be sent; arguments key order is irrelevant
+const subAt = (path, args = {}) => mcp('events/subscribe', { name: 'kit.pointer', arguments: args, delivery: { mode: 'webhook', url: cbUrl + path, secret }, ttlMs: 3600000 });
+const unsubAt = (path, args = {}) => mcp('events/unsubscribe', { name: 'kit.pointer', arguments: args, delivery: { url: cbUrl + path, secret } });
+const hits = (path) => got.filter((x) => x.url === `/hook${path}` && x.b.type !== 'verification').length;
+const ledCount = (t) => readFileSync(join(st, 'ledger.jsonl'), 'utf-8').split('\n').filter((l) => l.includes(`"type":"${t}"`)).length;
+await subAt('R'); cbQueue.push(503); const pR = adm('POST', '/emit', {}); await sleep(300); await unsubAt('R'); await pR; await sleep(300);
+check('unsubscribe during the retry backoff stops attempts 2 and 3', hits('R') === 1);
+await subAt('D'); cbDelay = 600; const pD = adm('POST', '/emit', { dup: true }); await sleep(300); await unsubAt('D'); await pD; cbDelay = 0;
+check('unsubscribe between duplicate deliveries suppresses the second duplicate', hits('D') === 1);
+await subAt('M1'); await subAt('M2'); cbDelay = 600; const pM = adm('POST', '/emit', {}); await sleep(300); await unsubAt('M2'); await pM; cbDelay = 0; await unsubAt('M1');
+check('unsubscribe between batch members skips the removed member', hits('M1') === 1 && hits('M2') === 0);
+await subAt('L'); cbDelay = 600; cbQueue.push(410); const dropped0 = ledCount('subscription_dropped_410'); const late0 = ledCount('late_410_after_unsubscribe');
+const pL = adm('POST', '/emit', {}); await sleep(300); await unsubAt('L'); await pL; cbDelay = 0;
+check('a late 410 for an unsubscribed subscription logs late_410_after_unsubscribe, not subscription_dropped_410', ledCount('late_410_after_unsubscribe') === late0 + 1 && ledCount('subscription_dropped_410') === dropped0);
+const subK = await subAt('K', { a: 1, b: { y: 2, x: [3, { q: 1, p: 2 }] } }); const nK = (await adm('GET', '/status')).j.subscriptions.length;
+await unsubAt('K', { b: { x: [3, { p: 2, q: 1 }], y: 2 }, a: 1 });
+check('unsubscribe matches arguments regardless of key order (subscribe and unsubscribe canonicalize)', !!subK.j.result?.id && (await adm('GET', '/status')).j.subscriptions.length === nK - 1);
 
 // ledger/pointer storage minimisation
 const led = readFileSync(join(st, 'ledger.jsonl'), 'utf-8') + readFileSync(join(st, 'pointers.json'), 'utf-8');
