@@ -50,8 +50,12 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
   `capabilities()` reports all `no`, and `diagnostics()` gives the reason. The adapter **never calls `thread/queue/start`**: it starts the **head** of the
   queue, which may be the human's own queued message, so releasing a paused queue is an operator action in Desktop. The state clears by itself on the next
   `probe`/`status` once the queue progresses.
+  Timers are kept per thread id. Only a thread with earlier activity (a turn seen running, one of our items completed, a queued item that later left the
+  queue) is reported as *paused*; otherwise the report says "no dispatch observed (unknown build behaviour)", because a build that never dispatches on an
+  idle `queue/add` would look the same. `status` reads only the thread status, never the history, and a terminal turn is cached; a lost connection is
+  `unknown` (`connection_lost`), never "not started".
 * **Support tiers.** *Supported* means a loaded, idle thread (and busy, if each pointer ran after the human turn) as measured in the kit's evidence matrix.
-  *Delivered on reopen* (`queue_only`) covers unloaded and app-closed: the pointer is **queued, not started**. It is not a wake. `submit` returns
+  *Queued, not started* covers unloaded (`queue_only`) and app-closed (capability `no` for socket/proxy: nothing to talk to; a pointer queued earlier may be delivered when the thread is next resumed): the pointer is **queued, not started**. It is not a wake. `submit` returns
   `note:'queued, not started'` and `status` returns `detail:'queued, not started'`; the adapter never says "delivered".
 * **`close()`** aborts requests in flight. A submit whose write had already left returns `ambiguous` (reconcile later). Message size is capped while reading
   (`maxMessageBytes`, default 4 MB). A child process that dies, errors or fills its pipes never raises an uncaught exception; the transport reports a
@@ -77,8 +81,8 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 |---|---|---|---|
 | `wake_loaded` (thread open and idle) | supported | `queue_only`; `yes` only with `verified.wake_loaded: true` | same |
 | `wake_busy` (human turn running) | supported | `queue_only`; `yes` only with `verified.wake_busy: true` | same |
-| `wake_unloaded` | delivered on reopen (queued, not started) | `no` (refused, message stays queued); `queue_only` with `queueWhenUnloaded: true` | `queue_only` |
-| `wake_app_closed` | delivered on reopen (queued, not started) | `no` (the control socket/server is gone, so nothing can be queued) | `queue_only` |
+| `wake_unloaded` | queued, not started | `no` (refused, message stays queued); `queue_only` with `queueWhenUnloaded: true` | `queue_only` |
+| `wake_app_closed` | queued, not started (may be delivered when the thread is next resumed; NOT a wake) | `no` (the control socket/server is gone, so nothing can be queued) | `queue_only` |
 | control socket missing / proxy fails / bad config / queue stalled / `mode: remote-ssh` | none | all `no`, with the reason in `diagnostics()` | all `no` |
 
 `verified` is how the operator records the kit's evidence (only the *supported* tier can become `yes`). It is per install, so it can be per platform, transport and version. The adapter never infers `yes` on its own.
@@ -136,7 +140,7 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 | **Linux, local** (Desktop preview, or CLI TUI) | `socket` | CLI TUI on the daemon: **yes** (verified, 0.163.0). Desktop: unknown | `queue_only` until `verified` | CLI verified; Desktop none |
 | **Desktop remote-SSH project** | **UNSUPPORTED in v1 (deferred technical debt)** | not tested: no SSH test host, and upstream Windows remote-SSH is broken (openai/codex #22965, open) | all `no`, reason "remote-ssh unsupported in v1" (`mode: remote-ssh`) | none |
 | Any platform, Desktop closed | socket/proxy: refused | nothing is queued | `no` | unverified |
-| Any platform, thread unloaded (`queueWhenUnloaded`) | socket/proxy: queued durably | runs when the thread is next opened: **delivered on reopen, queued, not started, not a wake** | `queue_only` | unverified |
+| Any platform, thread unloaded (`queueWhenUnloaded`) | socket/proxy: queued durably | runs when the thread is next resumed: **queued, not started, not a wake** | `queue_only` | unverified |
 
 ## 4. Limits
 

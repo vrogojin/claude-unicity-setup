@@ -25,7 +25,8 @@ import { existsSync, writeFileSync, mkdirSync, readFileSync, statSync } from 'no
 import { join, isAbsolute, dirname, resolve } from 'node:path';
 import { homedir, platform as osPlatform, release, arch } from 'node:os';
 import { createInterface } from 'node:readline';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -113,6 +114,28 @@ function verdict(looks, procs) {
   return { backing: 'thread not found', transport: null, decides: 'wrong thread id or a different CODEX_HOME' };
 }
 
+// a probe result is only reusable for the SAME CODEX_HOME + exact thread id
+const probeKey = () => createHash('sha256').update(`${resolve(codexHome)}|${String(thread).toLowerCase()}`).digest('hex');
+const SAVED_PROBE_MAX_MS = 10 * 60 * 1000;
+// --state unloaded / app-closed queue into a thread this server does not hold. That is exactly what a Desktop-PRIVATE thread looks like too (the
+// two-owner pattern upstream forbids). So refuse unless a Desktop-attached control-socket server held/holds this thread: seen in THIS run, or in a saved
+// probe (same CODEX_HOME + thread id, not older than 10 minutes) whose verdict was "control-socket app server".
+async function unloadedGate(transport) {
+  const l = await look(transport, opt('codex'), opt('accept-version'));
+  if (l.reachable && l.thread && l.thread.loadedHere) return { ok: true, via: 'probe in this run' };
+  const dir = opt('out') || process.cwd(); const key = probeKey(); let why = 'no recent saved probe for this CODEX_HOME and thread id';
+  try {
+    for (const f of readdirSync(dir).filter((n) => /^kit-probe-\d+\.json$/.test(n))) {
+      let p; try { p = JSON.parse(readFileSync(join(dir, f), 'utf-8')); } catch { continue; }
+      if (p.probeKey !== key) continue;
+      if (!(Number.isFinite(p.atMs) && Date.now() - p.atMs <= SAVED_PROBE_MAX_MS && p.atMs <= Date.now() + 60000)) { why = `saved probe ${f} is older than 10 minutes`; continue; }
+      if (p.verdict?.backing === 'control-socket app server') return { ok: true, via: `saved probe ${f}` };
+      why = `saved probe ${f} says: ${p.verdict?.backing}`;
+    }
+  } catch {}
+  return { ok: false, why: `${why}; this run: ${l.reachable ? (l.thread?.exists ? 'thread exists but is not loaded on the control-socket server' : 'thread not found') : (l.reason || 'no server reachable')}` };
+}
+
 async function probe() {
   const codexes = locateCodex(); const bin = opt('codex') || codexes[0]?.path || null;
   const procs = processes();
@@ -120,7 +143,7 @@ async function probe() {
   if (PLAT !== 'win32') looks.push(await look('socket', null, opt('accept-version')));
   if (bin) looks.push(await look('proxy', bin, opt('accept-version')));
   if (flag('allow-embedded-experimental')) { embeddedGuard('probe'); looks.push(await look('embedded', bin, opt('accept-version'))); }
-  const rep = { kit: 'codex-desktop-adapter probe', at: new Date().toISOString(), os: { platform: PLAT, release: release(), arch: arch() }, node: process.version,
+  const rep = { kit: 'codex-desktop-adapter probe', at: new Date().toISOString(), atMs: Date.now(), probeKey: thread ? probeKey() : null, os: { platform: PLAT, release: release(), arch: arch() }, node: process.version,
     thread: tid(thread), codex: codexes.map((c) => ({ path: redact(c.path), version: c.version })), layout: layout(), processes: procs, appServers: looks, verdict: verdict(looks, procs) };
   const out = opt('out') || process.cwd(); const f = join(out, `kit-probe-${Date.now()}.json`); writeFileSync(f, JSON.stringify(rep, null, 2));
   console.log(JSON.stringify(rep, null, 2)); console.log(`\nwritten: ${redact(f)}`);
@@ -145,6 +168,11 @@ async function queueTest() {
   const state = opt('state'); if (!['loaded', 'busy', 'unloaded', 'app-closed'].includes(state)) usage('--state loaded|busy|unloaded|app-closed (what YOU set up before running)');
   const count = Math.max(1, Math.min(50, Number(opt('count', '1')) || 1)); const interval = Math.max(5, Number(opt('interval-sec', '20')) || 20) * 1000; const timeout = Math.max(10, Number(opt('timeout-sec', '180')) || 180) * 1000;
   const retractAfter = Math.max(0, Number(opt('retract-after-sec', '0')) || 0) * 1000;   // 0 = never retract automatically
+  if (state === 'unloaded' || state === 'app-closed') {
+    const g = await unloadedGate(transport);
+    if (!g.ok) { console.log(`REFUSED (nothing was sent): --state ${state} needs proof that a Desktop-attached control-socket server holds this thread. ${g.why}.\nA thread the control socket does not hold looks exactly like a Desktop-PRIVATE thread, and queueing into it would give it two owners (upstream forbids that). Run \`probe --thread <id>\` while the thread is loaded and idle, then rerun this within 10 minutes with the same --out directory and --codex-home.`); process.exit(4); }
+    console.log(`state ${state} allowed (${g.via}).`);
+  }
   console.log(`About to queue ${count} pointer(s) into thread ${tid(thread)} via ${transport} (state you set up: ${state}).`);
   console.log('Each pointer is: an opaque test id + marker + fixed instructions. No other text. No turn/start, no overrides, no approvals answered.');
   console.log('A pointer that does not start stays QUEUED (it is not retracted for you); the exact retract command is printed per sample.');
@@ -152,7 +180,7 @@ async function queueTest() {
   if (typed.toLowerCase() !== thread.slice(-6).toLowerCase()) { console.log('not confirmed: nothing was sent.'); process.exit(3); }
   const stateDir = join(opt('out') || process.cwd(), `kit-state-${Date.now()}`);
   const a = new D.CodexDesktopAdapter(kitCfg(transport, { queueWhenUnloaded: state !== 'loaded' && state !== 'busy', stateDir }), { platform: PLAT });
-  const samples = []; let pr = {}; let rpcVersion = null;
+  const samples = []; const pending = []; let pr = {}; let rpcVersion = null;
   const POLL_MS = 2000;   // never faster: every poll is a request on the user's real app server
   try {
     // ONE connection for the whole run (probe, submits, polling, duplicate counting, retract)
@@ -163,7 +191,11 @@ async function queueTest() {
         const dref = randomBytes(32).toString('hex'); const s = { n: i + 1, ref: dref };
         const t0 = Date.now(); const r = await a.submit({ identity: 'kit', delivery_ref: dref, prompt_ref: 'kit-no-prompt' });
         s.submit = { accepted: r.accepted, ambiguous: !!r.ambiguous, busy: !!r.busy, stalled: !!r.stalled, note: r.note, error: r.error ? redact(r.error).slice(0, 200) : undefined, ms: Date.now() - t0 };
-        if (r.ambiguous) { const rc = await a.reconcile({ identity: 'kit', delivery_ref: dref }); s.reconcile = rc.result; if (rc.result === 'found') { r.accepted = true; r.queue_receipt = rc.queue_receipt; r.native_turn_ref = rc.native_turn_ref; } }
+        if (r.ambiguous) {
+          const rc = await a.reconcile({ identity: 'kit', delivery_ref: dref }); s.reconcile = rc.result;
+          if (rc.result === 'found') { r.accepted = true; r.queue_receipt = rc.queue_receipt; r.native_turn_ref = rc.native_turn_ref; }
+          else { s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand); console.log(`OUTCOME UNKNOWN (reconcile: ${rc.result}); the pointer MAY still be queued. To take it back: ${s.retractCommand}`); }
+        }
         if (r.accepted) {
           const tAcc = Date.now(); let started = null; let done = null; let last = null;
           while (Date.now() - tAcc < timeout) {
@@ -171,14 +203,22 @@ async function queueTest() {
             if (last.native_turn_ref && started === null) { started = Date.now() - tAcc; r.native_turn_ref = last.native_turn_ref; }
             if (last.status === 'completed' || last.status === 'failed') { done = Date.now() - tAcc; break; }
             if (last.stalled) { s.stalled = last.detail; break; }
+            if (last.connection_lost) {   // never "not started": the connection died, so we do not know. Reconnect once per loss, else stop watching.
+              s.connectionLosses = (s.connectionLosses || 0) + 1;
+              if (s.connectionLosses > 3 || !(await a.reconnect())) { s.connectionLost = last.detail; break; }
+              continue;
+            }
             if (retractAfter && started === null && Date.now() - tAcc >= retractAfter) break;
             await sleep(POLL_MS);
           }
           s.receiptToTurnStartMs = started; s.receiptToTurnEndMs = done; s.finalStatus = last?.status || 'unknown';
-          if (started === null) {
+          if (started === null && s.connectionLost) {
+            s.note = 'unknown: connection lost while watching; the pointer may still be queued'; s.finalStatus = 'unknown'; s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand);
+            console.log(`CONNECTION LOST (status unknown, NOT counted as "not started"); the pointer may still be queued. To take it back: ${s.retractCommand}`);
+          } else if (started === null) {
             s.miss = true; s.note = 'queued, not started';
             if (retractAfter) s.retract = await a.retract({ identity: 'kit', delivery_ref: dref });
-            else { s.retractCommand = retractCmd(transport, dref); console.log(`NOT started; still queued. To take it back: ${s.retractCommand}`); }
+            else { s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand); console.log(`NOT started; still queued. To take it back: ${s.retractCommand}`); }
           }
           // duplicates: how many turns carry this marker? (same connection)
           try { const th = (await rpc.request('thread/read', { threadId: thread.toLowerCase(), includeTurns: true }))?.thread; const mk = D.markerFor('kit', dref); s.turnsWithMarker = (th?.turns || []).filter((t) => (t.items || []).some((it) => it.type === 'userMessage' && JSON.stringify(it).includes(mk))).length; } catch (e) { s.turnsWithMarker = `unreadable: ${redact(e.message).slice(0, 80)}`; }
@@ -188,12 +228,13 @@ async function queueTest() {
       }
     });
   } catch (e) { console.log(`run aborted: ${redact(e.message).slice(0, 200)} (nothing further was sent)`); }
+  if (pending.length) { console.log(`\nPointers that may still be queued (${pending.length}). Retract commands:`); for (const c of pending) console.log(`  ${c}`); }
   const lat = samples.map((s) => s.receiptToTurnStartMs).filter((x) => typeof x === 'number'); const rlat = samples.map((s) => s.receiptToTurnEndMs).filter((x) => typeof x === 'number');
   const visible = await ask('Did the pointer turn(s) appear in the ORIGINAL Desktop thread window (y = live, reload = only after reopening, n = not there, other = a different thread)? ');
   const rep = { kit: 'codex-desktop-adapter queue-test', at: new Date().toISOString(), os: { platform: PLAT, release: release(), arch: arch() }, node: process.version,
-    row: { tier: state === 'loaded' ? 'supported (loaded-and-idle wake)' : state === 'busy' ? 'supported only if every pointer ran after the human turn' : 'delivered-on-reopen (queued, not started; NOT a wake)',
+    row: { tier: state === 'loaded' ? 'supported (loaded-and-idle wake)' : state === 'busy' ? 'supported only if every pointer ran after the human turn' : state === 'app-closed' ? 'queued, not started (may be delivered when the thread is next resumed; NOT a wake; capability no)' : 'queued, not started (NOT a wake; wake_unloaded queue_only)',
       platform: PLAT, transport, state, appServerVersion: rpcVersion || pr.version || null, codex: opt('codex') ? redact(opt('codex')) : null, thread: tid(thread), threadContinuity: visible || 'unanswered',
-      samples: samples.length, accepted: samples.filter((s) => s.submit.accepted || s.reconcile === 'found').length, misses: samples.filter((s) => s.miss).length,
+      samples: samples.length, accepted: samples.filter((s) => s.submit.accepted || s.reconcile === 'found').length, misses: samples.filter((s) => s.miss).length, unknownOutcomes: samples.filter((s) => s.connectionLost || (s.reconcile && s.reconcile !== 'found' && !s.submit.accepted)).length, retractCommands: pending,
       duplicates: samples.filter((s) => typeof s.turnsWithMarker === 'number' && s.turnsWithMarker > 1).length,
       receiptToTurnStartMs: { median: median(lat), p95: p95(lat) }, receiptToTurnEndMs: { median: median(rlat), p95: p95(rlat) } },
     probe: { ok: pr.ok, state: pr.state || null, reason: pr.reason ? redact(pr.reason) : undefined }, capabilitiesAsConfigured: a.capabilities(), samples };

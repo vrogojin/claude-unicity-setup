@@ -6,6 +6,7 @@
 //
 //   node test/a2a-codex-desktop.test.mjs
 import { spawn } from 'node:child_process';
+import { readdirSync } from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, copyFileSync, chmodSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -334,7 +335,9 @@ await t('stateDir is REQUIRED: without it nothing can be submitted; an unresolve
 await t('paused queue (after an interrupt only thread/queue/start releases it): status/submit/probe report it as stalled, capabilities become "no" with a reason; the adapter never sends queue/start', async () => {
   const srv = await server({ autoStart: true, threads: { [T1]: { status: 'idle', paused: true } } });
   try {
-    const a = adapter(srv, { stallAfterMs: 100 });
+    const a = adapter(srv, { stallAfterMs: 100, maxQueued: 5 });
+    srv.queueStart(T1); const r0 = await sub(a, 9); assert.equal(r0.accepted, true); srv.queueStart(T1);   // earlier activity on this thread: one of our items runs
+    await waitFor(async () => (await a.status({ queue_receipt: r0.queue_receipt })).native_turn_ref); srv.interrupt(T1);   // then an interrupt pauses the queue
     const r = await sub(a); assert.equal(r.accepted, true);
     assert.equal((await a.status({ queue_receipt: r.queue_receipt })).stalled, undefined);   // not yet
     await sleep(250);
@@ -380,6 +383,7 @@ await t('capabilities: valid values, "yes" only for states the operator verified
 });
 
 
+const readdirSyncProbe = (d) => readdirSync(d).filter((n) => /^kit-probe-\d+\.json$/.test(n));
 const KIT = join(HERE, '..', 'docs', 'kits', 'codex-desktop-adapter', 'desktop-adapter-kit.mjs');
 // drive the kit as a child (the fake server lives in this process); answers are written only when the matching prompt appears
 const kitRun = (args, answers = []) => new Promise((resolve) => {
@@ -438,6 +442,83 @@ await t('kit: a pointer that never starts is NOT retracted automatically; the ma
     assert.equal(rr.code, 0, rr.err); assert.match(rr.out, /"retracted":true/); assert.deepEqual(srv.threads.get(T1).queue.map((q) => q.id), ['human-q']);
     const auto = await kitRun([...base.slice(0, -2), '--timeout-sec', '10', '--retract-after-sec', '1'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'n']]);
     assert.equal(auto.code, 0, auto.err); assert.deepEqual(srv.threads.get(T1).queue.map((q) => q.id), ['human-q']);   // explicit flag retracted its own item only
+  } finally { await srv.stop(); }
+});
+
+// ---- round 3: stall detector scoping/false alarms, incremental reads, connection loss, kit gate and retract commands ----
+await t('stall detector: no earlier activity => "no dispatch observed (unknown build behaviour)", never "paused"; timers are per thread (another binding cannot wipe them)', async () => {
+  const srv = await server({ autoStart: true, threads: { [T1]: { status: 'idle', paused: true }, [T2]: { status: 'idle' } } });
+  try {
+    const a = adapter(srv, { stallAfterMs: 100, bindings: { [ID_A]: T1, [ID_B]: T2 }, maxQueued: 5 });
+    const r = await sub(a); assert.equal(r.accepted, true);
+    srv.threads.get(T2).paused = true; const r2 = await sub(a, 2, ID_B); assert.equal(r2.accepted, true);
+    await a.status({ queue_receipt: r.queue_receipt }); await sleep(250);
+    // polling the OTHER thread between looks at T1 must not reset T1's timer
+    await a.status({ queue_receipt: r2.queue_receipt });
+    const s = await a.status({ queue_receipt: r.queue_receipt });
+    assert.equal(s.stalled, true); assert.match(s.detail, /no dispatch observed \(unknown build behaviour\)/); assert.doesNotMatch(s.detail, /stays paused until an operator releases/);
+    assert.equal((await a.status({ queue_receipt: r2.queue_receipt })).stalled, true);
+    assert.ok(!srv.calls.some((c) => /queue\/start|turn\//.test(c.method)));
+  } finally { await srv.stop(); }
+});
+
+await t('polling never reads the whole thread history for stall detection or a running turn (thread/read without turns)', async () => {
+  const srv = await server({ autoStart: true }); const a = adapter(srv, { stallAfterMs: 60000 });
+  try {
+    srv.setBusy(T1); const r = await sub(a); assert.equal(r.accepted, true);
+    const m0 = srv.calls.length; for (let i = 0; i < 6; i++) await a.status({ queue_receipt: r.queue_receipt });
+    assert.equal(srv.calls.slice(m0).filter((c) => c.method === 'thread/read' && c.params?.includeTurns).length, 0, 'queued polls must not read history');
+    srv.finishTurn(T1); srv.holdTurns = true;
+    const s = await waitFor(async () => { const x = await a.status({ queue_receipt: r.queue_receipt }); return x.native_turn_ref ? x : null; });
+    const mark = srv.calls.length; for (let i = 0; i < 6; i++) assert.equal((await a.status({ native_turn_ref: s.native_turn_ref })).status, 'running');
+    assert.ok(srv.calls.slice(mark).filter((c) => c.method === 'thread/read' && c.params?.includeTurns).length <= 1, 'a running turn is re-checked by status, history read at most once');
+    srv.holdTurns = false; srv.completeAll(T1);
+    assert.equal((await a.status({ native_turn_ref: s.native_turn_ref })).status, 'completed');
+    const m2 = srv.calls.length; for (let i = 0; i < 4; i++) await a.status({ native_turn_ref: s.native_turn_ref });
+    assert.equal(srv.calls.slice(m2).filter((c) => !/^initialize/.test(c.method) && !c.notification).length, 0, 'a terminal turn is cached: no more requests');
+  } finally { await srv.stop(); }
+});
+
+await t('a lost connection is `unknown` with connection_lost (never "not started"), and reconnect() restores a shared connection', async () => {
+  const srv = await server({ autoStart: false }); const a = adapter(srv);
+  try {
+    const r = await sub(a); assert.equal(r.accepted, true);
+    await a.withConnection(async () => {
+      assert.equal((await a.status({ queue_receipt: r.queue_receipt })).status, 'queued');
+      srv.dropAll(); await sleep(100);
+      const lost = await a.status({ queue_receipt: r.queue_receipt }); assert.equal(lost.status, 'unknown'); assert.equal(lost.connection_lost, true);
+      assert.equal(await a.reconnect(), true);
+      assert.equal((await a.status({ queue_receipt: r.queue_receipt })).status, 'queued');
+    });
+  } finally { await srv.stop(); }
+});
+
+await t('kit: --state unloaded / app-closed are refused (exit 4, nothing sent) unless a control-socket server holds the thread (this run or a fresh saved probe)', async () => {
+  const srv = await server({ durableQueue: true, threads: { [T1]: { status: 'notLoaded', loaded: false } } }); const out = join(TMP, 'kitgate'); mkdirSync(out, { recursive: true });
+  try {
+    const base = (st) => ['queue-test', '--thread', T1, '--transport', 'socket', '--state', st, '--sock', srv.socket, '--out', out, '--timeout-sec', '10'];
+    for (const st of ['unloaded', 'app-closed']) { const r = await kitRun(base(st), [['Type the LAST 6', T1.slice(-6)]]); assert.equal(r.code, 4, `${st}: ${r.out.slice(-300)}`); assert.match(r.out, /REFUSED/); assert.equal(adds(srv).length, 0); assert.ok(!r.out.includes('Type the LAST 6')); }
+    // a saved probe for the same CODEX_HOME + thread, taken while a control-socket server held it, older than 10 minutes: still refused
+    srv.loadThread(T1); const pr = await kitRun(['probe', '--thread', T1, '--sock', srv.socket, '--out', out, '--codex', join(TMP, 'no-such-codex')]); assert.equal(pr.code, 0, pr.err);
+    srv.unloadThread(T1); srv.threads.get(T1).status = 'notLoaded';
+    const old = join(out, readdirSyncProbe(out)[0]); const j = JSON.parse(readFileSync(old, 'utf-8')); j.atMs -= 11 * 60 * 1000; writeFileSync(old, JSON.stringify(j));
+    const stale = await kitRun(base('unloaded'), [['Type the LAST 6', T1.slice(-6)]]); assert.equal(stale.code, 4); assert.match(stale.out, /older than 10 minutes/); assert.equal(adds(srv).length, 0);
+    // a fresh probe: allowed (queued, not started)
+    j.atMs += 11 * 60 * 1000; writeFileSync(old, JSON.stringify(j));
+    const ok = await kitRun(base('unloaded'), [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'n']]); assert.equal(ok.code, 0, ok.err + ok.out.slice(-300)); assert.equal(adds(srv).length, 1);
+    assert.match(ok.out, /queued, not started/);
+    // a probe for ANOTHER codex home is never reused
+    const other = await kitRun([...base('unloaded'), '--codex-home', join(TMP, 'other-home')], [['Type the LAST 6', T1.slice(-6)]]); assert.equal(other.code, 4); assert.equal(adds(srv).length, 1);
+  } finally { await srv.stop(); }
+});
+
+await t('kit: an ambiguous submit whose reconcile is unknown still prints the retract command (and again in the final summary)', async () => {
+  const srv = await server({ autoStart: false }); const out = join(TMP, 'kitamb'); mkdirSync(out, { recursive: true }); srv.holdAdd = true;
+  try {
+    const r = await kitRun(['queue-test', '--thread', T1, '--transport', 'socket', '--state', 'loaded', '--sock', srv.socket, '--out', out, '--timeout-sec', '10'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'n']]);
+    assert.equal(r.code, 0, r.err + r.out.slice(-300)); assert.match(r.out, /OUTCOME UNKNOWN/);
+    const cmds = r.out.match(/node desktop-adapter-kit\.mjs retract --thread \S+ --ref [0-9a-f]{64}/g) || []; assert.ok(cmds.length >= 2, `printed ${cmds.length} times`);
+    assert.match(r.out, /Pointers that may still be queued/);
   } finally { await srv.stop(); }
 });
 

@@ -20,7 +20,7 @@ pointer runs as a turn in the **original Desktop thread**. It runs the repositor
 | Tier | States | Meaning |
 |---|---|---|
 | **supported** | loaded and idle thread (and busy, if every pointer ran after the human turn) | the pointer starts a turn in the original thread, measured in the evidence matrix |
-| **delivered on reopen** (`queue_only`) | unloaded thread, Desktop closed | the pointer is **queued, not started**. It runs when the thread is next opened. This is **not a wake** and is never reported as "delivered" by the adapter |
+| **queued, not started** (`queue_only`, unloaded only) | unloaded thread. For Desktop closed (app-closed) the capability is `no` for socket/proxy | the pointer is **queued, not started**. It may be delivered when the thread is next resumed. This is **not a wake** and is never reported as "delivered" by the adapter |
 
 **Remote-SSH is UNSUPPORTED in v1 (deferred technical debt).** There is no SSH test host, and the upstream Windows remote-SSH failure
 (openai/codex issue #22965) is still open. The adapter reports all `no` ("remote-ssh unsupported in v1") if configured with `mode: "remote-ssh"`. Do not run
@@ -81,15 +81,18 @@ node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport socke
 * `--state` is a **label you assert**. The kit does not change the state. `loaded`: the thread is open and idle in Desktop. `busy`: ask Desktop for something
   long (for example "write a 500-word story about a lighthouse"), then start the kit while it streams. `unloaded`: switch Desktop to another thread for at least 2
   minutes (an idle thread with no subscriber unloads after 60 s by default). `app-closed`: quit Desktop completely.
-* For `unloaded` and `app-closed` the pointer may stay in the durable queue until you reopen the thread. This is the **delivered on reopen** tier: queued,
-  not started, not a wake.
+* For `unloaded` and `app-closed` the pointer may stay in the durable queue until you reopen the thread. This is the **queued, not started** tier (capability `queue_only` for unloaded, `no` for app-closed): not a wake.
+  `unloaded` and `app-closed` are refused (exit 4, nothing sent) unless a Desktop-attached control-socket server holds the thread: the kit probes in the
+  same run, or accepts a saved `kit-probe-*.json` in `--out` for the same CODEX_HOME and thread id that is at most 10 minutes old and whose verdict is
+  `control-socket app server`. A thread the control socket does not hold looks exactly like a Desktop-private thread, and queueing there would give it two owners.
 * **The kit never retracts on its own.** A pointer that did not start stays queued, and the kit prints the exact command, for example
   `node desktop-adapter-kit.mjs retract --thread <T> --ref <64 hex> --transport socket --codex "<path>"`. Run it after you reopened the thread and looked.
   It asks for the last 6 characters again and deletes only the item with that marker. `--retract-after-sec S` turns on automatic retract after S seconds
   (default 0 = never).
 * `--timeout-sec` (default 180) only bounds how long the kit watches one sample.
 * `--accept-version` admits a version other than the verified `0.163.0` for this run only. The adapter refuses anything below `0.148.0`.
-* If the queue is paused (after an interrupt in Desktop, only `thread/queue/start` releases it), the kit records `stalled` with the reason. It never sends
+* If the queue is paused (after an interrupt in Desktop, only `thread/queue/start` releases it), the kit records `stalled` with the reason. With no earlier activity seen on the thread the reason says "no dispatch observed (unknown build behaviour)" instead of "paused".
+* If a submit is ambiguous and reconcile cannot find the pointer, or the connection is lost while watching, the sample is `unknown` (never "not started"), the retract command is printed, and every possibly-queued pointer is listed again in the final summary. It never sends
   `thread/queue/start`.
 * For each sample it records submit outcome, receipt-to-turn-start and receipt-to-turn-end latency, misses and duplicates. At the end it asks whether the
   turns appeared **in the original Desktop thread window**: `y` (live), `reload` (only after reopening), `n`, or `other` (a different thread). A turn in a
@@ -104,10 +107,10 @@ Only turn start and turn completion are measured.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | supported | Windows 11 | | | proxy | local | | loaded | | | | | | | |
 | supported | Windows 11 | | | proxy | local | | busy | | | | | | | |
-| delivered on reopen | Windows 11 | | | proxy | local | | unloaded | | | | | | | |
-| delivered on reopen | Windows 11 | | | proxy | local | | app-closed | | | | | | | |
+| queued, not started | Windows 11 | | | proxy | local | | unloaded | | | | | | | |
+| queued, not started (cap `no`) | Windows 11 | | | proxy | local | | app-closed | | | | | | | |
 | supported | macOS | | | socket | local | | loaded / busy | | | | | | | |
-| delivered on reopen | macOS | | | socket | local | | unloaded / app-closed | | | | | | | |
+| queued, not started | macOS | | | socket | local | | unloaded / app-closed | | | | | | | |
 | supported | Linux | | | socket | local | | loaded / busy | | | | | | | |
 | UNSUPPORTED in v1 | any | | | socket | remote-SSH | | not tested (deferred technical debt) | | | | | | | |
 
@@ -121,7 +124,7 @@ identities on one host, needs the worker integration, which comes later.
 |---|---|
 | `loaded`: >= 19/20 started in the original thread, 0 duplicates, p95 receipt-to-start <= 10 s | Set `verified.wake_loaded: true` for that platform + transport + version. The adapter then reports `wake_loaded: yes` (tier **supported**) |
 | `busy`: the human turn finishes untouched, then the pointer runs as its own turn, every time | `verified.wake_busy: true` (`yes`); otherwise it stays `queue_only` |
-| `unloaded`: runs when the thread is reopened, not before | `wake_unloaded: queue_only` is correct (tier **delivered on reopen**, queued, not started). It never becomes `yes` without a resume, which the adapter refuses to send |
+| `unloaded`: runs when the thread is reopened, not before | `wake_unloaded: queue_only` is correct (tier **queued, not started**). It never becomes `yes` without a resume, which the adapter refuses to send |
 | `app-closed`: socket/proxy refuse (nothing sent) | `no` is correct for socket/proxy |
 | Turn appears only after a reload | Partial: allowed as `queue_only`, with a documented UX caveat |
 | Turn appears in another thread or a CLI session, or any duplicate | **Fail**. Do not enable this transport on that platform; report the JSON |
