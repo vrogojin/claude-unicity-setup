@@ -121,7 +121,17 @@ When a courier pointer wakes your session, close it with exactly one of:
 | a normal `a2a.message` | `a2a-session.mjs reply <id> --text-file - <<'A2A_ANSWER' ... A2A_ANSWER` (quoted heredoc; no inline text; no single quotes) | NO: a terminal reply pinned to that message |
 | a peer REPLY (`a2a.reply`) | `a2a-session.mjs ack <id>` | n/a. `reply` here is refused ("replying to a reply is suppressed"); `ack` on a normal message is refused too |
 
-**Sandbox:** your Bash tool is sandboxed, so `a2a-session.mjs` needs ONLY writes inside the project (never under `~/.local/state`, which it only reads). Exit 0 prints `{"ok":true,"status":"published"}` = the answer is in place for the current delivery; do not run `reply` again. Exit 3 = not sent: the answer window ended, or the delivery changed while you were answering (if you get a new pointer for the message, answer that one; otherwise tell the operator). Exit 4 = already answered. Exit 5 = BUSY (an earlier delivery's state is still being cleared by the worker; nothing recorded): wait ~10 s and run the same command again, and tell the operator if it persists.
+**Sandbox:** your Bash tool is sandboxed, so `a2a-session.mjs` needs ONLY writes inside the project (never under `~/.local/state`, which it only reads and never creates). Exit codes of `a2a-session.mjs reply` (each code means one thing):
+
+| Exit | Meaning | What you do |
+|---|---|---|
+| 0 | `{"ok":true,"status":"published"}`: the answer is in place for the current delivery | Do not run `reply` again |
+| 1 | The answer could not be written inside the project; nothing was sent | Tell the operator |
+| 2 | Usage error, unknown id, not your message, or your access changed (binding, registration or delivery owner moved) | Stop; it is no longer yours to answer |
+| 3 | Not deliverable and nothing recorded: the answer window ended, the message is closed, or the delivery cycle changed before your answer was recorded | If you get a NEW pointer for the message, answer that one; otherwise tell the operator |
+| 4 | Already answered (one reply per message) | Nothing |
+| 5 | BUSY: an earlier delivery's state is still being cleared by the worker; nothing recorded | Wait ~10 s and run the same command again; tell the operator if it persists |
+| 6 | UNCERTAIN: the answer WAS published, but delivery could not be confirmed (the delivery or binding moved, or the message went terminal, right after publishing) | Do NOT resend; check with `a2a-session.mjs read <id>`; tell the operator if the peer gets no reply |
 
 A multi-turn exchange (a game, a negotiation) therefore needs `a2a-send --thread --reply-to` for EVERY turn: each turn is a
 NEW message that wakes the other side, and the `reply` only closes your own pointer. A closing note that is itself a

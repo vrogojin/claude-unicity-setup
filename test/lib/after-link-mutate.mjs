@@ -1,0 +1,11 @@
+// Test-only preload: right AFTER the reply CLI links its answer into session-answers, set the inbox record named by AFTER_LINK_INBOX to state AFTER_LINK_STATE
+// (simulates the worker/operator moving the message between the CLI's link and its post-publication check).
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const orig = fs.linkSync;
+fs.linkSync = function (a, b) {
+  const r = orig.call(this, a, b);
+  if (process.env.AFTER_LINK_INBOX && /session-answers\/[0-9a-f]{64}\.json$/.test(String(b))) { const j = JSON.parse(fs.readFileSync(process.env.AFTER_LINK_INBOX, 'utf-8')); j.state = process.env.AFTER_LINK_STATE; fs.writeFileSync(process.env.AFTER_LINK_INBOX, JSON.stringify(j)); }
+  return r;
+};
+syncBuiltinESMExports();

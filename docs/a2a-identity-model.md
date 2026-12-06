@@ -276,7 +276,7 @@ Root of the round-10 findings: the `(gen, owner, state)` fence was not a unique 
 * **Worker: `held, ambiguous:true`** (binding changed while awaiting an already-published delivery) is no longer a definite refusal: no rollback, no dispatch-budget restore, no requeue until `reconcile` proves absence (found/completed -> reply, pending -> keep waiting, proven absent -> rollback, else `ambiguous`).
 * **Null-owner completion.** A legacy (no-binding) send whose binding became active mid-flight is re-queued (`owner_moved_after_send`), not recorded as delivered. The unfenced, unused `resetDelivery` was removed; `updateDelivery` is a documented test-only seam (no production caller).
 
-Writers and their fence (all in `lib/`; `d` = `d-<key>` lock, `A` = answer lock):
+Writers and their fence (round-10 snapshot, SUPERSEDED by the canonical table in "Review round 17"; all in `lib/`; `d` = `d-<key>` lock, `A` = answer lock):
 
 | Writer | Target | Locks | Fence |
 |---|---|---|---|
@@ -305,7 +305,9 @@ Root of the round-11 findings: (a) a reader-then-writer fence taken under ONE lo
 * **E_FENCE has two kinds.** The adapter's `delivery_superseded` error now carries `kind: 'delivery'`; the worker (`onWaitError`) drops the waiter only when the INBOX claim is really lost. If the claim is still ours (a main-era `sending` delivery re-owned without a new cycle, a class-fallback re-claim, a rebind restart) it reconciles the CURRENT delivery cycle: completed -> finish, pending -> re-watch, proven never pointed -> re-queue (same delivery record, no second pointer), otherwise `ambiguous` with a reason (`delivery_superseded_*`); bounded at 5 resumes. The message can no longer sit in `started` forever.
 * The `ensureDelivery` comment that overstated crash recovery was rewritten to match.
 
-Every writer of a delivery record, answer file, marker, tombstone, `.stale` copy or prompt file (`d` = `d-<key>`, `A` = answer lock; order is always d then A):
+**SUPERSEDED (rounds 16-17).** The table below is the round-11 snapshot and lists DELETED writers (`BridgeStore.publishAnswer`, `markClosing`) and the claim "every window mutator holds d" (the reply CLI takes no lock now). The CURRENT canonical table is in "Review round 17" below.
+
+Every writer of a delivery record, answer file, marker, tombstone, `.stale` copy or prompt file as of round 11 (`d` = `d-<key>`, `A` = answer lock; order is always d then A):
 
 | Writer | Target | Lock order | Cycle fields re-validated under BOTH |
 |---|---|---|---|
@@ -414,7 +416,7 @@ Owner decision (2026-12-06): delete the answer-request queue added in rounds 12-
 2. **Create-once on the answer path is the mutual exclusion with the worker's tombstone.** `closeWindow` (worker, `d-<key>` then the answer lock) writes the tombstone create-once; the CLI links its answer create-once. Whoever links first wins: a tombstone that won makes the CLI exit 3, an answer that won makes the close return `false` and the waiter relays it. EEXIST in the CLI is re-judged on a fresh snapshot (3 / 4 as before).
 3. **Readers validate the stamp** (`answerValidity(project, answer, rec)`, the ONE predicate used by `answerKind`/`answerStatus`/`windowVerdict`, `SessionAdapter.readAnswer`/`reconcile`, the bridge claim/monitor/status, `reopenLocked`, quarantine, heal and the CLI's post-publication check). A stamped answer is `stale` unless `rec` has the same `(inc, gen)` and its owner evidence (if any) is the answer's writer; `stale` is permanent (`gen` is monotonic, `inc` random per incarnation). Under a binding a stamped answer also needs `epoch === binding.epoch` exactly (a release/attach ends in-flight answers of the old epoch). `tok` is recorded but NOT compared: a pointer re-sent within the same cycle (class fallback, recovery) must not invalidate an answer to the earlier pointer.
 4. **Only the unsandboxed worker/bridge write delivery records, tombstones/markers and heal**, always `d-<key>` then the answer lock. A stale occupant of the answer path (an older cycle's tombstone/marker, another cycle's answer, a previous owner's answer) is removed only by a both-lock writer: `healStaleWindowLocked` (now also moves an answer stamped with another cycle to a `.stale-*` copy) and `quarantineLocked` (previous owner), run by `ensureDelivery`, `closeWindow` and the new `BridgeStore.healWindow`, which the waiter's poll (`SessionAdapter.healIfStale`) calls when the read-only `windowNeedsHeal` says so. The CLI that hits EEXIST on such an occupant waits (default 15 s, `A2A_SESSION_STALE_WAIT_MS`) for the heal and retries on a fresh snapshot; if the worker does not clear it, exit 5 ("busy", nothing recorded, retry).
-5. **Post-publication check.** After a successful link the CLI re-reads the delivery record and the inbox and applies the readers' own predicate to its answer: a publisher that raced a cycle restart / rebind / release-attach (or a terminal inbox) is told at once (exit 3, "will NOT be sent"); its stamped answer is never relayed and is quarantined by the worker.
+5. **Post-publication check.** After a successful link the CLI re-reads the delivery record and the inbox and applies the readers' own predicate to its answer: a publisher that raced a cycle restart / rebind / release-attach (or a terminal inbox) learns that delivery could not be confirmed. (Round 17: this is the UNCERTAIN outcome, exit 6 - NOT "will not be sent"; see below.)
 6. **Main-era compatibility.** A record without `inc` produces an UNSTAMPED answer; unstamped answers keep the previous rules (owner + `1 <= epoch <= binding epoch`, R9-H re-attach relay). Unstamped tombstones/markers are never stale (unchanged).
 
 ### Why `.closing` was deleted
@@ -443,3 +445,30 @@ The pending-close marker existed so that a publisher holding (or waiting for) th
 * Tests: `test/a2a-round14.test.mjs`, `test/a2a-round15.test.mjs`, `test/a2a-round16.test.mjs` (queue-only or `.closing`-only; the few surviving behaviours they also covered are re-covered in `test/a2a-round17.test.mjs`), the queue/busy/`.closing` cases of `test/a2a-round13.test.mjs`, `test/lib/lock-deny-preload.mjs`; R12-1/R12-2/R12-S3 adapted to the lock-free publisher. New: `test/a2a-round17.test.mjs`.
 
 Rounds 12-15 above describe machinery that no longer exists; they are kept as history.
+
+## Review round 17
+
+Round-17 reviews (Opus: nothing blocks; Astra: blocks) of the lock-free stamped reply. The design is unchanged; these fixes make the reader/writer decisions single-shot and the CLI's claims honest.
+
+1. **One read, one decision.** `answerRead` / `answerStatusRead` (`lib/a2a-bridge-lib.mjs`) read the answer path ONCE and return the kind/status together with the parsed object the decision was made on. `SessionAdapter.readAnswer` returns that object (it used to validate one read and parse a second, possibly different, one) and `reconcile` takes both of its decisions from one read. The bridge claim/monitor/status readers only need the status, so they already read once.
+2. **The writer is always stamped.** `publishSessionAnswer` writes `owner` (the session id) in binding AND legacy (binding-less) projects; `epoch` only under a binding. `answerStampMatches` now requires, besides `(inc, gen)`: the current delivery owner evidence equals the answer's `owner`, and equals the `cycle.owner` the writer observed. A registration takeover that changes the delivery's session without an `(inc, gen)` change therefore ends the answer in legacy projects too, and `answerPublishable` refuses a delivery owned by another session in both kinds of project.
+3. **Post-link failure is UNCERTAIN (exit 6), not "will NOT be sent".** After linking, a failing post-check cannot prove the answer will not be relayed: the worker may already have consumed it, and a terminal inbox (ambiguous at the close ceiling, `needs_approval`) leaves a valid answer that an operator requeue can still relay. `publishSessionAnswer` returns `uncertain` (CLI exit 6: "published; delivery could not be confirmed; do not resend; check with a2a-session read") unless the inbox shows consumption (`finished`/`reply_queued`/`replied`), which is reported as published. "Quarantined by the worker" holds only for stale/foreign answers (a different cycle or previous owner), which readers never accept.
+4. **Exit codes, each exactly one meaning** (also in `SKILL.md`): 0 published; 1 cannot write inside the project; 2 usage/unknown/not yours/access changed (binding, registration, delivery owner); 3 not deliverable, nothing recorded (window ended or message closed, delivery cycle changed or inbox went terminal BEFORE the link: answer the new pointer); 4 already answered; 5 busy (nothing recorded, retry); 6 uncertain (published, unconfirmed, do not resend). A delivery-cycle change before the link used to be exit 2 "no such message"; it is exit 3 now.
+5. **Current canonical writer table** (replaces the round-10/11 tables; `d` = `d-<key>`, `A` = answer lock):
+
+| Writer | Target | Locks |
+|---|---|---|
+| reply CLI (`publishSessionAnswer`) | answer file (create-once link of a stamped, staged 0600 file) | none (project-local write only) |
+| `BridgeStore.healWindow` | stale tombstone/marker, another cycle's / previous owner's answer -> `.stale-*` | d -> A |
+| `BridgeStore.closeWindow` | tombstone / `.closed` marker (create-once) | d -> A |
+| `ensureDelivery` | delivery record, prompt file, window state (heal, reopen, restart) | d -> A |
+| `casDelivery` (bridge claim, completion, failure, hold, recovery, monitor, class fallback) | delivery record | d |
+| `prune` | record, prompt, answer, marker, `.stale-*` copies | d -> A |
+| `BridgeStore.sweepAnswerDebris` | aged `.tmp.*` / `.stale-*` files of the answers dir | d -> A (exact incarnation) |
+| `updateDelivery`, `closeAnswerWindow`, `publishAnswerOnce[Ex]`, `reopenAnswerWindow`, `quarantineStaleAnswer` | test/operator seams, no production caller | d or A (grep test) |
+
+6. **Heal and debris.** The adapter heals a stale answer-path occupant during the wait for the bridge's pointer confirmation too (a slow courier no longer pushes the CLI to exit 5). Leftover `.tmp.*` (a crashed publisher's staged file) and `.stale-*` copies of the message (they hold answer text, mode 0600) older than `A2A_ANSWER_DEBRIS_TTL_MS` (default 1 h) are removed under d -> A for the exact delivery incarnation observed, at most 20 per call and one listing per minute per adapter; `prune` also removes the message's `.stale-*` copies.
+7. **The CLI's bridge store is read-only.** `new BridgeStore(root, { readOnly: true })` creates nothing (a missing root reads as "no registry", exit 2) and throws `E_READONLY` on any lock/mutation primitive. The write tripwire (`test/lib/bridge-write-tripwire.mjs`) now covers the callback and `fs.promises` paths too, and the test asserts the CLI source has no async write path.
+8. **Residual race (the only one).** A stamped answer the CLI reported published (exit 0) can still be dropped when the SAME session releases/re-attaches (epoch change) or the cycle restarts after the post-check and before the worker reads it (narrower than the main-era rule, which relayed it). If this happens right after the link the CLI reports UNCERTAIN (exit 6); later it cannot know. The peer simply gets no reply and the operator requeues.
+
+Tests: `test/a2a-round18.test.mjs` (new). Not verified: a real sandboxed Claude Code session (simulated by the unwritable bridge dir and the tripwire preload).

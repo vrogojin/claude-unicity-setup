@@ -143,7 +143,7 @@ console.log('== (c) a stale-cycle stamped answer is never relayed and never bloc
 async function staleCase(P, n, mutate, newObserved) {
   const { id, st, key, af } = ready(P, n); const rec = st.getDelivery(key);
   const r = afterLink(af, () => mutate(st, key), () => publish(P, id, st, observedFor(rec), 'OLD-cycle-answer'));
-  assert.equal(r.status, 'stale', `the racing publisher is told: ${JSON.stringify(r)}`);
+  assert.equal(r.status, 'uncertain', `the racing publisher is told (uncertain, not "will not be sent"): ${JSON.stringify(r)}`);
   const ad = adapterFor(P); const cur = st.getDelivery(key);
   assert.equal(ad.readAnswer(id), null, 'never read as an answer'); assert.equal(BL.answerStatus(af, P.project, cur), 'open', 'the bridge sees an open window (re-points)');
   assert.notEqual(ad.reconcile({ msgId: id }).completed, true, 'reconcile does not complete from it');
