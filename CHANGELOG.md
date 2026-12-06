@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **Optional Dot waker guide** ([`docs/a2a-dot-waker.md`](docs/a2a-dot-waker.md), skill `/a2a-dot`, kit `docs/kits/dot-waker/`): Dot-driven, idempotent setup and acceptance procedure for the managed waker (Secure MCP Tunnel + MCP Events). Experimental; nothing under `lib/` depends on it; production support requires one measured cross-host round trip. `events/unsubscribe` is contract-compatible and idempotent: always `{}`, no existence oracle (official page: "Make unsubscribe idempotent and authorize it against the connected account"). The gateway re-checks, synchronously before every delivery request and after every async step (backoff, address check), that the subscription is still live and its lease unexpired (`delivery_skipped_unsubscribed` / `delivery_skipped_expired`).
+
 * **Fix: A2A DMs were reported "sent" without relay acceptance.** `send-dm` used `NostrClient.sendPrivateMessage`, whose `broadcastEvent` resolves successfully after 5 s even when no relay `OK` arrives, and it discarded the OK/reject text.
   Now the helper publishes the exact gift wrap itself and reports `outcome` `accepted` (OK true for that event id, or that id read back) / `rejected` (OK false + reason, exit 3) / `unknown` (timeout, no OK, wrong-id OK, closed; exit 2) with `event_id`, `relay`, `ts`; confirmation is no longer optional.
   NIP-42 AUTH challenges are answered. The outbox records per-attempt `eventId/relay/ts/outcome` (never bodies) and re-checks an ambiguous attempt by event id before re-publishing; the shell callers say "submitted, relay NOT confirmed" vs "REJECTED". New `relay-has` helper command; new tests `test/a2a-relay-ack.test.mjs`, `test/a2a-dm-exit-codes.test.sh`; docs: `docs/a2a-wake.md` "Relay acknowledgement".
