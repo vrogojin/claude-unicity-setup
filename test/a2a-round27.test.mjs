@@ -40,7 +40,6 @@ const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
 const H = 3600000; const D = 24 * H; const TTL = 600000;
 const atTime = (ms, fn) => { const real = Date.now; Date.now = () => ms; try { return fn(); } finally { Date.now = real; } };
 // prune's monotonic clock (round 27 seam; absent on 034a7b7, where only the wall clock exists)
-let MONO = 1e9; const monoSeam = !!BL._setPruneMonoForTest; if (monoSeam) BL._setPruneMonoForTest(() => MONO);
 
 function mkWorkerProject({ harnessCfg = null } = {}) {
   const base = join(TMP, `w${++seq}`); const project = join(base, 'project'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
@@ -82,19 +81,17 @@ const oldRec = (P, r, extra = {}, inbox = 'ambiguous', daysAgo = 20) => {
 };
 const kept = (r) => existsSync(r.st.dpath(r.key));
 const rec = (r) => json(r.st.dpath(r.key));
-// hourly passes from wall time w0 for `hours` hours, the monotonic clock advancing in step (as a running bridge would)
-const hourly = (st, w0, hours, opts = {}) => { for (let h = 1; h <= hours; h++) { MONO += H; atTime(w0 + h * H, () => st.prune(7, opts)); } };
 const doctor = (project, env = {}) => spawnSync(process.execPath, [join(LIB, 'a2a-doctor.mjs'), '--project', project, '--json'], { encoding: 'utf-8', env: { ...process.env, ...env }, timeout: 60000 });
 const repOf = (r) => { let rep = null; try { rep = JSON.parse(r.stdout); } catch { /* crashed */ } assert.ok(rep, `the doctor crashed: ${String(r.stderr).split('\n').slice(0, 3).join(' | ')}`); return rep; };
 const bsf = join(BR, 'bridge-status.json');
 
 console.log('== (1a) gone-project pruning: wall-clock steps never drop a record (round 28: nothing ever does automatically) ==');
-await t('R27-1a: a forward clock correction of 25 h (and of 8 days) after ONE gone observation, with 3 ms of real time elapsed, does not drop the record', () => {
+await t('R27-1a: a forward wall-clock correction of 25 h (and of 8 days) after ONE gone observation does not drop the record', () => {
   const P = mkWorkerProject(); const r = ready(P, 1); oldRec(P, r); rmSync(P.base, { recursive: true, force: true });
   const t0 = Date.now();
   atTime(t0, () => r.st.prune(7)); assert.ok(kept(r), 'dropped on the first gone pass');
-  MONO += 3; atTime(t0 + 25 * H, () => r.st.prune(7)); assert.ok(kept(r), `dropped after a 25 h wall-clock step with 3 ms of monotonic time: ${JSON.stringify(r.st.pruneInfo)}`);
-  MONO += 3; atTime(t0 + 8 * D, () => r.st.prune(7)); assert.ok(kept(r), 'dropped after an 8-day wall-clock step');
+  atTime(t0 + 25 * H, () => r.st.prune(7)); assert.ok(kept(r), `dropped after a 25 h wall-clock step: ${JSON.stringify(r.st.pruneInfo)}`);
+  atTime(t0 + 8 * D, () => r.st.prune(7)); assert.ok(kept(r), 'dropped after an 8-day wall-clock step');
 });
 // R27-1a2, R27-1a3, R27-1b, R27-1b2, R27-1b3 were DELETED in round 28 together with the automatic gone-project dropping they tested (monotonic evidence,
 // visit-gap rule, goneFirstAt/goneSeen/goneLastAt); test/a2a-round28.test.mjs covers the replacement.
@@ -110,9 +107,9 @@ await t('R27-1c: an open inbox of a record still within its TTL is recorded (inb
 await t('R27-1d2: EACCES on .claude/agent is distinct: kept past the grace; reported as unavailable for >= 7 days; the doctor shows bridge_prune_project_unavailable', () => {
   if (IS_ROOT || process.platform === 'win32') { console.log('        (skipped: root / no permission bits)'); return; }
   const P = mkWorkerProject(); const r = ready(P, 9); oldRec(P, r, {}, 'ambiguous', 40); const ag = join(P.project, '.claude', 'agent');
-  const st = new BridgeStore(); const t0 = Date.now(); const opts = { passMs: 10 * D };
+  const st = new BridgeStore(); const t0 = Date.now();
   chmodSync(ag, 0o000);
-  try { atTime(t0, () => st.prune(7, opts)); MONO += 31 * D; atTime(t0 + 31 * D, () => st.prune(7, opts)); MONO += H; atTime(t0 + 31 * D + H, () => st.prune(7, opts)); } finally { chmodSync(ag, 0o700); }
+  try { atTime(t0, () => st.prune(7)); atTime(t0 + 31 * D, () => st.prune(7)); atTime(t0 + 31 * D + H, () => st.prune(7)); } finally { chmodSync(ag, 0o700); }
   assert.ok(kept(r), 'a record of an EACCES project was dropped');
   assert.ok((st.pruneInfo.unavailableLong || []).some((x) => x.startsWith(r.id.slice(0, 20))), `not reported as unavailable for >= 7 days: ${JSON.stringify(st.pruneInfo)}`);
   wf(bsf, JSON.stringify({ pid: process.pid, ts: Math.floor(Date.now() / 1000), prune: { at: iso(), pruned: 0, failed: 0, persistErrors: 0, abandoned: 0, busy: 0, unavailableLong: st.pruneInfo.unavailableLong || [] } }));

@@ -1,9 +1,10 @@
 // a2a-round28.test.mjs - review round 27 of PR #93: the automatic gone-project / missing-a2a-root dropping of delivery records is REMOVED (prune never deletes a
 // record because its project is absent or unavailable); the explicit operator command `a2a-bridge.sh prune-gone` replaces it. Plus: lock reports keyed by the
 // obstruction's incarnation, and a bounded strict lease renewal in the worker's guard. Hermetic.   node test/a2a-round28.test.mjs
-// Regression check against an older lib: A2A_LIB_DIR=<extract of f24a697's lib/> node test/a2a-round28.test.mjs (on f24a697 the monotonic test seam is
-// pointed at the fake wall clock, standing in for a bridge that really ran that long). On f24a697 every test fails except R28-1c / R28-1d (regression guards:
-// unavailable projects were already kept) and R28-5 (reads docs).
+// Regression check against an older lib: A2A_LIB_DIR=<extract of f24a697's lib/> node test/a2a-round28.test.mjs. Historical note: when this was verified,
+// f24a697's monotonic prune seam was pointed at the fake wall clock; that shim was removed in round 29 (the seam no longer exists), so re-running against
+// f24a697 today no longer reproduces that run exactly. Round 29 also made 'gone' require existing ancestors, so the gone-project scenarios here delete the
+// PROJECT directory (not its parent).
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, cpSync, lstatSync, realpathSync, renameSync, chmodSync, statSync, rmdirSync } from 'node:fs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -28,8 +29,6 @@ const { Inbox, inboxRootFor } = INB;
 const SD = await import(join(LIB, 'a2a-safe-dir.mjs')); SD.setUnsafeDirReporter(() => {}); if (SD.setOperatorRootLogger) SD.setOperatorRootLogger(() => {});
 const SA = await import(join(LIB, 'a2a-adapters', 'session.mjs'));
 const { Worker, loadWakeConfig } = await import(join(LIB, 'a2a-worker.mjs'));
-// older libs only: their absence rules needed monotonic time - let it follow the fake wall clock (a bridge that really ran that long)
-if (BL._setPruneMonoForTest) BL._setPruneMonoForTest(() => Date.now());
 
 let failed = 0, passed = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 5).join('\n        ')}`); } }
@@ -100,12 +99,12 @@ const own = (tag, fn) => async () => { freshBridge(tag); try { return await fn()
 
 console.log('== (1) prune never deletes a record because its project is absent or unavailable ==');
 await t('R28-1a: deleted project: hourly passes for 30 h, then steps to +400 days and back: the record is kept, nothing is re-created, counted as absent', own('1a', () => {
-  const P = mkWorkerProject(); const r = ready(P, 1); oldRec(P, r); rmSync(P.base, { recursive: true, force: true });
+  const P = mkWorkerProject(); const r = ready(P, 1); oldRec(P, r); rmSync(P.project, { recursive: true, force: true });
   const st = new BridgeStore(); const t0 = Date.now();
   let n = passes(st, t0, 30);
   for (const off of [8 * D, 400 * D, -2 * D, 400 * D + H]) n += atTime(t0 + off, () => st.prune(7));
   assert.equal(n, 0, `prune deleted something: ${JSON.stringify(st.pruneInfo)}`); assert.ok(kept(r), `the record of a deleted project was dropped: ${JSON.stringify(st.pruneInfo)}`);
-  assert.equal(existsSync(P.base), false, 'the project tree was re-created');
+  assert.equal(existsSync(P.project), false, 'the project tree was re-created');
   assert.equal(st.pruneInfo.absent, 1, `not counted as absent: ${JSON.stringify(st.pruneInfo)}`);
 }));
 await t('R28-1b: project present, .claude/agent/a2a positively ENOENT: passes every 2 h for 32 days: kept, the a2a root is not re-created', own('1b', () => {
@@ -133,11 +132,11 @@ await t('R28-1e: persisted round-26/27 absence fields (goneFirstAt 30 days old, 
   const P = mkWorkerProject(); const r = ready(P, 5);
   const old = new Date(Date.now() - 30 * D).toISOString(); const recent = new Date(Date.now() - 20 * 60000).toISOString();
   oldRec(P, r, { extra: { goneFirstAt: old, goneSeen: 99, goneLastAt: recent, a2aMissingFirstAt: old, a2aMissingSeen: 99, a2aMissingLastAt: recent } });
-  rmSync(P.base, { recursive: true, force: true }); const st = new BridgeStore(); const t0 = Date.now();
+  rmSync(P.project, { recursive: true, force: true }); const st = new BridgeStore(); const t0 = Date.now();
   assert.equal(passes(st, t0, 26), 0); assert.ok(kept(r), `legacy absence fields dropped the record: ${JSON.stringify(st.pruneInfo)}`);
 }));
 await t('R28-1f: no per-visit rewrite: an absent project\'s record is written once (unavailableFirstAt), then left byte-for-byte unchanged by later passes', own('1f', () => {
-  const P = mkWorkerProject(); const r = ready(P, 6); oldRec(P, r); rmSync(P.base, { recursive: true, force: true }); const st = new BridgeStore();
+  const P = mkWorkerProject(); const r = ready(P, 6); oldRec(P, r); rmSync(P.project, { recursive: true, force: true }); const st = new BridgeStore();
   st.prune(7); const a = statSync(r.st.dpath(r.key)); const body = readFileSync(r.st.dpath(r.key), 'utf-8');
   for (let i = 0; i < 5; i++) st.prune(7);
   const b = statSync(r.st.dpath(r.key));
@@ -151,7 +150,7 @@ await t('R28-1g: a PRESENT project is still pruned by the TTL rules (record + ca
   assert.equal(st.prune(7), 1, `a present project's aged record was not pruned: ${JSON.stringify(st.pruneInfo)}`); assert.equal(kept(r), false); assert.equal(existsSync(r.pf), false); assert.equal(existsSync(r.af), false);
 }));
 await t('R28-1h: absent for >= 7 days: listed in pruneInfo.unavailableLong (ENOENT) and a2a-doctor shows bridge_prune_project_unavailable pointing at prune-gone', () => {
-  const P = mkWorkerProject(); const r = ready(P, 8); oldRec(P, r); const P2 = mkWorkerProject(); rmSync(P.base, { recursive: true, force: true });
+  const P = mkWorkerProject(); const r = ready(P, 8); oldRec(P, r); const P2 = mkWorkerProject(); rmSync(P.project, { recursive: true, force: true });
   const st = new BridgeStore(); const t0 = Date.now(); passes(st, t0, 8 * 24, 24);
   const line = (st.pruneInfo.unavailableLong || []).find((x) => x.startsWith(r.id.slice(0, 20)));
   assert.ok(line && /:ENOENT:\d+d$/.test(line), `not reported: ${JSON.stringify(st.pruneInfo)}`); assert.ok(kept(r));
@@ -167,7 +166,7 @@ console.log('== (2) a2a-bridge.sh prune-gone: explicit, dry run by default, re-v
 await t('R28-2a: dry run lists gone + a2a-missing records (path, age, inbox state), not present or EACCES ones; deletes and creates nothing; exit 0', () => {
   const BD = freshBridge('2a');
   try {
-    const G = mkWorkerProject(); const g = ready(G, 21); oldRec(G, g); rmSync(G.base, { recursive: true, force: true });
+    const G = mkWorkerProject(); const g = ready(G, 21); oldRec(G, g); rmSync(G.project, { recursive: true, force: true });
     const A = mkWorkerProject(); const a = ready(A, 22); oldRec(A, a, { inbox: 'started' }); a.st.prune(7);   // inboxOpenSeen observed while present
     assert.ok(rec(a).inboxOpenSeen, 'precondition: inboxOpenSeen'); rmSync(inboxRootFor(A.project), { recursive: true, force: true });
     const Pp = mkWorkerProject(); const p = ready(Pp, 23); oldRec(Pp, p);
@@ -179,7 +178,7 @@ await t('R28-2a: dry run lists gone + a2a-missing records (path, age, inbox stat
     assert.doesNotMatch(txt, new RegExp(short(p)), 'a present project was listed');
     assert.match(txt, /dry run: 1 record\(s\) older than 30 day\(s\) would be deleted/, txt);
     [g, a, p].forEach((x, i) => assert.equal(readFileSync(x.st.dpath(x.key), 'utf-8'), before[i], 'the dry run changed a record'));
-    assert.equal(existsSync(G.base), false, 'the dry run re-created a project'); assert.equal(existsSync(inboxRootFor(A.project)), false, 'the dry run re-created an a2a root');
+    assert.equal(existsSync(G.project), false, 'the dry run re-created a project'); assert.equal(existsSync(inboxRootFor(A.project)), false, 'the dry run re-created an a2a root');
     const js = JSON.parse(spawnSync(process.execPath, [join(LIB, 'a2a-bridge.mjs'), 'prune-gone', '--json'], { encoding: 'utf-8', env: { ...process.env, A2A_BRIDGE_DIR: BD }, timeout: 60000 }).stdout);
     assert.equal(js.dryRun, true); assert.equal(js.rows.length, 2); assert.equal(js.deleted, 0);
   } finally { restoreBridge(); }
@@ -191,7 +190,7 @@ await t('R28-2b: --yes deletes ONLY old, terminal, positively-absent records wit
     const openSeen = mk(34, { inbox: 'started' }); openSeen.r.st.prune(7); assert.ok(rec(openSeen.r).inboxOpenSeen, 'precondition');   // before the others exist (prune would TTL-prune them)
     const oldGone = mk(31, {}); const young = mk(32, { daysAgo: 5 }); const pending = mk(33, {}); const present = mk(35, {});
     pending.r.st.updateDelivery(pending.r.key, (x) => { x.state = 'pending'; return x; });
-    for (const x of [oldGone, young, pending, openSeen]) rmSync(x.P.base, { recursive: true, force: true });
+    for (const x of [oldGone, young, pending, openSeen]) rmSync(x.P.project, { recursive: true, force: true });
     const run = (...a) => spawnSync(process.execPath, [join(LIB, 'a2a-bridge.mjs'), 'prune-gone', ...a], { encoding: 'utf-8', env: { ...process.env, A2A_BRIDGE_DIR: BD }, timeout: 60000 });
     let out = run('--yes'); assert.equal(out.status, 0, out.stderr + out.stdout);
     assert.equal(kept(oldGone.r), false, `the old gone record was not deleted: ${out.stdout}`);
@@ -201,19 +200,19 @@ await t('R28-2b: --yes deletes ONLY old, terminal, positively-absent records wit
     out = run('--yes', '--include-open'); assert.equal(out.status, 0); assert.equal(kept(openSeen.r), false, '--include-open did not delete the open-seen record');
     out = run('--yes', '--older-than', '1'); assert.equal(kept(young.r), false, '--older-than 1 did not take the 5-day-old record');
     assert.ok(kept(pending.r), 'a non-terminal record was deleted'); assert.ok(kept(present.r));
-    for (const x of [oldGone, young, pending, openSeen]) assert.equal(existsSync(x.P.base), false, 'prune-gone re-created a project');
+    for (const x of [oldGone, young, pending, openSeen]) assert.equal(existsSync(x.P.project), false, 'prune-gone re-created a project');
     assert.equal(run('--older-than', 'abc').status, 1, 'a bad --older-than was accepted');
   } finally { restoreBridge(); }
 });
 await t('R28-2c: re-verification under d-<key>: a project that reappears, or a record replaced by a new incarnation, between listing and delete is NOT deleted', () => {
   freshBridge('2c');
   try {
-    const P = mkWorkerProject(); const r = ready(P, 41); oldRec(P, r); const away = `${P.base}.away`; renameSync(P.base, away);
+    const P = mkWorkerProject(); const r = ready(P, 41); oldRec(P, r); const away = `${P.project}.away`; renameSync(P.project, away);
     const st = new BridgeStore(); const realLock = st.ib.withLock.bind(st.ib);
-    st.ib.withLock = (name, fn, o) => { if (existsSync(away)) renameSync(away, P.base); return realLock(name, fn, o); };   // comes back right before the locked step
+    st.ib.withLock = (name, fn, o) => { if (existsSync(away)) renameSync(away, P.project); return realLock(name, fn, o); };   // comes back right before the locked step
     const res = st.pruneGone({ yes: true });
     assert.ok(kept(r), 'deleted although the project came back'); assert.equal(res.deleted, 0); assert.match(res.rows[0].action, /^skip:now_present$/, JSON.stringify(res.rows));
-    const P2 = mkWorkerProject(); const r2 = ready(P2, 42); oldRec(P2, r2); rmSync(P2.base, { recursive: true, force: true });
+    const P2 = mkWorkerProject(); const r2 = ready(P2, 42); oldRec(P2, r2); rmSync(P2.project, { recursive: true, force: true });
     const st2 = new BridgeStore(); const realLock2 = st2.ib.withLock.bind(st2.ib);
     st2.ib.withLock = (name, fn, o) => { st2.ib.withLock = realLock2; st2.updateDelivery(r2.key, (x) => { x.inc = 'f'.repeat(16); return x; }); return realLock2(name, fn, o); };
     const res2 = st2.pruneGone({ yes: true });
@@ -223,7 +222,7 @@ await t('R28-2c: re-verification under d-<key>: a project that reappears, or a r
 await t('R28-2d: a delete that cannot take d-<key> fails (failed:busy) without touching the record; the CLI exits 2 when a delete fails', () => {
   const BD = freshBridge('2d');
   try {
-    const P = mkWorkerProject(); const r = ready(P, 51); oldRec(P, r); rmSync(P.base, { recursive: true, force: true });
+    const P = mkWorkerProject(); const r = ready(P, 51); oldRec(P, r); rmSync(P.project, { recursive: true, force: true });
     const st = new BridgeStore();
     const res = st.ib.withLock(`d-${r.key}`, () => st.pruneGone({ yes: true, lockMs: 100 }));
     assert.ok(kept(r)); assert.equal(res.deleted, 0); assert.deepEqual(res.failed.map((x) => x.split(':').slice(1).join(':')), ['failed:busy']);

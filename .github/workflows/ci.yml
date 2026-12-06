@@ -110,6 +110,7 @@ jobs:
           node test/a2a-round26.test.mjs
           node test/a2a-round27.test.mjs
           node test/a2a-round28.test.mjs
+          node test/a2a-round29.test.mjs
 
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |

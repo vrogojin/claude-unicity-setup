@@ -9,9 +9,11 @@
 #   a2a-bridge.sh status [--json] bridge + registered sessions + delivery queue (exit 0 ok / 4 degraded / 3 down)
 #   a2a-bridge.sh start | stop    start (detached, idempotent) / stop the host bridge
 #   a2a-bridge.sh install-unit | uninstall-unit    systemd --user unit so the bridge starts at boot/login (Linux/WSL)
-#   a2a-bridge.sh prune-gone [--older-than DAYS] [--include-open] [--yes] [--json]
-#         List (dry run, the default) the delivery records whose project directory or .claude/agent/a2a is positively
-#         absent; with --yes delete those older than DAYS (default 30), re-verified one by one. Exit 0 ok / 2 a delete failed.
+#   a2a-bridge.sh prune-gone [--older-than DAYS] [--include-open] [--yes] [--limit N] [--json]
+#         List (dry run, the default; read-only, creates nothing) the delivery records whose project directory or
+#         .claude/agent/a2a is positively absent; with --yes delete those older than DAYS (default 30), re-verified one by
+#         one (needs the existing bridge state; creates only lock entries in its state/locks). --limit: rows listed per run
+#         (default 5000). Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
 set -uo pipefail
 AB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$AB_DIR/team-coord.sh" 2>/dev/null || true
