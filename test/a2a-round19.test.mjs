@@ -133,6 +133,7 @@ await t('R19-1: real CLI: unknown inbox state right after the link -> exit 6', (
 });
 
 console.log('== 2. the debris sweep cannot take a live publisher\'s staged file ==');
+const LIVE_START = Math.round(Date.now() - process.uptime() * 1000);   // this process's real start token (the sweep compares it with the pid's start time)
 const deadPid = () => spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' }).stdout.trim();
 await t('R19-2: staged names carry message id + writer pid + start token (new API: parseTmpName)', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 210); let seen = [];
@@ -144,7 +145,7 @@ await t('R19-2: a LIVE writer\'s staged file survives a tiny TTL (floor); a dead
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 211); const dir = dirname(af); const rec = st.getDelivery(key); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '1';
   try {
     const age = (f, ms) => { const d = new Date(Date.now() - ms); fs.utimesSync(f, d, d); };
-    const live = `.tmp.${id}.${ME}.123.aaaa`; const liveForeign = `.tmp.${'c'.repeat(64)}.${ME}.123.bbbb`; const dead = `.tmp.${id}.${deadPid()}.123.cccc`; const deadForeign = `.tmp.${'c'.repeat(64)}.${deadPid()}.123.dddd`;
+    const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; const liveForeign = `.tmp.${'c'.repeat(64)}.${ME}.${LIVE_START}.bbbb`; const dead = `.tmp.${id}.${deadPid()}.123.cccc`; const deadForeign = `.tmp.${'c'.repeat(64)}.${deadPid()}.123.dddd`;
     for (const f of [live, liveForeign, dead, deadForeign]) { wf(join(dir, f), 'answer text'); age(join(dir, f), 30000); }
     const n = st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: rec.inc }); assert.equal(n, 2, 'only the abandoned (dead writer) files');
     assert.deepEqual(temps(af).sort(), [live, liveForeign].sort(), 'live writers keep their staged files');
@@ -170,7 +171,7 @@ await t('R19-3: 25 quarantine copies + abandoned temps: prune removes ALL of the
 await t('R19-3: a live writer\'s young staged file is not touched by prune (and does not strand the others)', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 221); const dir = dirname(af); const old = new Date(Date.now() - 20 * 86400000).toISOString();
   st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous');
-  const live = `.tmp.${id}.${ME}.1.aaaa`; wf(join(dir, live), 'x'); wf(join(dir, `${basename(af)}.stale-${Date.now()}-abcd`), 'old');
+  const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; wf(join(dir, live), 'x'); wf(join(dir, `${basename(af)}.stale-${Date.now()}-abcd`), 'old');
   st.prune(7); assert.deepEqual(readdirSync(dir).filter((n) => n.includes(id)), [live]);
 });
 
