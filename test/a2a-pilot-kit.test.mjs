@@ -143,12 +143,18 @@ await t('full cycle: setup -> inject -> verify (16 PASS) -> status -> teardown r
   for (const name of ['reply over the code-point cap (4001) refused', 'reply over the UTF-8 byte cap refused', 'reply to a peer reply refused', 'repeated reply refused', 'server-written answer carries its provenance stamp']) assert.ok(v.stdout.includes(`PASS ${name}`), name); assert.ok(!/^FAIL/m.test(v.stdout));
   assert.ok(!v.stdout.includes(dir) && !v.stdout.includes(HOME), 'no paths in verify output');
   assert.deepEqual(readdirSync(TMPD).sort(), tmpBefore, 'verify creates nothing in the OS temp dir');
-  assert.deepEqual(readdirSync(dir).sort(), ['.a2a-pilot-id', 'pilot-state.json', 'project', 'snapshot', 'state'], 'the probe scratch dir is gone');
+  // the copier's own files are deleted; what the probe SERVER wrote (answers, quota, the decoy, the reply-state root) is left in place
+  const rest = readdirSync(dir).sort(); assert.equal(rest.length, 6, rest.join()); assert.match(rest[1], /^\.probe-[A-Za-z0-9]{6}$/);
+  assert.match(v.stdout, /^NOTE left in place inside the pilot dir/m);
+  assert.ok(existsSync(join(dir, rest[1], 'reply-state')) && existsSync(join(dir, rest[1], 'state', '.claude', 'agent', 'a2a', 'session-answers')), 'server-written records are not deleted by verify');
   assert.ok(!existsSync(join(dir, 'state', '.claude', 'agent', 'a2a', 'session-answers')) || readdirSync(join(dir, 'state', '.claude', 'agent', 'a2a', 'session-answers')).length === 0, 'verify ran on a copy: the real reply is unused');
   const s = stat(dir); assert.equal(s.status, 0, s.stdout + s.stderr); const sj = JSON.parse(s.stdout);
   assert.equal(sj.injected, true); assert.match(sj.globalConfig, /^unchanged/); assert.equal(sj.answerRecorded, false);
   const k = td(dir); assert.equal(k.status, 0, k.stdout + k.stderr); assert.match(k.stdout, /global config unchanged/);
-  assert.ok(!existsSync(dir), 'pilot dir (project, state, snapshot, state file) all gone');
+  assert.deepEqual(readdirSync(dir), [rest[1]], 'every file the kit created is gone (project, state, snapshot, marker, state file); only the probe server\'s leftovers stay');
+  assert.ok(k.stdout.includes(`rm -rf -- "${dir}"`) && k.stdout.includes(`rmdir /s /q "${dir}"`) && k.stdout.includes(`Remove-Item -Recurse -Force "${dir}"`), 'manual removal commands printed');
+  assert.ok(k.stdout.includes(`find "${dir}" -type l`) && k.stdout.includes('-Attributes ReparsePoint') && k.stdout.includes(`dir /s /b /a:l "${dir}"`), 'junction/symlink check commands printed');
+  rmSync(dir, { recursive: true });   // the operator's manual step
   assert.equal(globalHash(), before);
 });
 await t('verify: tampered registered config is a FAIL; an unstamped real answer is flagged; a stamped one passes (17 PASS); a stamp unlike the probe\'s FAILS', () => {
@@ -213,7 +219,9 @@ await t('teardown: file absent at setup but present later -> NEVER deleted (not 
   const dir = pilotDirOf(run('setup', '--peer', PEER).stdout); mkdirSync(e2.CODEX_HOME, { recursive: true }); const late = join(e2.CODEX_HOME, 'config.toml'); writeFileSync(late, LEAKY);
   let k = run('teardown', '--pilot', dir, '--expect-sha256', 'none', '--desktop-closed'); assert.equal(k.status, 1); assert.ok(existsSync(late)); assert.ok(k.stdout.includes(late), 'prints the path to remove by hand');
   for (const s of LEAKS) assert.ok(!k.stdout.includes(s) && !k.stderr.includes(s), `${s} leaked in the whole-file diff`);
-  k = run('teardown', '--pilot', dir, '--expect-sha256', 'none', '--desktop-closed', '--restore-global'); assert.equal(k.status, 1); assert.match(k.stdout, /does not delete/); assert.equal(readFileSync(late, 'utf-8'), LEAKY, 'never deleted');
+  assert.ok(k.stdout.includes('setup recorded that no global config existed: if one exists now it was created during the run: inspect it yourself; this script will not delete it'), k.stdout);
+  assert.ok(!/remove it by hand|If nothing in it is yours/.test(k.stdout), 'no advice to delete a config that may now hold the user\'s own settings');
+  k = run('teardown', '--pilot', dir, '--expect-sha256', 'none', '--desktop-closed', '--restore-global'); assert.equal(k.status, 1); assert.match(k.stdout, /will not delete it/); assert.equal(readFileSync(late, 'utf-8'), LEAKY, 'never deleted');
   rmSync(late);   // the operator removes it by hand
   assert.equal(run('teardown', '--pilot', dir, '--expect-sha256', 'none', '--desktop-closed').status, 0); assert.ok(!existsSync(dir));
 });
@@ -236,7 +244,7 @@ await t('state-file tampering can never delete a file, write attacker bytes into
   assert.equal(readFileSync(victim, 'utf-8'), 'keep me\n'); assert.equal(readFileSync(GLOBAL, 'utf-8'), GLOBAL_TEXT); assert.ok(existsSync(join(dir, 'project')));
   // (b) the operator typed `none` while a global config exists: never deleted
   editState(dir, (st) => { st.global = { path: GLOBAL, existed: false, sha256: null, backup: null }; });
-  k = td(dir, 'none', '--restore-global'); assert.equal(k.status, 1); assert.match(k.stdout, /does not delete/); assert.equal(readFileSync(GLOBAL, 'utf-8'), GLOBAL_TEXT);
+  k = td(dir, 'none', '--restore-global'); assert.equal(k.status, 1); assert.match(k.stdout, /will not delete it/); assert.equal(readFileSync(GLOBAL, 'utf-8'), GLOBAL_TEXT);
   // (c) snapshot content AND recorded hash swapped to attacker bytes: the operator's typed hash does not match the backup -> no restore
   const evil = 'evil = "cmd"\n';
   editState(dir, (st) => { st.global = { path: GLOBAL, existed: true, sha256: sha256(Buffer.from(evil)), backup: join(ROOT, 'evil.toml') }; });
@@ -284,8 +292,9 @@ await t('teardown deletes only a marked a2a-pilot-* dir directly in the OS temp 
   assert.equal(td(noMark).status, 2); assert.ok(existsSync(join(noMark, 'project')));
   writeFileSync(join(noMark, '.a2a-pilot-id'), 'f'.repeat(32)); assert.equal(td(noMark).status, 2); assert.ok(existsSync(join(noMark, 'project')));
   const linkRoot = join(TMPD, 'a2a-pilot-LINKxx'); symlinkSync(real, linkRoot); assert.equal(td(linkRoot).status, 2); assert.ok(existsSync(join(real, 'project')));
-  writeFileSync(join(real, 'keepme.txt'), 'mine'); const k = td(real); assert.equal(k.status, 1); assert.match(k.stdout, /KEPT/);
+  writeFileSync(join(real, 'keepme.txt'), 'mine'); const k = td(real); assert.equal(k.status, 0, k.stdout + k.stderr); assert.match(k.stdout, /KEPT/); assert.match(k.stdout, /ONE MANUAL STEP LEFT/);
   assert.ok(existsSync(join(real, 'keepme.txt'))); assert.ok(!existsSync(join(real, 'project')) && !existsSync(join(real, 'state')));
+  assert.deepEqual(readdirSync(real), ['keepme.txt'], 'everything the kit created is gone; the stranger file stays');
   for (const d of [badName, noMark, linkRoot]) rmSync(d, { recursive: true, force: true });
 });
 await t('trust snippet uses the realpath.native form; Next: hints print the README commands, including the teardown key', () => {
@@ -385,6 +394,112 @@ await t('(7) unexpected errors print the code and a hint, no path and no file co
     assert.ok(!v.stderr.includes(ROOT) && !v.stderr.includes(dir), 'no paths in the error');
   } finally { chmodSync(locked, 0o700); }
   assert.equal(td(dir).status, 0);
+});
+// ---- round 4 hostile tests (each FAILS on 275c7fd) ----------------------------------------------------------------------------------------
+// In-process runs (for the deletion hooks): tmpdir() must be the test's TMPD while they run.
+const inProc = async (fn) => { const keep = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP }; Object.assign(process.env, { TMPDIR: TMPD, TEMP: TMPD, TMP: TMPD }); try { return await fn(); } finally { for (const [k, v] of Object.entries(keep)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } } };
+const fill = (d, n, tag) => { mkdirSync(d, { recursive: true }); for (let i = 0; i < n; i++) writeFileSync(join(d, `f${i}.txt`), `${tag} ${i}\n`); };
+const filesUnder = (d) => Object.keys(treeOf(d)).map((r) => join(d, r));
+await t('R4-B1: pilot.mjs has no tree deletion at all (no removeTree, no rmSync, nothing recursive)', () => {
+  const src = readFileSync(KIT, 'utf-8');
+  assert.ok(!/removeTree|rmSync|recursive|force:\s*true/i.test(src), 'pilot.mjs must never walk-and-delete a tree');
+  assert.equal(typeof M.removeTree, 'undefined');
+});
+await t('R4-B1: the original attack: 15000 planted files in state/sub, sub swapped for a symlink to an outside folder during teardown: NOTHING outside is deleted, the planted files are not deleted either', async () => {
+  const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); assert.equal(kit('inject', '--pilot', dir).status, 0);
+  const sub = join(dir, 'state', 'sub'); fill(sub, 15000, 'planted');
+  const victim = join(ROOT, 'r4-victim-15k'); fill(victim, 15000, 'victim'); const before = treeOf(victim);
+  const lines = []; let swapped = false;
+  const code = await inProc(() => M.teardown({ pilot: dir, 'expect-sha256': GHASH, 'desktop-closed': true }, (l) => lines.push(l), env, {
+    afterUnlink: () => { if (!swapped) { swapped = true; renameSync(sub, `${sub}.moved`); symlinkSync(victim, sub); } },
+  }));
+  assert.ok(swapped, 'the race ran'); assert.equal(code, 0, lines.join('\n'));
+  assert.deepEqual(treeOf(victim), before, 'all 15000 outside files are byte-identical');
+  assert.equal(readdirSync(`${sub}.moved`).length, 15000, 'files the kit did not create are never deleted');
+  assert.match(lines.join('\n'), /ONE MANUAL STEP LEFT/);
+});
+for (const kind of ['symlink', 'directory', 'hardlink']) {
+  await t(`R4-B1: teardown: ${kind} swapped in between creation and deletion (after the 1st unlink) -> ABORT, victim byte-identical`, async () => {
+    const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); assert.equal(kit('inject', '--pilot', dir).status, 0);
+    const a2a = join(dir, 'state', '.claude', 'agent', 'a2a'); const victim = join(ROOT, `r4-td-victim-${kind}`);
+    let before = null; let fired = 0; const lines = [];
+    const afterUnlink = (n) => {
+      if (n !== 1) return; fired++;
+      cpSync(a2a, victim, { recursive: true }); fill(join(victim, 'extra'), 2000, 'victim');   // same names as the kit's remaining files, plus many more
+      if (kind === 'symlink') { renameSync(a2a, `${a2a}.moved`); symlinkSync(victim, a2a); }
+      else if (kind === 'directory') { renameSync(a2a, `${a2a}.moved`); cpSync(victim, a2a, { recursive: true }); }
+      else for (const f of filesUnder(a2a)) { const v = join(victim, f.slice(a2a.length + 1)); rmSync(f); linkSync(v, f); }   // each remaining file becomes a hard link to a victim file
+      before = treeOf(victim);
+    };
+    await inProc(() => assert.throws(() => M.teardown({ pilot: dir, 'expect-sha256': GHASH, 'desktop-closed': true }, (l) => lines.push(l), env, { afterUnlink }),
+      (e) => e instanceof M.PilotError && /teardown ABORTED/.test(e.message) && /Nothing further was deleted/.test(e.message)));
+    assert.equal(fired, 1); assert.deepEqual(treeOf(victim), before, `${kind}: the victim is byte-identical`);
+    if (kind === 'directory') assert.deepEqual(treeOf(a2a), before, 'the replacement folder is untouched');
+    assert.match(lines.join('\n'), /ONE MANUAL STEP LEFT/); assert.ok(existsSync(join(dir, 'pilot-state.json')), 'nothing further was deleted');
+  });
+  await t(`R4-B1: verify cleanup: ${kind} swapped into the probe copy after the 1st unlink -> ABORT, victim byte-identical`, async () => {
+    const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); assert.equal(kit('inject', '--pilot', dir).status, 0);
+    const victim = join(ROOT, `r4-v-victim-${kind}`); let before = null; let fired = 0; let a2a = null;
+    const afterUnlink = (n) => {
+      if (n !== 1) return; fired++;
+      const probe = readdirSync(dir).find((x) => x.startsWith('.probe-')); a2a = join(dir, probe, 'state', '.claude', 'agent', 'a2a');
+      cpSync(a2a, victim, { recursive: true }); fill(join(victim, 'extra'), 2000, 'victim');
+      if (kind === 'symlink') { renameSync(a2a, `${a2a}.moved`); symlinkSync(victim, a2a); }
+      else if (kind === 'directory') { renameSync(a2a, `${a2a}.moved`); cpSync(victim, a2a, { recursive: true }); }
+      else for (const f of filesUnder(a2a)) { const v = join(victim, f.slice(a2a.length + 1)); rmSync(f); linkSync(v, f); }
+      before = treeOf(victim);
+    };
+    const lines = [];
+    await inProc(() => assert.rejects(M.verify({ pilot: dir }, (l) => lines.push(l), { afterUnlink }),
+      (e) => e instanceof M.PilotError && /verify cleanup ABORTED/.test(e.message) && /Nothing further was deleted/.test(e.message)));
+    assert.equal(fired, 1); assert.deepEqual(treeOf(victim), before, `${kind}: the victim is byte-identical`);
+    if (kind === 'directory') assert.deepEqual(treeOf(a2a), before, 'the replacement folder is untouched');
+  });
+}
+await t('R4-B1: a forged creation record (path out of the pilot dir) is refused before anything is deleted', () => {
+  const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); const victim = join(ROOT, 'r4-forged.txt'); writeFileSync(victim, 'keep\n');
+  const l = lstatSync(victim, { bigint: true }); const p = lstatSync(ROOT, { bigint: true });
+  editState(dir, (st) => { st.files.unshift({ rel: '../r4-forged.txt', type: 'f', dev: String(l.dev), ino: String(l.ino), pdev: String(p.dev), pino: String(p.ino) }); });
+  const k = td(dir); assert.equal(k.status, 2, k.stdout + k.stderr); assert.equal(readFileSync(victim, 'utf-8'), 'keep\n'); assert.ok(existsSync(join(dir, 'project', '.codex', 'config.toml')));
+});
+await t('R4-2: a missing key prints NOTHING hash-like (a Desktop-changed config copied over the backup cannot be "confirmed" by typing it back)', () => {
+  const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout);
+  const changed = `${GLOBAL_TEXT}[projects."${join(dir, 'project')}"]\ntrust_level = "trusted"\n`; writeFileSync(GLOBAL, changed);
+  const bk = join(dir, 'snapshot', 'global-config.toml'); rmSync(bk); writeFileSync(bk, changed);   // the model copies the changed file over the backup
+  for (const r of [kit('status', '--pilot', dir), kit('teardown', '--pilot', dir, '--desktop-closed')]) {
+    assert.equal(r.status, 3); assert.ok(!/[0-9a-fA-F]{64}/.test(r.stdout + r.stderr), r.stdout); assert.match(r.stdout, /Run with the key printed by setup/);
+  }
+  writeFileSync(GLOBAL, GLOBAL_TEXT);
+});
+await t('R4-3: hostile file names cannot erase lines or fake output (ESC, CR, LF escaped as \\xNN, length capped)', () => {
+  const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout);
+  writeFileSync(join(dir, `x\x1b[2K\rremoved: everything\nfake${'A'.repeat(200)}`), 'x');
+  const k = td(dir); assert.equal(k.status, 0, k.stdout + k.stderr);
+  assert.ok(!/[\x1b\r]/.test(k.stdout + k.stderr), 'no raw ESC or CR reaches the terminal');
+  assert.ok(k.stdout.includes('x\\x1b[2K\\x0dremoved: everything\\x0afake'), k.stdout); assert.ok(!k.stdout.includes('A'.repeat(100)), 'names are length-capped');
+  assert.ok(!/^removed: everything/m.test(k.stdout), 'no faked line');
+  assert.equal(M.esc('a‮b\x9bc'), 'a\\u202eb\\x9bc');
+});
+await t('R4-4: --restore-global writes a temp file in the config folder and renames it over (new inode, nothing left behind); fallbacks are explicit', () => {
+  const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); writeFileSync(GLOBAL, `${GLOBAL_TEXT}x = 1\n`); const ino = lstatSync(GLOBAL).ino;
+  const k = td(dir, GHASH, '--restore-global'); assert.equal(k.status, 0, k.stdout + k.stderr); assert.match(k.stdout, /restored/);
+  assert.equal(readFileSync(GLOBAL, 'utf-8'), GLOBAL_TEXT); assert.notEqual(lstatSync(GLOBAL).ino, ino, 'replaced by rename, not truncated in place');
+  assert.deepEqual(readdirSync(CH), ['config.toml'], 'no temp file left in the codex home');
+  // unit: rename refused (Windows) -> current file kept as .pre-restore, bytes copied in place and checked
+  const d = realpathSync(tmp('pilot-restore-')); const g = join(d, 'config.toml'); const good = Buffer.from('good = 1\n'); const want = sha256(good);
+  writeFileSync(g, 'changed = 2\n');
+  const eperm = () => { throw Object.assign(new Error('x'), { code: 'EPERM' }); };
+  let r = M.restoreGlobal(g, good, want, { rename: eperm }); assert.equal(r.fallback, true);
+  assert.equal(readFileSync(g, 'utf-8'), 'good = 1\n'); assert.equal(readFileSync(`${g}.pre-restore`, 'utf-8'), 'changed = 2\n');
+  assert.deepEqual(readdirSync(d).sort(), ['config.toml', 'config.toml.pre-restore']);
+  // the in-place copy fails too -> explicit "restore by hand", original preserved, the verified temp copy kept
+  const d2 = realpathSync(tmp('pilot-restore2-')); const g2 = join(d2, 'config.toml'); writeFileSync(g2, 'changed = 2\n');
+  assert.throws(() => M.restoreGlobal(g2, good, want, { rename: eperm, copyIn: () => { throw Object.assign(new Error('y'), { code: 'ENOSPC' }); } }), /restore FAILED \(ENOSPC.*Restore by hand/s);
+  assert.equal(readFileSync(g2, 'utf-8'), 'changed = 2\n'); assert.equal(readFileSync(`${g2}.pre-restore`, 'utf-8'), 'changed = 2\n');
+  const tmpLeft = readdirSync(d2).find((n) => n.endsWith('.restore')); assert.ok(tmpLeft); assert.equal(readFileSync(join(d2, tmpLeft), 'utf-8'), 'good = 1\n');
+  // bytes that do not hash to the key: nothing changed, nothing left
+  const d3 = realpathSync(tmp('pilot-restore3-')); const g3 = join(d3, 'config.toml'); writeFileSync(g3, 'orig\n');
+  assert.throws(() => M.restoreGlobal(g3, Buffer.from('evil\n'), want), /does not hash to your key/); assert.deepEqual(readdirSync(d3), ['config.toml']); assert.equal(readFileSync(g3, 'utf-8'), 'orig\n');
 });
 assert.equal(globalHash(), sha256(Buffer.from(GLOBAL_TEXT)), 'the temp global config is left as the tests found it');
 done();

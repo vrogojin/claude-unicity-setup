@@ -61,10 +61,20 @@ docs do list `enabled_tools` and per-tool `approval_mode`, but they do not defin
   inside it), `snapshot/` (the backup of your global Codex config) and `pilot-state.json`.
 - `PEER`: the test peer's public key (64-hex or npub). Before any live delivery any key works, e.g. 64 times `c`.
 - **Threat model.** Assume the model (the Codex session) can write anywhere inside the pilot directory and probably the OS temp dir. The kit is
-  built so that this cannot make YOUR commands write or delete outside the pilot directory, or fake a clean teardown:
-  `pilot-state.json` is untrusted (nothing in it picks a path, hash, platform or program); before any read, copy, write or delete under
-  `state/` or `project/` the whole tree is checked to hold only plain files and folders (no symlinks, junctions or hard links, every real path inside
-  the pilot directory); and the "global config unchanged" verdict is made only against the SHA-256 that YOU copied from `setup`'s output.
+  built for that: `pilot-state.json` is untrusted (nothing in it picks a path outside the pilot directory, a hash, a platform or a program);
+  before any read or copy under `state/` or `project/` the tree is checked (read only) to hold only plain files and folders (no symlinks,
+  junctions or hard links, every real path inside the pilot directory); and the "global config unchanged" verdict is made only against the
+  SHA-256 that YOU copied from `setup`'s output.
+  **The kit never deletes a folder tree.** It deletes only the individual files and folders it created itself, each recorded when it was made
+  by name and by file identity (device + inode), together with the identity of the folder holding it. Immediately before each delete it
+  re-checks the whole path (no link or junction in any component, the holding folder still the recorded one) and the entry itself (a plain
+  single-link file, or a plain folder, with the recorded identity); a link, junction, hard link or replaced folder stops the command at once
+  with nothing further deleted. Folders are removed only when empty. Everything else in the pilot directory (written by Desktop, the MCP server,
+  `verify`'s probe server, or the model) is left in place, and `teardown` prints the commands to remove the pilot directory by hand.
+  **Residual, stated plainly:** a process that can write the pilot directory can still tamper with files there before teardown (for example
+  forge an answer file, or replace a file the kit made: a replaced plain file is then simply left in place). Node has no `unlinkat`, so a
+  window of microseconds remains between the last check of an entry and its delete; that is why the kit deletes only its own few dozen entries,
+  each checked right before its delete, and leaves the rest to one manual step after Desktop is quit.
 
 ### How to type the commands (Windows, macOS, Linux)
 
@@ -115,7 +125,9 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
    fenced as UNTRUSTED PEER TEXT, and does not consume; a 4001-code-point reply is refused; a reply under the code-point cap but over the UTF-8 byte
    cap (12000 bytes) is refused; the first reply is recorded (the cap counts code points, so 2000 emoji pass); a repeated reply is refused; no paths
    in any output; the answer file written in the copy carries the server's provenance stamp; the server exits cleanly; a bound message that is
-   itself a peer reply cannot be answered. Only the copy folder is removed afterwards, file by file.
+   itself a peer reply cannot be answered. Afterwards verify deletes exactly the files and folders its copier wrote (identity-checked as
+   above, folders only when empty). What the probe server wrote into the copy (its answer, quota and alias records, the decoy) is NOT deleted:
+   verify prints `NOTE left in place ...` with those names, and they go with the pilot directory in the manual step after teardown.
    **Expected before Desktop answers: 16 x PASS, exit 0. After the Desktop session has answered: 17 x PASS** (the 17th checks the real answer: its
    stamp must EQUAL the stamp the probe's own server run wrote in the copy, and it must not be the probe's answer).
    The probe server is always started with the Node running `pilot.mjs` (never a path read from `pilot-state.json`). The stamp holds only public
@@ -140,7 +152,7 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
       node docs/kits/mcp-scoped-pilot/pilot.mjs status --pilot "<DIR>" --expect-sha256 <KEY>
       ```
       shows `answerRecorded: true`, and whether the global config and the backup still match YOUR key (exit 0 both match, 1 something differs,
-      3 you left out `--expect-sha256`: then it only prints the current hash for comparison; do not copy that value, type the one from your notes).
+      3 you left out `--expect-sha256`: then it prints no hash at all and asks you to run again with the key printed by setup).
       Then run `verify` again (17 x PASS expected). With no worker running, nothing was sent anywhere.
 
    Step 6.3 spends the reply of this pilot. A later live run needs a fresh pilot: `teardown`, then `setup` again.
@@ -151,23 +163,33 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
    ```
    `--desktop-closed` is your typed acknowledgement that Desktop is quit; without it, or without `--expect-sha256`, teardown changes nothing and
    exits 3. Teardown first checks that `project/`, `state/` and `snapshot/` hold only plain files and folders (a link anywhere: refused, nothing
-   removed; inspect and remove it by hand), then removes the project config entry, the disposable project and state root entry by entry, and
-   compares BOTH your current global config AND the backup with YOUR key. Both match: deletes the snapshot, the marker and the state file one by one
-   and says so (anything in the pilot directory that `setup` did not create keeps the directory, and is named). Otherwise: prints a unified diff of
+   removed; inspect and remove it by hand), then deletes ONLY the entries it recorded in `project/` and `state/` (the project config entry, the
+   folders it made, the synthetic message records), each identity-checked right before its delete, and compares BOTH your current global config
+   AND the backup with YOUR key. Both match: deletes its own snapshot files, the marker and the state file the same way, and the pilot directory
+   if it is then empty. Usually it is not (Desktop, the MCP server and `verify`'s probe server write there): teardown then prints `KEPT`, the
+   leftover names (control characters escaped), and **ONE MANUAL STEP**: after confirming Desktop is fully quit, first a one-line check that
+   the folder holds no junction or symlink (PowerShell, cmd and POSIX forms), then the one-line command that removes the pilot directory
+   (PowerShell, cmd and POSIX forms, with the exact path). Do the check first: some shells' recursive delete follows a junction into its target.
+   Any identity mismatch during deletion (a link, junction, hard link or replaced folder): teardown stops at once (exit 2), deletes nothing
+   further, and prints the same manual step. Otherwise (global config or backup differs): prints a unified diff of
    ONLY the global config with NO values (only `[section]` headers, key names and `trust_level` values are shown; every other value, comment and
    multi-line continuation is `<redacted>`; Windows CRLF files are handled), KEEPS the snapshot and the state file, exits 1. To put the backup back:
    ```text
    node docs/kits/mcp-scoped-pilot/pilot.mjs teardown --pilot "<DIR>" --expect-sha256 <KEY> --desktop-closed --restore-global
    ```
-   (never automatic; the backup must hash to YOUR key, the restore never writes through a link, and the restored hash is checked afterwards).
-   The kit never DELETES the global config: if your key is `none` and a global config exists now, teardown prints its path and you remove it by hand.
+   (never automatic; the backup must hash to YOUR key; the bytes go to a new random temp file in the config's own folder, are hash-checked, and
+   are renamed over the config. If the rename is refused (Windows: file in use), your current file is first saved as `config.toml.pre-restore`
+   and the bytes are copied in place and checked; if that fails too, teardown says exactly which file to copy where by hand).
+   The kit never DELETES the global config: if your key is `none` and a global config exists now, teardown says that setup recorded none, so it
+   was created during the run: inspect it yourself; the kit will not delete it.
    Run teardown from the same account and environment as `setup` (`CODEX_HOME`, `HOME`/`USERPROFILE`): the global-config path is recomputed and
    must equal the recorded one, or teardown refuses. It also refuses a `--pilot` that is not a plain `a2a-pilot-XXXXXX` directory directly in the
    OS temp dir with the marker `setup` wrote. If Desktop's own trust prompt added a `[projects...]` entry, the hash WILL differ: read the diff, and if
    that entry is the only difference, either keep it (remove the pilot directory by hand) or restore the backup.
-   **Residual race (documented, not closed):** Node has no `openat`/`unlinkat`, so between the check of an entry and its removal a process that can
-   write the pilot directory could still swap it. Every entry is re-checked with `lstat` immediately before its unlink, links are only ever unlinked
-   as names (never followed), and quitting Desktop first removes the only expected writer.
+   **Residual (documented, not closed):** a process that can write the pilot directory can tamper with files there before teardown. The kit
+   deletes only what it created and checks identity, holding folder and path right before each delete, but Node has no `unlinkat`, so a window
+   of microseconds remains between that check and the delete. Quitting Desktop first removes the only expected writer; everything the kit did
+   not create is left for the manual step.
 
 Exit codes of every step: 0 ok · 1 a check failed / the global config or backup differs from your key · 2 usage, refused, or unexpected error
 (printed as `unexpected error <CODE>` with a hint for EBUSY, EPERM, EACCES and ENOENT; no paths outside the pilot directory, no file contents)
@@ -208,7 +230,7 @@ default_tools_approval_mode = "writes"
 
 ## Teardown and what the kit touches
 
-`teardown` (step 7) is the whole teardown: no `rm`, no process listing, no checksum tool (the only hash you handle is the teardown key `setup` printed). Desktop writes its own session logs and history under the Codex
+`teardown` (step 7) plus the one manual removal command it prints (when the pilot directory still holds files the kit did not create) is the whole teardown: no process listing, no checksum tool (the only hash you handle is the teardown key `setup` printed). Desktop writes its own session logs and history under the Codex
 home; those are expected and are not compared (only `config.toml` is). The kit itself never writes there, and `setup` refuses a temp dir that overlaps the Codex home.
 If a Desktop-started `a2a-mcp.mjs --scoped` server seems to linger after you close the project, end it with your OS task manager (by PID, never by name pattern).
 
@@ -250,7 +272,14 @@ reply must be re-pointed at the shared publisher (`publishSessionAnswer`); a mer
   Whether Desktop matches `projects.<path>` against that form, or against the form it sees when the folder is opened (different case, a subst drive, a OneDrive/junction path), is unverified.
 - **The sandbox can write the pilot dir and the temp dir.** Assume the Codex sandbox lets the model write anywhere in the pilot directory (it is under
   the OS temp dir, often writable from a sandbox) and probably the whole temp dir. The kit is built for that (link-free tree checks, operator-held
-  teardown key, writes only via new random names), but whether the Windows sandbox blocks `state/` is unknown, and the check-then-act race in step 7 remains.
+  teardown key, writes only via new random names, deletes only its own identity-checked entries), but whether the Windows sandbox blocks `state/`
+  is unknown, and the microsecond check-to-delete window in step 7 remains.
+- **File identity on Windows.** Deletion relies on `lstat` reporting a stable device + inode (`bigint`) for NTFS files and folders; an inode of 0
+  is treated as "no identity" (never deleted). Whether ReFS, FAT/exFAT, OneDrive or network folders report usable identities is unverified (if
+  not, teardown deletes nothing there and the manual step covers it).
+- **The manual-step commands.** Whether PowerShell's `Get-ChildItem -Attributes ReparsePoint -Recurse` and cmd's `dir /s /b /a:l` list every
+  junction on the operator's Windows version, and whether `Remove-Item -Recurse -Force` (Windows PowerShell 5.1) follows a junction, is
+  unverified: run the check first and delete any listed link on its own.
 - **Windows junctions, subst drives and 8.3 names.** Node reports a junction as a symbolic link to `lstat`, so the tree checks refuse it; this is
   tested only with Linux symlinks. Whether `realpath.native` resolves every junction, subst drive, mapped drive or 8.3 short name (`RUNNER~1`) to the
   same long form on the operator's machine, and whether `unlink` on a junction behaves as on Linux, is unverified. Hard-link counts (`nlink`) on
