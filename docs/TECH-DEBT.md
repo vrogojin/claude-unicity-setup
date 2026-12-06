@@ -24,7 +24,7 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 ## Open races in PR #93 (documented in `a2a-identity-model.md`, not closed)
 
 - **Publish, then rebind/release before the worker reads the answer.** An answer can be published and the binding then released or moved before the worker reads it. The cycle and owner stamps decide most of these cases at read time, but not every interleaving.
-- **Close timeout ceiling** (`closeMaxWaitMs`, default 10 min). If the closer cannot take `d-<key>` plus the answer lock for that long, it returns `timeout` without the locks and the message becomes `ambiguous`. A publisher stuck behind the same dead holder could still publish later. This is the documented exception to "published and ambiguous are mutually exclusive".
+- **Close timeout ceiling** (`closeMaxWaitMs`, default 10 min). If the closer cannot take `d-<key>` plus the answer lock for that long, it returns `timeout` without the locks and the message becomes `ambiguous`. The reply CLI publishes lock-free (a create-once link of a cycle-stamped answer), so it is not held back by that holder and can still publish after the closer gave up. This is the documented exception to "published and ambiguous are mutually exclusive".
 - **Claim-lease stall.** A claim holder that stalls (suspended process) holds the delivery until its lease expires. There is no pre-emption.
 
 ## Refactor backlog after PR #93
@@ -41,3 +41,9 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 
 - **Lock-path lstat then unlink/rename is not atomic.** `Inbox.withLock` lstat()s a lock path, grave or steal guard before descending into it (round 25), which defeats a STATICALLY planted symlink. A same-user process that swaps the path between the lstat and the unlink/rename can still redirect the `owner` unlink. Closing it needs `unlinkat` relative to a verified directory handle (same root cause as the handle-anchored walk above).
 - **Lock graves with contents are never emptied.** Only empty graves are removed once there are more than 32; graves holding planted files stay until the operator removes them (reported in worker/bridge status).
+
+## Added after PR #93 review round 25
+
+- **Steal-guard rename-back is lstat-then-rename.** `reclaimGuard` re-checks the guard's identity immediately before parking it and verifies the grave afterwards; if it moved a newer guard by mistake it renames it back only when the name is free, but Node has no `RENAME_NOREPLACE` for directories, so a guard created in the microseconds between that lstat and the rename-back would be replaced. Mitigated by the 30 s minimum guard age.
+- **Gone-project pruning cannot tell "deleted" from "unmounted under an empty mount point".** Both are ENOENT on the project path. The record survives at least 24 h over 2 passes (7 days if its inbox was last seen open); a volume unmounted for longer loses the delivery-cycle evidence of its unconsumed answers (logged `dropped_gone_project`).
+- **Present-but-unavailable projects keep their delivery records indefinitely.** A project whose directory exists but is inaccessible, or whose `.claude/agent/a2a` was removed, is never pruned (nothing is locked or re-created there). The operator removes those records by hand (`deliveries/<key>.json`; `bridge.log` reports the count).

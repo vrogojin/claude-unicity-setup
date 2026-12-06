@@ -1,5 +1,5 @@
 // a2a-round22.test.mjs - review round 21: the answer-debris redesign (dedicated debris directories, monotonic observation, bounded sweep, record-keeping prune). Hermetic. node test/a2a-round22.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, cpSync, chmodSync, statSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, cpSync, chmodSync, statSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -165,10 +165,14 @@ await t('R22-2: 3000 canonical answers sorting before the debris: the staged fil
   reset(); const P = mkWorkerProject(); const { af } = ready(P, 10); const dir = dirname(af);
   for (let i = 0; i < 3000; i++) wf(join(dir, `${'0'.repeat(56)}${i.toString(16).padStart(8, '0')}.json`), '{"text":"x"}');
   mkdirSync(sdir(af), { recursive: true, mode: 0o700 }); mkdirSync(qdir(af), { recursive: true, mode: 0o700 }); wf(join(sdir(af), 'zz.1.aaaaaaaaaaaa'), 'staged'); wf(join(qdir(af), `${'f'.repeat(64)}.json.stale-1-abcd`), 'q');
-  const { c, opts } = clocks(); const listed = []; const sw = new BL.DebrisSweeper({ ...opts, list: (d, max) => { listed.push(d); return BL.listDirCapped(d, max); } });
+  // round 26 (item 6): the sweeper's REAL listing primitive (the injected directory-stream opener) is spied; on Linux it is handed /proc/self/fd/<n>, so the opened
+  // directory is resolved with realpath at call time. Non-vacuous: something must have been listed, and only debris directories
+  const { c, opts } = clocks(); const listed = []; const sw = new BL.DebrisSweeper({ ...opts, opendir: (p) => { listed.push(realpathSync(p)); return fs.opendirSync(p); } });
   const dirs = BL.debrisDirsOf(dir, null);
-  assert.equal(sw.sweep(dirs), 0, 'first sighting only'); c.mono += TTL; assert.equal(sw.sweep(dirs), 2, 'both collected after the TTL');
+  assert.equal(sw.sweep(dirs), 0, 'first sighting only'); c.mono += TTL; assert.equal(sw.sweep(dirs), 2, 'both collected after the TTL'); sw.close();
+  assert.ok(listed.length > 0, 'the sweeper listed nothing');
   assert.ok(listed.every((d) => d.endsWith('/.staging') || d.endsWith('/.quarantine')), `listed: ${[...new Set(listed)]}`);
+  assert.ok(listed.some((d) => d.endsWith('/.staging')) && listed.some((d) => d.endsWith('/.quarantine')), `both debris dirs listed: ${[...new Set(listed)]}`);
   assert.equal(readdirSync(dir).filter((n) => n.endsWith('.json')).length, 3000, 'no canonical file touched');
 });
 

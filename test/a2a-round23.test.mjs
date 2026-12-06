@@ -70,6 +70,8 @@ const age = (f, ms) => { const d = new Date(Date.now() - ms); utimesSync(f, d, d
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const adapterFor = (P) => new SessionAdapter({}, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib') });
 const TTL = 600000;
+// round 26 (item 6): the sweeper has no `list:` option any more - a deterministic (sorted) order is imposed through its REAL listing seam, the directory stream
+const sortedOpendir = (p) => { const names = readdirSync(p).sort(); let i = 0; return { readSync: () => (i < names.length ? { name: names[i++] } : null), closeSync: () => {} }; };
 const clocks = (extra = {}) => { const c = { mono: 1e6, wall: Date.now() }; return { c, opts: { mono: () => c.mono, wall: () => c.wall, ttlMs: TTL, ...extra } }; };
 const sdir = (af) => join(dirname(af), '.staging'); const qdir = (af) => join(dirname(af), '.quarantine');
 const ls = (d) => { try { return readdirSync(d).sort(); } catch { return []; } };
@@ -172,7 +174,7 @@ await t('R23-H1l (sibling): the thread store tmp sweep does not follow a planted
 await t('R23-H1m: static - no recursive removal in the bridge lib, every debris consumer goes through safeDebrisDir', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-bridge-lib.mjs'), 'utf-8');
   assert.doesNotMatch(src, /rmSync\(/, 'rmSync in a2a-bridge-lib.mjs');
-  for (const fn of ['export function stageFile', 'function moveToQuarantine', '_sweepDir(', 'step({', '_pruneOneLocked(']) { const i = src.indexOf(fn); assert.ok(i > 0, fn); const body = src.slice(i, i + 8000); assert.match(body, /safeDebrisDir|openSafeDir|h\.join\(|q\.join\(/, fn); }
+  for (const fn of ['export function stageFile', 'function moveToQuarantine', '_sweepDir(', 'step({', '_pruneOneLocked(']) { const i = src.indexOf(fn); assert.ok(i > 0, fn); const body = src.slice(i, i + 12000); assert.match(body, /safeDebrisDir|openSafeDir|h\.join\(|q\.join\(/, fn); }
 });
 
 console.log('== progress / boundedness ==');
@@ -207,12 +209,12 @@ await t('R23-Pa: a busy record lock is skipped (not waited on) and retried next 
 await t('R23-Pb: undeletable entries at the head of a debris dir cannot hide later entries (rotating cursor), and are backed off after 3 failures, reported once', () => {
   const P = mkWorkerProject(); const { af } = ready(P, 20); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   for (let i = 0; i < 500; i++) wf(join(sdir(af), `a${String(i).padStart(4, '0')}`), 'stuck'); for (let i = 0; i < 20; i++) wf(join(sdir(af), `z${String(i).padStart(2, '0')}`), 'normal');
-  const sorted = (d, max, o = {}) => { const all = readdirSync(o.path || d).sort(); const s = o.skip || 0; const r = all.slice(s, s + max); r.end = s + max >= all.length; return r; };
-  const logs = []; const k = clocks({ list: sorted, log: (m) => logs.push(m) }); const sw = new BL.DebrisSweeper(k.opts); const dirs = BL.debrisDirsOf(dirname(af), null);
+  const logs = []; const k = clocks({ opendir: sortedOpendir, log: (m) => logs.push(m) }); const sw = new BL.DebrisSweeper(k.opts); const dirs = BL.debrisDirsOf(dirname(af), null);
   const tries = new Map(); const real = fs.unlinkSync;
   fs.unlinkSync = function (p) { const b = String(p).split('/').pop(); if (b.startsWith('a')) { tries.set(b, (tries.get(b) || 0) + 1); const e = new Error('EPERM'); e.code = 'EPERM'; throw e; } return real.apply(this, arguments); }; syncBuiltinESMExports();
   try { for (let i = 0; i < 16; i++) { sw.sweep(dirs); k.c.mono += TTL; } } finally { fs.unlinkSync = real; syncBuiltinESMExports(); }
   assert.deepEqual(ls(sdir(af)).filter((n) => n.startsWith('z')), [], 'the entries after the stuck prefix were reached and removed');
+  assert.ok(tries.size > 0, 'no stuck entry was ever attempted (vacuous)'); assert.equal(ls(sdir(af)).filter((n) => n.startsWith('a')).length, 500, 'stuck entries vanished');
   assert.ok([...tries.values()].every((v) => v <= 3), `max unlink attempts per stuck entry: ${Math.max(...tries.values())}`);
   assert.equal(logs.filter((m) => /a0000/.test(m)).length, 1, 'a stuck entry is reported once');
 });

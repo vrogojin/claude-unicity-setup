@@ -28,6 +28,8 @@ docs/                       specs and operator guides (see the "Spec" column)
 | `a2a-adapters/{claude,codex,session}.mjs` | one harness each (`ClaudeAdapter`, `CodexAdapter`, `SessionAdapter`, `validateConfig`); `prompt.mjs` builds the untrusted-text-fenced prompt (`buildPrompt`, `THREAD_RULES`); loaded by the worker | a2a-wake.md, a2a-bridge.md |
 | `a2a-bridge.mjs`, `a2a-bridge-lib.mjs` | per-host bridge supervising registered sessions (`Bridge`, `courierSend`, `ensureBridgeRunning`); lib = `BridgeStore`, `createOnceFile`, session discovery; run by `a2a-bridge.sh` | a2a-bridge.md |
 | `a2a-identity.mjs` | per-session identity profiles + bindings (`IdentityStore`, `bindingOf`, `legacyOf`); `create/attach/fork/show/list/release/revoke/root`; run by `hooks/a2a-identity.sh` / `a2a.sh identity`; the bridge, worker, daemon and `a2a-session.mjs` consult `bindingOf`/`bindingGate` (non-active or rebound binding holds everything); cross-identity commands need ownership or `--operator` | a2a-identity-model.md |
+| `a2a-binding.mjs` | dependency-free ONE reader/validator of an identity profile's `binding.json` (`bindingOf`, `bindingProblem`, `bindingFileOf`, `HEX64`, `STATES`, `NATIVE_REF`); invalid on disk = corrupt, fails closed; imported by `a2a-identity.mjs` and `a2a-bridge-lib.mjs` (and through them every gate) | a2a-identity-model.md |
+| `a2a-safe-dir.mjs` | THE gate for every directory an unsandboxed process creates in, moves into, lists or deletes from (`safeDebrisDir`, `openSafeDir`, `canonicalDirRefusal`, `resolveOperatorRoot`, `myUid`, unsafe-dir reporting); re-exported by `a2a-bridge-lib.mjs`; used by the DebrisSweeper, `stageFile`, prune/quarantine, LegacyMigrator, thread store | a2a-identity-model.md "Threat model and known residuals" |
 | `a2a-adapter-contract.mjs` | vendor-neutral adapter contract (`submit/status/reconcile/capabilities`), validators, `submitWithReconcile` (never blind-resubmit), `legacyShim` for the claude/codex/session adapters (one identity per shim, adoption/ambiguity remembered, optional persistence hook); fixture `test/lib/fake-adapter-harness.mjs` | a2a-identity-model.md section 4 |
 | `a2a-session.mjs` | `reply` CLI an interactive session uses to answer a pointer (session adapter's answer file) | a2a-bridge.md |
 | `a2a-send.mjs` | `a2a-send` CLI: plain and thread messages through the outbox (guards before writing) | a2a-threads.md |
@@ -68,6 +70,10 @@ docs/                       specs and operator guides (see the "Spec" column)
 * **Change authorization:** only `classify-inbound.sh` and `agent-registry.sh` decide; never add a second decider. Authorization may only restrict.
 * **Touch locks / leases / the outbox / claims:** read `docs/a2a-concurrency-audit.md` first (the rules, residuals and "found sound" list); lock code is
   `Inbox.withLock`, `acquireLease`, `claimOutbox`, `pflock.sh`. Lock order for holds: `mf-<mid>` then the outbox record lock.
+* **Change binding validation:** only `lib/a2a-binding.mjs` (`bindingOf`/`bindingProblem`); never parse `binding.json` elsewhere. Tests `a2a-identity`, `a2a-identity-cli`.
+* **Create / list / delete files in a2a state directories (debris, staging, quarantine) or bridge prune/sweep:** go through `safeDebrisDir`/`openSafeDir` in
+  `lib/a2a-safe-dir.mjs`; prune and the DebrisSweeper live in `lib/a2a-bridge-lib.mjs` (`BridgeStore.prune`, `projectPresence`, `DebrisSweeper`). Read the threat
+  model in `docs/a2a-identity-model.md` first; regression tests are `test/a2a-round*.test.mjs`.
 * **Change the outbound guard contract:** `lib/a2a-outbound-guard.mjs` + `team-coord.sh` `_tc_sif_outbound_allows` must stay equivalent; tests
   `a2a-outbound-guard`, `sif-guard-transport`, `coord-races`, `a2a-dm-body-file`.
 * **Add a test (hermetic pattern):** copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_PROJECT_DIR`, feed crafted inbound messages through the real

@@ -32,8 +32,8 @@ const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
 const ls = (d) => { try { return readdirSync(d).sort(); } catch { return []; } };
 const TTL = 600000;
 const clocks = (extra = {}) => { const c = { mono: 1e6, wall: Date.now() }; return { c, opts: { mono: () => c.mono, wall: () => c.wall, ttlMs: TTL, ...extra } }; };
-// the OLD sweeper API (a95155a) took a `list` callback with a skip cursor; sorted = deterministic order there (the current sweeper ignores `list`)
-const sorted = (d, max, o = {}) => { const all = readdirSync(o.path || d).sort(); const s = o.skip || 0; const r = all.slice(s, s + max); r.end = s + max >= all.length; return r; };
+// round 26 (item 6): the sweeper has no `list:` option any more - a deterministic (sorted) order is imposed through its REAL listing seam, the directory stream
+const sortedOpendir = (p) => { const names = readdirSync(p).sort(); let i = 0; return { readSync: () => (i < names.length ? { name: names[i++] } : null), closeSync: () => {} }; };
 const patch = (name, impl, fn) => { const real = fs[name]; fs[name] = function (...a) { return impl(real, this, a); }; syncBuiltinESMExports(); try { return fn(); } finally { fs[name] = real; syncBuiltinESMExports(); } };
 const old = (ms) => { const s = (Date.now() - ms) / 1000; return [s, s]; };
 
@@ -136,7 +136,10 @@ await t('R25-4a: safeDebrisDir / canonicalDirRefusal under a deleted root: absen
 await t('R25-4b: prune with a deleted project root drops the record cleanly (no unsafe_dir, no unsafeDirs bump) and does NOT re-create the project tree', () => {
   const P = mkWorkerProject(); const r = ready(P, 4); oldRec(P, r); SD._resetUnsafeReportsForTest();
   rmSync(P.base, { recursive: true, force: true });
-  const n = r.st.prune(7);
+  // round 26 (item 1, adapted): a gone project's record is dropped only after >= 2 passes spanning >= 24 h; the first pass only records the first-gone time
+  assert.equal(r.st.prune(7), 0, 'dropped on the first gone observation'); assert.ok(json(r.st.dpath(r.key)).goneFirstAt, 'first-gone time not persisted');
+  const realNow = Date.now; const t0 = realNow(); Date.now = () => t0 + 25 * 3600000; let n;
+  try { n = r.st.prune(7); } finally { Date.now = realNow; }
   assert.equal(n, 1, `record kept: ${JSON.stringify(r.st.pruneInfo)}`); assert.equal(existsSync(r.st.dpath(r.key)), false);
   assert.equal(existsSync(P.project), false, 'prune re-created the deleted project directory'); assert.equal(SD.unsafeDirEvents().count, 0);
 });
@@ -146,7 +149,7 @@ await t('R25-5: 10,500 persistent (refused) entries + one tail debris file: the 
   const d = join(TMP, `tail-${++seq}`, 'session-answers', '.staging'); mkdirSync(d, { recursive: true, mode: 0o700 });
   for (let i = 0; i < 10500; i++) mkdirSync(join(d, `d${String(i).padStart(5, '0')}`), { mode: 0o700 });
   wf(join(d, 'zz-tail'), 'debris');
-  const k = clocks({ list: sorted }); const sw = new BL.DebrisSweeper(k.opts); const dirs = [{ dir: d, root: dirname(dirname(d)) }];
+  const k = clocks({ opendir: sortedOpendir }); const sw = new BL.DebrisSweeper(k.opts); const dirs = [{ dir: d, root: dirname(dirname(d)) }];
   let passes = 0; for (; passes < 60 && existsSync(join(d, 'zz-tail')); passes++) { sw.sweep(dirs, { budgetMs: 1e9 }); k.c.mono += TTL; }
   if (typeof sw.close === 'function') sw.close();
   assert.equal(existsSync(join(d, 'zz-tail')), false, `the tail file was never examined in ${passes} passes`);

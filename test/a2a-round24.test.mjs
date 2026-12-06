@@ -33,7 +33,8 @@ const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
 const ls = (d) => { try { return readdirSync(d).sort(); } catch { return []; } };
 const TTL = 600000;
 const clocks = (extra = {}) => { const c = { mono: 1e6, wall: Date.now() }; return { c, opts: { mono: () => c.mono, wall: () => c.wall, ttlMs: TTL, ...extra } }; };
-const sorted = (d, max, o = {}) => { const all = readdirSync(o.path || d).sort(); const s = o.skip || 0; const r = all.slice(s, s + max); r.end = s + max >= all.length; return r; };
+// round 26 (item 6): the sweeper has no `list:` option any more - a deterministic (sorted) order is imposed through its REAL listing seam, the directory stream
+const sortedOpendir = (p) => { const names = readdirSync(p).sort(); let i = 0; return { readSync: () => (i < names.length ? { name: names[i++] } : null), closeSync: () => {} }; };
 const patch = (name, impl, fn) => { const real = fs[name]; fs[name] = function (...a) { return impl(real, this, a); }; syncBuiltinESMExports(); try { return fn(); } finally { fs[name] = real; syncBuiltinESMExports(); } };
 // the macOS/Windows path: /proc/self/fd is unavailable, so safeDebrisDir falls back to plain paths re-verified by same()
 const withNoProcfs = (fn) => patch('statSync', (real, self, a) => { if (String(a[0]).startsWith('/proc/self/fd/')) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return real.apply(self, a); }, fn);
@@ -93,18 +94,14 @@ console.log('== (2) per-directory delete quota + rotating start ==');
 await t('R24-2: a full answers/.staging cannot starve .quarantine (each debris directory has its own quota per sweep)', () => {
   const P = mkWorkerProject(); const answers = join(P.project, '.claude', 'agent', 'a2a', 'session-answers'); mkdirSync(answers, { recursive: true, mode: 0o700 });
   mkDebris(join(answers, '.staging'), Array.from({ length: 120 }, (_, i) => `s${String(i).padStart(3, '0')}`)); mkDebris(join(answers, '.quarantine'), Array.from({ length: 10 }, (_, i) => `q${i}`));
-  const k = clocks({ list: sorted }); const sw = new BL.DebrisSweeper(k.opts); const dirs = BL.debrisDirsOf(answers, null);
-  sw.sweep(dirs); k.c.mono += TTL; sw.sweep(dirs);
+  const k = clocks({ opendir: sortedOpendir }); const sw = new BL.DebrisSweeper(k.opts); const dirs = BL.debrisDirsOf(answers, null);
+  sw.sweep(dirs); assert.ok(sw.seen.size >= 130, `first sweep observed only ${sw.seen.size} entries`); k.c.mono += TTL; sw.sweep(dirs);
   assert.deepEqual(ls(join(answers, '.quarantine')), [], `quarantine starved: ${ls(join(answers, '.quarantine')).length} left`);
   assert.equal(120 - ls(join(answers, '.staging')).length, 50, 'staging got its own quota of 50');
 });
 
 console.log('== (3) bounded cursor skip, deadline inside the traversal ==');
-await t('R24-3a: listDirCapped checks the deadline INSIDE the traversal (skip phase included)', () => {
-  const d = join(TMP, `lc-${++seq}`); mkDebris(d, Array.from({ length: 400 }, (_, i) => `f${i}`));
-  const r = BL.listDirCapped(d, 500, { skip: 300, over: () => true });
-  assert.equal(r.timedOut, true, 'the traversal ignored the deadline'); assert.ok(r.skipped < 300, `skipped ${r.skipped}`);
-});
+// R24-3a (listDirCapped's in-traversal deadline) was REMOVED in round 26 together with listDirCapped (no caller left: the sweeper uses a retained stream).
 // R24-3b (bounded skip in front of the cursor) was REMOVED in round 25: the skip-count cursor no longer exists (retained directory stream, see a2a-round25 R25-5).
 // R24-3c adapted to the stream: a traversal whose reads alone exhaust the budget still advances (every entry is reached across sweeps, never stuck).
 await t('R24-3c: a traversal that alone exhausts the budget still advances (slow reads: every entry is reached across sweeps, never stuck)', () => {
@@ -130,16 +127,17 @@ console.log('== (5)/(11) refused sub-directories: own bounded set, re-evaluated 
 await t('R24-5: refused sub-directories cannot take the last observation slots: ordinary debris is still tracked and removed', () => {
   const d = join(TMP, `rf-${++seq}`, 'session-answers', '.staging'); mkdirSync(d, { recursive: true, mode: 0o700 });
   for (let i = 0; i < 10; i++) mkdirSync(join(d, `a${i}`), { mode: 0o700 }); wf(join(d, 'z'), 'debris');
-  const k = clocks({ list: sorted }); const sw = new BL.DebrisSweeper(k.opts);
+  const k = clocks({ opendir: sortedOpendir }); const sw = new BL.DebrisSweeper(k.opts);
   for (let i = 0; i < BL.DEBRIS_TRACK_MAX - 5; i++) sw.seen.set(`/elsewhere/${i}`, { sig: 'x', at: 0, cyc: 0 });
   const dirs = [{ dir: d, root: dirname(dirname(d)) }];
   for (let i = 0; i < 3; i++) { sw.sweep(dirs); k.c.mono += TTL; }
+  assert.equal(sw.refused.size, 10, `the refused sub-directories were not visited (${sw.refused.size})`);
   assert.equal(existsSync(join(d, 'z')), false, 'the regular debris file never got an observation slot');
 });
 await t('R24-11a: a refused sub-directory later replaced by a regular file is re-evaluated (and removed after the TTL)', () => {
   const d = join(TMP, `rr-${++seq}`, 'session-answers', '.staging'); mkdirSync(join(d, 'x'), { recursive: true, mode: 0o700 });
-  const k = clocks({ list: sorted }); const sw = new BL.DebrisSweeper(k.opts); const dirs = [{ dir: d, root: dirname(dirname(d)) }];
-  sw.sweep(dirs); fs.rmdirSync(join(d, 'x')); wf(join(d, 'x'), 'now a file');
+  const k = clocks({ opendir: sortedOpendir }); const sw = new BL.DebrisSweeper(k.opts); const dirs = [{ dir: d, root: dirname(dirname(d)) }];
+  sw.sweep(dirs); assert.ok(sw.refused.has(`${d}/x`), 'the sub-directory was never visited/refused (vacuous)'); fs.rmdirSync(join(d, 'x')); wf(join(d, 'x'), 'now a file');
   for (let i = 0; i < 3; i++) { k.c.mono += TTL; sw.sweep(dirs); }
   assert.equal(existsSync(join(d, 'x')), false, 'the replaced entry stayed marked as refused forever');
 });
