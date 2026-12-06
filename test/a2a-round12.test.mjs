@@ -112,16 +112,14 @@ await t('R12-5: the bridge CLAIM (real Bridge.deliver) cannot run between the wa
   try { await w; } catch {} finally { BL._setDirSyncForTest(real); }
   assert.equal(during, 'pending', `the claim was blocked by the close (state during the close: ${during})`);
 });
-await t('R12-1: the reply path takes d-<key> too: a publish waits for (and re-validates against) a delivery transition made under d', async () => {
-  reset(); const { proj, pk } = mkProject('sid-A'); const st = new BridgeStore(); const msgId = MSG(3); const af = answerFileOf(proj, msgId);
+await t('R12-1 (adapted in round 16: the reply path takes NO lock): a reply observed against an OLD cycle is refused on one fresh snapshot, without waiting for a held d-<key>, nothing written', async () => {
+  reset(); const { proj, pk } = mkProject('sid-A'); setBinding(proj, { native_ref: 'sid-A', id: pk }); const st = new BridgeStore(); const msgId = MSG(3); const af = answerFileOf(proj, msgId);
   const key = st.ensureDelivery({ msgId, pubkey: pk, project: proj, ...D }).rec.key; const f0 = BL.fenceOf(st.getDelivery(key));
-  let n = 0;   // hold d-<key>: the publish must not even run its check
-  st.ib.withLock(`d-${key}`, () => { assert.throws(() => st.publishAnswer({ msgId, pubkey: pk, project: proj, content: '{}', check: () => { n++; return true; } }), /lock timeout/); }, {});
-  // (a publish that waits is bounded by the default 5 s lock timeout; asserted above without a custom opts hook)
-  assert.equal(n, 0, 'check never ran while d was held'); assert.equal(existsSync(af), false);
-  st.updateDelivery(key, (r) => BL.restartCycle(r, 'restarted_after_owner_change', 'sid-B'));
-  const r = st.publishAnswer({ msgId, pubkey: pk, project: proj, content: JSON.stringify({ text: 'x' }), check: (rec) => BL.sameGen(rec, f0) });
-  assert.equal(r.result, null, 'a reply written against the old cycle is refused on the fresh read under both locks'); assert.equal(existsSync(af), false);
+  st.updateDelivery(key, (r) => BL.restartCycle(r, 'restarted_after_owner_change', 'sid-A'));
+  const observed = { owner: 'sid-A', epoch: 1, fence: f0, reg: { pid: ME, sessionId: 'sid-A' } };
+  let r; const t0 = Date.now();
+  st.ib.withLock(`d-${key}`, () => { r = BL.publishSessionAnswer(st, { project: proj, msgId, pubkey: pk, observed, answer: { text: 'x', repliedAt: iso(), readAt: null, via: 'reply' }, waitMs: 0 }); }, {});
+  assert.deepEqual([r.status, r.reason], ['refused', 'delivery_cycle_changed']); assert.ok(Date.now() - t0 < 2000, 'no lock wait'); assert.equal(existsSync(af), false);
 });
 
 console.log('== 2. window state is tied to its delivery cycle: an interrupted reopen heals in any crash order ==');
@@ -153,8 +151,9 @@ await t('R12-2: readers ignore a tombstone/marker of an OLDER cycle: readAnswer,
   assert.equal(BL.answerStatus(af, proj, rec1), 'closed', 'same cycle: closed (unchanged behaviour)'); assert.ok(ad.readAnswer(msgId).tombstone);
   st.updateDelivery(key, (r) => restartCycle(r, 'restarted_after_closed_window', 'sid-A')); const rec2 = st.getDelivery(key);
   assert.equal(BL.answerStatus(af, proj, rec2), 'open', 'older cycle: open'); assert.equal(ad.readAnswer(msgId), null); assert.deepEqual(ad.reconcile({ msgId }), { found: false, verified: true });
-  const r = st.publishAnswer({ msgId, pubkey: pk, project: proj, content: JSON.stringify({ text: 'ok', owner: 'sid-A', epoch: 1 }), check: () => true });
-  assert.equal(r.result, true, 'the reply heals the stale state itself and is accepted'); assert.equal(existsSync(closedMarkerOf(af)), false); assert.equal(JSON.parse(readFileSync(af, 'utf-8')).text, 'ok');
+  // round 16: the lock-free reply cannot heal; the worker's heal (both locks) removes the stale state and the create-once reply then lands
+  assert.equal(st.healWindow({ msgId, pubkey: pk, project: proj }), true, 'the worker heals the older cycle\'s tombstone/marker'); assert.equal(existsSync(closedMarkerOf(af)), false);
+  assert.equal(BL.createOnceFile(af, JSON.stringify({ text: 'ok', owner: 'sid-A', epoch: 1 })), true, 'the reply is accepted'); assert.equal(JSON.parse(readFileSync(af, 'utf-8')).text, 'ok');
 });
 await t('R12-2: a CURRENT-cycle tombstone/marker and unstamped (main-era) state keep today\'s behaviour (closed; reopened only by a restart)', async () => {
   reset(); const { proj, pk } = mkProject('sid-A'); const st = new BridgeStore(); const msgId = MSG(6); const af = answerFileOf(proj, msgId);
@@ -221,7 +220,7 @@ await t('R12-S3: the quarantine copy names the cycle that moved it (.stale-<ts>-
   reset(); const { proj, pk } = mkProject('sid-A'); const st = new BridgeStore(); const msgId = MSG(9); const af = answerFileOf(proj, msgId);
   const key = st.ensureDelivery({ msgId, pubkey: pk, project: proj, ...D }).rec.key; const rec = st.getDelivery(key);
   writeFileSync(af, JSON.stringify({ text: 'old', owner: 'sid-OLD', epoch: 1 }));
-  assert.equal(st.publishAnswer({ msgId, pubkey: pk, project: proj, content: JSON.stringify({ text: 'new', owner: 'sid-A', epoch: 1 }), check: () => true }).result, true);
+  assert.equal(st.healWindow({ msgId, pubkey: pk, project: proj }), true, 'the previous owner\'s answer is quarantined by the worker heal (round 16)');
   const copy = readdirSync(dirname(af)).find((n) => n.includes('.stale-')); assert.ok(copy && copy.endsWith(`.${rec.inc.slice(0, 8)}-g${rec.gen}`), copy);
 });
 
