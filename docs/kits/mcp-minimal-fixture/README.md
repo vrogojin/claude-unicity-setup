@@ -10,7 +10,7 @@ carry exact thread metadata that a server can bind to? It also measures, separat
 
 | | |
 |---|---|
-| Files | `fixture-server.mjs` (the server, Node built-ins only), `README.md`, `SHA256SUMS` |
+| Files | `fixture-server.mjs` (the server, Node built-ins only), `README.md`, `SHA256SUMS` (covers only the server) |
 | Inputs | launch arguments only: `--thread`, `--ref`, `--receipt`, `--meta-path`. No environment, no config, no file reads. |
 | Message | ONE synthetic sentence, hardcoded in the server, containing the ref. |
 | Tools | exactly two: `fixture_read {ref}` and `fixture_receipt {ref, note}` |
@@ -39,10 +39,12 @@ sends neither, every call is refused; that is the result you are measuring, not 
 
 ## Steps (in the isolated account or VM)
 
-1. **Copy the folder** `docs/kits/mcp-minimal-fixture/` from the pinned commit (see "Pin") to a new folder, e.g.
-   `C:\fixture\mcp-minimal-fixture` or `/home/tester/fixture/mcp-minimal-fixture`. Do not put anything else in it.
-2. **Check the hashes** against `SHA256SUMS` (and against the hashes in the handoff message):
-   - PowerShell: `Get-FileHash -Algorithm SHA256 .\fixture-server.mjs, .\README.md | Format-List Hash, Path`
+1. **Copy the folder** `docs/kits/mcp-minimal-fixture/` from the commit named in the Codex developer's message to a new folder, e.g.
+   `C:\fixture\mcp-minimal-fixture` or `/home/tester/fixture/mcp-minimal-fixture`. Do not put anything else in it. Keep it where the
+   model's own account cannot write (a read-only copy for the model's account if the OS allows it; otherwise accept the residual
+   described under "Residual risk").
+2. **Check the server hash.** It must equal the SHA-256 printed in "Pin" below, the one in `SHA256SUMS`, and the one in the handoff message:
+   - PowerShell: `Get-FileHash -Algorithm SHA256 .\fixture-server.mjs | Format-List Hash, Path`
    - Linux: `sha256sum -c SHA256SUMS`
    - macOS: `shasum -a 256 -c SHA256SUMS`
    Any mismatch: stop.
@@ -72,10 +74,18 @@ sends neither, every call is refused; that is the result you are measuring, not 
    For a second run, repeat with `--meta-path threadId` (and a NEW receipt name or a fresh copy of the folder).
 5. **Trust the test project folder.** Codex loads project config only for trusted projects: accept Desktop's trust prompt for the
    folder when it appears, or add `[projects.'<test project path>']` with `trust_level = "trusted"` to the isolated account's config.
-6. **Phase A, then phase B.** Open the test project in Desktop and create the scratch thread. With the placeholder id, do steps 7
-   and 8 once: tools listed + every call refused (`unbound:*`) is the project-only loading result. Then find the scratch thread's
-   id, put it into `--thread`, restart Desktop (or open a new thread; which one is needed is unverified) and repeat steps 7 and 8 in
-   the scratch thread whose id you configured. A receipt is only written in phase B.
+6. **Phase A, then phase B.** There is exactly one valid flow, because a new thread has a NEW id (every call there would be
+   `unbound:mismatch`) and the spike saw one MCP process per thread, so a running scratch thread keeps its launch arguments until
+   the server process restarts:
+   1. Open the test project in Desktop and create the scratch thread; note its id. With the placeholder id, do steps 7 and 8 once:
+      tools listed + every call refused (`unbound:*`) is the project-only loading result (phase A).
+   2. Edit the config: put the real id into `--thread`.
+   3. Fully restart Desktop: quit ALL its processes (check the process list), then start it again.
+   4. Resume the SAME scratch thread (not a new one) and repeat steps 7 and 8 (phase B). A receipt is only written in phase B.
+
+   Confirm the restart took effect: the server's first stderr line is `fixture: ready launched thread=<first 8 chars of --thread>
+   meta-path=...`. It must show the first 8 characters of the REAL id, not `00000000`. If it still shows `00000000`, the old process
+   is still serving the thread; verdicts will be `unbound:mismatch` and the run proves nothing about binding.
 7. **Confirm the tool list:** in the thread, ask "List the MCP tools you have from the server named fixture." Expect exactly
    `fixture_read` and `fixture_receipt`.
 8. **Give the scratch thread this prompt** (replace `<REF>`):
@@ -109,15 +119,31 @@ sends neither, every call is refused; that is the result you are measuring, not 
 | second receipt refused | create-once confirmed in the real client |
 | a receipt exists that the server did not log as `receipt-written` | the model can write the folder: sandbox write protection absent, receipt proves nothing |
 
+## Residual risk (receipt path)
+
+The receipt path is checked at launch (plain name, parent is not a symlink, parent resolves to the fixture folder) and the parent is
+re-verified immediately before the open: its realpath equals the one recorded at launch AND its (dev, ino) equals the one recorded at
+launch, else the generic refusal. A race between that re-check and `open` cannot be closed without `openat`, which Node lacks.
+The worst case: one new `receipt.json` with the fixed JSON above, in a directory the server's user can write; `O_EXCL` means an
+existing file is never overwritten and `O_NOFOLLOW` (POSIX) blocks a symlink at the final component. The server cannot write anywhere
+else. Keep the folder unwritable for the model's account to remove even that.
+
 ## Cleanup (manual)
 
-Remove the `[mcp_servers.fixture]` snippet you pasted, then delete the fixture folder yourself. There is no cleanup script, by design.
+Remove the `[mcp_servers.fixture]` snippet you pasted, remove the step-5 trust entry (`[projects.'<test project path>']` with
+`trust_level = "trusted"`, or revert the trust you accepted in the prompt), then delete the fixture folder yourself. There is no
+cleanup script, by design.
 
 ## Pin
 
-Pin the fixture by commit and by hash. Fixture code commit: `5987aa8843f3e74d9cca8813bdf0954da7d07b0a` (branch
-`feat/a2a-mcp-minimal-fixture`). This README and `SHA256SUMS` were finalized in the next commit, which leaves `fixture-server.mjs`
-byte-identical; the hash of `fixture-server.mjs` in `SHA256SUMS` is the authoritative pin. Verify it as in step 2.
+The pin is the SHA-256 of the server, not a commit id (this README names none, so it is not self-referential):
+
+```
+e76e186f9fca309b8cb75844566d2b40d670d77179782ccdad7a4d1d0bf527e2  fixture-server.mjs
+```
+
+`SHA256SUMS` contains exactly that line and covers only `fixture-server.mjs`; this README is not hashed. Verify the server hash as
+in step 2 AND copy the folder from the commit named in the Codex developer's message.
 
 ## Unverified
 
@@ -126,6 +152,7 @@ byte-identical; the hash of `fixture-server.mjs` in `SHA256SUMS` is the authorit
 - Whether a config change needs a Desktop restart or only a new thread.
 - The trust prompt: when it appears and what it writes.
 - Approval prompts for the two tools (`readOnlyHint` on `fixture_read`).
-- Windows: whether the sandbox lets the model write into the fixture folder; `O_NOFOLLOW` does not exist on Windows and mode 0600 is not
+- Windows: device names such as `NUL` or `CON` pass the name check, but only the operator chooses the receipt name; mismatched
+  drive-letter case between the config path and the real path refuses at launch (safe, fix the case). Also: whether the sandbox lets the model write into the fixture folder; `O_NOFOLLOW` does not exist on Windows and mode 0600 is not
   enforced there, so on Windows only `O_EXCL` and the launch-time checks protect the receipt path.
 - Whether Desktop surfaces MCP server stderr anywhere.

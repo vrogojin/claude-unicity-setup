@@ -3,7 +3,7 @@
 // no shell), speaks MCP over stdio, checks the two-tool surface, fail-closed thread binding, the create-once receipt, launch refusals,
 // JSON-RPC edge cases, a static "forbidden API" scan, and that SHA256SUMS matches the folder.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, existsSync, statSync, symlinkSync, readdirSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, existsSync, statSync, symlinkSync, readdirSync, rmSync, realpathSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,6 +157,33 @@ try {
     ok(/outcome=refused:write-failed/.test(s.stderr()), 'stderr records write-failed');
   }
 
+  console.log('== check-to-use after launch ==');
+  {
+    const d = newFixture(); const s = start(d); const rp = join(d, 'receipt.json');
+    ok((await call(s, 'fixture_read', { ref: REF })).result?.isError === false, 'server up before the regular-file plant');
+    writeFileSync(rp, 'planted');                                                  // REGULAR file planted AFTER launch
+    ok(isRefusal(await call(s, 'fixture_receipt', { ref: REF, note: 'n' })), 'regular file planted after launch: receipt refused');
+    ok(readFileSync(rp, 'utf8') === 'planted', 'planted regular file byte-unchanged (O_EXCL)');
+    await s.close();
+  }
+  {
+    const d = newFixture(); const s = start(d);
+    ok((await call(s, 'fixture_read', { ref: REF })).result?.isError === false, 'server up before the parent swap (symlink)');
+    const evil = join(root, `evil${n}`); mkdirSync(evil);
+    renameSync(d, `${d}.moved`); symlinkSync(evil, d);                             // fixture dir renamed, symlink in its place
+    ok(isRefusal(await call(s, 'fixture_receipt', { ref: REF, note: 'n' })), 'parent swapped for a symlink after launch: refused');
+    ok(readdirSync(evil).length === 0 && readdirSync(`${d}.moved`).length === 1, 'no new file in the symlink target or the moved dir');
+    await s.close();
+  }
+  {
+    const d = newFixture(); const s = start(d);
+    ok((await call(s, 'fixture_read', { ref: REF })).result?.isError === false, 'server up before the parent swap (new dir)');
+    renameSync(d, `${d}.moved`); mkdirSync(d);                                     // same path, different (dev, ino)
+    ok(isRefusal(await call(s, 'fixture_receipt', { ref: REF, note: 'n' })), 'parent replaced by another directory after launch: refused');
+    ok(readdirSync(d).length === 0 && readdirSync(`${d}.moved`).length === 1, 'no file written anywhere');
+    await s.close();
+  }
+
   console.log('== launch refusals ==');
   {
     const d = newFixture();
@@ -190,18 +217,47 @@ try {
   }
 
   console.log('== static scan and SHA256SUMS ==');
+  const ALLOWED = { 'node:fs': ['closeSync', 'constants', 'fsyncSync', 'lstatSync', 'openSync', 'realpathSync', 'writeSync'],
+    'node:path': ['basename', 'dirname', 'isAbsolute'], 'node:crypto': ['createHash', 'timingSafeEqual'], 'node:process': ['default:process'] };
+  const ALLOWED_CONSTANTS = ['O_CREAT', 'O_EXCL', 'O_NOFOLLOW', 'O_WRONLY'];
+  const ALLOWED_PROCESS = ['argv', 'exit', 'stderr', 'stdin', 'stdout'];
+  // returns a list of problems (empty = clean)
+  function scan(src) {
+    const bad = []; const found = {};
+    const decls = src.match(/^import\b[^;]*;/gms) || [];
+    for (const d of decls) {
+      const m = d.match(/^import\s+(?:(\w+)|\{([^}]*)\})\s+from\s+'([^']+)';$/s);
+      if (!m) { bad.push(`unparseable import: ${d}`); continue; }
+      found[m[3]] = [...(found[m[3]] || []), ...(m[1] ? [`default:${m[1]}`] : m[2].split(',').map((x) => x.trim()).filter(Boolean))].sort();
+    }
+    if (JSON.stringify(Object.keys(found).sort()) !== JSON.stringify(Object.keys(ALLOWED).sort())) bad.push(`import modules: ${Object.keys(found)}`);
+    for (const k of Object.keys(ALLOWED)) if (JSON.stringify(found[k]) !== JSON.stringify(ALLOWED[k])) bad.push(`identifiers from ${k}: ${found[k]}`);
+    if (decls.length !== (src.match(/^\s*import\b/gm) || []).length) bad.push('other import form');
+    const code = src.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    for (const re of [/\bfs\s*\[/, /\bprocess\s*\[/, /\bconstants\s*\[/, /\bglobalThis\b/, /\beval\b/, /\bFunction\s*\(/, /\bimport\s*\(/, /\brequire\b/, /\bnew\s+Function\b/, /\bimport\.meta\b/]) if (re.test(code)) bad.push(`forbidden construct ${re}`);
+    const used = (re) => [...new Set([...code.matchAll(re)].map((x) => x[1]))].sort();
+    if (JSON.stringify(used(/\bconstants\.(\w+)/g)) !== JSON.stringify(ALLOWED_CONSTANTS)) bad.push(`constants used: ${used(/\bconstants\.(\w+)/g)}`);
+    if (!used(/\bprocess\.(\w+)/g).every((x) => ALLOWED_PROCESS.includes(x))) bad.push(`process members: ${used(/\bprocess\.(\w+)/g)}`);
+    return bad;
+  }
   {
     const src = readFileSync(SRC, 'utf8');
-    for (const bad of ['rmSync', 'unlink', 'rename', 'child_process', 'process.env', 'fetch', 'readFileSync', 'eval(', 'Function(']) ok(!src.includes(bad), `server has no ${bad}`);
-    ok(!/['"]node:(net|http|https|dgram|tls|dns|child_process|worker_threads)['"]/.test(src) && !/\bhttp\b/.test(src.replace(/https?:\/\/\S+/g, '')), 'server names no network module');
-    const imports = [...src.matchAll(/^import .* from '([^']+)';$/gm)].map((m) => m[1]);
-    ok(imports.length > 0 && imports.every((i) => ['node:fs', 'node:path', 'node:crypto', 'node:process', 'node:readline'].includes(i)), 'imports only allowed built-ins');
-    ok(!/\bimport\s*\(/.test(src) && !/\brequire\s*\(/.test(src) && (src.match(/^\s*import\b/gm) || []).length === imports.length, 'no dynamic import, require or other import form');
+    const problems = scan(src);
+    ok(problems.length === 0, `import/identifier allowlist and no dynamic access (${problems.join('; ')})`);
+    const mut = src.replace("import { lstatSync,", "import { writeFileSync, lstatSync,");
+    ok(mut !== src && scan(mut).length > 0, 'mutation: adding writeFileSync to a temp copy FAILS the scan');
+    ok(scan(src + "\nprocess['exit'](1);").length > 0, 'mutation: computed process access FAILS the scan');
+    ok(scan(src.replace(" | (constants.O_NOFOLLOW || 0)", "")).length > 0 && scan(src.replace('constants.O_EXCL', 'constants.O_TRUNC')).length > 0, 'mutation: changed open flags FAIL the scan');
+    ok(src.includes('constants.O_EXCL') && src.includes('constants.O_CREAT'), 'receipt opened with O_CREAT|O_EXCL');
     ok(src.split('\n').length < 250, 'server under 250 lines');
-    const sums = readFileSync(join(KIT, 'SHA256SUMS'), 'utf8').trim().split('\n').map((l) => l.match(/^([0-9a-f]{64}) {2}(\S+)$/));
-    const files = readdirSync(KIT).filter((f) => f !== 'SHA256SUMS').sort();
-    ok(sums.every(Boolean) && JSON.stringify(sums.map((m) => m[2]).sort()) === JSON.stringify(files), 'SHA256SUMS lists every file in the folder');
-    ok(sums.every((m) => createHash('sha256').update(readFileSync(join(KIT, m[2]))).digest('hex') === m[1]), 'SHA256SUMS hashes match');
+    const sumLines = readFileSync(join(KIT, 'SHA256SUMS'), 'utf8').trim().split('\n').map((l) => l.match(/^([0-9a-f]{64}) {2}(\S+)$/));
+    ok(sumLines.every(Boolean) && sumLines.length === 1 && sumLines[0][2] === 'fixture-server.mjs', 'SHA256SUMS covers only fixture-server.mjs');
+    ok(JSON.stringify(readdirSync(KIT).sort()) === '["README.md","SHA256SUMS","fixture-server.mjs"]', 'folder holds exactly the three files');
+    const h = createHash('sha256').update(readFileSync(SRC)).digest('hex');
+    ok(sumLines[0][1] === h, 'SHA256SUMS hash matches the server');
+    const readme = readFileSync(join(KIT, 'README.md'), 'utf8');
+    ok(readme.includes(h), 'README states the server SHA-256');
+    ok(!/\b[0-9a-f]{40}\b/.test(readme) && !readme.includes('PINNED_COMMIT'), 'README has no commit id (not self-referential)');
   }
 } catch (e) { fail++; console.log(`  FAIL exception: ${e && e.stack || e}`); }
 finally { rmSync(root, { recursive: true, force: true }); }

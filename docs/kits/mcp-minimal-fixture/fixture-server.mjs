@@ -51,17 +51,21 @@ function parseArgs(argv) {
 }
 
 // The receipt must be ONE new file directly inside the folder this server file lives in; its parent must not be a symlink.
+// Returns the parent identity recorded at launch; writeReceipt re-verifies it immediately before opening.
 function checkReceipt(receipt) {
   let here;
   try { here = dirname(realpathSync(process.argv[1])); } catch { die('cannot resolve the fixture folder'); }
   if (basename(realpathSync(process.argv[1])) !== 'fixture-server.mjs') die('run this file directly as fixture-server.mjs');
   const parent = dirname(receipt); const name = basename(receipt);
   if (!NAME_RE.test(name)) die('receipt file name must be a plain name');
+  let id;
   try {
-    if (lstatSync(parent).isSymbolicLink()) die('receipt parent is a symlink');
+    const st = lstatSync(parent);
+    if (st.isSymbolicLink()) die('receipt parent is a symlink');
     if (realpathSync(parent) !== here) die('receipt must be inside the fixture folder');
+    id = { real: here, dev: st.dev, ino: st.ino };
   } catch (e) { if (e && e.code) die('receipt parent does not exist'); throw e; }
-  try { lstatSync(receipt); } catch (e) { if (e && e.code === 'ENOENT') return; die('cannot check the receipt path'); }
+  try { lstatSync(receipt); } catch (e) { if (e && e.code === 'ENOENT') return id; die('cannot check the receipt path'); }
   die('receipt path already exists');
 }
 
@@ -99,7 +103,7 @@ const TOOLS = [
 ];
 const ARGS = { fixture_read: ['ref'], fixture_receipt: ['ref', 'note'] };
 
-function makeServer({ thread, ref, metaPath, receipt }) {
+function makeServer({ thread, ref, metaPath, receipt, parentId }) {
   let receiptUsed = false; let calls = 0;
   const log = (tool, verdict, outcome) => process.stderr.write(`fixture: call=${calls} tool=${tool} verdict=${verdict} outcome=${outcome}\n`);
   const text = (id, t, isError) => ({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: t }], isError } });
@@ -107,6 +111,8 @@ function makeServer({ thread, ref, metaPath, receipt }) {
   function writeReceipt(note) {
     const body = JSON.stringify({ fixture: SERVER_NAME, v: 1, ref, thread_seen: thread, ts: new Date().toISOString(),
       note_sha256: createHash('sha256').update(note, 'utf8').digest('hex'), note: Array.from(note).slice(0, 200).join('') }) + '\n';
+    const parent = dirname(receipt); const st = lstatSync(parent);       // re-verify right before opening (narrows check-to-use)
+    if (st.isSymbolicLink() || realpathSync(parent) !== parentId.real || st.dev !== parentId.dev || st.ino !== parentId.ino) throw new Error('parent changed');
     const fd = openSync(receipt, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW || 0), 0o600);
     try { writeSync(fd, body); fsyncSync(fd); } finally { closeSync(fd); }
   }
@@ -164,9 +170,9 @@ ${message(ref)}
 
 // ---- stdio loop: newline-delimited JSON-RPC, lines bounded by MAX_LINE ----
 const opts = parseArgs(process.argv.slice(2));
-checkReceipt(opts.receipt);
+opts.parentId = checkReceipt(opts.receipt);
 const handle = makeServer(opts);
-process.stderr.write(`fixture: ready thread=${opts.thread} meta-path=${opts.metaPath}\n`);
+process.stderr.write(`fixture: ready launched thread=${opts.thread.slice(0, 8)} meta-path=${opts.metaPath}\n`);
 const send = (out) => { if (out) process.stdout.write(JSON.stringify(out) + '\n'); };
 const onLine = (line) => {
   if (!line.trim()) return;
