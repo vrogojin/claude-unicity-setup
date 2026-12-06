@@ -141,31 +141,30 @@ await t('R19-2: staged names carry message id + writer pid + start token (new AP
   assert.equal(seen.length, 1, 'one staged file during the link'); assert.match(seen[0], new RegExp(`^\\.tmp\\.${id}\\.${ME}\\.\\d+\\.[0-9a-f]+$`));
   const pn = BL.parseTmpName(seen[0]); assert.ok(pn, seen[0]); assert.equal(pn.base, id); assert.equal(pn.pid, ME);
 });
-await t('R19-2: a LIVE writer\'s staged file survives a tiny TTL (floor); a dead writer\'s goes at once; an old live one goes after the floor', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 211); const dir = dirname(af); const rec = st.getDelivery(key); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '1';
+await t('R19-2 (adapted for round 21: AGE ONLY, no liveness): a young staged file survives a tiny TTL (floor) whatever its writer; an old one goes after the floor', () => {
+  reset(); const P = mkWorkerProject(); const { id, af } = ready(P, 211); const dir = dirname(af); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '1';
   try {
     const age = (f, ms) => { const d = new Date(Date.now() - ms); fs.utimesSync(f, d, d); };
-    const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; const liveForeign = `.tmp.${'c'.repeat(64)}.${ME}.${LIVE_START}.bbbb`; const dead = `.tmp.${id}.${deadPid()}.123.cccc`; const deadForeign = `.tmp.${'c'.repeat(64)}.${deadPid()}.123.dddd`;
-    for (const f of [live, liveForeign, dead, deadForeign]) { wf(join(dir, f), 'answer text'); age(join(dir, f), 30000); }
-    const n = st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: rec.inc }); assert.equal(n, 2, 'only the abandoned (dead writer) files');
-    assert.deepEqual(temps(af).sort(), [live, liveForeign].sort(), 'live writers keep their staged files');
-    age(join(dir, live), 700000); assert.equal(st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: rec.inc }), 1); assert.deepEqual(temps(af), [liveForeign]);
+    const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; const dead = `.tmp.${id}.${deadPid()}.123.cccc`;
+    for (const f of [live, dead]) { wf(join(dir, f), 'answer text'); age(join(dir, f), 30000); }
+    assert.equal(BL.sweepDebris(dir), 0, 'young files are kept even for a dead writer (no liveness check)'); assert.deepEqual(temps(af).sort(), [live, dead].sort());
+    age(join(dir, live), 700000); assert.equal(BL.sweepDebris(dir), 1); assert.deepEqual(temps(af), [dead]);
   } finally { if (prev === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prev; }
 });
 await t('R19-2: a sweep running between stage and link cannot fail the publisher', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 212); const rec = st.getDelivery(key); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '0';
   const realLink = fs.linkSync; let swept = 0;
-  fs.linkSync = function (a, b) { if (!swept && /session-answers/.test(String(b))) { swept++; const d = new Date(Date.now() - 60000); for (const n of temps(af)) fs.utimesSync(join(dirname(af), n), d, d); st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: rec.inc }); } return realLink.apply(this, arguments); }; syncBuiltinESMExports();
+  fs.linkSync = function (a, b) { if (!swept && /session-answers/.test(String(b))) { swept++; const d = new Date(Date.now() - 60000); for (const n of temps(af)) fs.utimesSync(join(dirname(af), n), d, d); BL.sweepDebris(dirname(af)); } return realLink.apply(this, arguments); }; syncBuiltinESMExports();
   try { const r = publish(P, id, st, observedFor(rec), 'survives'); assert.equal(r.status, 'published', JSON.stringify(r)); assert.equal(json(af).text, 'survives'); }
   finally { fs.linkSync = realLink; syncBuiltinESMExports(); if (prev === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prev; }
 });
 
-console.log('== 3. prune finishes the cleanup before it drops the record ==');
+console.log('== 3. prune removes the message\'s own files, then relies on sweepDebris ==');
 await t('R19-3: 25 quarantine copies + abandoned temps: prune removes ALL of them, then the record', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 220); const dir = dirname(af); const old = new Date(Date.now() - 20 * 86400000).toISOString();
   st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous');
   for (let i = 0; i < 25; i++) wf(join(dir, `${basename(af)}.stale-${Date.now() - 1000 - i}-abcd.deadbeef-g1`), 'old answer');
-  for (let i = 0; i < 22; i++) wf(join(dir, `.tmp.${id}.${deadPid()}.1.${String(i).padStart(4, '0')}`), 'x');
+  const oldD = new Date(Date.now() - 7200000); for (let i = 0; i < 22; i++) { const f = join(dir, `.tmp.${id}.${deadPid()}.1.${String(i).padStart(4, '0')}`); wf(f, 'x'); fs.utimesSync(f, oldD, oldD); }   // aged temps: collected by sweepDebris
   assert.equal(st.prune(7), 1); assert.equal(st.getDelivery(key), null); assert.deepEqual(readdirSync(dir).filter((n) => n.includes(id)), [], 'nothing of the message is left');
 });
 await t('R19-3: a live writer\'s young staged file is not touched by prune (and does not strand the others)', () => {
@@ -176,12 +175,12 @@ await t('R19-3: a live writer\'s young staged file is not touched by prune (and 
 });
 
 console.log('== 4. read-only store: every mutation primitive throws E_READONLY ==');
-await t('R19-4: putDelivery/_write/ensureDelivery/withBoth/closeWindow/healWindow/sweepAnswerDebris/prune/casDelivery/updateDelivery/mutateRegistry', () => {
+await t('R19-4: putDelivery/_write/ensureDelivery/withBoth/closeWindow/healWindow/prune/casDelivery/updateDelivery/mutateRegistry', () => {
   const root = join(TMP, 'ro2'); mkdirSync(join(root, 'deliveries'), { recursive: true }); const s = new BridgeStore(root, { readOnly: true }); const key = `${'a'.repeat(64)}.${'b'.repeat(16)}`; const ctx = { msgId: 'a'.repeat(64), pubkey: 'b'.repeat(64), project: TMP };
   const ro = (e) => e.code === 'E_READONLY';
   assert.throws(() => s.putDelivery({ ...ctx, peer: 'x', kind: 'k' }), ro); assert.throws(() => s._write(key, {}), ro); assert.throws(() => s.ensureDelivery({ ...ctx, peer: 'x', kind: 'k', prompt: 'p' }), ro);
   assert.throws(() => s.withBoth(ctx, () => 1), ro); assert.throws(() => s.closeWindow({ ...ctx, cycle: {}, isClosed: () => false }), ro); assert.throws(() => s.healWindow(ctx), ro);
-  assert.throws(() => s.sweepAnswerDebris({ ...ctx, inc: 'x' }), ro); assert.throws(() => s.prune(7), ro); assert.throws(() => s.casDelivery(key, () => true, (r) => r), ro); assert.throws(() => s.updateDelivery(key, (r) => r), ro); assert.throws(() => s.mutateRegistry(() => {}), ro);
+  assert.throws(() => s.prune(7), ro); assert.throws(() => s.casDelivery(key, () => true, (r) => r), ro); assert.throws(() => s.updateDelivery(key, (r) => r), ro); assert.throws(() => s.mutateRegistry(() => {}), ro);
   assert.deepEqual(readdirSync(join(root, 'deliveries')), []);
 });
 
@@ -210,7 +209,7 @@ await t('R19-6: `read` explains a STALE answer file and "window ended" after exi
 console.log('== 7. consumption evidence is bound to THIS answer ==');
 await t('R19-7: finished with a different / absent answer hash -> uncertain; matching hash -> published', () => {
   reset(); const P = mkWorkerProject();
-  const fin = (sha) => (f) => { const j = json(f); j.state = 'finished'; j.events = [...(j.events || []), { stage: 'finished', ...(sha ? { answerSha: sha } : {}) }]; wf(f, JSON.stringify(j)); };
+  const fin = (sha) => (f, id) => { const j = json(f); j.state = 'finished'; const c = json(answerFileOf(P.project, id)).cycle; j.events = [...(j.events || []), { stage: 'finished', ...(sha ? { answerSha: sha, cycle: { inc: c.inc, gen: c.gen } } : {}) }]; wf(f, JSON.stringify(j)); };
   let x = postWith(P, 240, fin('0'.repeat(12))); assert.equal(x.r.status, 'uncertain', JSON.stringify(x.r)); assert.match(x.r.reason, /not_confirmed/);
   x = postWith(P, 241, fin(null)); assert.equal(x.r.status, 'uncertain', JSON.stringify(x.r));
   x = postWith(P, 242, fin(sha12('ANSWER-TEXT'))); assert.equal(x.r.status, 'published', JSON.stringify(x.r));

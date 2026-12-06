@@ -104,7 +104,7 @@ the rest wait durably queued and the sender still gets its receipt). Answers may
 * **Bridge, courier and children do not inherit the registering session's identity** (messaging socket/token/session id
   are stripped).
 * Logs hold ids, states and timings — no bodies. State dirs are 0700, files 0600.
-* Stored prompts/answers of finished deliveries are pruned after `deliveryTtlDays` (default 7).
+* Stored prompts/answers of finished deliveries are pruned after `deliveryTtlDays` (default 7). Aged leftovers in `session-answers` (a crashed publisher's `.tmp.*` staged file, `.stale-*` quarantine copies; answer text, 0600) are removed by `sweepDebris`: age only (10-minute floor for temps, `A2A_ANSWER_DEBRIS_TTL_MS` for stale copies), record-free and lock-free, bounded (2000 names listed, 50 removed per call), run by the worker's timer at most once a minute and by `prune`.
 
 ## Operate
 

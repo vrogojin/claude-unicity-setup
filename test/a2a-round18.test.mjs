@@ -189,17 +189,15 @@ await t('R18-6: a stale occupant that appears while the adapter waits for the PO
   const r = await cliAsync(['reply', id.slice(0, 20)], 'NEW', { A2A_SESSION_STALE_WAIT_MS: '8000' }); assert.equal(r.status, 0, `${r.status}: ${r.stderr}`);
   const res = await pending; ad.close(); assert.equal(res.status, 'pending');
 });
-await t('R18-6: aged .tmp.* and .stale-* debris is removed under d->A (bounded per call, exact incarnation, fresh files kept)', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 150); const dir = dirname(af); const old = new Date(Date.now() - 7200000); const rec = st.getDelivery(key);
+await t('R18-6 (adapted for round 21: sweepDebris): aged .tmp.* and .stale-* debris is removed (bounded per call), fresh files kept', () => {
+  reset(); const P = mkWorkerProject(); const { af } = ready(P, 150); const dir = dirname(af); const old = new Date(Date.now() - 7200000);
   const prevTtl = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '3600000';
   try {
-    for (let i = 0; i < 25; i++) { const f = join(dir, `.tmp.1.${String(i).padStart(12, '0')}`); wf(f, 'answer text'); fs.utimesSync(f, old, old); }
+    for (let i = 0; i < 60; i++) { const f = join(dir, `.tmp.1.${String(i).padStart(12, '0')}`); wf(f, 'answer text'); fs.utimesSync(f, old, old); }
     wf(join(dir, '.tmp.2.fresh'), 'x'); const oldStale = `${basename(af)}.stale-${old.getTime()}-abcd.deadbeef-g1`; wf(join(dir, oldStale), 'old answer'); const freshStale = `${basename(af)}.stale-${Date.now()}-abcd`; wf(join(dir, freshStale), 'fresh');
     const debris = () => readdirSync(dir).filter((n) => n.startsWith('.tmp.') || n.includes('.stale-'));
-    assert.equal(st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: 'f'.repeat(16) }), 0, 'another incarnation: nothing removed'); assert.equal(debris().length, 28);
-    const ad = adapterFor(P); ad.healIfStale(id); const left = debris().length; assert.ok(left < 28 && left >= 28 - 20, `bounded sweep removed ${28 - left}`);
-    for (let i = 0; i < 4; i++) { ad._lastSweep = 0; ad.healIfStale(id); }
-    assert.deepEqual(debris().sort(), ['.tmp.2.fresh', freshStale].sort(), 'only the aged files are gone'); assert.equal(st.getDelivery(key).inc, rec.inc);
+    assert.equal(debris().length, 63); assert.equal(BL.sweepDebris(dir), 50, 'at most 50 removals per call'); assert.equal(debris().length, 13);
+    assert.equal(BL.sweepDebris(dir), 11); assert.deepEqual(debris().sort(), ['.tmp.2.fresh', freshStale].sort(), 'only the aged files are gone');
   } finally { if (prevTtl === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prevTtl; }
 });
 

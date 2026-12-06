@@ -126,7 +126,7 @@ const confirms = (P, id, st, key, text) => {
   const ir = json(inboxFile(P, id)); const d = st.getDelivery(key); const e = lastFinished(ir);
   assert.ok(['finished', 'reply_queued', 'replied'].includes(ir.state), `state ${ir.state}`); assert.ok(e, `no finished event with answerSha: ${JSON.stringify((ir.events || []).map((x) => x.stage + ':' + (x.reason || '')))}`);
   assert.equal(e.answerSha, sha12(text)); assert.ok(e.cycle, 'cycle recorded'); assert.equal(e.cycle.inc, d.inc); assert.equal(e.cycle.gen, d.gen);
-  assert.equal(BL.consumedAnswerMatches(ir, text, d), true, 'new API: consumedAnswerMatches');
+  assert.equal(BL.consumedAnswerMatches(ir, { text, cycle: { inc: d.inc, gen: d.gen } }), true, 'new API: consumedAnswerMatches');
 };
 const withAnswer = (P, n, text) => {
   const id = queueMsg(P, n); const d = deliverManually(P, id); mkdirSync(dirname(answerFileOf(P.project, id)), { recursive: true, mode: 0o700 }); const rec = d.st.getDelivery(d.key);
@@ -154,11 +154,12 @@ await t('R20-1: resume after a delivery supersession -> post-check evidence', as
 await t('R20-1: a recorded-answer recovery of an already `finished` record gets the evidence too', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key } = withAnswer(P, 303, 'RECOVERED-4'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); P.ib.stage(id, 'finished', { reason: 'legacy_no_hash' });
   assert.equal(lastFinished(json(inboxFile(P, id))), null, 'no evidence yet'); const f = inboxFile(P, id); const j = json(f); j.answer = 'RECOVERED-4'; wf(f, JSON.stringify(j));
-  const w = await startWorker(P); try { await waitFor(() => ['reply_queued', 'replied'].includes(stateOf(P, id)), 15000); confirms(P, id, st, key, 'RECOVERED-4'); } finally { await quiet(w); }
+  // a legacy `finished` (no recorded cycle): the cycle is UNKNOWN -> recorded explicitly as null (never looked up from the delivery record), so a STAMPED answer is not confirmed
+  const w = await startWorker(P); try { await waitFor(() => ['reply_queued', 'replied'].includes(stateOf(P, id)), 15000); const e = lastFinished(json(inboxFile(P, id))); assert.ok(e && e.answerSha === sha12('RECOVERED-4')); assert.equal(e.cycle, null); assert.equal(BL.consumedAnswerMatches(json(inboxFile(P, id)), json(answerFileOf(P.project, id))), false); } finally { await quiet(w); }
 });
 await t('R20-1: no other code stamps `finished` for a session answer (grep: only markConsumed + the two text-less recoveries)', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); const hits = src.split('\n').filter((l) => /stage\([^)]*'finished'/.test(l));
-  assert.ok(hits.every((l) => /ev, F\)|recovered_from_reply_pin|recovered_reply_already_queued/.test(l)), hits.join('\n')); assert.match(src, /markConsumed\(id, res\.text, common, F\)/);
+  assert.ok(hits.every((l) => /ex, F\)|recovered_from_reply_pin|recovered_reply_already_queued/.test(l)), hits.join('\n')); assert.match(src, /markConsumed\(id, res\.text, \{ \.\.\.common, cycle: res\.answerCycle \}, F\)/);
 });
 
 console.log('== 2. evidence = the LAST finished after the last rewind, bound to the current cycle ==');
@@ -175,51 +176,7 @@ await t('R20-2: evidence from another delivery cycle (inc or gen) is not evidenc
   assert.equal(run(320, { gen: 99 }).status, 'uncertain'); assert.equal(run(321, { inc: 'f'.repeat(16) }).status, 'uncertain'); assert.equal(run(322, {}).status, 'published');
 });
 
-console.log('== 3. an orphan sweep needs no delivery record ==');
 const oldRec = (st, key, P, id) => { const old = new Date(Date.now() - 20 * 86400000).toISOString(); st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous'); };
-await t('R20-3: prune deletes the record past a young live temp; once that writer is gone a LATER prune (no record left) still removes the orphan', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 330); const dir = dirname(af); oldRec(st, key, P, id);
-  const tmpf = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; wf(join(dir, tmpf), 'answer text');
-  assert.equal(st.prune(7), 1); assert.equal(st.getDelivery(key), null); assert.deepEqual(temps(af), [tmpf], 'the live writer\'s young file is kept');
-  const d = new Date(Date.now() - 7300000); fs.utimesSync(join(dir, tmpf), d, d);   // the writer died without its finally; the file is now older than max(TTL, floor)
-  assert.equal(st.prune(7), 0); assert.deepEqual(temps(af), [], 'orphan swept although no delivery record selects it');
-});
-await t('R20-3: orphans of a message that HAS a record are left to the exact-incarnation sweep; young/live orphans and unrelated files are untouched; stale copies by TTL', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 331); const dir = dirname(af); const other = hex(9999);
-  const f1 = `.tmp.${id}.${deadPid()}.1.aaaa`; wf(join(dir, f1), 'x');   // has a record -> not an orphan
-  const f2 = `.tmp.${other}.${deadPid()}.1.bbbb`; wf(join(dir, f2), 'x'); const f3 = `.tmp.${other}.${ME}.${LIVE_START}.cccc`; wf(join(dir, f3), 'x'); const f4 = `${other}.json.stale-${Date.now() - 7200000}-abcd`; wf(join(dir, f4), 'x'); const f5 = `${other}.json.stale-${Date.now()}-abcd`; wf(join(dir, f5), 'x');
-  const keep = join(dir, 'unrelated.txt'); wf(keep, 'x'); assert.equal(st.sweepOrphans({ projects: [P.project] }), 2);
-  assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('.tmp.') || n.includes('.stale-')).sort(), [f1, f3, f5].sort()); assert.ok(existsSync(keep)); assert.ok(st.getDelivery(key));
-});
-
-console.log('== 4. prune enumerates incrementally: a slow listing cannot starve cleanup ==');
-await t('R20-4: a >3 s directory listing no longer makes the pass a no-op (opendir, deadline checked inside enumeration)', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 340); const dir = dirname(af); oldRec(st, key, P, id);
-  for (let i = 0; i < 5; i++) wf(join(dir, `.tmp.${id}.${deadPid()}.1.${String(i).padStart(4, '0')}`), 'x');
-  const real = fs.readdirSync; fs.readdirSync = function (p, ...a) { if (String(p) === dir) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3500); return real.call(this, p, ...a); }; syncBuiltinESMExports();
-  try { assert.equal(st.prune(7), 1, 'the record was pruned in ONE pass'); } finally { fs.readdirSync = real; syncBuiltinESMExports(); }
-  assert.equal(st.getDelivery(key), null); assert.deepEqual(temps(af), []);
-});
-await t('R20-4: a cursor makes consecutive bounded passes progress through a large directory (scanDir resume)', () => {
-  reset(); const dir = join(TMP, 'big'); mkdirSync(dir, { recursive: true }); for (let i = 0; i < 300; i++) wf(join(dir, `f${i}`), '');
-  const seen = new Set(); let cursor = 0; let passes = 0; for (; passes < 50; passes++) { let n = 0; const r = BL.scanDir(dir, { skip: cursor, visit: (nm) => { seen.add(nm); return ++n >= 40; } }); cursor = r.next; if (r.done) break; }
-  assert.equal(seen.size, 300); assert.ok(passes >= 7 && passes < 50, `passes ${passes}`);
-  const dl = BL.scanDir(dir, { deadline: Date.now() - 1, visit: () => false }); assert.equal(dl.done, false, 'a passed deadline stops enumeration');
-});
-
-console.log('== 5. the start token is USED for liveness ==');
-await t('R20-5: a live pid whose process started AFTER the writer (pid reuse) is a dead writer; the real token is live; procStartMs is plausible', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 350); const dir = dirname(af); const rec = st.getDelivery(key); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '1';
-  try {
-    const reused = `.tmp.${id}.${ME}.${LIVE_START - 3600000}.aaaa`; const live = `.tmp.${id}.${ME}.${LIVE_START}.bbbb`; wf(join(dir, reused), 'x'); wf(join(dir, live), 'x');
-    assert.equal(st.sweepAnswerDebris({ msgId: id, pubkey: P.selfHex, project: P.project, inc: rec.inc }), 1); assert.deepEqual(temps(af), [live]);
-  } finally { if (prev === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prev; }
-  const s = BL.procStartMs(ME); if (s !== null) assert.ok(Math.abs(s - LIVE_START) < 30000, `${s} vs ${LIVE_START}`);
-});
-await t('R20-5: docs state the PID-namespace limit and the best-effort nature of the token', () => {
-  const d = readFileSync(join(REPO, 'docs/a2a-identity-model.md'), 'utf-8'); assert.match(d, /## Review round 19/); assert.match(d, /PID namespace/); assert.match(d, /best-effort/);
-});
-
 console.log('== 6. exit-6 runtime text ==');
 await t('R20-6: the exit-6 stderr says do not resend for THIS pointer and to answer a NEW one', () => {
   reset(); const P = mkWorkerProject(); const { id } = ready(P, 360);
@@ -227,21 +184,9 @@ await t('R20-6: the exit-6 stderr says do not resend for THIS pointer and to ans
   assert.equal(r.status, 6, r.stderr); assert.match(r.stderr, /THIS pointer/); assert.match(r.stderr, /NEW pointer/);
 });
 
-console.log('== 7. a debris unlink that keeps failing cannot keep the record forever ==');
-await t('R20-7: EACCES on every pass: record kept for N-1 passes, then a durable debris_stuck marker and the record is deleted', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 370); const dir = dirname(af); oldRec(st, key, P, id);
-  wf(join(dir, `.tmp.${id}.${deadPid()}.1.aaaa`), 'x');
-  const real = fs.unlinkSync; fs.unlinkSync = function (p, ...a) { if (String(p).includes(id) && String(p).includes('.tmp.')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return real.call(this, p, ...a); }; syncBuiltinESMExports();
-  try {
-    for (let i = 1; i < 5; i++) { assert.equal(st.prune(7), 0, `pass ${i}`); assert.ok(st.getDelivery(key), `record kept on pass ${i}`); }
-    assert.equal(st.prune(7), 1, 'pass 5 gives up'); assert.equal(st.getDelivery(key), null); assert.deepEqual(st.pruneInfo.stuck, [id.slice(0, 20)]);
-  } finally { fs.unlinkSync = real; syncBuiltinESMExports(); }
-  const marker = readFileSync(join(BR, 'debris-stuck.jsonl'), 'utf-8').trim().split('\n').map((l) => JSON.parse(l)); assert.ok(marker.some((m) => m.debris_stuck === true && m.msgId === id && m.code === 'EACCES'));
-});
-
 console.log('== docs ==');
 await t('R20: CHANGELOG and docs record round 19', () => {
-  assert.match(readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'), /markConsumed`/); const d = readFileSync(join(REPO, 'docs/a2a-identity-model.md'), 'utf-8'); assert.match(d, /markConsumed/); assert.match(d, /debris_stuck/);
+  assert.match(readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'), /markConsumed`/); const d = readFileSync(join(REPO, 'docs/a2a-identity-model.md'), 'utf-8'); assert.match(d, /markConsumed/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
