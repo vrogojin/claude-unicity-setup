@@ -15,7 +15,8 @@ const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d
   if (b.type === 'verification') { const answer = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ challenge: b.challenge })); }; return req.url === '/hookslow' ? setTimeout(answer, 600) : answer(); }
   const forced = cbQueue.length ? cbQueue.shift() : 202; const fin = () => { res.writeHead(forced); res.end(); }; return cbDelay ? setTimeout(fin, cbDelay) : fin(); }); });
 await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
-const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100', '--verify-per-min', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const ctlFile = join(st, '..', `dotgw-ctl-${process.pid}.json`); const setCtl = (o) => writeFileSync(ctlFile, JSON.stringify(o)); setCtl({});
+const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100', '--verify-per-min', '100', '--test-control', ctlFile], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g.stdout.once('data', r));
 const token = readFileSync(join(st, 'path.token'), 'utf-8').trim(); const admin = readFileSync(join(st, 'admin.secret'), 'utf-8').trim();
 let n = 1; const mcp = async (method, params, path = `/mcp/${token}`) => { const r = await fetch(`http://127.0.0.1:${PUB}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: n++, method, params }) }); return { status: r.status, j: r.status === 200 ? await r.json() : null }; };
@@ -122,6 +123,20 @@ check('unsubscribe between batch members skips the removed member', hits('M1') =
 await subAt('L'); cbDelay = 600; cbQueue.push(410); const dropped0 = ledCount('subscription_dropped_410'); const late0 = ledCount('late_410_after_unsubscribe');
 const pL = adm('POST', '/emit', {}); await sleep(300); await unsubAt('L'); await pL; cbDelay = 0;
 check('a late 410 for an unsubscribed subscription logs late_410_after_unsubscribe, not subscription_dropped_410', ledCount('late_410_after_unsubscribe') === late0 + 1 && ledCount('subscription_dropped_410') === dropped0);
+// delivery gate after async steps: unsubscribe during a slow address check, lease expiry during backoff (fake clock), refresh before expiry still delivers
+const skipLed = (t) => ledCount(`delivery_skipped_${t}`);
+const subTtl = (path, ttlMs) => mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl + path, secret }, ttlMs });
+await subAt('P'); setCtl({ resolveDelayMs: 800 }); const un0 = skipLed('unsubscribed'); const pP = adm('POST', '/emit', {}); await sleep(300); await unsubAt('P'); await pP; setCtl({}); await sleep(200);
+check('unsubscribe while the async address check is pending: no request is sent, delivery_skipped_unsubscribed logged', hits('P') === 0 && skipLed('unsubscribed') === un0 + 1);
+await subTtl('X', 5000); setCtl({}); const ex0 = skipLed('expired'); cbQueue.push(503); const pX = adm('POST', '/emit', {}); await sleep(400); setCtl({ clockOffsetMs: 60000 }); await pX; await sleep(200); setCtl({});
+await unsubAt('X');
+check('lease expiry during the retry backoff stops attempts 2 and 3, delivery_skipped_expired logged', hits('X') === 1 && skipLed('expired') === ex0 + 1);
+await subTtl('Y', 5000); cbQueue.push(503); const pY = adm('POST', '/emit', {}); await sleep(400); await subTtl('Y', 3600000); setCtl({ clockOffsetMs: 60000 }); await pY; await sleep(200); setCtl({});
+await unsubAt('Y');
+check('a refresh that extends the lease before expiry still delivers the retry', hits('Y') === 2);
+await subTtl('Z', 5000); setCtl({ resolveDelayMs: 800 }); const ez0 = skipLed('expired'); const pZ = adm('POST', '/emit', {}); await sleep(300); setCtl({ resolveDelayMs: 800, clockOffsetMs: 60000 }); await pZ; setCtl({}); await sleep(200);
+check('lease expiry while the async address check is pending: no request is sent', hits('Z') === 0 && skipLed('expired') === ez0 + 1);
+await unsubAt('Z');
 const subK = await subAt('K', { a: 1, b: { y: 2, x: [3, { q: 1, p: 2 }] } }); const nK = (await adm('GET', '/status')).j.subscriptions.length;
 await unsubAt('K', { b: { x: [3, { p: 2, q: 1 }], y: 2 }, a: 1 });
 check('unsubscribe matches arguments regardless of key order (subscribe and unsubscribe canonicalize)', !!subK.j.result?.id && (await adm('GET', '/status')).j.subscriptions.length === nK - 1);

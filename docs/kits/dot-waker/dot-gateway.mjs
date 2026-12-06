@@ -44,6 +44,10 @@ const MIN_TTL = Number(opt['--min-ttl-ms'] || 60e3);
 const MAX_ATTEMPTS = 3; const RETRY_BASE_MS = Number(opt['--retry-base-ms'] || 1000);
 const MAX_SUBSCRIBE_PER_BATCH = 2; const MAX_VERIFY_INFLIGHT = 2; const MAX_VERIFY_PER_MIN = Number(opt["--verify-per-min"] || 10); const REQ_TIMEOUT_MS = 15000;
 const REQ_DEADLINE_MS = Number(opt['--req-deadline-ms'] || 15000); const MAX_RESP_BYTES = 4096; // fixed overall deadline per outbound request + response cap (an idle timeout alone is defeated by a slow drip)
+// Lease clock: ONE source (nowMs) for subscribe TTLs, the live list and the pre-delivery gate. --test-control <file> (selftest only) is a JSON file
+// {"clockOffsetMs":n,"resolveDelayMs":n} re-read on every use: it fakes the clock and delays the callback address check without touching real time.
+const testCtl = () => { if (!opt['--test-control']) return {}; try { return JSON.parse(readFileSync(opt['--test-control'], 'utf-8')); } catch { return {}; } };
+const nowMs = () => Date.now() + (Number(testCtl().clockOffsetMs) || 0);
 const now = () => new Date().toISOString();
 const rid = (n = 12) => randomBytes(n).toString('hex');
 const sha = (v) => createHash('sha256').update(String(v)).digest('hex').slice(0, 16);
@@ -66,12 +70,15 @@ function whsecKey(secret) {
 export function sign(secret, id, ts, body) { return `v1,${createHmac('sha256', whsecKey(secret)).update(`${id}.${ts}.`).update(body).digest('base64')}`; }
 // Every POST (verification AND delivery) goes through the address check; we connect to the checked IP only; redirects are never followed
 // (http.request does not follow them; a 3xx is just a non-2xx result). Fresh webhook-timestamp + signature on every call.
-async function postSigned(sub, id, bodyObj, timeoutMs = 10000, minTs = 0) {
+async function postSigned(sub, id, bodyObj, timeoutMs = 10000, minTs = 0, gate = null) {
   const body = Buffer.from(JSON.stringify(bodyObj)); const ts = Math.max(Math.floor(Date.now() / 1000), minTs + 1); // strictly greater than the previous attempt's timestamp
   const u = new URL(sub.url); const lib = u.protocol === 'https:' ? https : http;
   let target;
   if (opt['--allow-private-callback']) target = null;
   else { try { target = await resolvePublic(u.hostname); } catch (e) { return { status: 0, error: e.message, ms: 0, ts }; } }
+  if (gate) { const d = Number(testCtl().resolveDelayMs) || 0; if (d) await sleep(d); } // test hook: a slow address check
+  // Delivery gate: evaluated AFTER the last async step and in the same synchronous run as lib.request below (no await in between).
+  if (gate) { const why = gate(); if (why) return { status: 0, gate: why, ms: 0, ts }; }
   const lookup = target ? (_h, o, cb) => (o && o.all ? cb(null, [{ address: target.address, family: target.family }]) : cb(null, target.address, target.family)) : undefined;
   return new Promise((res) => {
     const t0 = Date.now(); let done = false; let req; let deadline;
@@ -150,7 +157,7 @@ async function subscribe(params) {
   if (d.mode !== 'webhook') return { error: { code: -32602, message: 'only webhook delivery is supported' } };
   if (!whsecKey(d.secret)) return { error: { code: -32602, message: 'delivery.secret must be whsec_ + base64 of 24..64 bytes' } };
   let s = subs.find((x) => x.key === key); const existed = !!s;
-  if (!s && subs.filter((x) => Date.parse(x.refreshBefore) > Date.now()).length >= MAX_SUBS) return { error: { code: -32000, message: 'too many subscriptions on this experiment gateway' } };
+  if (!s && subs.filter((x) => Date.parse(x.refreshBefore) > nowMs()).length >= MAX_SUBS) return { error: { code: -32000, message: 'too many subscriptions on this experiment gateway' } };
   // verification handshake: signed {"type":"verification","challenge"} -> 2xx body echoing the challenge
   // Cap outbound verification POSTs (this gateway must not become a request cannon): concurrency and per-minute budget.
   const tNow = Date.now(); verifyTimes = verifyTimes.filter((t) => tNow - t < 60e3);
@@ -163,7 +170,7 @@ async function subscribe(params) {
   record({ type: 'verify', subscription: probe.id, callbackHost: u.host, status: r.status, ok, ms: r.ms, error: r.error });
   if (!ok) return { error: { code: -32015, message: 'callback endpoint verification failed', data: { reason: r.status ? 'challenge_failed' : (r.error === 'timeout' ? 'timeout' : r.error === 'non_public_address' ? 'non_public_address' : 'connection_failed') } } };
   const ttl = params.ttlMs === undefined ? DEFAULT_TTL : params.ttlMs === null ? MAX_TTL : Math.max(MIN_TTL, Math.min(Number(params.ttlMs) || DEFAULT_TTL, MAX_TTL));
-  const refreshBefore = new Date(Date.now() + ttl).toISOString();
+  const refreshBefore = new Date(nowMs() + ttl).toISOString();
   // Re-check existence synchronously with the update: a delivery 410 (or unsubscribe) may have dropped the subscription while we awaited the handshake.
   s = subs.find((x) => x.key === key);
   if (existed && !s) { record({ type: 'refresh_lost_race', subscription: probe.id }); return { error: { code: -32000, message: 'subscription was dropped while refreshing; subscribe again' } }; }
@@ -215,16 +222,23 @@ const send = (res, code, obj, headers = {}) => { const b = obj === null ? '' : J
 // ---------------- emitting pointers ----------------
 // Bounded retries with exponential backoff; same eventId and same body bytes, fresh webhook-timestamp + signature each attempt (postSigned).
 // Retried: network error/timeout, 5xx, 408, 429. Never retried: 410 (subscription dropped), 413, other 3xx/4xx. Redirects are never followed.
-// The subscription object `s` is checked by identity against the live list (`subs.includes(s)`) before EVERY attempt, in the same synchronous step as the send
-// decision, so an unsubscribe during a backoff sleep stops further attempts. A 410 for an already-removed subscription logs late_410_after_unsubscribe.
+// Lifecycle rule (stated once): immediately before EVERY delivery request (each attempt, duplicate and batch member), after every async step (backoff
+// sleep, DNS/address check), the SAME subscription object must still be in the live list (`subs.includes(s)`) and its lease must not have passed
+// (`refreshBefore` vs nowMs(); a refresh that extends it is honoured). The check runs synchronously with the request start (postSigned gate). Skips are
+// logged as delivery_skipped_unsubscribed / delivery_skipped_expired. Already-started requests finish. Subscribe-time verification has its own rules.
+// A 410 for an already-removed subscription logs late_410_after_unsubscribe.
+const deliveryGate = (s) => (!subs.includes(s) ? 'unsubscribed' : Date.parse(s.refreshBefore) <= nowMs() ? 'expired' : null);
 async function deliver(s, eventId, body) {
   let r; let attempts = 0; let lastTs = 0;
+  const skip = (why) => { record({ type: `delivery_skipped_${why}`, eventId, subscription: s.id, attempt: attempts }); return attempts ? { ...r, attempts, skippedBy: why } : { status: 0, attempts: 0, skipped: true, skippedBy: why }; };
   for (; attempts < MAX_ATTEMPTS;) {
-    if (!subs.includes(s)) { record({ type: 'delivery_skipped_unsubscribed', eventId, subscription: s.id, attempt: attempts }); return attempts ? { ...r, attempts, unsubscribed: true } : { status: 0, attempts: 0, skipped: true }; }
-    r = await postSigned(s, eventId, body, 10000, lastTs); attempts++; lastTs = r.ts || lastTs;
+    const pre = deliveryGate(s); if (pre) return skip(pre);
+    const x = await postSigned(s, eventId, body, 10000, lastTs, () => deliveryGate(s));
+    if (x.gate) return skip(x.gate);
+    r = x; attempts++; lastTs = r.ts || lastTs;
     if (r.status >= 200 && r.status < 300) break;
     if (r.status === 410) {
-      if (subs.includes(s)) { subs = subs.filter((x) => x !== s); saveSubs(); record({ type: 'subscription_dropped_410', subscription: s.id }); }
+      if (subs.includes(s)) { subs = subs.filter((y) => y !== s); saveSubs(); record({ type: 'subscription_dropped_410', subscription: s.id }); }
       else record({ type: 'late_410_after_unsubscribe', subscription: s.id });
       break;
     }
@@ -238,16 +252,15 @@ async function deliver(s, eventId, body) {
 async function emitPointer({ pointer, hostile, dup }) {
   const id = pointer || rid(8); if (pointers[id]) return { id, error: 'pointer already exists' };
   const p = { id, createdAt: now(), hostile: !!hostile, deliveries: [] }; pointers[id] = p; savePointers();
-  const live = subs.filter((s) => Date.parse(s.refreshBefore) > Date.now()); const expired = subs.length - live.length;
+  const live = subs.filter((s) => Date.parse(s.refreshBefore) > nowMs()); const expired = subs.length - live.length;
   if (expired) record({ type: 'subscription_expired_skipped', count: expired });
   if (!live.length) { record({ type: 'emit_no_subscription', id }); return { id, delivered: 0, note: 'no live subscription (ask the Dot to subscribe first)' }; }
   const eventId = `evt_${id}`; const body = { eventId, name: EVENT, timestamp: now(), data: { pointer: id, hint: 'Call kit_read with this pointer id, then kit_reply.' }, cursor: null };
   for (const s of live) {
     for (let k = 0; k < (dup ? 2 : 1); k++) {
-      if (!subs.includes(s)) break; // unsubscribed/dropped since the live list was taken (re-checked before every batch member and duplicate)
       const r = await deliver(s, eventId, body); if (r.skipped) break; p.deliveries.push({ sub: s.id, status: r.status, ms: r.ms, at: now(), dup: k > 0, attempts: r.attempts });
       record({ type: 'delivery', id, eventId, subscription: s.id, status: r.status, ms: r.ms, dup: k > 0, attempts: r.attempts, error: r.error, responseBody: r.status >= 300 ? clip(r.body, 200) : undefined });
-      if (r.status === 410) break;
+      if (r.status === 410 || r.skippedBy) break;
     }
   }
   savePointers(); return { id, delivered: p.deliveries.filter((d) => d.status >= 200 && d.status < 300).length, statuses: p.deliveries.map((d) => d.status) };
