@@ -170,7 +170,7 @@ never writes there. `pilot.mjs` refuses `--project` equal to `$HOME` or inside `
 - How does a folder become trusted in Desktop: a prompt, the user-level `projects.<path>` entry, or something else?
 - Does a config change need a Desktop restart, or a new thread?
 - Which approval prompts appear under `default_tools_approval_mode = "writes"`, and does `readOnlyHint` exempt `a2a_read`?
-- Does Desktop pass `_meta["x-codex-turn-metadata"]` (needed for `--thread`), and where does it show the thread id?
+- Does Desktop pass `_meta["x-codex-turn-metadata"]` (needed for `--thread`), and as an OBJECT? If it is absent or arrives as a JSON string, `--thread` refuses every call (fails closed). Where does Desktop show the thread id?
 - Does Desktop honour a `CODEX_HOME` set at launch (a fully disposable profile)? On macOS a GUI app does not inherit a shell's environment, and `launchctl setenv` would be global, so do not use it.
 - What does a stdio MCP child inherit from Desktop's environment? Irrelevant here, because the server takes only argv.
 - Is `startup_timeout_sec = 15` enough on a cold Node start in Desktop?

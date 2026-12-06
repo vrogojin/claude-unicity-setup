@@ -16,7 +16,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { runner } from './lib/share-fakes.mjs';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { answerKind } from '../lib/a2a-bridge-lib.mjs';
-import { recordSessionAnswer } from '../lib/a2a-session-answer.mjs';
+import { recordSessionAnswer, precheckSessionAnswer } from '../lib/a2a-session-answer.mjs';
 
 const { t, done, tmp } = runner('a2a-mcp-scoped');
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
@@ -92,7 +92,8 @@ await t('tool surface: exactly a2a_read + a2a_reply, no share/list/send tools, n
   for (const m of ['resources/list', 'resources/read', 'prompts/list', 'prompts/get', 'tools/frobnicate', 'completion/complete', 'sampling/createMessage']) assert.equal((await c.rpc(m, {})).error.code, -32601, m);
   const share = await c.rpc('tools/call', { name: 'a2a_share_upload', arguments: { file: 'x', backend: 'kubo', policy: 'public' } });
   assert.equal(share.error.code, -32602, 'share tools do not exist in scoped mode');
-  for (const name of ['a2a_ack', '__proto__', 'constructor', 'toString']) assert.equal((await c.rpc('tools/call', { name, arguments: {} })).error.code, -32602, name);
+  for (const name of ['a2a_ack', '__proto__', 'constructor', 'toString', ['a2a_reply'], { toString: 'a2a_read' }, 7, null]) assert.equal((await c.rpc('tools/call', { name, arguments: { ref: id.slice(0, 20), text: 'x' } })).error.code, -32602, JSON.stringify(name));
+  assert.equal(answerOf(S, id), null, 'a non-string tool name never reaches a tool');
   assert.equal(await c.close(), 0);
 });
 
@@ -161,6 +162,9 @@ await t('reply: one answer through the shared session-answer path (shape, create
   assert.equal(answerOf(S, id).text, 'PONG from the pilot');
   // the shared function gives the CLI the same verdict for the same file
   assert.deepEqual(recordSessionAnswer({ project: S.state, msgId: id, text: 'cli', via: 'reply' }), { ok: false, code: 4, error: 'already answered — a second answer is refused (one reply per message)' });
+  // the CLI's pre-check (run before it waits for the text) gives the same verdicts as the full path
+  assert.equal(precheckSessionAnswer(S.ib.get(id), 'reply'), null); assert.equal(precheckSessionAnswer(S.ib.get(id), 'ack').code, 2);
+  assert.equal(precheckSessionAnswer(null, 'reply').code, 2); assert.equal(precheckSessionAnswer({ state: 'ambiguous' }, 'reply').code, 3);
   noLeak(S, ok, again, r);
 });
 
@@ -263,10 +267,12 @@ await t('protocol: unknown methods -32601, notifications unanswered, bad params/
   assert.equal((await c.rpc('tools/call', [1])).error.code, -32602);
   assert.equal((await c.rpc('ping')).result && true, true);
   c.raw(JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'a2a_reply', arguments: { ref: id.slice(0, 20), text: 'via notification' } } }));
-  c.raw('{not json'); c.raw('[{"jsonrpc":"2.0","id":9,"method":"ping"}]');
+  c.raw('{not json'); c.raw('[{"jsonrpc":"2.0","id":9,"method":"ping"}]'); c.raw('{"jsonrpc":"2.0","id":77,"result":{}}');
+  const noMethod = await new Promise((res) => { const iv = setInterval(() => { const m = c.others.find((x) => x.id === 78); if (m) { clearInterval(iv); res(m); } }, 20); c.raw('{"jsonrpc":"2.0","id":78}'); });
+  assert.equal(noMethod.error.code, -32600, 'a request with an id but no method is answered, not left hanging');
   await c.rpc('ping');
   assert.equal(answerOf(S, id), null, 'a request sent as a notification is not executed');
-  assert.deepEqual(c.others.map((m) => m.error && m.error.code).sort(), [-32700, -32600].sort());
+  assert.deepEqual(c.others.filter((m) => m.id !== 78).map((m) => m.error && m.error.code).sort(), [-32700, -32600].sort(), 'client responses are ignored');
   const t0 = Date.now(); assert.equal(await c.close(), 0); assert.ok(Date.now() - t0 < 5000, 'exits promptly');
   assert.equal(c.err(), '', 'nothing on stderr for a good launch');
 });
@@ -285,6 +291,8 @@ await t('pilot kit: inject refuses keyed or used roots, config --write is create
   const S = mkState({ withIdentity: false });
   const kit = (...args) => spawnSync(process.execPath, [KIT, ...args], { env: { PATH: process.env.PATH, HOME }, encoding: 'utf-8', timeout: 60000 });
   const keyed = mkState(); assert.equal(kit('inject', '--state', keyed.state, '--peer', PEER).status, 2, 'identity-bearing root refused');
+  const kid = mkMessage(keyed); assert.equal(kit('call', '--state', keyed.state, '--ref', kid.slice(0, 20), '--peer', PEER, '--tool', 'a2a_reply', '--text', 'x').status, 2, 'raw call refuses a keyed root');
+  assert.equal(answerOf(keyed, kid), null);
   const inj = kit('inject', '--state', S.state, '--peer', PEER); assert.equal(inj.status, 0, inj.stderr);
   const { ref, pointer } = JSON.parse(inj.stdout); assert.match(ref, /^[0-9a-f]{20}$/);
   assert.ok(pointer.includes(ref) && !pointer.includes('/'), 'pointer carries the opaque reference only');
@@ -298,6 +306,9 @@ await t('pilot kit: inject refuses keyed or used roots, config --write is create
   assert.equal(kit('config', '--project', D, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'create-once');
   assert.equal(kit('config', '--project', HOME, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, '$HOME refused');
   assert.equal(kit('config', '--project', S.state, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'project == state refused');
+  const D2 = mkdtempSync(join(ROOT, 'desk-')); const elsewhere = mkdtempSync(join(ROOT, 'elsewhere-')); fs.symlinkSync(elsewhere, join(D2, '.codex'));
+  assert.equal(kit('config', '--project', D2, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'a symlinked .codex is refused');
+  assert.deepEqual(readdirSync(elsewhere), [], 'nothing written through the symlink');
   assert.ok(!existsSync(join(HOME, '.codex')), 'nothing written under ~/.codex');
   const before = snapshot(S);
   const pr = kit('probe', '--state', S.state, '--ref', ref, '--peer', PEER); assert.equal(pr.status, 0, pr.stdout + pr.stderr);
