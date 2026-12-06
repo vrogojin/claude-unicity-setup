@@ -56,7 +56,7 @@ await t('R9-B: after A->B and a requeue, ensureDelivery quarantines A\'s answer 
   const r = await ad.runTurn({ prompt: 'p', msgId });   // no bridge here: the wait times out, but the DECISION is what matters
   const rec = ad.store.getDelivery(first.rec.key);
   assert.equal(rec.state, 'pending', `the delivery was restarted for B (state ${rec.state})`); assert.equal(rec.owner, 'sid-B');
-  assert.ok(readdirSync(dirname(af)).some((n) => n.includes('.stale-')), 'A\'s answer is quarantined');
+  assert.ok(readdirSync(join(dirname(af), '.quarantine')).some((n) => n.includes('.stale-')), 'A\'s answer is quarantined');
   assert.notEqual(r.status, 'pending', 'B is not told a pointer landed');
 });
 await t('R9-B: A never answered, binding moved to B: the delivery stamped for A is restarted, and reconcile does not report it pending for B', async () => {
@@ -138,7 +138,7 @@ await t('R9-H (round 10: the epoch rule is part of the shared validity predicate
   for (const ans of [{ text: 'x', owner: 'sid-A', epoch: 99 }, { text: 'x', owner: 'sid-A' }]) {
     const proj = mkProject({ native_ref: 'sid-A', epoch: 2 }); const st = mkStore(); const msgId = MSG(13); const af = answerFileOf(proj, msgId);
     st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); writeFileSync(af, JSON.stringify(ans)); writeFileSync(closedMarkerOf(af), '{}');
-    st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); assert.equal(existsSync(closedMarkerOf(af)), false, JSON.stringify(ans)); assert.ok(readdirSync(dirname(af)).some((n) => n.includes('.stale-')), 'quarantined');
+    st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); assert.equal(existsSync(closedMarkerOf(af)), false, JSON.stringify(ans)); assert.ok(readdirSync(join(dirname(af), '.quarantine')).some((n) => n.includes('.stale-')), 'quarantined');
   }
 });
 

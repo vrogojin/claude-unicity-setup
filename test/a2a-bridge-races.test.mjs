@@ -107,8 +107,9 @@ await t('prune re-checks under the lock: a record reset after the snapshot is NO
   const st = new BridgeStore(); const P = mkProject(); const id = hex(21); const a = { msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' };
   const put = st.putDelivery(a); st.updateDelivery(put.rec.key, (r) => { r.state = 'failed'; r.createdAt = old(30); r.failedAt = old(30); r.lastError = 'x'; return r; });
   const base = join(P.project, '.claude/agent/a2a'); mkdirSync(join(base, 'session-prompts'), { recursive: true }); writeFileSync(join(base, 'session-prompts', `${id}.txt`), 'p');
-  const realList = st.listDeliveries.bind(st);
-  st.listDeliveries = (f) => { const snap = realList(f); st.ensureDelivery(a); return snap; };   // the worker retry lands right after the pruner's snapshot
+  // the worker retry lands right after the pruner's snapshot read, before it takes the record lock (round 21: prune reads its snapshot itself, no listDeliveries)
+  const ib = st.ib; const realLock = ib.withLock.bind(ib); let injected = false;
+  ib.withLock = (name, fn, o) => { if (!injected && name.startsWith('d-')) { injected = true; st.ensureDelivery(a); } return realLock(name, fn, o); };
   assert.equal(st.prune(7), 0); const d = st.getDelivery(put.rec.key); assert.ok(d); assert.equal(d.state, 'pending'); assert.ok(existsSync(join(base, 'session-prompts', `${id}.txt`)));
 });
 await t('prune ages from last activity (a recently retried old record survives) and keeps records of OPEN messages', () => {

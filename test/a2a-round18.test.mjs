@@ -82,7 +82,7 @@ const observedFor = (rec, over = {}) => ({ owner: OWNER, epoch: 1, fence: BL.fen
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const publish = (P, id, st, observed, text, waitMs = 0) => BL.publishSessionAnswer(st, { project: P.project, msgId: id, pubkey: P.selfHex, observed, answer: ans(text), waitMs });
 const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
-const temps = (af) => readdirSync(dirname(af)).filter((n) => n.startsWith('.tmp.'));
+const temps = (af) => { try { return readdirSync(join(dirname(af), '.staging')); } catch { return []; } };   // round 21: staged temporaries live in session-answers/.staging only
 // run `mutate` right after the CLI-side link (between "check+publish" and the post-publication check): the delivery/binding moves while the answer is being published
 function afterLink(af, mutate, fn) { let done = false; const real = BL._setDirSyncForTest((d) => { if (!done && d === dirname(af)) { done = true; mutate(); } return real(d); }); try { return fn(); } finally { BL._setDirSyncForTest(real); } }
 const holdLock = (name, ms) => {
@@ -189,17 +189,7 @@ await t('R18-6: a stale occupant that appears while the adapter waits for the PO
   const r = await cliAsync(['reply', id.slice(0, 20)], 'NEW', { A2A_SESSION_STALE_WAIT_MS: '8000' }); assert.equal(r.status, 0, `${r.status}: ${r.stderr}`);
   const res = await pending; ad.close(); assert.equal(res.status, 'pending');
 });
-await t('R18-6 (adapted for round 21: sweepDebris): aged .tmp.* and .stale-* debris is removed (bounded per call), fresh files kept', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 150); const dir = dirname(af); const old = new Date(Date.now() - 7200000);
-  const prevTtl = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '3600000';
-  try {
-    for (let i = 0; i < 60; i++) { const f = join(dir, `.tmp.1.${String(i).padStart(12, '0')}`); wf(f, 'answer text'); fs.utimesSync(f, old, old); }
-    wf(join(dir, '.tmp.2.fresh'), 'x'); const oldStale = `${basename(af)}.stale-${old.getTime()}-abcd.deadbeef-g1`; wf(join(dir, oldStale), 'old answer'); const freshStale = `${basename(af)}.stale-${Date.now()}-abcd`; wf(join(dir, freshStale), 'fresh');
-    const debris = () => readdirSync(dir).filter((n) => n.startsWith('.tmp.') || n.includes('.stale-'));
-    assert.equal(debris().length, 63); assert.equal(BL.sweepDebris(dir), 50, 'at most 50 removals per call'); assert.equal(debris().length, 13);
-    assert.equal(BL.sweepDebris(dir), 11); assert.deepEqual(debris().sort(), ['.tmp.2.fresh', freshStale].sort(), 'only the aged files are gone');
-  } finally { if (prevTtl === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prevTtl; }
-});
+// R18-6 (age-based sweepDebris over the answers root) was deleted in review round 21: debris now lives in dedicated directories (test/a2a-round22.test.mjs).
 
 console.log('== 7. the CLI uses a READ-ONLY bridge store ==');
 await t('R18-7: bridge root missing: the CLI exits 2 (no such message), creates nothing, attempts no write (tripwire)', () => {

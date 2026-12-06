@@ -81,7 +81,7 @@ const observedFor = (rec, over = {}) => ({ owner: OWNER, epoch: 1, fence: BL.fen
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const publish = (P, id, st, observed, text, waitMs = 0) => BL.publishSessionAnswer(st, { project: P.project, msgId: id, pubkey: P.selfHex, observed, answer: ans(text), waitMs });
 const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
-const temps = (af) => readdirSync(dirname(af)).filter((n) => n.startsWith('.tmp.'));
+const temps = (af) => { try { return readdirSync(join(dirname(af), '.staging')); } catch { return []; } };   // round 21: staged temporaries live in session-answers/.staging only
 // run `mutate` right after the CLI-side link (between "check+publish" and the post-publication check): the delivery/binding moves while the answer is being published
 function afterLink(af, mutate, fn) { let done = false; const real = BL._setDirSyncForTest((d) => { if (!done && d === dirname(af)) { done = true; mutate(); } return real(d); }); try { return fn(); } finally { BL._setDirSyncForTest(real); } }
 const holdLock = (name, ms) => {
@@ -172,49 +172,7 @@ await t('R21-2: old publisher (gen 1) pauses, gen 2 consumes IDENTICAL text -> e
   r = run(412, (a) => ({ inc: a.inc, gen: a.gen })); assert.equal(r.status, 'published', JSON.stringify(r));
 });
 
-console.log('== 3. debris: ONE age-only, record-free, lock-free, bounded sweep ==');
-await t('R21-3: sweepDebris needs no delivery record or lock (aged temps of a message WITH and WITHOUT a record, a crashed delivery-write temp beside it); young files and unrelated names stay', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 420); const dir = dirname(af); const other = hex(9999);
-  wf(join(st.deliveries, `${key}.json.tmp.${ME}.abc`), 'x');   // a crashed delivery-record write temporary: must not matter any more
-  const a = `.tmp.${id}.${ME}.${Math.round(Date.now() - process.uptime() * 1000)}.aaaa`; const b = `.tmp.${other}.${deadPid()}.1.bbbb`; const c = `.tmp.${other}.${ME}.1.cccc`; const stale = `${other}.json.stale-${Date.now() - 7200000}-abcd`; const keep = 'unrelated.txt';
-  for (const f of [a, b, stale, keep]) wf(join(dir, f), 'x'); wf(join(dir, c), 'x'); for (const f of [a, b, stale]) age(join(dir, f), 7200000);
-  assert.equal(BL.sweepDebris(dir), 3); assert.deepEqual(readdirSync(dir).filter((n) => n !== basename(af)).sort(), [c, keep].sort()); assert.ok(st.getDelivery(key));
-});
-await t('R21-3: sweepDebris reads only the answers directory (no deliveries listing, no ps), caps the listing and the deletions, and writes no marker', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 421); const dir = dirname(af); const dp = deadPid();
-  for (let i = 0; i < 2100; i++) { const f = `.tmp.${hex(1)}.${dp}.1.${i.toString(16).padStart(6, '0')}`; wf(join(dir, f), 'x'); age(join(dir, f), 7200000); }
-  const real = fs.readdirSync; const seen = []; fs.readdirSync = function (p, ...a) { seen.push(String(p)); return real.call(this, p, ...a); }; syncBuiltinESMExports();
-  let n1; try { n1 = BL.sweepDebris(dir); } finally { fs.readdirSync = real; syncBuiltinESMExports(); }
-  assert.deepEqual([...new Set(seen)], [dir], 'only the answers directory is listed'); assert.equal(n1, 50, 'at most 50 deletions per call'); assert.equal(BL.sweepDebris(dir), 50);
-  assert.equal(existsSync(join(BR, 'debris-stuck.jsonl')), false, 'no marker machinery');
-});
-await t('R21-3: the answer-poll hot path no longer sweeps (healIfStale leaves aged debris); the worker timer does, at most once a minute', async () => {
-  reset(); const P = mkWorkerProject(); const { id, af } = ready(P, 422); const dir = dirname(af); const f = join(dir, `.tmp.${id}.${deadPid()}.1.aaaa`); wf(f, 'x'); age(f, 7200000);
-  const ad = adapterFor(P); ad.healIfStale(id); assert.ok(existsSync(f), 'poll path leaves it'); ad.close();
-  const w = await startWorker(P);
-  try {
-    let calls = 0; const real = w.adapter.sweepDebris.bind(w.adapter); w.adapter.sweepDebris = () => { calls++; return real(); };
-    w._lastDebris = 0; w.debrisTick(); w.debrisTick(); w.debrisTick(); assert.equal(calls, 1, 'throttled to once a minute'); assert.equal(existsSync(f), false, 'the timer pass removed the aged leftover');
-  } finally { await quiet(w); }
-});
-await t('R21-3: prune with a failing unlink: reported once (pruneInfo.failed), the record is dropped in the SAME pass, no marker file, aged leftovers go via sweepDebris', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 423); const dir = dirname(af); oldRec(st, key, P, id);
-  const stale = `${id}.json.stale-${Date.now() - 1000}-abcd`; wf(join(dir, stale), 'old answer'); const tmpf = `.tmp.${id}.${deadPid()}.1.aaaa`; wf(join(dir, tmpf), 'x'); age(join(dir, tmpf), 7200000);
-  const real = fs.unlinkSync; fs.unlinkSync = function (p, ...a) { if (String(p).endsWith(stale)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return real.call(this, p, ...a); }; syncBuiltinESMExports();
-  try { assert.equal(st.prune(7), 1, 'dropped in one pass'); } finally { fs.unlinkSync = real; syncBuiltinESMExports(); }
-  assert.equal(st.getDelivery(key), null); assert.equal(st.pruneInfo.failed.length, 1); assert.match(st.pruneInfo.failed[0], /EACCES/); assert.equal(existsSync(join(BR, 'debris-stuck.jsonl')), false); assert.deepEqual(temps(af), [], 'aged temp swept');
-});
-await t('R21-3: the staged-name start token is informational (parseTmpName keeps it) and the deleted machinery is gone from the library', () => {
-  assert.equal(BL.parseTmpName(`.tmp.${'a'.repeat(64)}.123.456.abcdef`).start, 456);
-  for (const nm of ['sweepOrphans', 'scanDir', 'listDebris', 'tmpAbandoned', 'writerAlive', 'procStartMs']) assert.equal(BL[nm], undefined, nm);
-  assert.equal(BridgeStore.prototype.sweepAnswerDebris, undefined); assert.equal(BridgeStore.prototype.sweepOrphans, undefined);
-  const src = readFileSync(join(REPO, 'lib/a2a-bridge-lib.mjs'), 'utf-8'); assert.doesNotMatch(src, /sweepOrphans|_debrisStuck|debris-stuck|opendirSync|lstart/);
-});
-
-console.log('== docs ==');
-await t('R21: docs, CHANGELOG record round 20 and the simplified debris design', () => {
-  const d = readFileSync(join(REPO, 'docs/a2a-identity-model.md'), 'utf-8'); assert.match(d, /## Review round 20/); assert.match(d, /sweepDebris/); assert.match(d, /stalled for more than/);
-  assert.match(readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'), /review round 20/); assert.match(readFileSync(join(REPO, 'docs/a2a-bridge.md'), 'utf-8'), /sweepDebris/);
-});
+// Section 3 (R21-3: age-only sweepDebris over the answers root, parseTmpName, prune dropping the record after a failed unlink) and the round-20 docs check were
+// deleted in review round 21: the debris design was replaced (dedicated debris directories + monotonic observation); see test/a2a-round22.test.mjs.
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

@@ -81,7 +81,7 @@ const observedFor = (rec, over = {}) => ({ owner: OWNER, epoch: 1, fence: BL.fen
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const publish = (P, id, st, observed, text, waitMs = 0) => BL.publishSessionAnswer(st, { project: P.project, msgId: id, pubkey: P.selfHex, observed, answer: ans(text), waitMs });
 const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
-const temps = (af) => readdirSync(dirname(af)).filter((n) => n.startsWith('.tmp.'));
+const temps = (af) => { try { return readdirSync(join(dirname(af), '.staging')); } catch { return []; } };   // round 21: staged temporaries live in session-answers/.staging only
 // run `mutate` right after the CLI-side link (between "check+publish" and the post-publication check): the delivery/binding moves while the answer is being published
 function afterLink(af, mutate, fn) { let done = false; const real = BL._setDirSyncForTest((d) => { if (!done && d === dirname(af)) { done = true; mutate(); } return real(d); }); try { return fn(); } finally { BL._setDirSyncForTest(real); } }
 const holdLock = (name, ms) => {

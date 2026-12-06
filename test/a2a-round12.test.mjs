@@ -221,7 +221,7 @@ await t('R12-S3: the quarantine copy names the cycle that moved it (.stale-<ts>-
   const key = st.ensureDelivery({ msgId, pubkey: pk, project: proj, ...D }).rec.key; const rec = st.getDelivery(key);
   writeFileSync(af, JSON.stringify({ text: 'old', owner: 'sid-OLD', epoch: 1 }));
   assert.equal(st.healWindow({ msgId, pubkey: pk, project: proj }), true, 'the previous owner\'s answer is quarantined by the worker heal (round 16)');
-  const copy = readdirSync(dirname(af)).find((n) => n.includes('.stale-')); assert.ok(copy && copy.endsWith(`.${rec.inc.slice(0, 8)}-g${rec.gen}`), copy);
+  const copy = readdirSync(join(dirname(af), '.quarantine')).find((n) => n.includes('.stale-')); assert.ok(copy && copy.endsWith(`.${rec.inc.slice(0, 8)}-g${rec.gen}`), copy);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

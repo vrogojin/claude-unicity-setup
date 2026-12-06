@@ -86,7 +86,7 @@ const observedFor = (rec, over = {}) => ({ owner: OWNER, epoch: 1, fence: BL.fen
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const publish = (P, id, st, observed, text, waitMs = 0) => BL.publishSessionAnswer(st, { project: P.project, msgId: id, pubkey: P.selfHex, observed, answer: ans(text), waitMs });
 const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
-const temps = (af) => readdirSync(dirname(af)).filter((n) => n.startsWith('.tmp.'));
+const temps = (af) => { try { return readdirSync(join(dirname(af), '.staging')); } catch { return []; } };   // round 21: staged temporaries live in session-answers/.staging only
 // run `mutate` right after the CLI-side link (between "check+publish" and the post-publication check): the delivery/binding moves while the answer is being published
 function afterLink(af, mutate, fn) { let done = false; const real = BL._setDirSyncForTest((d) => { if (!done && d === dirname(af)) { done = true; mutate(); } return real(d); }); try { return fn(); } finally { BL._setDirSyncForTest(real); } }
 const holdLock = (name, ms) => {
@@ -151,7 +151,7 @@ async function staleCase(P, n, mutate, newObserved) {
   const obs2 = newObserved(st.getDelivery(key));
   assert.equal(publish(P, id, st, obs2, 'NEW', 0).status, 'busy', 'the stale occupant blocks the create-once link until the worker clears it (CLI: exit 5, nothing recorded)');
   assert.equal(ad.healIfStale(id), true, 'the worker (both locks) quarantines it');
-  assert.ok(readdirSync(dirname(af)).some((x) => x.startsWith(`${id}.json.stale-`)), 'kept as a .stale copy');
+  assert.ok(readdirSync(join(dirname(af), '.quarantine')).some((x) => x.startsWith(`${id}.json.stale-`)), 'kept as a .stale copy (quarantine directory)');
   const r2 = publish(P, id, st, obs2, 'NEW-owner-answer'); assert.equal(r2.status, 'published', JSON.stringify(r2));
   const res = await ad.awaitAnswer({ msgId: id, timeoutMs: 3000 }); ad.close(); assert.equal(res.status, 'completed'); assert.equal(res.text, 'NEW-owner-answer', 'only the new answer is relayed');
 }
@@ -228,7 +228,7 @@ await t('R17-e: a terminal inbox (ambiguous) refuses the reply; nothing is writt
 console.log('== (f) crash between publish and consumption ==');
 await t('R17-f: an answer published while the worker is down is consumed after restart (fresh adapter: reconcile + wait), a stray staged temp is ignored', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 60);
-  writeFileSync(join(dirname(af), `.tmp.999.${'a'.repeat(12)}`), '{"text":"partial');   // a publisher crashed after staging: never at the answer path
+  mkdirSync(join(dirname(af), '.staging'), { recursive: true }); writeFileSync(join(dirname(af), '.staging', `${id}.json.999.${'a'.repeat(12)}`), '{"text":"partial');   // a publisher crashed after staging: never at the answer path
   assert.equal(publish(P, id, st, observedFor(st.getDelivery(key)), 'survives-crash').status, 'published');
   const ad = adapterFor(P); const rc = ad.reconcile({ msgId: id }); assert.deepEqual([rc.found, rc.completed, rc.text], [true, true, 'survives-crash']);
   const res = await ad.awaitAnswer({ msgId: id, timeoutMs: 2000 }); ad.close(); assert.equal(res.text, 'survives-crash');

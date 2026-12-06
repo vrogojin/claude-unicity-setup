@@ -81,7 +81,7 @@ const observedFor = (rec, over = {}) => ({ owner: OWNER, epoch: 1, fence: BL.fen
 const ans = (text) => ({ text, repliedAt: iso(), readAt: null, via: 'reply' });
 const publish = (P, id, st, observed, text, waitMs = 0) => BL.publishSessionAnswer(st, { project: P.project, msgId: id, pubkey: P.selfHex, observed, answer: ans(text), waitMs });
 const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
-const temps = (af) => readdirSync(dirname(af)).filter((n) => n.startsWith('.tmp.'));
+const temps = (af) => { try { return readdirSync(join(dirname(af), '.staging')); } catch { return []; } };   // round 21: staged temporaries live in session-answers/.staging only
 // run `mutate` right after the CLI-side link (between "check+publish" and the post-publication check): the delivery/binding moves while the answer is being published
 function afterLink(af, mutate, fn) { let done = false; const real = BL._setDirSyncForTest((d) => { if (!done && d === dirname(af)) { done = true; mutate(); } return real(d); }); try { return fn(); } finally { BL._setDirSyncForTest(real); } }
 const holdLock = (name, ms) => {
@@ -132,46 +132,25 @@ await t('R19-1: real CLI: unknown inbox state right after the link -> exit 6', (
   assert.equal(r.status, 6, `${r.status}: ${r.stderr}`);
 });
 
-console.log('== 2. the debris sweep cannot take a live publisher\'s staged file ==');
-const LIVE_START = Math.round(Date.now() - process.uptime() * 1000);   // this process's real start token (the sweep compares it with the pid's start time)
+console.log('== 2. staged files live in session-answers/.staging (round 21 design; the age/liveness sweep tests moved to test/a2a-round22.test.mjs) ==');
 const deadPid = () => spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' }).stdout.trim();
-await t('R19-2: staged names carry message id + writer pid + start token (new API: parseTmpName)', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 210); let seen = [];
-  afterLink(af, () => { seen = temps(af); }, () => publish(P, id, st, observedFor(st.getDelivery(key)), 'x'));
-  assert.equal(seen.length, 1, 'one staged file during the link'); assert.match(seen[0], new RegExp(`^\\.tmp\\.${id}\\.${ME}\\.\\d+\\.[0-9a-f]+$`));
-  const pn = BL.parseTmpName(seen[0]); assert.ok(pn, seen[0]); assert.equal(pn.base, id); assert.equal(pn.pid, ME);
-});
-await t('R19-2 (adapted for round 21: AGE ONLY, no liveness): a young staged file survives a tiny TTL (floor) whatever its writer; an old one goes after the floor', () => {
-  reset(); const P = mkWorkerProject(); const { id, af } = ready(P, 211); const dir = dirname(af); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '1';
-  try {
-    const age = (f, ms) => { const d = new Date(Date.now() - ms); fs.utimesSync(f, d, d); };
-    const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; const dead = `.tmp.${id}.${deadPid()}.123.cccc`;
-    for (const f of [live, dead]) { wf(join(dir, f), 'answer text'); age(join(dir, f), 30000); }
-    assert.equal(BL.sweepDebris(dir), 0, 'young files are kept even for a dead writer (no liveness check)'); assert.deepEqual(temps(af).sort(), [live, dead].sort());
-    age(join(dir, live), 700000); assert.equal(BL.sweepDebris(dir), 1); assert.deepEqual(temps(af), [dead]);
-  } finally { if (prev === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prev; }
-});
-await t('R19-2: a sweep running between stage and link cannot fail the publisher', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 212); const rec = st.getDelivery(key); const prev = process.env.A2A_ANSWER_DEBRIS_TTL_MS; process.env.A2A_ANSWER_DEBRIS_TTL_MS = '0';
-  const realLink = fs.linkSync; let swept = 0;
-  fs.linkSync = function (a, b) { if (!swept && /session-answers/.test(String(b))) { swept++; const d = new Date(Date.now() - 60000); for (const n of temps(af)) fs.utimesSync(join(dirname(af), n), d, d); BL.sweepDebris(dirname(af)); } return realLink.apply(this, arguments); }; syncBuiltinESMExports();
-  try { const r = publish(P, id, st, observedFor(rec), 'survives'); assert.equal(r.status, 'published', JSON.stringify(r)); assert.equal(json(af).text, 'survives'); }
-  finally { fs.linkSync = realLink; syncBuiltinESMExports(); if (prev === undefined) delete process.env.A2A_ANSWER_DEBRIS_TTL_MS; else process.env.A2A_ANSWER_DEBRIS_TTL_MS = prev; }
+await t('R19-2 (adapted for round 21): the staged file lives in .staging (never in the answers root) and its name carries message id + writer pid', () => {
+  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 210); let seen = []; let root = [];
+  afterLink(af, () => { seen = temps(af); root = readdirSync(dirname(af)).filter((n) => n !== '.staging' && n !== basename(af)); }, () => publish(P, id, st, observedFor(st.getDelivery(key)), 'x'));
+  assert.equal(seen.length, 1, 'one staged file during the link'); assert.match(seen[0], new RegExp(`^${id}\\.json\\.${ME}\\.[0-9a-f]{12}$`)); assert.deepEqual(root, [], 'nothing staged in the answers root');
+  assert.deepEqual(temps(af), [], 'the staged file is removed after the link');
 });
 
-console.log('== 3. prune removes the message\'s own files, then relies on sweepDebris ==');
-await t('R19-3: 25 quarantine copies + abandoned temps: prune removes ALL of them, then the record', () => {
+console.log('== 3. prune removes the message\'s canonical files; debris is left to the sweep ==');
+await t('R19-3 (adapted for round 21): prune removes prompt/answer/marker and the record; quarantine copies and staged files are NOT enumerated by prune (the debris sweep owns them)', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 220); const dir = dirname(af); const old = new Date(Date.now() - 20 * 86400000).toISOString();
   st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous');
-  for (let i = 0; i < 25; i++) wf(join(dir, `${basename(af)}.stale-${Date.now() - 1000 - i}-abcd.deadbeef-g1`), 'old answer');
-  const oldD = new Date(Date.now() - 7200000); for (let i = 0; i < 22; i++) { const f = join(dir, `.tmp.${id}.${deadPid()}.1.${String(i).padStart(4, '0')}`); wf(f, 'x'); fs.utimesSync(f, oldD, oldD); }   // aged temps: collected by sweepDebris
-  assert.equal(st.prune(7), 1); assert.equal(st.getDelivery(key), null); assert.deepEqual(readdirSync(dir).filter((n) => n.includes(id)), [], 'nothing of the message is left');
-});
-await t('R19-3: a live writer\'s young staged file is not touched by prune (and does not strand the others)', () => {
-  reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 221); const dir = dirname(af); const old = new Date(Date.now() - 20 * 86400000).toISOString();
-  st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous');
-  const live = `.tmp.${id}.${ME}.${LIVE_START}.aaaa`; wf(join(dir, live), 'x'); wf(join(dir, `${basename(af)}.stale-${Date.now()}-abcd`), 'old');
-  st.prune(7); assert.deepEqual(readdirSync(dir).filter((n) => n.includes(id)), [live]);
+  mkdirSync(join(dir, '.quarantine'), { recursive: true }); mkdirSync(join(dir, '.staging'), { recursive: true });
+  for (let i = 0; i < 25; i++) wf(join(dir, '.quarantine', `${basename(af)}.stale-${1765000000000 + i}-abcd.deadbeef-g1`), 'old answer');
+  for (let i = 0; i < 22; i++) wf(join(dir, '.staging', `${basename(af)}.${deadPid()}.${String(i).padStart(12, '0')}`), 'x');
+  wf(af, JSON.stringify({ tombstone: true })); wf(BL.closedMarkerOf(af), '{}');
+  assert.equal(st.prune(7), 1); assert.equal(st.getDelivery(key), null); assert.deepEqual(readdirSync(dir).filter((n) => n.includes(id)), [], 'no canonical file of the message is left');
+  assert.equal(readdirSync(join(dir, '.quarantine')).length, 25); assert.equal(readdirSync(join(dir, '.staging')).length, 22);
 });
 
 console.log('== 4. read-only store: every mutation primitive throws E_READONLY ==');

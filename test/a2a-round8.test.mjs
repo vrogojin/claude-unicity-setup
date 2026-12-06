@@ -43,8 +43,8 @@ await t('R8-1: a tombstone (with or without the marker) is cleared; a previous o
   { const proj = mkProject({ state: 'active', native_ref: 'sid-new' }); const msgId = MSG(3); st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); const af = answerFileOf(proj, msgId);
     writeFileSync(af, JSON.stringify({ text: 'OLD OWNER', owner: 'sid-old' })); writeFileSync(closedMarkerOf(af), '{}');
     const r = st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); assert.equal(r.status, 'restarted'); assert.equal(existsSync(af), false);
-    const copies = readdirSync(dirname(af)).filter((n) => n.includes('.stale-')); assert.equal(copies.length, 1, 'a quarantine copy exists');
-    assert.equal(JSON.parse(readFileSync(join(dirname(af), copies[0]), 'utf-8')).text, 'OLD OWNER'); assert.equal(existsSync(closedMarkerOf(af)), false); }
+    const copies = readdirSync(join(dirname(af), '.quarantine')).filter((n) => n.includes('.stale-')); assert.equal(copies.length, 1, 'a quarantine copy exists');
+    assert.equal(JSON.parse(readFileSync(join(dirname(af), '.quarantine', copies[0]), 'utf-8')).text, 'OLD OWNER'); assert.equal(existsSync(closedMarkerOf(af)), false); }
   { const proj = mkProject(); const msgId = MSG(4); st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D }); const af = answerFileOf(proj, msgId);
     writeFileSync(af, '{"text":"partial'); const r = st.ensureDelivery({ msgId, pubkey: PK, project: proj, ...D });
     assert.ok(existsSync(af), 'an unparseable file is never deleted'); assert.equal(r.status, 'dup'); }

@@ -414,7 +414,7 @@ await t('R4-4: answer publication is ONE locked step: a held answer lock blocks 
     const f = join(dirA, `${MSG(10 + i)}.json`); writeFileSync(f, JSON.stringify({ text: 'old', owner: 'native-A', epoch: 1 }));
     const outs = (await Promise.all([runChild('answer-child.mjs', [proj, f, 'native-B']), runChild('answer-child.mjs', [proj, f, 'native-B'])])).map((o) => JSON.parse(o).created);
     assert.deepEqual(outs.slice().sort(), [false, true], `round ${i}: exactly one winner`); assert.equal(JSON.parse(readFileSync(f, 'utf-8')).owner, 'native-B', 'the new owner\'s answer is in place');
-    assert.equal(readdirSync(dirA).filter((x) => x.startsWith(`${MSG(10 + i)}.json.stale-`)).length, 1, 'only the exact stale file was quarantined');
+    assert.equal(readdirSync(join(dirA, '.quarantine')).filter((x) => x.startsWith(`${MSG(10 + i)}.json.stale-`)).length, 1, 'only the exact stale file was quarantined');
   }
 });
 await t('R4-8: a RELEASED/revoked/corrupt binding never causes quarantine (only an owner mismatch against an ACTIVE binding does)', async () => {
@@ -435,7 +435,7 @@ await t('R4-7: a stale previous-owner answer never stops the window-close tombst
   const r = await ad.awaitAnswer({ msgId: MSG(1), timeoutMs: 150 });
   assert.equal(r.status, 'timeout', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
   assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 }), () => true), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
-  assert.ok(readdirSync(join(inboxRoot, 'session-answers')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator');
+  assert.ok(readdirSync(join(inboxRoot, 'session-answers', '.quarantine')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator (in the quarantine debris directory)');
 });
 
 console.log('== review round 5 ==');
