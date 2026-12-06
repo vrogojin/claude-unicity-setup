@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **Scoped single-reference MCP mode for a Codex Desktop pilot (hermetic tests only; Desktop behaviour unverified).** `a2a-mcp.mjs --scoped --ref R --peer K --state DIR [--thread T]`
+  (`lib/a2a-mcp-scoped.mjs`) exposes exactly `a2a_read` (the one bound message, fenced as UNTRUSTED PEER TEXT, read-only/repeatable) and `a2a_reply` (one answer, max 4000 characters, refused not
+  truncated, no `to`: only the bound message's sender, which must equal `--peer`). Every other reference gets the same fixed "no such message" before any disk access. No share/ack/list tools, no
+  resources/prompts, no identity/config/registry/env reads, no paths in output; strict launch-argument parsing. Answers go through the new shared `lib/a2a-session-answer.mjs`
+  (`recordSessionAnswer`), now also used by `a2a-session.mjs reply|ack` (behaviour unchanged). `fence` exported from `a2a-adapters/prompt.mjs`. Pilot kit with injector, config writer and probe client:
+  [`docs/kits/mcp-scoped-pilot/README.md`](docs/kits/mcp-scoped-pilot/README.md). Tests: `node test/a2a-mcp-scoped.test.mjs` (CI + macOS emulation).
 * **Harness-neutral A2A MCP server (hermetic tests only; non-Codex config shapes unverified against real binaries).** `lib/a2a-mcp.mjs` now serves `a2a_read/reply/ack` plus `a2a_share_upload|extract|fetch`
   (wrapping the real `a2a-share.mjs` CLI: same SSRF/size/hash/quarantine guards; project-only uploads, no credentials/URL/out-dir arguments). Caller authentication is pluggable
   (`lib/a2a-mcp-auth.mjs`): Codex turn metadata + nonce (unchanged), or a per-session launch binding (one-time nonce file consumed at startup, tied to the registered session record) for ACP/OpenCode/Goose/Gemini/Cline-style harnesses;

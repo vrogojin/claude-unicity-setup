@@ -44,6 +44,23 @@ They run the real CLI (`process.execPath lib/a2a-share.mjs ...`, argv array, no 
 
 Newline-delimited JSON-RPC 2.0. `initialize` answers the requested revision when it is one of `2025-06-18`, `2025-03-26`, `2024-11-05`, else the latest. Notifications (no `id`) are never answered and request methods sent as notifications are not executed; responses from the client are ignored; a batch array or non-object is `-32600`, unparsable JSON `-32700`, a line over 1 MiB is discarded while streaming (never buffered whole) and answered `-32600`, all with `id: null`; unknown methods `-32601`; unknown tools / non-object params `-32602`; tool failures are `isError` results. stdout carries protocol only and the server exits cleanly on EPIPE.
 
+## Scoped mode (single reference; Codex Desktop pilot)
+
+`node lib/a2a-mcp.mjs --scoped --ref <20..64 hex> --peer <64-hex | npub> --state </abs/disposable/root> [--thread <codex thread id>]` (`lib/a2a-mcp-scoped.mjs`). One process serves ONE message reference for ONE peer; both are fixed by the harness configuration that launches it, so the binding is the registered MCP entry itself (no strategy, no bind file, no registry).
+
+| Tool | Does |
+|---|---|
+| `a2a_read {ref}` | the bound message only, peer text fenced as UNTRUSTED PEER TEXT; read-only (never consumes, never writes; repeatable); `readOnlyHint: true` |
+| `a2a_reply {ref, text}` | ONE answer, max 4000 characters (over the cap is refused, never truncated); no `to`: the answer goes to the message's sender, which must equal `--peer` |
+
+* Any other `ref` (existing or not), a bound ref that is absent or ambiguous, or whose sender is not `--peer`, and (with `--thread`) a call whose `_meta["x-codex-turn-metadata"].thread_id` differs, all get the same fixed `no such message for this session (code 2)`. A wrong ref is rejected by a constant-time comparison before anything touches the disk; tool arguments never become paths.
+* Answers go through `lib/a2a-session-answer.mjs` (`recordSessionAnswer`), the same function `a2a-session.mjs reply|ack` uses: state window, reply-vs-ack, create-once answer file, tombstone, result codes 0 ok / 2 unknown / 3 closed or window ended / 4 already answered (shown as `(code N)`). The worker relays it as usual; this mode never sends.
+* No share/ack/list/send tools, no resources, no prompts. The process takes nothing from the environment and reads no identity, config, registry or bridge file: it touches `<state>/.claude/agent/a2a/inbox/` (read) and `.../session-answers/` (one create-once write). Outputs and errors carry no paths, keys or stack traces.
+* Launch arguments are parsed strictly (each option once, no positionals, values never start with `--`, `--ref` hex only, `--state` absolute and existing); anything else exits 2 without serving.
+* When the identity-model work (#93, `docs/a2a-identity-model.md` on `feat/a2a-session-identity-docs`) lands, `recordSessionAnswer` is the one place to switch to its cycle-stamped `publishSessionAnswer` (exit codes 1/5/6), and the scoped mode follows.
+
+Pilot runbook, binding/teardown and the list of unverified Desktop behaviour: [`docs/kits/mcp-scoped-pilot/README.md`](kits/mcp-scoped-pilot/README.md). Tests: `node test/a2a-mcp-scoped.test.mjs`.
+
 ## Config blocks (print-only)
 
 `bash .claude/hooks/a2a-wake.sh mcp-config <harness>`, `node lib/a2a-doctor.mjs --project . --mcp-config <harness>` or `node lib/a2a-mcp.mjs config <harness> --project .` print the block for `codex|opencode|goose|gemini|cline|generic`. Nothing edits a user configuration. The Cline block auto-approves only `a2a_read`, `a2a_reply`, `a2a_ack` and `a2a_share_extract`; the Codex block's `default_tools_approval_mode = "approve"` covers every a2a tool (Codex has no per-tool switch we rely on), which is why public uploads and bare-link fetches are operator opt-ins. `a2a-mcp.mjs bind --project . --harness H --session-key K` prints the `A2A_MCP_BIND_FILE` env for the launcher. Shapes follow each harness's documented MCP format but only Codex's is exercised by a real binary elsewhere; the others are UNVERIFIED against real OpenCode/Goose/Gemini/Cline here (tests drive the server over real stdio as a generic client).
