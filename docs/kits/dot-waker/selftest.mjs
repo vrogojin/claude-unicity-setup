@@ -15,7 +15,7 @@ const cb = http.createServer((req, res) => { const parts = []; req.on('data', (d
   if (b.type === 'verification') { const answer = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ challenge: b.challenge })); }; return req.url === '/hookslow' ? setTimeout(answer, 600) : answer(); }
   const forced = cbQueue.length ? cbQueue.shift() : 202; res.writeHead(forced); res.end(); }); });
 await new Promise((r) => cb.listen(0, '127.0.0.1', r)); const cbUrl = `http://127.0.0.1:${cb.address().port}/hook`;
-const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const g = spawn(process.execPath, [gw, 'serve', '--state', st, '--public-port', String(PUB), '--admin-port', String(ADM), '--allow-http-callback', '--allow-private-callback', '--allow-callback-port', '--min-ttl-ms', '100', '--verify-per-min', '100'], { stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => g.stdout.once('data', r));
 const token = readFileSync(join(st, 'path.token'), 'utf-8').trim(); const admin = readFileSync(join(st, 'admin.secret'), 'utf-8').trim();
 let n = 1; const mcp = async (method, params, path = `/mcp/${token}`) => { const r = await fetch(`http://127.0.0.1:${PUB}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: n++, method, params }) }); return { status: r.status, j: r.status === 200 ? await r.json() : null }; };
@@ -64,14 +64,21 @@ const e4 = await emit1(); check('413 is never retried and keeps the subscription
 
 const nBefore = (await adm('GET', '/status')).j.subscriptions.length; const subId = sub.j.result.id; const unsub = (extra, args = {}, name = 'kit.pointer') => mcp('events/unsubscribe', { name, arguments: args, delivery: { url: cbUrl, ...(extra.secret ? { secret: extra.secret } : {}) }, ...(extra.id ? { id: extra.id } : {}) });
 const uNo = await unsub({ secret }, { other: 1 });
-check('unsubscribe with non-matching arguments errors and removes nothing', uNo.j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
-check('unsubscribe validates arguments and event name', (await unsub({ secret }, [1])).j.error?.code === -32602 && (await unsub({ secret }, {}, 'nope')).j.error?.code === -32602);
+const nSubs = async () => (await adm('GET', '/status')).j.subscriptions.length;
+check('unsubscribe of non-matching arguments is idempotent success {} and removes nothing', JSON.stringify(uNo.j.result) === '{}' && !uNo.j.error && await nSubs() === nBefore);
+check('unsubscribe validates arguments and event name like subscribe (-32602)', (await unsub({ secret }, [1])).j.error?.code === -32602 && (await unsub({ secret }, {}, 'nope')).j.error?.code === -32602);
 check('subscribe validates arguments like unsubscribe', (await mcp('events/subscribe', { name: 'kit.pointer', arguments: [1], delivery: { mode: 'webhook', url: cbUrl, secret } })).j.error?.code === -32602);
-check('unsubscribe without secret or id is refused', (await unsub({})).j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
-check('unsubscribe with a wrong secret or wrong id is refused and removes nothing', (await unsub({ secret: secret1 })).j.error?.code === -32602 && (await unsub({ id: 'sub_wrong' })).j.error?.code === -32602 && (await adm('GET', '/status')).j.subscriptions.length === nBefore);
-check('unsubscribe with the matching secret removes the subscription', !(await unsub({ secret })).j.error && (await adm('GET', '/status')).j.subscriptions.length === 0);
-check('repeat unsubscribe of an unknown subscription is a clear error, not {}', (await unsub({ secret })).j.error?.code === -32602);
-const subC = await subscribeA(secret); check('unsubscribe with the matching subscription id works', !!subC.j.result?.id && !(await unsub({ id: subC.j.result.id })).j.error && (await adm('GET', '/status')).j.subscriptions.length === 0);
+const uWrong = [await unsub({ secret: secret1 }), await unsub({ id: 'sub_wrong' }), await unsub({ secret, id: 'sub_wrong' })];
+check('wrong credential: same {} success as a real unsubscribe, removes nothing (no oracle)', uWrong.every((x) => JSON.stringify(x.j.result) === '{}' && !x.j.error) && await nSubs() === nBefore);
+const uUnknown = await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl + 'never-subscribed', secret } });
+check('unknown subscription: identical success shape', JSON.stringify(uUnknown.j.result) === JSON.stringify(uWrong[0].j.result) && !uUnknown.j.error);
+const uOk = await unsub({ secret });
+check('matching credential (secret) removes the subscription', JSON.stringify(uOk.j.result) === '{}' && await nSubs() === 0);
+check('repeat unsubscribe is a no-op success', JSON.stringify((await unsub({ secret })).j.result) === '{}' && JSON.stringify((await unsub({ secret })).j.result) === '{}' && await nSubs() === 0);
+const subC = await subscribeA(secret); check('matching subscription id removes it', !!subC.j.result?.id && JSON.stringify((await unsub({ id: subC.j.result.id })).j.result) === '{}' && await nSubs() === 0);
+const subD = await subscribeA(secret); check('official shape (no secret, no id; authorized by the MCP connection) removes by name+arguments+url', !!subD.j.result?.id && JSON.stringify((await unsub({})).j.result) === '{}' && await nSubs() === 0);
+const subE = await subscribeA(secret); const refr = await subscribeA(secret);
+check('refresh keeps the same id; unsubscribe after refresh removes it; resubscribe after unsubscribe works', refr.j.result?.id === subE.j.result?.id && JSON.stringify((await unsub({ secret })).j.result) === '{}' && await nSubs() === 0 && !!(await subscribeA(secret)).j.result?.id && (await unsub({})) && await nSubs() === 0);
 
 // expiry: a 1 s subscription (selftest-only --min-ttl-ms 100), then no delivery
 const subB = await mcp('events/subscribe', { name: 'kit.pointer', arguments: {}, delivery: { mode: 'webhook', url: cbUrl + 'B', secret }, ttlMs: 1000 });
@@ -93,6 +100,13 @@ const slowUrl = cbUrl + 'slow'; const subSlow = (sec) => mcp('events/subscribe',
 check('subscribe slow-verifying callback (setup for the 410 race)', !!(await subSlow(secret)).j.result?.id);
 const refreshing = subSlow(secret); await sleep(200); cbQueue.push(410); const e8 = await emit1(); const refreshed = await refreshing;
 check('refresh racing a 410 does not report success for the dropped subscription', e8.delivered === 0 && !!refreshed.j.error && !refreshed.j.result && !(await adm('GET', '/status')).j.subscriptions.some((x) => x.callbackHost && Date.parse(x.refreshBefore) > Date.now()));
+const uSlow = (extra = {}) => mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: slowUrl, ...extra } });
+check('unsubscribe after a 410 drop is a no-op success', JSON.stringify((await uSlow({ secret })).j.result) === '{}');
+const uExp = await mcp('events/unsubscribe', { name: 'kit.pointer', arguments: {}, delivery: { url: cbUrl + 'B', secret } });
+check('unsubscribe of an expired subscription returns the same {} success', JSON.stringify(uExp.j.result) === '{}' && !uExp.j.error);
+check('re-subscribe for the unsubscribe-vs-refresh race', !!(await subSlow(secret)).j.result?.id);
+const refreshing2 = subSlow(secret); await sleep(200); const uRace = await uSlow({ secret }); const refreshed2 = await refreshing2;
+check('unsubscribe racing a refresh succeeds with {}; the refresh reports the loss, not success', JSON.stringify(uRace.j.result) === '{}' && !!refreshed2.j.error && !refreshed2.j.result && !(await adm('GET', '/status')).j.subscriptions.some((x) => x.callbackHost && Date.parse(x.refreshBefore) > Date.now() && x.name));
 
 // ledger/pointer storage minimisation
 const led = readFileSync(join(st, 'ledger.jsonl'), 'utf-8') + readFileSync(join(st, 'pointers.json'), 'utf-8');

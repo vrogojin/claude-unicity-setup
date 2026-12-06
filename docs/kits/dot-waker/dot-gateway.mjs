@@ -16,7 +16,7 @@
 //   node dot-gateway.mjs status [--admin-port 8788] [--state DIR]
 //   node dot-gateway.mjs report [--state DIR]
 // DIR defaults to ~/.local/state/dot-waker (mode 0700, files 0600; it holds whsec_ secrets and the path token: keep it out of git).
-// SELF-TEST-ONLY flags (never in production): --allow-http-callback, --allow-private-callback, --allow-callback-port (lifts the https-port-443-only rule), --retry-base-ms N, --req-deadline-ms N, --min-ttl-ms N.
+// SELF-TEST-ONLY flags (never in production): --allow-http-callback, --allow-private-callback, --allow-callback-port (lifts the https-port-443-only rule), --retry-base-ms N, --req-deadline-ms N, --min-ttl-ms N, --verify-per-min N (default 10).
 //
 // Callback policy (MCP Events page): https only; host resolved at connect time and every address must be public (IPv4/IPv6, incl. mapped,
 // metadata, loopback, link-local); we connect to the checked IP (no re-resolve); redirects are never followed; same rules for verification.
@@ -42,7 +42,7 @@ const EVENT = 'kit.pointer'; const PROTOCOLS = ['2025-03-26', '2025-06-18', '202
 const MAX_BODY = 64 * 1024; const MAX_SUBS = 5; const DEFAULT_TTL = 24 * 3600e3; const MAX_TTL = 7 * 24 * 3600e3;
 const MIN_TTL = Number(opt['--min-ttl-ms'] || 60e3);
 const MAX_ATTEMPTS = 3; const RETRY_BASE_MS = Number(opt['--retry-base-ms'] || 1000);
-const MAX_SUBSCRIBE_PER_BATCH = 2; const MAX_VERIFY_INFLIGHT = 2; const MAX_VERIFY_PER_MIN = 10; const REQ_TIMEOUT_MS = 15000;
+const MAX_SUBSCRIBE_PER_BATCH = 2; const MAX_VERIFY_INFLIGHT = 2; const MAX_VERIFY_PER_MIN = Number(opt["--verify-per-min"] || 10); const REQ_TIMEOUT_MS = 15000;
 const REQ_DEADLINE_MS = Number(opt['--req-deadline-ms'] || 15000); const MAX_RESP_BYTES = 4096; // fixed overall deadline per outbound request + response cap (an idle timeout alone is defeated by a slow drip)
 const now = () => new Date().toISOString();
 const rid = (n = 12) => randomBytes(n).toString('hex');
@@ -170,16 +170,22 @@ async function subscribe(params) {
   saveSubs(); record({ type: s.refreshes ? 'subscription_refreshed' : 'subscribed', subscription: s.id, callbackHost: u.host, refreshBefore, requestedTtlMs: params.ttlMs ?? 'default' });
   return { result: { resultType: 'complete', id: s.id, refreshBefore, cursor: null, truncated: false } };
 }
-// Unsubscribe matches on the same key as subscribe (event name + arguments + callback URL) AND requires proof of ownership: a constant-time match
-// on the subscription's delivery secret (params.delivery.secret) or its subscription id (params.id). Unknown or mismatching => explicit error, never `{}`.
+// events/unsubscribe, per the official MCP Events page: "Handle events/unsubscribe using the original event name, arguments, and callback URL",
+// "Stop sending events for the matching subscription and return an empty result" (result: {}), "Make unsubscribe idempotent and authorize it against
+// the connected account." The documented request carries no secret: authorization is the authenticated MCP connection. So: arguments are validated
+// exactly like subscribe (malformed => -32602); everything else returns {} with identical shape and no existence oracle. A subscription is removed only
+// when name + arguments + callback URL match; if the caller ALSO presents a credential (delivery.secret or id, optional extras), it must match in
+// constant time or nothing is removed. Unknown, already-removed, expired or mismatching: same {} success, nothing revealed.
 function unsubscribe(params) {
   const v = parseSubParams(params, false); if (v.error) return v;
   const proofSecret = params.delivery?.secret; const proofId = params.id;
-  if (typeof proofSecret !== 'string' && typeof proofId !== 'string') return { error: { code: -32602, message: 'unsubscribe requires delivery.secret or id of the subscription' } };
-  const s = subs.find((x) => x.key === v.key && ((typeof proofSecret === 'string' && safeEq(proofSecret, x.secret)) || (typeof proofId === 'string' && safeEq(proofId, x.id))));
-  if (!s) { record({ type: 'unsubscribe_refused' }); return { error: { code: -32602, message: 'no matching subscription (check arguments, delivery.url and secret or id)' } }; }
-  subs = subs.filter((x) => x !== s); saveSubs();
-  record({ type: 'unsubscribed', subscription: s.id, removed: 1 }); return { result: {} };
+  const s = subs.find((x) => x.key === v.key);
+  let cred = true;
+  if (s && typeof proofSecret === 'string') cred = safeEq(proofSecret, s.secret);
+  if (s && cred && typeof proofId === 'string') cred = safeEq(proofId, s.id);
+  if (s && cred) { subs = subs.filter((x) => x !== s); saveSubs(); record({ type: 'unsubscribed', subscription: s.id, removed: 1 }); }
+  else record({ type: 'unsubscribe_noop' }); // ledger does not say whether it existed
+  return { result: {} };
 }
 
 async function rpc(m, reqInfo) {

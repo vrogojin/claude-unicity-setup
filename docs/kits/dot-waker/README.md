@@ -2,7 +2,7 @@
 
 Helpers for `docs/a2a-dot-waker.md`. Nothing here is imported by `lib/`; the A2A core and local adapters work without it.
 
-* `dot-gateway.mjs`: loopback-only MCP server plus MCP Events emitter (Standard Webhooks signing), adapted from the kit in pending draft PR #91 (`docs/kits/desktop-dots`, not on main yet). Canary use: canned content only, never a Nostr identity. Commands: `serve | emit | status | report`. Callback SSRF policy, bounded retries, abuse caps (port 443 only, no userinfo, secret-or-id required to unsubscribe, 15 s overall request deadline, 4 KB response cap, 1000 ms retry base) and ledger minimisation are described in the guide, section 4. It does not retry beyond 3 attempts and has no durable queue.
+* `dot-gateway.mjs`: loopback-only MCP server plus MCP Events emitter (Standard Webhooks signing), adapted from the kit in pending draft PR #91 (`docs/kits/desktop-dots`, not on main yet). Canary use: canned content only, never a Nostr identity. Commands: `serve | emit | status | report`. Callback SSRF policy, bounded retries, abuse caps (port 443 only, no userinfo, idempotent `events/unsubscribe` (always `{}`, no existence oracle; optional secret/id must match or nothing is removed), 15 s overall request deadline, 4 KB response cap, 1000 ms retry base) and ledger minimisation are described in the guide, section 4. It does not retry beyond 3 attempts and has no durable queue.
 * `ssrf.mjs`: the callback-address policy (public addresses only, IPv4 and IPv6).
 * `preflight.sh`: read-only host check (`--offline` skips its single HEAD request to api.openai.com). Never prints secrets.
 * `selftest.mjs`: hermetic test (fake ChatGPT plus callback on 127.0.0.1): `node docs/kits/dot-waker/selftest.mjs`.
