@@ -164,7 +164,7 @@ console.log('== 2. a large answers root never hides debris ==');
 await t('R22-2: 3000 canonical answers sorting before the debris: the staged file and the quarantine copy are still collected (the sweep lists only the debris dirs)', () => {
   reset(); const P = mkWorkerProject(); const { af } = ready(P, 10); const dir = dirname(af);
   for (let i = 0; i < 3000; i++) wf(join(dir, `${'0'.repeat(56)}${i.toString(16).padStart(8, '0')}.json`), '{"text":"x"}');
-  mkdirSync(sdir(af), { recursive: true }); mkdirSync(qdir(af), { recursive: true }); wf(join(sdir(af), 'zz.1.aaaaaaaaaaaa'), 'staged'); wf(join(qdir(af), `${'f'.repeat(64)}.json.stale-1-abcd`), 'q');
+  mkdirSync(sdir(af), { recursive: true, mode: 0o700 }); mkdirSync(qdir(af), { recursive: true, mode: 0o700 }); wf(join(sdir(af), 'zz.1.aaaaaaaaaaaa'), 'staged'); wf(join(qdir(af), `${'f'.repeat(64)}.json.stale-1-abcd`), 'q');
   const { c, opts } = clocks(); const listed = []; const sw = new BL.DebrisSweeper({ ...opts, list: (d, max) => { listed.push(d); return BL.listDirCapped(d, max); } });
   const dirs = BL.debrisDirsOf(dir, null);
   assert.equal(sw.sweep(dirs), 0, 'first sighting only'); c.mono += TTL; assert.equal(sw.sweep(dirs), 2, 'both collected after the TTL');
@@ -174,7 +174,7 @@ await t('R22-2: 3000 canonical answers sorting before the debris: the staged fil
 
 console.log('== 3. wall-clock steps never delete a live staged file ==');
 await t('R22-3: forward (+48 h) and backward (-48 h) wall steps, and a backdated mtime, never remove a staged file before TTL of MONOTONIC observation', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 20); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true });
+  reset(); const P = mkWorkerProject(); const { af } = ready(P, 20); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   const { c, opts } = clocks(); const sw = new BL.DebrisSweeper(opts); sw.sweep(dirs);   // the worker has been running (its first sweep is behind it)
   const live = join(sdir(af), 'live.1.aaaaaaaaaaaa'); wf(live, 'answer'); const back = join(sdir(af), 'backdated.1.bbbbbbbbbbbb'); wf(back, 'answer'); age(back, 5 * 86400000);
   const firstSeen = c.mono + 60000;   // the first sweep below is the first sighting
@@ -182,17 +182,17 @@ await t('R22-3: forward (+48 h) and backward (-48 h) wall steps, and a backdated
   c.mono = firstSeen + TTL - 1; assert.equal(sw.sweep(dirs), 0, 'one ms short of the TTL'); c.mono += 1; assert.equal(sw.sweep(dirs), 2, 'removed exactly at the TTL of observation');
 });
 await t('R22-3: a re-touched or replaced file restarts its observation clock', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 21); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true });
+  reset(); const P = mkWorkerProject(); const { af } = ready(P, 21); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   const { c, opts } = clocks(); const sw = new BL.DebrisSweeper(opts); const f = join(sdir(af), 'x.1.cccccccccccc'); wf(f, 'one');
   sw.sweep(dirs); c.mono += TTL - 1000; wf(f, 'replaced!'); assert.equal(sw.sweep(dirs), 0); c.mono += 1000; assert.equal(sw.sweep(dirs), 0, 'clock restarted at the change'); c.mono += TTL; assert.equal(sw.sweep(dirs), 1);
 });
 
 console.log('== 4. restart behaviour ==');
 await t('R22-4: a restarted worker (empty map) needs two sweeps TTL apart; a file that pre-dates its first sweep and is > 24 h old by mtime goes on the second sweep', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 30); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true });
+  reset(); const P = mkWorkerProject(); const { af } = ready(P, 30); const dirs = BL.debrisDirsOf(dirname(af), null); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   const young = join(sdir(af), 'young.1.dddddddddddd'); wf(young, 'a');
   const k1 = clocks(); const w1 = new BL.DebrisSweeper(k1.opts); w1.sweep(dirs); k1.c.mono += TTL - 1; assert.equal(w1.sweep(dirs), 0, 'observed for TTL-1 by the old worker');
-  const old = join(qdir(af), 'old.json.stale-1-abcd'); mkdirSync(qdir(af), { recursive: true }); wf(old, 'b'); age(old, 25 * 3600000);   // e.g. left by an earlier run
+  const old = join(sdir(af), 'old.1.eeeeeeeeeeee'); wf(old, 'b'); age(old, 25 * 3600000);   // e.g. left by an earlier run (round 22: the 24 h rule applies to .staging only)
   const k2 = clocks(); const w2 = new BL.DebrisSweeper(k2.opts);   // restart: observations are lost
   assert.equal(w2.sweep(dirs), 0, 'first sweep after restart removes nothing'); k2.c.mono += 60000; assert.equal(w2.sweep(dirs), 1, 'the > 24 h pre-existing file goes on the second sweep');
   assert.ok(existsSync(young) && !existsSync(old)); k2.c.mono += TTL; assert.equal(w2.sweep(dirs), 1); assert.equal(existsSync(young), false);
@@ -246,7 +246,7 @@ await t('R22-6: .tmp.operator-notes / notes.json.stale-1-backup in the root surv
 
 console.log('== 7. bounded cost; never from the poll path ==');
 await t('R22-7: the listing is requested with at most 500 entries per dir (opendir, no full readdir) and at most 50 removals happen per sweep', () => {
-  reset(); const P = mkWorkerProject(); const { af } = ready(P, 60); mkdirSync(sdir(af), { recursive: true });
+  reset(); const P = mkWorkerProject(); const { af } = ready(P, 60); mkdirSync(sdir(af), { recursive: true, mode: 0o700 });
   for (let i = 0; i < 1200; i++) wf(join(sdir(af), `f.1.${i.toString(16).padStart(12, '0')}`), 'x');
   const { c, opts } = clocks(); const asked = []; let got = 0; const sw = new BL.DebrisSweeper({ ...opts, list: (d, max) => { asked.push(max); const r = BL.listDirCapped(d, max); got = Math.max(got, r.length); return r; } });
   const rd = fs.readdirSync; let full = 0; fs.readdirSync = function () { full++; return rd.apply(this, arguments); }; syncBuiltinESMExports();
@@ -279,7 +279,7 @@ console.log('== docs / deleted machinery ==');
 await t('R22-9: docs describe round 21; contradicting statements and the old name-pattern/age machinery are gone', () => {
   const d = readFileSync(join(REPO, 'docs/a2a-identity-model.md'), 'utf-8'); assert.match(d, /## Review round 21/); assert.match(d, /\.staging/); assert.match(d, /\.quarantine/); assert.match(d, /monotonic/i);
   assert.doesNotMatch(d, /no clock-step misjudgement/); assert.doesNotMatch(d, /adapter\.deliveryCycle/);
-  const ch = readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'); const top = ch.split('\n* ')[1] || ''; assert.match(top, /review round 21/i); assert.match(top, /\.staging/);
+  const ch = readFileSync(join(REPO, 'CHANGELOG.md'), 'utf-8'); const top = ch.split('\n* ').find((e) => /review round 21 - debris redesign/i.test(e)) || ''; assert.match(top, /review round 21/i); assert.match(top, /\.staging/);   /* round 22: no longer the top entry */
   assert.match(readFileSync(join(REPO, 'docs/a2a-bridge.md'), 'utf-8'), /\.staging/);
   const src = readFileSync(join(REPO, 'lib/a2a-bridge-lib.mjs'), 'utf-8');
   for (const nm of ['parseTmpName', 'TMP_FLOOR_MS', 'sweepDebris']) assert.equal(BL[nm], undefined, nm);

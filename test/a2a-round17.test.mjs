@@ -228,7 +228,7 @@ await t('R17-e: a terminal inbox (ambiguous) refuses the reply; nothing is writt
 console.log('== (f) crash between publish and consumption ==');
 await t('R17-f: an answer published while the worker is down is consumed after restart (fresh adapter: reconcile + wait), a stray staged temp is ignored', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 60);
-  mkdirSync(join(dirname(af), '.staging'), { recursive: true }); writeFileSync(join(dirname(af), '.staging', `${id}.json.999.${'a'.repeat(12)}`), '{"text":"partial');   // a publisher crashed after staging: never at the answer path
+  mkdirSync(join(dirname(af), '.staging'), { recursive: true, mode: 0o700 }); writeFileSync(join(dirname(af), '.staging', `${id}.json.999.${'a'.repeat(12)}`), '{"text":"partial');   // a publisher crashed after staging: never at the answer path
   assert.equal(publish(P, id, st, observedFor(st.getDelivery(key)), 'survives-crash').status, 'published');
   const ad = adapterFor(P); const rc = ad.reconcile({ msgId: id }); assert.deepEqual([rc.found, rc.completed, rc.text], [true, true, 'survives-crash']);
   const res = await ad.awaitAnswer({ msgId: id, timeoutMs: 2000 }); ad.close(); assert.equal(res.text, 'survives-crash');
