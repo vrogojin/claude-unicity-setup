@@ -70,12 +70,19 @@ if you need the id):
 | `unknown (no app server reachable)` | No socket and no working proxy | Start Desktop, or pass `--codex` |
 | `thread not found` | Wrong id, or a different `CODEX_HOME` | Fix the id or `--codex-home` |
 
-## Step 3: guarded queue-test (socket or proxy only, one write per sample)
+## Step 3: guarded queue-test (one write per sample)
+
+**Primary path for the Windows Store Desktop: `--transport bundled-cli --codex "<path of the Store-bundled codex.exe>"`.** The write is the bundled binary's own
+`codex.exe queue --thread <uuid> --message <pointer>` (argv array, never a shell, never `--resume`/`--remote`/`--no-daemon`, inherited environment). The binary's
+`--version` is recorded in the evidence row (`binaryVersion`). The kit observes the thread through the control socket/proxy if one answers; if none does the run
+is **blind** (allowed for `--state loaded|busy` only): each sample reports `unknown`, never "not started", and you confirm in the Desktop window. `--state unloaded`
+and `app-closed` stay refused unless the same-run probe (or a fresh saved one) shows a Desktop-attached server holds the thread. Unverified, open questions:
+the receipt format the binary prints, its behaviour on an unloaded thread, and back-to-back queueing. `socket`/`proxy` remain for builds whose Desktop exposes a control socket.
 
 Set up the state you want to measure, then run:
 
 ```
-node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport socket|proxy --state loaded|busy|unloaded|app-closed --codex "<codex path>" --count 5 --interval-sec 30 --accept-version <codex version reported by probe>
+node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport bundled-cli|socket|proxy --state loaded|busy|unloaded|app-closed --codex "<codex path>" --count 5 --interval-sec 30 --accept-version <codex version reported by probe>
 ```
 
 * `--state` is a **label you assert**. The kit does not change the state. `loaded`: the thread is open and idle in Desktop. `busy`: ask Desktop for something
@@ -102,6 +109,8 @@ The model in the thread sees a pointer that asks it to call `a2a_read`. In this 
 Only turn start and turn completion are measured.
 
 ## Evidence matrix (one row per run; attach the JSON files)
+
+For `bundled-cli` rows put the `binaryVersion` from the JSON (the `--version` of the exact binary passed with `--codex`) in the "Bundled CLI / app-server version" column and note `observation: unavailable` if the run was blind.
 
 | Tier | Platform | Desktop build | Bundled CLI / app-server version | Transport | Mode | Thread continuity (y / reload / n / other) | State | Samples | Accepted | Misses | Duplicates | Receipt to turn start, median / p95 (ms) | Receipt to turn end, median / p95 (ms) | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

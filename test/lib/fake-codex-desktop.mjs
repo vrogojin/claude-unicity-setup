@@ -17,7 +17,28 @@ if (process.env.FAKE_CODEX_ARGV_LOG) { try { appendFileSync(process.env.FAKE_COD
 if (process.env.FAKE_CODEX_MODE === 'exit' && argv[0] !== '--version') process.exit(3);   // dies at startup (initialize write hits EPIPE)
 if (argv[0] === '--version') { console.log(`codex-cli ${process.env.FAKE_CODEX_VERSION || '0.163.0'}`); process.exit(0); }
 
-if (argv[0] === 'app-server' && argv[1] === 'proxy') {
+if (argv[0] === 'queue') {
+  // codex queue --thread <uuid> --message <text>   (FAKE_CODEX_QUEUE_MODE: ok | no-receipt | fail-landed | fail-not-landed | hang | flood | refuse)
+  const mode = process.env.FAKE_CODEX_QUEUE_MODE || 'ok';
+  const th = argv[argv.indexOf('--thread') + 1]; const msg = argv[argv.indexOf('--message') + 1];
+  if (mode === 'hang') setInterval(() => {}, 1000);
+  else if (mode === 'flood') { process.stdout.write('x'.repeat(2 * 1024 * 1024)); setInterval(() => {}, 1000); }
+  else if (mode === 'fail-not-landed' || mode === 'refuse') { process.stderr.write('queue refused\n'); process.exit(1); }
+  else {
+    const here = fileURLToPath(new URL('../../lib/a2a-ws.mjs', import.meta.url));
+    const { wsConnect } = await import(here);
+    const ws = await wsConnect(process.env.FAKE_DESKTOP_STORE_SOCK, { timeoutMs: 3000 });
+    const waiters = new Map(); ws.onmessage = (t) => { const m = JSON.parse(t); if (m.id && waiters.has(m.id)) waiters.get(m.id)(m); };
+    const call = (id, method, params) => new Promise((res) => { waiters.set(id, res); ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params })); });
+    await call(1, 'initialize', { clientInfo: { name: 'fake-codex-queue', version: '0' }, capabilities: { experimentalApi: true } });
+    ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }));
+    const r = await call(2, 'thread/queue/add', { threadId: th, clientUserMessageId: '00000000-0000-4000-8000-0000000000aa', input: [{ type: 'text', text: msg, text_elements: [] }] });
+    if (r.error) { process.stderr.write(`queue failed: ${r.error.message}\n`); process.exit(1); }
+    if (mode === 'ok') console.log(JSON.stringify({ queuedSubmission: r.result.queuedSubmission }));
+    else if (mode === 'no-receipt') console.log('queued');
+    ws.close(); process.exit(mode === 'fail-landed' ? 1 : 0);
+  }
+} else if (argv[0] === 'app-server' && argv[1] === 'proxy') {
   const i = argv.indexOf('--sock');
   const sock = i > 0 ? argv[i + 1] : join(process.env.CODEX_HOME || '/nonexistent', 'app-server-control', 'app-server-control.sock');
   const c = net.createConnection(sock);

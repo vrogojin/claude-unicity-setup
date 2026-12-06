@@ -89,10 +89,10 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 
 ### Configuration (`codexDesktop` block)
 
-`bindings` {identity: threadId} (required) · `stateDir` (**required**, absolute) · `transport` socket|proxy|embedded (default: socket, or proxy on Windows) ·
+`bindings` {identity: threadId} (required) · `stateDir` (**required**, absolute) · `transport` socket|proxy|bundled-cli|embedded (default: socket, or proxy on Windows) ·
 `socket` · `codexBin` (absolute; proxy and embedded) · `codexHome` · `queueWhenUnloaded` · `acceptedVersions` (default `["0.163.0"]`; each >= 0.148.0) ·
 `strictVersion` · `verified` · `maxQueued` · `requestTimeoutMs` · `absentConfirmMs` · `absentGraceMs` · `stallAfterMs` · `maxMessageBytes` · `mode` (only
-`local`; anything else, such as `remote-ssh`, is refused: unsupported in v1). Embedded only: `allowEmbeddedExperimental`, `desktopCodexVersion`, `maxEmbeddedSpawns`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
+`local`; bundled-cli only: `observe` auto|socket|proxy|none, `allowBlindQueue`, `cliTimeoutMs` (30000), `cliMaxOutputBytes` (65536); anything else, such as `remote-ssh`, is refused: unsupported in v1). Embedded only: `allowEmbeddedExperimental`, `desktopCodexVersion`, `maxEmbeddedSpawns`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
 `serverArgs`, `threadId`. No secret ever goes on a child's command line: the proxy gets `app-server proxy [--sock PATH]` and the embedded server gets
 `app-server --listen stdio://`.
 
@@ -192,7 +192,8 @@ threads.
 
 1. On Rocinante, does `probe` (without embedded) report `Desktop-private app server`? And, for the Codex developer: is queueing through a separate embedded
    server into a Desktop-held thread supported or safe, given that upstream `codex queue` forbids it?
-2. Which binary ran Dec 5: the MSIX-bundled `codex.exe` or the standalone 0.151.0, and was its `CODEX_HOME` the same as Desktop's?
-3. busy / unloaded / app-closed rows: does a durable item run when the thread is reopened, and is it visible live or only after a reload?
-4. Is there any build where Desktop exposes the control socket locally (a daemon-attached Desktop)? If yes, `proxy` is the route (embedded stays off).
-5. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`? (Deferred technical debt: unsupported in v1.)
+2. **bundled-cli (developer-reported, unverified here).** The Dec 5 wake is reported to have used the Store-bundled `codex.exe queue --thread <uuid> --message <marker>` (codex-cli 0.174.0-alpha.17, no `--resume`/`--remote`), Desktop open, thread loaded and idle; the bundled `queue --help` lists `--thread/--message/--resume`, the standalone 0.151.0 only `--thread/--message`; the Desktop-owned bundled app server had no explicit `--listen`/WebSocket. The adapter's `bundled-cli` transport runs exactly `[queue, --thread, <uuid>, --message, <pointer>]` (argv array, inherited env, timeout, output caps; non-zero exit/timeout after spawn is AMBIGUOUS and reconciled by marker before any retry) and observes through socket/proxy when one answers, otherwise `unknown` (never absent; blind queueing needs `allowBlindQueue`). OPEN: the receipt format printed on success (we parse JSON `queuedSubmission.id`/`id`, else record "queued (no receipt)"); the behaviour on an unloaded thread (does the CLI fall back to an embedded server?); back-to-back queueing (is a second `queue` while one is pending/running safe?); whether the binary has any read-only subcommand to observe a thread (none is used); the effect of the binary's own CODEX_HOME resolution.
+3. Which binary ran Dec 5: the MSIX-bundled `codex.exe` or the standalone 0.151.0, and was its `CODEX_HOME` the same as Desktop's?
+4. busy / unloaded / app-closed rows: does a durable item run when the thread is reopened, and is it visible live or only after a reload?
+5. Is there any build where Desktop exposes the control socket locally (a daemon-attached Desktop)? If yes, `proxy` is the route (embedded stays off).
+6. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`? (Deferred technical debt: unsupported in v1.)
