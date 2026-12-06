@@ -158,9 +158,9 @@ await t('R18-3: real CLI: the inbox goes terminal (ambiguous) right after the li
   assert.match(r.stderr, /UNCERTAIN/); assert.match(r.stderr, /Do NOT resend/); assert.doesNotMatch(r.stderr, /will NOT be sent/); assert.equal(json(af).text, 'ANS');
   assert.equal(cli(['reply', id.slice(0, 20)], 'again').status, 3, 'resending is refused (the message is terminal now)');
 });
-await t('R18-3: real CLI: consumption evidence (the worker already took the answer: inbox reply_queued) -> exit 0 published', () => {
+await t('R18-3: real CLI: consumption evidence (the worker already took the answer: inbox reply_queued with the matching recorded answer hash) -> exit 0 published', () => {
   reset(); const P = mkWorkerProject(); const { id } = ready(P, 122);
-  const r = spawnSync('node', ['--import', join(HERE, 'lib/after-link-mutate.mjs'), join(REPO, 'lib/a2a-session.mjs'), 'reply', id.slice(0, 20)], { input: 'ANS', encoding: 'utf-8', env: cliEnv({ AFTER_LINK_INBOX: inboxFile(P, id), AFTER_LINK_STATE: 'reply_queued' }) });
+  const r = spawnSync('node', ['--import', join(HERE, 'lib/after-link-mutate.mjs'), join(REPO, 'lib/a2a-session.mjs'), 'reply', id.slice(0, 20)], { input: 'ANS', encoding: 'utf-8', env: cliEnv({ AFTER_LINK_INBOX: inboxFile(P, id), AFTER_LINK_STATE: 'reply_queued', AFTER_LINK_ANSWER_SHA: createHash('sha256').update('ANS').digest('hex').slice(0, 12) }) });
   assert.equal(r.status, 0, `${r.status}: ${r.stderr}`); assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).status, 'published');
 });
 
