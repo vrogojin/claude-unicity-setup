@@ -42,6 +42,12 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
   the turns. Everything else that may have been sent is `unknown`, including an item that was accepted earlier but is now neither queued nor visible in a
   turn (it may sit between the queue and the persisted history). `submit` for a delivery with an unresolved earlier send returns `ambiguous` instead of
   sending a second item.
+  **bundled-cli process limits.** On a timeout or output cap only the direct child is killed (`kill()`, then a forced kill after `killGraceMs`, default 1.5 s); grandchildren the binary may start are not reached.
+  **bundled-cli, ambiguous results.** A `codex queue` run that exits non-zero, times out or floods leaves the record in state `ambiguous` (the pointer may have landed). It is never
+  cleared by elapsed time alone. Observable (a socket/proxy answers): `submit` first adopts a landed item; otherwise it clears the record only on a **verified absent** (grace passed
+  AND two marker lookups find nothing). Blind (nothing can observe the thread, `allowBlindQueue`): the record stays unresolved **forever**, `submit` returns `ambiguous` without
+  spawning, and `reconcile` stays `unknown`, until an operator checks the Desktop thread and clears it with `adapter.clearAmbiguous({identity, delivery_ref})` or the kit's
+  `clear-ambiguous --state-dir <dir> --ref <64 hex>` (typed `CLEAR`). Clearing means a later submit may queue a second pointer, so clear only when the first is verifiably not there.
 * **Paused or stalled queue.** After an interrupt, and after a warm or cold resume, the queue stays **paused**; only `thread/queue/start` releases it
   (upstream test `interrupt_preserves_queue_and_queue_start_can_resume_a_non_head_item`). With `maxQueued: 1` every later pointer would then get `busy`
   forever. The adapter therefore checks: an **idle, loaded thread with no running turn that still has queued items for longer than `stallAfterMs`
@@ -51,7 +57,7 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
   queue, which may be the human's own queued message, so releasing a paused queue is an operator action in Desktop. The state clears by itself on the next
   `probe`/`status` once the queue progresses.
   Timers are kept per thread id. Only a thread with earlier activity (a turn seen running, one of our items completed, a queued item that later left the
-  queue) is reported as *paused*; otherwise the report says "no dispatch observed (unknown build behaviour)", because a build that never dispatches on an
+  queue) is reported as stalled with the wording "queue stopped progressing (could be paused or the item was removed)" (a human deleting a queued item in Desktop looks the same); otherwise the report says "no dispatch observed (unknown build behaviour)", because a build that never dispatches on an
   idle `queue/add` would look the same. `status` reads only the thread status, never the history, and a terminal turn is cached; a lost connection is
   `unknown` (`connection_lost`), never "not started".
 * **Support tiers.** *Supported* means a loaded, idle thread (and busy, if each pointer ran after the human turn) as measured in the kit's evidence matrix.
@@ -196,4 +202,6 @@ threads.
 3. Which binary ran Dec 5: the MSIX-bundled `codex.exe` or the standalone 0.151.0, and was its `CODEX_HOME` the same as Desktop's?
 4. busy / unloaded / app-closed rows: does a durable item run when the thread is reopened, and is it visible live or only after a reload?
 5. Is there any build where Desktop exposes the control socket locally (a daemon-attached Desktop)? If yes, `proxy` is the route (embedded stays off).
-6. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`? (Deferred technical debt: unsupported in v1.)
+6. Can the Store package's `WindowsApps` executable be launched directly by path (the package directory is access-restricted on many installs)? The kit refuses a `--codex` that cannot answer `--version`.
+7. Can `codex queue` start a daemon (or a private server) when Desktop is closed, and would that give the thread a second owner?
+8. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`? (Deferred technical debt: unsupported in v1.)

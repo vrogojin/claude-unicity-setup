@@ -5,8 +5,9 @@
 //   node desktop-adapter-kit.mjs probe      --thread <UUID> [--codex <abs path to codex(.exe)>] [--codex-home <dir>] [--sock <path>]
 //   node desktop-adapter-kit.mjs queue-test --thread <UUID> --transport bundled-cli|socket|proxy --state loaded|busy|unloaded|app-closed
 //                                           [--codex <path>; REQUIRED for bundled-cli] [--codex-home <dir>] [--sock <path>] [--count N] [--interval-sec S] [--timeout-sec T]
-//                                           [--retract-after-sec S] [--accept-version X.Y.Z] [--out <dir>]
+//                                           [--retract-after-sec S] [--accept-version <exact version string, e.g. 0.174.0-alpha.17>] [--out <dir>]
 //   node desktop-adapter-kit.mjs retract    --thread <UUID> --ref <delivery ref printed by queue-test> --transport socket|proxy [--codex <path>] [--sock <path>]
+//   node desktop-adapter-kit.mjs clear-ambiguous --state-dir <abs kit-state-* dir> --ref <64 hex>   (operator: forget a blind/ambiguous record after checking Desktop)
 //
 // probe       READ-ONLY. Lists codex binaries/versions, the CODEX_HOME layout, codex/Desktop processes and their loopback listeners (tasklist/netstat or ps),
 //             then asks every reachable app server (control socket, or `codex app-server proxy` on Windows) whether it has the thread loaded. Sends only
@@ -24,8 +25,8 @@
 // EXPERIMENTAL embedded mode (a private `codex app-server` on your real CODEX_HOME) is OFF and not part of any step. Upstream `codex queue` forbids that
 // combination and nobody has shown it safe. It runs only with --allow-embedded-experimental AND explicit --codex AND --desktop-codex-version, and is
 // refused when any daemon/control socket answers. See docs/a2a-codex-desktop.md, section Experimental: embedded.
-import { execFileSync } from 'node:child_process';
-import { existsSync, writeFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync, mkdirSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { join, isAbsolute, dirname, resolve } from 'node:path';
 import { homedir, platform as osPlatform, release, arch } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -60,21 +61,34 @@ const ask = (q) => {
 };
 
 function usage(msg) { if (msg) console.error(`error: ${msg}`); console.error('usage: node desktop-adapter-kit.mjs probe|queue-test --thread <UUID> [...]   (see README.md)'); process.exit(2); }
-const thread = opt('thread'); if (!['probe', 'queue-test', 'retract'].includes(mode)) usage();
+const thread = opt('thread'); if (!['probe', 'queue-test', 'retract', 'clear-ambiguous'].includes(mode)) usage();
 if (argv.includes('--try-embedded')) usage('--try-embedded was removed: embedded mode is experimental and off by default (see --allow-embedded-experimental in the header)');
 if (thread !== null && !UUID_RE.test(thread)) usage('--thread must be the exact thread id (uuid), never a title');
 const codexHome = opt('codex-home') || process.env.CODEX_HOME || join(PLAT === 'win32' ? (process.env.USERPROFILE || HOME) : HOME, '.codex');
 const sock = opt('sock') || join(codexHome, 'app-server-control', 'app-server-control.sock');
 for (const [k, v] of [['codex-home', codexHome], ['sock', sock], ['codex', opt('codex')]]) if (v && !isAbsolute(v)) usage(`--${k} must be an absolute path`);
+if (opt('accept-version') !== null && !D.SEMVER_RE.test(opt('accept-version'))) usage('--accept-version must be a full version exactly as the binary prints it (X.Y.Z or X.Y.Z-prerelease, e.g. 0.174.0-alpha.17); it matches that exact string. A bare X.Y.Z admits every build of that core. Minimum 0.148.0');
+
+// --codex is spawned directly (argv array, no shell): it must be an absolute path to an existing REGULAR FILE (.exe on Windows), and `--version` must answer.
+// Only the direct child is ever killed on a timeout; grandchildren it may have started are not reached.
+let CODEX = null; let CODEX_VERSION = null;
+if (opt('codex') && mode !== 'clear-ambiguous') {
+  let real; try { real = realpathSync(opt('codex')); if (!statSync(real).isFile()) throw new Error('not a regular file'); } catch (e) { usage(`--codex must be an existing regular file (${redact(e.message)})`); }
+  if (PLAT === 'win32' && !/\.exe$/i.test(real)) usage('--codex must be a .exe on Windows (.cmd, .bat and .ps1 are refused: they need a shell)');
+  const vr = spawnSync(real, ['--version'], { encoding: 'utf-8', timeout: 10000, killSignal: 'SIGKILL', windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+  CODEX_VERSION = vr.status === 0 ? ((String(vr.stdout).match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/) || [null])[0]) : null;
+  if (!CODEX_VERSION) usage(`--codex ${redact(real)}: \`--version\` did not answer with a version (exit ${vr.status}${vr.error ? `, ${vr.error.code || 'error'}` : ''}); refusing`);
+  CODEX = real; console.log(`codex binary: ${redact(CODEX)} (${CODEX_VERSION})`);
+}
 
 function embeddedGuard(what) {
   if (!flag('allow-embedded-experimental')) usage('embedded is EXPERIMENTAL and off: add --allow-embedded-experimental (upstream codex queue forbids it; nobody has shown it safe)');
-  if (!opt('codex')) usage('embedded needs an explicit --codex <absolute path> (never found via PATH)');
+  if (!CODEX) usage('embedded needs an explicit --codex <absolute path> (never found via PATH)');
   if (!/^\d+\.\d+\.\d+$/.test(opt('desktop-codex-version') || '')) usage('embedded needs --desktop-codex-version X.Y.Z (the codex version bundled with the running Desktop; Help, About)');
   console.log(`EXPERIMENTAL embedded mode (${what}): starts ONE private codex app-server on your real CODEX_HOME; refused if any daemon/control socket answers.`);
 }
 function locateCodex() {
-  const found = new Set(); if (opt('codex')) found.add(opt('codex'));
+  const found = new Set(); if (CODEX) found.add(CODEX);
   const out = PLAT === 'win32' ? run('where', ['codex']) : run('which', ['-a', 'codex']);
   for (const l of out.split(/\r?\n/)) if (l.trim()) found.add(l.trim());
   return [...found].map((p) => ({ path: p, version: (run(p, ['--version']).match(/\d+\.\d+\.\d+[^\s]*/) || [null])[0] }));
@@ -125,7 +139,7 @@ const SAVED_PROBE_MAX_MS = 10 * 60 * 1000;
 // two-owner pattern upstream forbids). So refuse unless a Desktop-attached control-socket server held/holds this thread: seen in THIS run, or in a saved
 // probe (same CODEX_HOME + thread id, not older than 10 minutes) whose verdict was "control-socket app server".
 async function unloadedGate(transport) {
-  const l = await look(transport === 'bundled-cli' ? (PLAT === 'win32' ? 'proxy' : 'socket') : transport, opt('codex'), opt('accept-version'));
+  const l = await look(transport === 'bundled-cli' ? (PLAT === 'win32' ? 'proxy' : 'socket') : transport, CODEX, opt('accept-version'));
   if (l.reachable && l.thread && l.thread.loadedHere) return { ok: true, via: 'probe in this run' };
   const dir = opt('out') || process.cwd(); const key = probeKey(); let why = 'no recent saved probe for this CODEX_HOME and thread id';
   try {
@@ -141,7 +155,7 @@ async function unloadedGate(transport) {
 }
 
 async function probe() {
-  const codexes = locateCodex(); const bin = opt('codex') || codexes[0]?.path || null;
+  const codexes = locateCodex(); const bin = CODEX || codexes[0]?.path || null;
   const procs = processes();
   const looks = [];
   if (PLAT !== 'win32') looks.push(await look('socket', null, opt('accept-version')));
@@ -153,8 +167,9 @@ async function probe() {
   console.log(JSON.stringify(rep, null, 2)); console.log(`\nwritten: ${redact(f)}`);
 }
 
-const retractCmd = (transport, dref) => `node desktop-adapter-kit.mjs retract --thread ${thread} --ref ${dref} --transport ${transport}${opt('codex') ? ` --codex "${opt('codex')}"` : ''}${opt('sock') ? ` --sock "${opt('sock')}"` : ''}`;
-const kitCfg = (transport, extra = {}) => ({ transport, socket: sock, codexBin: opt('codex') || undefined, codexHome: opt('codex-home') || undefined, bindings: { kit: thread.toLowerCase() }, acceptedVersions: opt('accept-version') ? [opt('accept-version')] : undefined, strictVersion: opt('accept-version') ? true : false, maxQueued: 1, ...extra });
+// A scripted retract needs an observation server (control socket or proxy). A BLIND run has none, so the only honest instruction is the manual one.
+const retractCmd = (transport, dref, isBlind = false) => isBlind ? `(no socket/proxy answered, so no command can retract it) open the thread in Desktop and delete the queued item containing the marker ${D.markerFor('kit', dref)}` : `node desktop-adapter-kit.mjs retract --thread ${thread} --ref ${dref} --transport ${transport}${CODEX ? ` --codex "${CODEX}"` : ''}${opt('sock') ? ` --sock "${opt('sock')}"` : ''}`;
+const kitCfg = (transport, extra = {}) => ({ transport, socket: sock, codexBin: CODEX || undefined, codexHome: opt('codex-home') || undefined, bindings: { kit: thread.toLowerCase() }, acceptedVersions: opt('accept-version') ? [opt('accept-version')] : undefined, strictVersion: opt('accept-version') ? true : false, maxQueued: 1, ...extra });
 
 async function retractMode() {
   if (!thread) usage('--thread is required');
@@ -166,10 +181,20 @@ async function retractMode() {
   console.log(JSON.stringify(await a.retract({ identity: 'kit', delivery_ref: dref })));
 }
 
+async function clearAmbiguousMode() {
+  const dir = opt('state-dir'); const dref = opt('ref');
+  if (!dir || !isAbsolute(dir)) usage('--state-dir <absolute path of the kit-state-* directory of the run> is required');
+  if (!/^[0-9a-f]{64}$/.test(dref || '')) usage('--ref must be the 64-hex delivery ref');
+  console.log('This forgets the ambiguous record for that ref. Only do it after you opened the Desktop thread and verified the pointer is NOT there; otherwise a later submit queues a second one.');
+  const typed = await ask('Type CLEAR to confirm: '); if (typed !== 'CLEAR') { console.log('not confirmed: nothing was changed.'); process.exit(3); }
+  const a = new D.CodexDesktopAdapter({ transport: 'bundled-cli', stateDir: dir }, { platform: PLAT });
+  console.log(JSON.stringify(a.clearAmbiguous({ identity: 'kit', delivery_ref: dref })));
+}
+
 async function queueTest() {
   if (!thread) usage('--thread is required');
   const transport = opt('transport'); if (!['socket', 'proxy', 'bundled-cli'].includes(transport)) usage('--transport bundled-cli|socket|proxy (embedded is experimental and not a kit step; see the header)');
-  if (transport === 'bundled-cli' && !opt('codex')) usage('--transport bundled-cli needs --codex <absolute path of the Desktop-bundled codex binary>');
+  if (transport === 'bundled-cli' && !CODEX) usage('--transport bundled-cli needs --codex <absolute path of the Desktop-bundled codex binary>');
   const state = opt('state'); if (!['loaded', 'busy', 'unloaded', 'app-closed'].includes(state)) usage('--state loaded|busy|unloaded|app-closed (what YOU set up before running)');
   const count = Math.max(1, Math.min(50, Number(opt('count', '1')) || 1)); const interval = Math.max(5, Number(opt('interval-sec', '20')) || 20) * 1000; const timeout = Math.max(10, Number(opt('timeout-sec', '180')) || 180) * 1000;
   const retractAfter = Math.max(0, Number(opt('retract-after-sec', '0')) || 0) * 1000;   // 0 = never retract automatically
@@ -200,7 +225,7 @@ async function queueTest() {
         if (r.ambiguous) {
           const rc = await a.reconcile({ identity: 'kit', delivery_ref: dref }); s.reconcile = rc.result;
           if (rc.result === 'found') { r.accepted = true; r.queue_receipt = rc.queue_receipt; r.native_turn_ref = rc.native_turn_ref; }
-          else { s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand); console.log(`OUTCOME UNKNOWN (reconcile: ${rc.result}); the pointer MAY still be queued. To take it back: ${s.retractCommand}`); }
+          else { s.retractCommand = retractCmd(transport, dref, blind); pending.push(s.retractCommand); console.log(`OUTCOME UNKNOWN (reconcile: ${rc.result}); the pointer MAY still be queued. To take it back: ${s.retractCommand}`); }
         }
         if (r.accepted) {
           const tAcc = Date.now(); let started = null; let done = null; let last = null;
@@ -221,18 +246,20 @@ async function queueTest() {
           s.receiptToTurnStartMs = started; s.receiptToTurnEndMs = done; s.finalStatus = last?.status || 'unknown';
           if (started === null && s.observation === 'unavailable') {
             s.note = 'unknown: observation unavailable (blind); confirm in the Desktop window whether the pointer ran'; s.finalStatus = 'unknown';
-            console.log('OBSERVATION UNAVAILABLE for this sample: outcome unknown (not counted as "not started"). Check the Desktop thread; a queued pointer can only be removed in Desktop.');
+            s.retractCommand = retractCmd(transport, dref, true); pending.push(s.retractCommand);
+            console.log(`OBSERVATION UNAVAILABLE for this sample: outcome unknown (not counted as "not started"). Check the Desktop thread. To take it back: ${s.retractCommand}`);
           } else if (started === null && s.connectionLost) {
-            s.note = 'unknown: connection lost while watching; the pointer may still be queued'; s.finalStatus = 'unknown'; s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand);
+            s.note = 'unknown: connection lost while watching; the pointer may still be queued'; s.finalStatus = 'unknown'; s.retractCommand = retractCmd(transport, dref, blind); pending.push(s.retractCommand);
             console.log(`CONNECTION LOST (status unknown, NOT counted as "not started"); the pointer may still be queued. To take it back: ${s.retractCommand}`);
           } else if (started === null) {
             s.miss = true; s.note = 'queued, not started';
             if (retractAfter) s.retract = await a.retract({ identity: 'kit', delivery_ref: dref });
-            else { s.retractCommand = retractCmd(transport, dref); pending.push(s.retractCommand); console.log(`NOT started; still queued. To take it back: ${s.retractCommand}`); }
+            else { s.retractCommand = retractCmd(transport, dref, blind); pending.push(s.retractCommand); console.log(`NOT started; still queued. To take it back: ${s.retractCommand}`); }
           }
           // duplicates: how many turns carry this marker? (same connection)
           if (rpc) try { const th = (await rpc.request('thread/read', { threadId: thread.toLowerCase(), includeTurns: true }))?.thread; const mk = D.markerFor('kit', dref); s.turnsWithMarker = (th?.turns || []).filter((t) => (t.items || []).some((it) => it.type === 'userMessage' && JSON.stringify(it).includes(mk))).length; } catch (e) { s.turnsWithMarker = `unreadable: ${redact(e.message).slice(0, 80)}`; }
         }
+        s.unknown = blind || !!s.connectionLost || s.observation === 'unavailable' || !!(s.reconcile && s.reconcile !== 'found' && !s.submit.accepted);
         samples.push(s); console.log(JSON.stringify(s));
         if (i + 1 < count) await sleep(interval);
       }
@@ -243,9 +270,9 @@ async function queueTest() {
   const lat = samples.map((s) => s.receiptToTurnStartMs).filter((x) => typeof x === 'number'); const rlat = samples.map((s) => s.receiptToTurnEndMs).filter((x) => typeof x === 'number');
   const visible = await ask('Did the pointer turn(s) appear in the ORIGINAL Desktop thread window (y = live, reload = only after reopening, n = not there, other = a different thread)? ');
   const rep = { kit: 'codex-desktop-adapter queue-test', at: new Date().toISOString(), os: { platform: PLAT, release: release(), arch: arch() }, node: process.version,
-    row: { tier: state === 'loaded' ? 'supported (loaded-and-idle wake)' : state === 'busy' ? 'supported only if every pointer ran after the human turn' : state === 'app-closed' ? 'queued, not started (may be delivered when the thread is next resumed; NOT a wake; capability no)' : 'queued, not started (NOT a wake; wake_unloaded queue_only)',
-      platform: PLAT, transport, state, appServerVersion: rpcVersion || (transport === 'bundled-cli' ? null : pr.version) || null, binaryVersion: transport === 'bundled-cli' ? (await a.cliVersion()) : null, observation: blind ? 'unavailable' : 'available', codex: opt('codex') ? redact(opt('codex')) : null, thread: tid(thread), threadContinuity: visible || 'unanswered',
-      samples: samples.length, accepted: samples.filter((s) => s.submit.accepted || s.reconcile === 'found').length, misses: samples.filter((s) => s.miss).length, unknownOutcomes: samples.filter((s) => s.connectionLost || (s.reconcile && s.reconcile !== 'found' && !s.submit.accepted)).length, retractCommands: pending,
+    row: { tier: (blind || samples.some((s) => s.unknown)) ? 'unknown' : state === 'loaded' ? 'supported (loaded-and-idle wake)' : state === 'busy' ? 'supported only if every pointer ran after the human turn' : state === 'app-closed' ? 'queued, not started (may be delivered when the thread is next resumed; NOT a wake; capability no)' : 'queued, not started (NOT a wake; wake_unloaded queue_only)',
+      platform: PLAT, transport, state, appServerVersion: rpcVersion || (transport === 'bundled-cli' ? null : pr.version) || null, binaryVersion: transport === 'bundled-cli' ? (await a.cliVersion()) : null, codexVersionAtLaunch: CODEX_VERSION, observation: blind ? 'unavailable' : 'available', codex: CODEX ? redact(CODEX) : null, thread: tid(thread), threadContinuity: visible || 'unanswered',
+      samples: samples.length, accepted: samples.filter((s) => s.submit.accepted || s.reconcile === 'found').length, misses: samples.filter((s) => s.miss).length, unknownOutcomes: samples.filter((s) => s.unknown).length, tierNote: (blind || samples.some((s) => s.unknown)) ? 'tier is unknown: at least one sample could not be observed (blind run, lost connection or unresolved submit); the state label alone proves nothing' : undefined, retractCommands: pending,
       duplicates: samples.filter((s) => typeof s.turnsWithMarker === 'number' && s.turnsWithMarker > 1).length,
       receiptToTurnStartMs: { median: median(lat), p95: p95(lat) }, receiptToTurnEndMs: { median: median(rlat), p95: p95(rlat) } },
     probe: { ok: pr.ok, state: pr.state || null, reason: pr.reason ? redact(pr.reason) : undefined }, capabilitiesAsConfigured: a.capabilities(), samples };
@@ -253,5 +280,5 @@ async function queueTest() {
   console.log(JSON.stringify(rep.row, null, 2)); console.log(`\nwritten: ${redact(f)}`);
 }
 
-if (mode === 'probe') await probe(); else if (mode === 'retract') await retractMode(); else await queueTest();
+if (mode === 'probe') await probe(); else if (mode === 'retract') await retractMode(); else if (mode === 'clear-ambiguous') await clearAmbiguousMode(); else await queueTest();
 process.exit(0);

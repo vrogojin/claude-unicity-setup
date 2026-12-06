@@ -77,12 +77,12 @@ if you need the id):
 `--version` is recorded in the evidence row (`binaryVersion`). The kit observes the thread through the control socket/proxy if one answers; if none does the run
 is **blind** (allowed for `--state loaded|busy` only): each sample reports `unknown`, never "not started", and you confirm in the Desktop window. `--state unloaded`
 and `app-closed` stay refused unless the same-run probe (or a fresh saved one) shows a Desktop-attached server holds the thread. Unverified, open questions:
-the receipt format the binary prints, its behaviour on an unloaded thread, and back-to-back queueing. `socket`/`proxy` remain for builds whose Desktop exposes a control socket.
+the receipt format the binary prints, its behaviour on an unloaded thread, back-to-back queueing, whether the Store package's `WindowsApps` executable can be launched directly by path, and whether `codex queue` can start a daemon when Desktop is closed. `socket`/`proxy` remain for builds whose Desktop exposes a control socket.
 
 Set up the state you want to measure, then run:
 
 ```
-node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport bundled-cli|socket|proxy --state loaded|busy|unloaded|app-closed --codex "<codex path>" --count 5 --interval-sec 30 --accept-version <codex version reported by probe>
+node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport bundled-cli|socket|proxy --state loaded|busy|unloaded|app-closed --codex "<codex path>" --count 5 --interval-sec 30 --accept-version <exact version string reported by probe, e.g. 0.174.0-alpha.17>
 ```
 
 * `--state` is a **label you assert**. The kit does not change the state. `loaded`: the thread is open and idle in Desktop. `busy`: ask Desktop for something
@@ -97,7 +97,10 @@ node desktop-adapter-kit.mjs queue-test --thread <THREAD-UUID> --transport bundl
   It asks for the last 6 characters again and deletes only the item with that marker. `--retract-after-sec S` turns on automatic retract after S seconds
   (default 0 = never).
 * `--timeout-sec` (default 180) only bounds how long the kit watches one sample.
-* `--accept-version` admits a version other than the verified `0.163.0` for this run only. The adapter refuses anything below `0.148.0`.
+* `--accept-version` admits a version other than the verified `0.163.0` for this run only. Pass the full string the binary prints (for example `0.174.0-alpha.17`): it matches **exactly** that build. A bare `0.174.0` admits every build of that core, pre-releases included, so pass it only if you mean that. Anything whose numeric core is below `0.148.0` is refused.
+* `--codex` must be an absolute path to an existing regular file (`.exe` on Windows; `.cmd`, `.bat` and `.ps1` are refused). The kit prints the resolved real path, runs `<codex> --version` and refuses if it does not answer; the version is recorded as `codexVersionAtLaunch`. On a timeout the adapter kills only the direct child (then force-kills it after a short grace); grandchildren it may have started are not reached.
+* **Evidence honesty.** A blind run, a lost connection or an unresolved submit makes the row `tier: unknown` and counts in `unknownOutcomes`; the `--state` label alone never produces a `supported` tier. A scripted `retract` needs a socket/proxy: in a blind run the kit instead prints "open the thread in Desktop and delete the queued item containing the marker <marker>".
+* An ambiguous `codex queue` result stays unresolved (blind: forever) until `node desktop-adapter-kit.mjs clear-ambiguous --state-dir <the run's kit-state-* dir> --ref <64 hex>`; check the Desktop thread first.
 * If the queue is paused (after an interrupt in Desktop, only `thread/queue/start` releases it), the kit records `stalled` with the reason. With no earlier activity seen on the thread the reason says "no dispatch observed (unknown build behaviour)" instead of "paused".
 * If a submit is ambiguous and reconcile cannot find the pointer, or the connection is lost while watching, the sample is `unknown` (never "not started"), the retract command is printed, and every possibly-queued pointer is listed again in the final summary. It never sends
   `thread/queue/start`.

@@ -7,7 +7,7 @@
 //                                                        $FAKE_DESKTOP_STORE_SOCK, flagged `fake/embedded` (empty loaded list, threads read notLoaded)
 // Every invocation's argv is appended to $FAKE_CODEX_ARGV_LOG (one JSON line) so tests can check no secret/text reaches a command line.
 import net from 'node:net';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +21,10 @@ if (argv[0] === 'queue') {
   // codex queue --thread <uuid> --message <text>   (FAKE_CODEX_QUEUE_MODE: ok | no-receipt | fail-landed | fail-not-landed | hang | flood | refuse)
   const mode = process.env.FAKE_CODEX_QUEUE_MODE || 'ok';
   const th = argv[argv.indexOf('--thread') + 1]; const msg = argv[argv.indexOf('--message') + 1];
-  if (mode === 'hang') setInterval(() => {}, 1000);
+  // NOTE: the receipt this fake prints on success ({queuedSubmission:{...}}) is INVENTED for tests; the real `codex queue` receipt format is unverified.
+  if (process.env.FAKE_CODEX_PIDFILE) writeFileSync(process.env.FAKE_CODEX_PIDFILE, String(process.pid));
+  if (mode === 'hang-ignore-term') { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); }
+  else if (mode === 'hang') setInterval(() => {}, 1000);
   else if (mode === 'flood') { process.stdout.write('x'.repeat(2 * 1024 * 1024)); setInterval(() => {}, 1000); }
   else if (mode === 'fail-not-landed' || mode === 'refuse') { process.stderr.write('queue refused\n'); process.exit(1); }
   else {

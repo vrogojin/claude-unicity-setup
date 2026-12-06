@@ -7,7 +7,7 @@
 //   node test/a2a-codex-desktop.test.mjs
 import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, copyFileSync, chmodSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, copyFileSync, chmodSync, mkdirSync, existsSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -341,7 +341,7 @@ await t('paused queue (after an interrupt only thread/queue/start releases it): 
     const r = await sub(a); assert.equal(r.accepted, true);
     assert.equal((await a.status({ queue_receipt: r.queue_receipt })).stalled, undefined);   // not yet
     await sleep(250);
-    const s = await a.status({ queue_receipt: r.queue_receipt }); assert.equal(s.status, 'queued'); assert.equal(s.stalled, true); assert.match(s.detail, /queue_stalled/); assert.match(s.detail, /thread\/queue\/start/);
+    const s = await a.status({ queue_receipt: r.queue_receipt }); assert.equal(s.status, 'queued'); assert.equal(s.stalled, true); assert.match(s.detail, /queue_stalled/); assert.match(s.detail, /thread\/queue\/start/); assert.match(s.detail, /stopped progressing \(could be paused or the item was removed\)/);
     const r2 = await sub(a, 2); assert.equal(r2.accepted, false); assert.equal(r2.busy, true); assert.equal(r2.stalled, true); assert.match(r2.error, /queue_stalled/);
     assert.deepEqual(a.capabilities(), { wake_loaded: 'no', wake_busy: 'no', wake_unloaded: 'no', wake_app_closed: 'no' }); assert.equal(a.diagnostics().stalled, true);
     const p = await a.probe(ID_A); assert.equal(p.ok, false); assert.equal(p.state, 'stalled');
@@ -396,7 +396,7 @@ const kitRun = (args, answers = []) => new Promise((resolve) => {
 await t('kit probe (read-only): identifies the control-socket server that has the thread loaded; sends no write', async () => {
   const srv = await server(); const out = join(TMP, 'kitout'); mkdirSync(out, { recursive: true });
   try {
-    const r = await kitRun(['probe', '--thread', T1, '--sock', srv.socket, '--out', out, '--codex', join(TMP, 'no-such-codex')]);
+    const r = await kitRun(['probe', '--thread', T1, '--sock', srv.socket, '--out', out, '--codex', FAKE_CODEX2]);
     assert.equal(r.code, 0, r.err); assert.match(r.out, /"backing": "control-socket app server"/); assert.match(r.out, /"loadedHere": true/);
     for (const c of srv.calls) if (!c.notification) assert.ok(['initialize', 'thread/loaded/list', 'thread/read'].includes(c.method), c.method);
     const r2 = await kitRun(['probe', '--thread', 'newest']); assert.equal(r2.code, 2);   // a title / "most recent" is refused
@@ -499,7 +499,7 @@ await t('kit: --state unloaded / app-closed are refused (exit 4, nothing sent) u
     const base = (st) => ['queue-test', '--thread', T1, '--transport', 'socket', '--state', st, '--sock', srv.socket, '--out', out, '--timeout-sec', '10'];
     for (const st of ['unloaded', 'app-closed']) { const r = await kitRun(base(st), [['Type the LAST 6', T1.slice(-6)]]); assert.equal(r.code, 4, `${st}: ${r.out.slice(-300)}`); assert.match(r.out, /REFUSED/); assert.equal(adds(srv).length, 0); assert.ok(!r.out.includes('Type the LAST 6')); }
     // a saved probe for the same CODEX_HOME + thread, taken while a control-socket server held it, older than 10 minutes: still refused
-    srv.loadThread(T1); const pr = await kitRun(['probe', '--thread', T1, '--sock', srv.socket, '--out', out, '--codex', join(TMP, 'no-such-codex')]); assert.equal(pr.code, 0, pr.err);
+    srv.loadThread(T1); const pr = await kitRun(['probe', '--thread', T1, '--sock', srv.socket, '--out', out, '--codex', FAKE_CODEX2]); assert.equal(pr.code, 0, pr.err);
     srv.unloadThread(T1); srv.threads.get(T1).status = 'notLoaded';
     const old = join(out, readdirSyncProbe(out)[0]); const j = JSON.parse(readFileSync(old, 'utf-8')); j.atMs -= 11 * 60 * 1000; writeFileSync(old, JSON.stringify(j));
     const stale = await kitRun(base('unloaded'), [['Type the LAST 6', T1.slice(-6)]]); assert.equal(stale.code, 4); assert.match(stale.out, /older than 10 minutes/); assert.equal(adds(srv).length, 0);
@@ -625,6 +625,7 @@ await t('kit queue-test --transport bundled-cli: --codex required, binary versio
     assert.equal(yes.code, 0, yes.err + yes.out.slice(-400)); assert.equal(cliArgvs().length, n + 1); assert.equal(srv.started.length, 1);
     const f = readdirSync(out).filter((x) => /^kit-queue-/.test(x)).sort().pop(); const rep = JSON.parse(readFileSync(join(out, f), 'utf-8'));
     assert.equal(rep.row.transport, 'bundled-cli'); assert.equal(rep.row.binaryVersion, '0.163.0'); assert.equal(rep.row.accepted, 1); assert.equal(rep.row.misses, 0);
+    assert.match(rep.row.tier, /^supported/); assert.equal(rep.row.unknownOutcomes, 0);
     const srv2 = await server({ threads: { [T1]: { status: 'notLoaded', loaded: false } } });
     try {
       const g = await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv2.socket }, () => kitRun(['queue-test', '--thread', T1, '--transport', 'bundled-cli', '--codex', FAKE_CODEX2, '--accept-version', '0.163.0', '--state', 'unloaded', '--sock', srv2.socket, '--out', out], [['Type the LAST 6', T1.slice(-6)]]));
@@ -639,6 +640,100 @@ await t('kit bundled-cli blind (loaded, no observation server): outcome is unkno
     const r = await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket }, () => kitRun(['queue-test', '--thread', T1, '--transport', 'bundled-cli', '--codex', FAKE_CODEX2, '--accept-version', '0.163.0', '--state', 'loaded', '--sock', join(TMP, 'nobody2.sock'), '--out', out, '--timeout-sec', '10'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'y']]));
     assert.equal(r.code, 0, r.err + r.out.slice(-400)); assert.match(r.out, /observation unavailable/i); assert.doesNotMatch(r.out, /NOT started/);
     const f = readdirSync(out).filter((x) => /^kit-queue-/.test(x)).pop(); const rep = JSON.parse(readFileSync(join(out, f), 'utf-8')); assert.equal(rep.row.misses, 0); assert.equal(rep.row.observation, 'unavailable');
+    assert.equal(rep.row.tier, 'unknown'); assert.equal(rep.row.unknownOutcomes, 1); assert.match(rep.row.tierNote, /unknown/);
+    assert.doesNotMatch(JSON.stringify(rep.row.retractCommands) + r.out, /retract --thread/, 'a blind run has no socket/proxy: a scripted retract cannot work');
+    assert.match(r.out, /open the thread in Desktop and delete the queued item containing the marker [0-9a-f]{24}/);
+  } finally { await srv.stop(); }
+});
+
+// ---- review round: ambiguous records, versions, kit honesty, --codex validation, kill escalation ----
+// NOTE: the receipt `{queuedSubmission:{...}}` that the fake `codex queue` prints is INVENTED for these tests; the real binary's receipt format is unverified.
+await t('FINDING 1 blind: after a non-zero exit the record is `ambiguous` and stays unresolved FOREVER (even with absentGraceMs 0 and observe:none): a second submit spawns nothing; only an explicit operator clear lets it send again', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, FAKE_CODEX_QUEUE_MODE: 'fail-landed' }, async () => {
+      const a = cliAdapter(srv, { observe: 'none', allowBlindQueue: true, absentGraceMs: 0 });
+      const r = await sub(a, 31); assert.equal(r.ambiguous, true); assert.equal(a.getRec(markerFor(ID_A, DREF(31))).state, 'ambiguous'); assert.equal(a.getRec(markerFor(ID_A, DREF(31))).blind, true);
+      const n = cliArgvs().length; await sleep(30);
+      const again = await sub(a, 31); assert.equal(again.accepted, false); assert.equal(again.ambiguous, true); assert.equal(cliArgvs().length, n, 'no second `codex queue` was spawned'); assert.equal(adds(srv).length, 1);
+      assert.equal((await a.reconcile({ identity: ID_A, delivery_ref: DREF(31) })).result, 'unknown');
+      const fresh = cliAdapter(srv, { observe: 'none', allowBlindQueue: true, absentGraceMs: 0, stateDir: a.cfg.stateDir });   // restart: still refused
+      assert.equal((await sub(fresh, 31)).ambiguous, true); assert.equal(cliArgvs().length, n);
+      assert.deepEqual(fresh.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(31) }), { cleared: true });
+      await sub(fresh, 31); assert.equal(cliArgvs().length, n + 1, 'after the explicit operator clear it may send');
+    });
+  } finally { await srv.stop(); }
+});
+
+await t('FINDING 1 observable: an ambiguous record is cleared only by a verified absent (grace passed AND two marker lookups find nothing); a blind-origin one is never cleared by lookups', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, FAKE_CODEX_QUEUE_MODE: 'fail-not-landed' }, async () => {
+      const a = cliAdapter(srv, { absentGraceMs: 60000 }); assert.equal((await sub(a, 32)).ambiguous, true); assert.equal(a.getRec(markerFor(ID_A, DREF(32))).state, 'ambiguous');
+      const n = cliArgvs().length; assert.equal((await sub(a, 32)).ambiguous, true); assert.equal(cliArgvs().length, n, 'inside the grace: nothing spawned');
+      const b = cliAdapter(srv, { absentGraceMs: 0, stateDir: a.cfg.stateDir }); await sleep(5);
+      await sub(b, 32); assert.equal(cliArgvs().length, n + 1, 'verified absent: allowed to send again');
+      const blindRec = cliAdapter(null, { socket: join(TMP, 'nobody3.sock'), allowBlindQueue: true, absentGraceMs: 0 }); await sub(blindRec, 33);
+      const m = cliArgvs().length; const obs = cliAdapter(srv, { absentGraceMs: 0, stateDir: blindRec.cfg.stateDir }); const r = await sub(obs, 33); assert.equal(r.ambiguous, true); assert.match(r.error, /blind/); assert.equal(cliArgvs().length, m);
+    });
+  } finally { await srv.stop(); }
+});
+
+await t('FINDING 2 versions: full semver incl. pre-release is accepted; an entry matches EXACTLY the string given; a bare core admits any build of that core; the floor is numeric', async () => {
+  const v = (av) => validateConfig({ bindings: { [ID_A]: T1 }, transport: 'bundled-cli', codexBin: '/opt/codex.exe', stateDir: '/x/st', acceptedVersions: av }, 'win32');
+  assert.deepEqual(v(['0.174.0-alpha.17']), []); assert.deepEqual(v(['0.174.0', '0.163.0']), []);
+  assert.ok(v(['0.147.0-alpha.1']).some((e) => /acceptedVersions/.test(e))); assert.ok(v(['0.9.0']).some((e) => /acceptedVersions/.test(e))); assert.ok(v(['nonsense']).some((e) => /semver/.test(e)));
+  assert.equal(versionDecision('0.174.0-alpha.17', { acceptedVersions: ['0.174.0-alpha.17'] }).ok, true);
+  assert.equal(versionDecision('0.174.0-alpha.18', { acceptedVersions: ['0.174.0-alpha.17'] }).ok, false, 'exact pin: another build of the same core is refused');
+  assert.equal(versionDecision('0.174.0', { acceptedVersions: ['0.174.0-alpha.17'] }).ok, false);
+  assert.equal(versionDecision('0.174.0-alpha.18', { acceptedVersions: ['0.174.0'] }).ok, true, 'the core pins every build of that core, only because the user passed the core');
+  assert.equal(versionDecision('0.147.9-rc.1', { strictVersion: false }).ok, false); assert.equal(versionDecision('0.10.0', { strictVersion: false }).ok, false);
+});
+
+await t('FINDING 2 kit: --accept-version takes the exact string the binary prints (0.174.0-alpha.17) and a bad value gets an accurate error', async () => {
+  const srv = await server({ autoStart: true }); const out = join(TMP, 'kitver'); mkdirSync(out, { recursive: true });
+  try {
+    const bad = await kitRun(['probe', '--thread', T1, '--accept-version', 'banana', '--out', out]); assert.equal(bad.code, 2); assert.match(bad.err, /exactly as the binary prints/);
+    const ok = await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, FAKE_CODEX_VERSION: '0.174.0-alpha.17' }, () => kitRun(['queue-test', '--thread', T1, '--transport', 'bundled-cli', '--codex', FAKE_CODEX2, '--accept-version', '0.174.0-alpha.17', '--state', 'loaded', '--sock', srv.socket, '--out', out, '--timeout-sec', '10'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'y']]));
+    assert.equal(ok.code, 0, ok.err + ok.out.slice(-400)); const f = readdirSync(out).filter((x) => /^kit-queue-/.test(x)).pop(); const rep = JSON.parse(readFileSync(join(out, f), 'utf-8'));
+    assert.equal(rep.row.binaryVersion, '0.174.0-alpha.17'); assert.equal(rep.row.accepted, 1);
+    const other = await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, FAKE_CODEX_VERSION: '0.174.0-alpha.18' }, () => kitRun(['queue-test', '--thread', T1, '--transport', 'bundled-cli', '--codex', FAKE_CODEX2, '--accept-version', '0.174.0-alpha.17', '--state', 'loaded', '--sock', srv.socket, '--out', out, '--timeout-sec', '10'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'y']]));
+    assert.match(other.out, /not_accepted/, other.out.slice(-300));
+  } finally { await srv.stop(); }
+});
+
+await t('FINDING 4 kit --codex validation: regular file only, realpath printed, version recorded, failed --version refused, .cmd/.bat/.ps1 refused on Windows', async () => {
+  const out = join(TMP, 'kitcodex'); mkdirSync(out, { recursive: true });
+  const dir = await kitRun(['probe', '--thread', T1, '--codex', out, '--out', out]); assert.equal(dir.code, 2); assert.match(dir.err, /regular file/);
+  const bad = join(TMP, 'badver.mjs'); writeFileSync(bad, '#!/usr/bin/env node\nprocess.exit(1);\n'); chmodSync(bad, 0o755);
+  const nv = await kitRun(['probe', '--thread', T1, '--codex', bad, '--out', out]); assert.equal(nv.code, 2); assert.match(nv.err, /--version/);
+  const rel = await kitRun(['probe', '--thread', T1, '--codex', 'codex', '--out', out]); assert.equal(rel.code, 2); assert.match(rel.err, /absolute/);
+  const link = join(TMP, 'link-to-codex'); symlinkSync(FAKE_CODEX2, link);
+  const ok = await kitRun(['probe', '--thread', T1, '--codex', link, '--sock', join(TMP, 'nobody4.sock'), '--out', out]); assert.ok(ok.out.includes(`codex binary: ${FAKE_CODEX2} (0.163.0)`), ok.out.slice(0, 300));
+  const win = await withEnv({ KIT_PLATFORM: 'win32' }, () => kitRun(['probe', '--thread', T1, '--codex', FAKE_CODEX2, '--out', out])); assert.equal(win.code, 2); assert.match(win.err, /\.exe on Windows/);
+});
+
+await t('FINDING 4 runCli: a child that ignores the first kill is force-killed after the grace (timeout path)', async () => {
+  const srv = await server({ autoStart: false }); const pidf = join(TMP, 'queue.pid');
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, FAKE_CODEX_QUEUE_MODE: 'hang-ignore-term', FAKE_CODEX_PIDFILE: pidf }, async () => {
+      const r = await sub(cliAdapter(srv, { cliTimeoutMs: 400, killGraceMs: 200 }), 34); assert.equal(r.ambiguous, true); assert.match(r.error, /timeout/);
+      const pid = Number(readFileSync(pidf, 'utf-8')); const dead = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+      try { await waitFor(dead, 4000); } finally { if (!dead()) try { process.kill(pid, 'SIGKILL'); } catch {} }
+      assert.ok(dead(), 'forced kill reached the child');
+    });
+  } finally { await srv.stop(); }
+});
+
+await t('FINDING 5 spawn options: every child is started with shell:false and an argv array', async () => {
+  const srv = await server({ autoStart: true }); const calls = [];
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket }, async () => {
+      const a = adapter(srv, { transport: 'bundled-cli', codexBin: FAKE_CODEX2, acceptedVersions: ['0.163.0'], maxQueued: 10 }, { spawn: (cmd, args, opts) => { calls.push({ cmd, args, opts }); return spawn(cmd, args, opts); } });
+      const r = await sub(a, 35); assert.equal(r.accepted, true);
+    });
+    assert.ok(calls.length >= 2, 'version probe and queue'); for (const c of calls) { assert.equal(c.opts.shell, false); assert.ok(Array.isArray(c.args)); }
+    assert.ok(calls.some((c) => c.args[0] === 'queue'));
   } finally { await srv.stop(); }
 });
 
