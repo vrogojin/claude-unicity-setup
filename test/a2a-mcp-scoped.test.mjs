@@ -188,6 +188,8 @@ await t('reply: shared rules apply — tombstone (window ended) is code 3, close
 await t('reply input validation: oversize, empty, non-string text and extra arguments (`to`) refused, nothing recorded', async () => {
   const S = mkState(); const id = mkMessage(S); const ref = id.slice(0, 20); const c = scoped(S, ref); await c.init();
   const big = await c.call('a2a_reply', { ref, text: 'y'.repeat(4001) }); assert.match(big.text, /too long/); assert.match(big.text, /max 4000/);
+  // the UTF-8 byte cap must be reachable below the code-point cap (3001 four-byte code points = 12004 bytes)
+  const fat = await c.call('a2a_reply', { ref, text: '\u{1F600}'.repeat(3001) }); assert.equal(fat.isError, true); assert.match(fat.text, /too long \(12004 bytes, max 12000\)/);
   assert.match((await c.call('a2a_reply', { ref, text: '   ' })).text, /empty answer/);
   for (const text of [42, null, { a: 1 }, ['x']]) assert.match((await c.call('a2a_reply', { ref, text })).text, /text must be a string/);
   assert.match((await c.call('a2a_reply', { ref, text: 'x', to: OTHER })).text, /unknown argument/);

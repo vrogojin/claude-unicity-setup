@@ -70,7 +70,8 @@ node docs/kits/mcp-scoped-pilot/pilot.mjs setup --peer <PEER> [--thread <codex t
 
 1. **`setup`.** Creates the pilot directory (0700 where the OS supports it), BACKS UP your global `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`;
    a copy in `snapshot/` plus its SHA-256, both recorded in `pilot-state.json`) BEFORE anything else, writes `project/.codex/config.toml`, and prints the
-   pilot directory, the project folder, the reference, the exact `trust_level` snippet, and the next commands. It never modifies the global config.
+   pilot directory, the project folder, the reference, the exact `trust_level` snippet (with the folder's canonical long path, `realpath.native`),
+   the backup's SHA-256 and the next commands. **Write the SHA-256 down**: `teardown --restore-global` asks you to type it. It never modifies the global config.
 2. **`inject --pilot <DIR>`.** Writes ONE synthetic inbound message (past the `queued` state, so no worker would pick it up) into `state/` only.
    It prints the reference and the pointer text to paste into Desktop. It refuses a target that is not inside `state/` after realpath, any symlinked
    component of the inbox path, a root holding `identity.json`, and a second injection.
@@ -78,8 +79,11 @@ node docs/kits/mcp-scoped-pilot/pilot.mjs setup --peer <PEER> [--thread <codex t
    PASS or FAIL per check, with no secrets or paths: the registered config entry is intact; the tool list is exactly `a2a_read` + `a2a_reply`; no
    resources/prompts; a wrong reference is refused, with the IDENTICAL error for a non-existing id and for an existing other message, and for a reply
    to a wrong reference; read works, is fenced as UNTRUSTED PEER TEXT, and does not consume; an oversize reply is refused; the first reply is recorded
-   (the cap counts code points, so 3000 emoji pass); a repeated reply is refused; no paths in any output; the answer file carries the server's
-   provenance stamp; the server exits cleanly. Expected: 14 x PASS, exit 0. (With `--thread`, the plain probe client cannot send Codex turn metadata,
+   a 4001-code-point reply is refused; a reply under the code-point cap but over the UTF-8 byte cap (12000 bytes) is refused; the first reply is recorded
+   (the cap counts code points, so 2000 emoji pass); a repeated reply is refused; no paths in any output; the answer file carries the server's
+   provenance stamp; the server exits cleanly; a bound message that is itself a peer reply cannot be answered. Expected: 16 x PASS, exit 0.
+   The probe server is always started with the Node running `pilot.mjs` (never a path read from `pilot-state.json`); run `verify` with the same Node as `setup`.
+   The stamp holds only public fields (server name, ref, peer): it tells a server-written file from a bare one and is NOT proof of authorship. (With `--thread`, the plain probe client cannot send Codex turn metadata,
    so only the launch checks run: use a pilot without `--thread` for the call checks.) Any FAIL: stop and report.
    Run `verify` again after the Desktop session has answered: it then also checks that the real answer file carries the stamp.
 4. **Trust the project folder.** Codex loads project config only for a trusted project. PREFERRED: open the `project/` folder in Desktop and accept
@@ -96,13 +100,19 @@ node docs/kits/mcp-scoped-pilot/pilot.mjs setup --peer <PEER> [--thread <codex t
    2. Paste the pointer text from `inject` exactly. The model should call `a2a_read` with the bound ref and get the fenced message. `writes` mode: no prompt expected for the read-only tool (unverified).
    3. Let it answer once. `a2a_reply` should trigger an approval prompt under `writes` (unverified). Expected result: `{"ok":true,"ref":"...","recorded":"reply",...}`.
    4. *"Reply once more with a different text."* Expected: `already answered - a second answer is refused (one reply per message) (code 4)`.
-   5. `node pilot.mjs status --pilot <DIR>` shows `answerRecorded: true`; `verify` (again) checks the stamp. With no worker running, nothing was sent anywhere.
+   5. `node docs/kits/mcp-scoped-pilot/pilot.mjs status --pilot <DIR>` shows `answerRecorded: true`; `verify` (again) checks the stamp. With no worker running, nothing was sent anywhere.
 
    Step 6.3 spends the reply of this pilot. A later live run needs a fresh pilot: `teardown`, then `setup` again.
-7. **`teardown --pilot <DIR> [--restore-global]`.** Close the Desktop thread/project first. Removes the project config entry, the disposable project
-   and state root, then compares your global config with the backup. Same hash: deletes the snapshot and the state file and says so. Different hash:
-   prints a unified diff of ONLY that file (secret-looking assignments redacted), KEEPS the snapshot and the state file, exits 1. To put the backup back,
-   run teardown again with `--restore-global` (never automatic; it verifies the backup's own hash first and the restored hash afterwards).
+7. **`teardown --pilot <DIR> [--restore-global --expect-sha256 <HEX>]`.** Close the Desktop thread/project first. Removes the project config entry, the disposable project
+   and state root, then compares your global config with the backup. Same hash: deletes the snapshot, the marker and the state file one by one and says so
+   (anything in the pilot directory that `setup` did not create keeps the directory, and is named). Different hash:
+   prints a unified diff of ONLY that file with NO values (only `[section]` headers, key names and `trust_level` values are shown; every other value,
+   comment and multi-line continuation is `<redacted>`), KEEPS the snapshot and the state file, exits 1. To put the backup back, run teardown again with
+   `--restore-global --expect-sha256 <the SHA-256 setup printed>` (never automatic; the typed hash must equal both the recorded hash and the backup file's hash,
+   and the restored hash is checked afterwards). The kit never DELETES the global config: if it did not exist at setup, teardown prints its path and you remove it by hand.
+   `pilot-state.json` is treated as untrusted (the session may be able to write next to `project/`): it is schema-checked, and the global-config path and
+   backup path are recomputed (`$CODEX_HOME`/home, and `snapshot/global-config.toml`) and must equal what was recorded, or teardown refuses. Teardown also refuses
+   a `--pilot` that is not a plain `a2a-pilot-XXXXXX` directory directly in the OS temp dir with the marker `setup` wrote. Run it from the same account and environment as `setup`.
    If Desktop's own trust prompt added a `[projects...]` entry, the hash WILL differ: read the diff, and if that entry is the only difference, either
    keep it (remove the snapshot by hand) or restore the backup.
 
@@ -155,7 +165,7 @@ reply must be re-pointed at the shared publisher (`publishSessionAnswer`); a mer
 
 | Observation | Decision |
 |---|---|
-| verify: 14 × PASS | The server behaves as specified, so go on to Desktop. Any FAIL: stop and report. |
+| verify: 16 × PASS | The server behaves as specified, so go on to Desktop. Any FAIL: stop and report. |
 | Desktop lists exactly `a2a_read`, `a2a_reply` from `a2a_pilot` | Project-scoped MCP config works in Desktop, so continue. |
 | `a2a_pilot` missing after trust and restart | Desktop does not honour project config, or trust did not apply. Do NOT fall back to global config. Report it. The `-c` route is a CLI-only candidate (whether it applies to Desktop is unverified). |
 | More tools than two appear | Abort and tear down (that would mean the wrong server or wrong mode). |
@@ -179,3 +189,6 @@ reply must be re-pointed at the shared publisher (`publishSessionAnswer`); a mer
 - Windows path forms in TOML `args` (literal `'C:\...'` strings, spaces, a user name with a single quote): the kit writes them as valid TOML (tested), but whether Desktop's config loader and the spawn of the Node child accept them is unverified.
 - What does a stdio MCP child inherit from Desktop's environment? Irrelevant here, because the server takes only argv.
 - Is `startup_timeout_sec = 15` enough on a cold Node start in Desktop?
+- **Trust key path form (Windows).** The trust snippet uses the canonical long path (`realpath.native`: no 8.3 short names such as `RUNNER~1`, canonical drive-letter case).
+  Whether Desktop matches `projects.<path>` against that form, or against the form it sees when the folder is opened (different case, a subst drive, a OneDrive/junction path), is unverified.
+- **Pilot path through a link (Windows).** `pilot.mjs` resolves itself and `--pilot` through `realpath.native`; a `--pilot` typed via a junction, subst drive or 8.3 short name is refused (pass the exact path `setup` printed). Only Linux symlinks are tested.

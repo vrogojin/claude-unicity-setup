@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* **Pilot kit: state file treated as untrusted, no config values printed.** `pilot.mjs teardown --restore-global` now needs `--expect-sha256 <hash printed by setup>`, recomputes the global-config and backup
+  paths (they must equal what `pilot-state.json` recorded, else it refuses), never deletes the global config, and `verify` always spawns `process.execPath` (never the state file's node path); the state file is
+  schema-validated. The teardown diff prints only section headers, key names and `trust_level` (every value, comment and multi-line continuation redacted). The final cleanup deletes only setup-created files of a
+  marked `a2a-pilot-XXXXXX` dir directly in the OS temp dir (no links). The CLI runs through a symlinked path (realpath main check) and an unknown/absent subcommand prints usage and exits 2. `verify` has 16 checks
+  (UTF-8 byte cap, now 12000 bytes in scoped mode so it can trigger; reply-to-reply refusal). Trust snippet uses `realpath.native`; `Next:` hints print the README command.
 * **Scoped pilot kit hardened for a Windows Codex Desktop machine.** `docs/kits/mcp-scoped-pilot/pilot.mjs` is now the ONE operator script (`setup|inject|verify|status|teardown`, plain Node, no shell/PowerShell/encoded
   commands): disposable dirs in the OS temp dir, project-only `.codex/config.toml` (TOML literal strings for Windows paths), a COPY + SHA-256 backup of the global Codex config (never edited by the kit), 14-check `verify`
   (wrong-ref identical refusals, repeated-reply refusal, answer provenance stamp), `teardown` that diffs the global config, offers `--restore-global`, and never deletes the snapshot on a hash mismatch. Server fixes (scoped mode):
