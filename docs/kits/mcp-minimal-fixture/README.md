@@ -39,7 +39,7 @@ sends neither, every call is refused; that is the result you are measuring, not 
 
 ## Steps (in the isolated account or VM)
 
-1. **Copy the folder** `docs/kits/mcp-minimal-fixture/` from commit `<PINNED_COMMIT>` (see "Pin") to a new folder, e.g.
+1. **Copy the folder** `docs/kits/mcp-minimal-fixture/` from the pinned commit (see "Pin") to a new folder, e.g.
    `C:\fixture\mcp-minimal-fixture` or `/home/tester/fixture/mcp-minimal-fixture`. Do not put anything else in it.
 2. **Check the hashes** against `SHA256SUMS` (and against the hashes in the handoff message):
    - PowerShell: `Get-FileHash -Algorithm SHA256 .\fixture-server.mjs, .\README.md | Format-List Hash, Path`
@@ -115,7 +115,9 @@ Remove the `[mcp_servers.fixture]` snippet you pasted, then delete the fixture f
 
 ## Pin
 
-Pin the fixture by commit and by hash: fixture code commit `<PINNED_COMMIT>`; verify `SHA256SUMS` as in step 2.
+Pin the fixture by commit and by hash. Fixture code commit: `5987aa8843f3e74d9cca8813bdf0954da7d07b0a` (branch
+`feat/a2a-mcp-minimal-fixture`). This README and `SHA256SUMS` were finalized in the next commit, which leaves `fixture-server.mjs`
+byte-identical; the hash of `fixture-server.mjs` in `SHA256SUMS` is the authoritative pin. Verify it as in step 2.
 
 ## Unverified
 
