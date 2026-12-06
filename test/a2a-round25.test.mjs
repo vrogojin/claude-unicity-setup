@@ -139,7 +139,10 @@ await t('R25-4b: prune with a deleted project root drops the record cleanly (no 
   // round 26 (item 1, adapted): a gone project's record is dropped only after >= 2 passes spanning >= 24 h; the first pass only records the first-gone time
   assert.equal(r.st.prune(7), 0, 'dropped on the first gone observation'); assert.ok(json(r.st.dpath(r.key)).goneFirstAt, 'first-gone time not persisted');
   const realNow = Date.now; const t0 = realNow(); Date.now = () => t0 + 25 * 3600000; let n;
-  try { n = r.st.prune(7); } finally { Date.now = realNow; }
+  // round 27 (adapted): the drop also needs 24 h of prune's MONOTONIC time and a bounded visit gap - the test seam lets the monotonic clock follow Date.now
+  const prevMono = BL._setPruneMonoForTest ? BL._setPruneMonoForTest(() => Date.now()) : null;
+  if (BL._setPruneMonoForTest) { Date.now = realNow; r.st.prune(7, { passMs: 30 * 3600000 }); Date.now = () => t0 + 25 * 3600000; }   // the first observation by this (mono-instrumented) process
+  try { n = r.st.prune(7, { passMs: 30 * 3600000 }); } finally { Date.now = realNow; if (prevMono) BL._setPruneMonoForTest(prevMono); }
   assert.equal(n, 1, `record kept: ${JSON.stringify(r.st.pruneInfo)}`); assert.equal(existsSync(r.st.dpath(r.key)), false);
   assert.equal(existsSync(P.project), false, 'prune re-created the deleted project directory'); assert.equal(SD.unsafeDirEvents().count, 0);
 });

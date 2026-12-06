@@ -21,6 +21,9 @@ const BL = await import(join(LIB, 'a2a-bridge-lib.mjs'));
 const { BridgeStore, answerFileOf, promptFileOf } = BL;
 const INB = await import(join(LIB, 'a2a-inbox.mjs'));
 const { Inbox, inboxRootFor } = INB;
+// round 27 (adapted): prune's monotonic clock follows the (patched) Date.now in these wall-clock tests - the absence rules also need monotonic time and a bounded visit gap
+if (BL._setPruneMonoForTest) BL._setPruneMonoForTest(() => Date.now());
+const GAP = { passMs: 48 * 3600000 };   // round 27: these tests visit sparsely (gaps of up to 5 days): a long pass interval keeps the visit gap rule out of the way
 const SD = await import(join(LIB, 'a2a-safe-dir.mjs')); SD.setUnsafeDirReporter(() => {}); if (SD.setOperatorRootLogger) SD.setOperatorRootLogger(() => {});
 
 let failed = 0, passed = 0;
@@ -106,9 +109,9 @@ await t('R26-1c: remount after ONE gone pass: the record survives, the gone-obse
 await t('R26-1d: gone 24 h over >= 2 passes (inbox closed): kept on pass 1 and at +1 h, dropped at +25 h as dropped_gone_project; the tree is not re-created', () => {
   const P = mkWorkerProject(); const r = ready(P, 4); oldRec(P, r); rmSync(P.base, { recursive: true, force: true }); const t0 = Date.now();
   const kept = () => existsSync(r.st.dpath(r.key)); const tag = r.id.slice(0, 20);
-  atTime(t0, () => r.st.prune(7)); assert.ok(kept(), 'dropped on the first gone pass');
-  atTime(t0 + H, () => r.st.prune(7)); assert.ok(kept(), 'dropped after only 1 h');
-  atTime(t0 + 25 * H, () => r.st.prune(7)); assert.equal(kept(), false, `not dropped after 25 h: ${JSON.stringify(r.st.pruneInfo)}`);
+  atTime(t0, () => r.st.prune(7, GAP)); assert.ok(kept(), 'dropped on the first gone pass');
+  atTime(t0 + H, () => r.st.prune(7, GAP)); assert.ok(kept(), 'dropped after only 1 h');
+  atTime(t0 + 25 * H, () => r.st.prune(7, GAP)); assert.equal(kept(), false, `not dropped after 25 h: ${JSON.stringify(r.st.pruneInfo)}`);
   assert.ok(r.st.pruneInfo.droppedGone.some((x) => x.startsWith(`${tag}:dropped_gone_project`)), JSON.stringify(r.st.pruneInfo));
   assert.equal(existsSync(P.project), false, 'the project tree was re-created');
 });
@@ -117,10 +120,10 @@ await t('R26-1e: gone with the inbox last seen OPEN: kept past 24 h, dropped onl
   const kept = () => existsSync(r.st.dpath(r.key)); const tag = r.id.slice(0, 20);
   r.st.prune(7); assert.ok(kept(), 'dropped while present and open'); assert.ok(json(r.st.dpath(r.key)).inboxOpenSeen, 'open inbox not remembered');
   rmSync(P.base, { recursive: true, force: true }); const t0 = Date.now();
-  atTime(t0, () => r.st.prune(7)); assert.ok(kept(), 'dropped on the first gone pass');
-  atTime(t0 + 25 * H, () => r.st.prune(7)); assert.ok(kept(), 'an unconsumed (open) delivery was dropped after 25 h');
-  atTime(t0 + 6 * 24 * H, () => r.st.prune(7)); assert.ok(kept(), 'dropped after 6 days');
-  atTime(t0 + 8 * 24 * H, () => r.st.prune(7)); assert.equal(kept(), false, `not dropped after 8 days: ${JSON.stringify(r.st.pruneInfo)}`);
+  atTime(t0, () => r.st.prune(7, GAP)); assert.ok(kept(), 'dropped on the first gone pass');
+  atTime(t0 + 25 * H, () => r.st.prune(7, GAP)); assert.ok(kept(), 'an unconsumed (open) delivery was dropped after 25 h');
+  atTime(t0 + 6 * 24 * H, () => r.st.prune(7, GAP)); assert.ok(kept(), 'dropped after 6 days');
+  atTime(t0 + 8 * 24 * H, () => r.st.prune(7, GAP)); assert.equal(kept(), false, `not dropped after 8 days: ${JSON.stringify(r.st.pruneInfo)}`);
   assert.ok(r.st.pruneInfo.droppedGone.some((x) => x.startsWith(`${tag}:dropped_gone_project:inbox_open`)), JSON.stringify(r.st.pruneInfo));
 });
 
