@@ -5,8 +5,10 @@
 * **Codex Desktop adapter, hermetic tests only, NOT verified against a real Codex Desktop.** New `lib/a2a-adapters/codex-desktop.mjs` implements the
   adapter contract of PR #93 (`submit`/`status`/`reconcile`/`capabilities`, by interface; that module is not required) for an existing Desktop thread bound by
   the operator (`bindings` identity -> exact thread id). It queues a pointer (opaque id + marker, no message text) with `thread/queue/add` through the app-server
-  control socket (Linux/macOS, Desktop remote-SSH hosts), `codex app-server proxy` (Windows) or, opt-in, a private stdio app server writing the durable queue
-  (what `codex queue` does without a shared server). Accepted means queued: a `queue_receipt` and no `native_turn_ref` until the turn is observed; ambiguous
+  control socket (Linux/macOS) or `codex app-server proxy` (Windows). Embedded mode (a private stdio app server) is EXPERIMENTAL and OFF by default
+  (upstream `codex queue` forbids it; guards: explicit flag, explicit binary, Desktop version match, refused when any daemon answers); remote-SSH is
+  unsupported in v1. `stateDir` is required; reconcile reports `unknown` unless a send was verifiably never queued; paused queues are detected and reported.
+  Support tiers: supported (loaded, idle) vs delivered on reopen (queued, not started). The kit reuses one connection, polls at >= 2 s and never retracts on its own. Accepted means queued: a `queue_receipt` and no `native_turn_ref` until the turn is observed; ambiguous
   submits reconcile by marker (queue first, then turns); capabilities report `queue_only`/`no` unless the operator records evidence. Not wired into the worker.
   `lib/a2a-ws.mjs` gains an optional `stream` (WebSocket over an existing duplex, e.g. the proxy's stdio). Windows-safe verification kit:
   `docs/kits/codex-desktop-adapter/`. Design, sources, verified-vs-claimed matrix: [`docs/a2a-codex-desktop.md`](docs/a2a-codex-desktop.md). Test:

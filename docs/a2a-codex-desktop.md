@@ -18,9 +18,9 @@ worker/durableSubmit ──submit({identity, delivery_ref, prompt_ref})──▶
                                                                         │ thread/loaded/list (socket/proxy)    → loaded? busy?
                                                                         └ thread/queue/add {threadId, clientUserMessageId=uuid(marker), input:[pointer]}
                                                                               │
-          transport socket : WebSocket on $CODEX_HOME/app-server-control/app-server-control.sock     (Linux, macOS, remote-SSH host)
+          transport socket : WebSocket on $CODEX_HOME/app-server-control/app-server-control.sock     (Linux, macOS; remote-SSH hosts are unsupported in v1)
           transport proxy  : WebSocket over the stdio of `codex app-server proxy [--sock PATH]`       (Windows)
-          transport embedded (opt-in): JSONL over a private `codex app-server --listen stdio://` on the same CODEX_HOME → durable thread queue
+          transport embedded: EXPERIMENTAL, OFF by default, not part of the kit steps (see "Experimental: embedded" below)
                                                                               ▼
                                          the app server that owns the thread runs the pointer as a new turn when the thread is idle
 ◀── {accepted:true, queue_receipt}  (no native_turn_ref yet)
@@ -35,9 +35,27 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 * **Accepted means queued.** The result is `{accepted:true, queue_receipt}` with no `native_turn_ref`. The receipt is
   `cdx:<threadId>:q:<submissionId>:<marker>`. `status` and `reconcile` work before a turn exists. The turn ref is `cdx:<threadId>:turn:<turnId>`.
 * **Ambiguity.** An explicit JSON-RPC error from `thread/queue/add` is a definite refusal. A dropped connection, a timeout, or a missing `queuedSubmission`
-  after the request left this process is `ambiguous`, and the caller reconciles before any retry. A local advisory record (refs and states only, in
-  `stateDir`) prevents a false `absent`. If something may have been sent, absence needs two looks `absentConfirmMs` apart. An item that was accepted earlier but
-  is now neither queued nor visible in a turn is reported `unknown`, never `absent`.
+  after the request left this process is `ambiguous`, and the caller reconciles before any retry. `stateDir` is **required** for any adapter that can
+  submit. It holds a tiny record per delivery (refs and states only), written **before** the queue write. `reconcile` returns `absent` only when the marker
+  was verifiably never queued: no send record exists (nothing was ever sent from this state dir), or the record says the add was refused or the item was
+  retracted, or a send record is older than `absentGraceMs` (default 10 minutes) **and** two looks `absentConfirmMs` apart show no marker in the queue or in
+  the turns. Everything else that may have been sent is `unknown`, including an item that was accepted earlier but is now neither queued nor visible in a
+  turn (it may sit between the queue and the persisted history). `submit` for a delivery with an unresolved earlier send returns `ambiguous` instead of
+  sending a second item.
+* **Paused or stalled queue.** After an interrupt, and after a warm or cold resume, the queue stays **paused**; only `thread/queue/start` releases it
+  (upstream test `interrupt_preserves_queue_and_queue_start_can_resume_a_non_head_item`). With `maxQueued: 1` every later pointer would then get `busy`
+  forever. The adapter therefore checks: an **idle, loaded thread with no running turn that still has queued items for longer than `stallAfterMs`
+  (default 30 s)** is reported as stalled. `status` returns `{status:'queued', stalled:true, detail:'queue_stalled: ...'}`, `submit` returns
+  `{accepted:false, busy:true, stalled:true, error:'queue_stalled: ...'}` (nothing is added behind a stuck head), `probe` returns `ok:false, state:'stalled'`,
+  `capabilities()` reports all `no`, and `diagnostics()` gives the reason. The adapter **never calls `thread/queue/start`**: it starts the **head** of the
+  queue, which may be the human's own queued message, so releasing a paused queue is an operator action in Desktop. The state clears by itself on the next
+  `probe`/`status` once the queue progresses.
+* **Support tiers.** *Supported* means a loaded, idle thread (and busy, if each pointer ran after the human turn) as measured in the kit's evidence matrix.
+  *Delivered on reopen* (`queue_only`) covers unloaded and app-closed: the pointer is **queued, not started**. It is not a wake. `submit` returns
+  `note:'queued, not started'` and `status` returns `detail:'queued, not started'`; the adapter never says "delivered".
+* **`close()`** aborts requests in flight. A submit whose write had already left returns `ambiguous` (reconcile later). Message size is capped while reading
+  (`maxMessageBytes`, default 4 MB). A child process that dies, errors or fills its pipes never raises an uncaught exception; the transport reports a
+  clean failure and capabilities become `no`.
 * **Idempotency.** Duplicate deliveries (sequential, concurrent, or after a restart with the same `stateDir`) return the same receipt or turn and send no
   second `queue/add`. The server does **not** dedupe `clientUserMessageId` (verified live on 0.163.0), so look-before-send is required.
 * **One outstanding pointer per thread** by default (`maxQueued`). A second message gets `{accepted:false, busy:true}` and keeps its place in the durable spool.
@@ -55,21 +73,22 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 
 ### Capabilities (per state; `capabilities()` uses the last `probe()`/`submit()` result)
 
-| State | socket / proxy | embedded (opt-in) |
-|---|---|---|
-| `wake_loaded` (thread open and idle) | `queue_only`; `yes` only with `verified.wake_loaded: true` | same |
-| `wake_busy` (human turn running) | `queue_only`; `yes` only with `verified.wake_busy: true` | same |
-| `wake_unloaded` | `no` (refused, message stays queued); `queue_only` with `queueWhenUnloaded: true` (runs at the next resume) | `queue_only` (the owner cannot be seen) |
-| `wake_app_closed` | `no` (the control socket/server is gone, so nothing can be queued) | `queue_only` (durable queue; runs when the thread is next opened) |
-| control socket missing / proxy fails / bad config | all `no` | all `no` if the private server cannot start |
+| State | tier | socket / proxy | embedded (experimental, off) |
+|---|---|---|---|
+| `wake_loaded` (thread open and idle) | supported | `queue_only`; `yes` only with `verified.wake_loaded: true` | same |
+| `wake_busy` (human turn running) | supported | `queue_only`; `yes` only with `verified.wake_busy: true` | same |
+| `wake_unloaded` | delivered on reopen (queued, not started) | `no` (refused, message stays queued); `queue_only` with `queueWhenUnloaded: true` | `queue_only` |
+| `wake_app_closed` | delivered on reopen (queued, not started) | `no` (the control socket/server is gone, so nothing can be queued) | `queue_only` |
+| control socket missing / proxy fails / bad config / queue stalled / `mode: remote-ssh` | none | all `no`, with the reason in `diagnostics()` | all `no` |
 
-`verified` is how the operator records the kit's evidence. It is per install, so it can be per platform, transport and version. The adapter never infers `yes` on its own.
+`verified` is how the operator records the kit's evidence (only the *supported* tier can become `yes`). It is per install, so it can be per platform, transport and version. The adapter never infers `yes` on its own.
 
 ### Configuration (`codexDesktop` block)
 
-`bindings` {identity: threadId} (required) · `transport` socket|proxy|embedded (default: socket, or proxy on Windows) · `socket` · `codexBin` (absolute; proxy and
-embedded) · `codexHome` · `allowEmbeddedServer` · `queueWhenUnloaded` · `acceptedVersions` (default `["0.163.0"]`; each >= 0.148.0) · `strictVersion` ·
-`verified` · `maxQueued` · `stateDir` · `requestTimeoutMs` · `absentConfirmMs`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
+`bindings` {identity: threadId} (required) · `stateDir` (**required**, absolute) · `transport` socket|proxy|embedded (default: socket, or proxy on Windows) ·
+`socket` · `codexBin` (absolute; proxy and embedded) · `codexHome` · `queueWhenUnloaded` · `acceptedVersions` (default `["0.163.0"]`; each >= 0.148.0) ·
+`strictVersion` · `verified` · `maxQueued` · `requestTimeoutMs` · `absentConfirmMs` · `absentGraceMs` · `stallAfterMs` · `maxMessageBytes` · `mode` (only
+`local`; anything else, such as `remote-ssh`, is refused: unsupported in v1). Embedded only: `allowEmbeddedExperimental`, `desktopCodexVersion`, `maxEmbeddedSpawns`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
 `serverArgs`, `threadId`. No secret ever goes on a child's command line: the proxy gets `app-server proxy [--sock PATH]` and the embedded server gets
 `app-server --listen stdio://`.
 
@@ -80,15 +99,15 @@ embedded) · `codexHome` · `allowEmbeddedServer` · `queueWhenUnloaded` · `acc
 | `thread/queue/add|list|delete` + `clientUserMessageId` -> `clientId` on the started user item; queue drains after a human turn; server does not dedupe the client id; detached thread drains headlessly | **verified** (CLI TUI, Linux, 0.163.0) | our live gate, [`a2a-codex-session.md`](a2a-codex-session.md); memory note "Codex wake spike results" |
 | `thread/queue/{add,list,update,delete,reorder,start}` and notification `thread/queue/changed` are `#[experimental]`; they need `capabilities.experimentalApi` | **sourced** | `openai/codex` `codex-rs/app-server-protocol/src/protocol/common.rs` (main, 2026-12-06) |
 | The queue API first appears in **rust-v0.148.0** (absent in 0.147.0), so it is present in 0.151.0 and 0.163.0 | **sourced** | `common.rs` at tags rust-v0.147.0 / 0.148.0 / 0.151.0 / 0.163.0 |
-| The queue is **durable**: an item added for a NOT-loaded thread is persisted and dispatched on the next `thread/resume` (cold resume); the queue holds at most 100 items; an interrupt preserves the queue (it then waits for `thread/queue/start` or resume); queued turns carry `turn_trigger: "queue"` in turn metadata | **sourced** (tests in 0.151.0 and main) | `codex-rs/app-server/tests/suite/v2/thread_queue.rs` (`cold_thread_resume_dispatches_a_persisted_queued_submission`, `queue_rejects_messages_after_reaching_its_capacity`, `interrupt_preserves_queue_...`, `idle_queue_dispatch_preserves_client_id`) |
-| `codex queue --thread` without `--remote` uses the local daemon if one runs, or else an **embedded** app server ("cannot queue through an embedded app server while a local app-server daemon is running"); `--no-daemon` is refused; a resume rejected with "thread already has an active writer" still counts as success | **sourced** | `codex-rs/tui/src/session_queue_commands.rs`, `codex-rs/cli/tests/queue.rs` |
+| The queue is **durable**: an item added for a NOT-loaded thread is persisted and dispatched on the next `thread/resume` (cold resume); the queue holds at most 100 items; an interrupt preserves the queue, which then stays **paused**; warm and cold resume do not release it either, only `thread/queue/start` does; queued turns carry `turn_trigger: "queue"` in turn metadata | **sourced** (tests in 0.151.0 and main) | `codex-rs/app-server/tests/suite/v2/thread_queue.rs` (`cold_thread_resume_dispatches_a_persisted_queued_submission`, `queue_rejects_messages_after_reaching_its_capacity`, `interrupt_preserves_queue_...`, `idle_queue_dispatch_preserves_client_id`) |
+| `codex queue --thread` without `--remote` uses the local daemon if one runs, or else an **embedded** app server. It **refuses** to queue through an embedded server while a local daemon answers ("cannot queue through an embedded app server while a local app-server daemon is running") and treats `--no-daemon` as forbidden, to avoid writing through a separate server; a resume rejected with "thread already has an active writer" still counts as success | **sourced** | `codex-rs/tui/src/session_queue_commands.rs`, `codex-rs/cli/tests/queue.rs` |
 | Local Codex Desktop talks to its own app server over **stdio** ("local stdio desktop sessions (`Codex Desktop`)") | **sourced** | `codex-rs/app-server/README.md` (main), User verification section |
 | `codex app-server proxy [--sock PATH]` is a raw byte pipe between stdio and the control socket (default `app_server_control_socket_path(CODEX_HOME)`) | **sourced** | `codex-rs/cli/src/main.rs`, `codex-rs/cli/tests/app_server_proxy.rs` |
 | The daemon supports Linux, macOS and Windows; Windows auto-attach needs the canonical AF_UNIX path to fit 108 bytes (use a shorter `CODEX_HOME`); Windows start needs a non-elevated terminal; state under `CODEX_HOME/app-server-daemon/` | **sourced** | `codex-rs/app-server-daemon/README.md` |
 | `--listen unix://` = "WebSocket connections over Codex's default app-server control socket"; WebSocket on TCP is "experimental and unsupported"; thread status values `notLoaded|idle|systemError|active` (+`activeFlags` such as `waitingOnApproval`); an idle thread with no subscriber unloads after 60 s by default (`thread_unload_delay_secs`), with `thread/status/changed` then `thread/closed` | **sourced** | learn.chatgpt.com/docs/app-server (developers.openai.com/codex/app-server redirects there) |
 | Desktop remote-SSH projects start the remote app server over SSH ("using the remote user's login shell"); the commands seen are `codex app-server --listen unix://` and `codex app-server proxy`; on a native Windows **host** the proxy fails with os error 10050 (issue open) | **sourced** (docs + issue) | learn.chatgpt.com/docs/remote-connections; github.com/openai/codex/issues/22965 |
 | Windows Store Desktop with standalone CLI 0.151.0 on Rocinante: no control socket and no daemon pid file; Desktop owns two loopback TCP listeners (protocol unidentified, never connected); antimalware blocks PowerShell probe scripts | **claimed, unverified** | Unibro report (Codex side) |
-| Dec 5: the bundled Windows CLI's queue woke the exact already-loaded native Desktop scratch thread without UI input and completed a real turn | **claimed, unverified**. This fits the sourced embedded-queue mechanism above, which the `embedded` transport reproduces | Unibro report |
+| Dec 5: the bundled Windows CLI's queue woke the exact already-loaded native Desktop scratch thread without UI input and completed a real turn | **claimed, unverified**. It may be the `codex queue` embedded fallback, but upstream forbids that combination and nobody has shown it safe; our hermetic tests do not prove it | Unibro report |
 | Queue acceptance alone is not wake; cold Desktop, macOS/Linux Desktop, SSH Desktop and Nostr-to-Desktop are unverified | **claimed** (and we agree) | Unibro report |
 | Thread continuity (the turn appears in the ORIGINAL Desktop thread), behaviour when busy/unloaded/app-closed on Desktop, latency | **unverified** on every platform | kit evidence matrix |
 
@@ -96,36 +115,59 @@ embedded) · `codexHome` · `allowEmbeddedServer` · `queueWhenUnloaded` · `acc
 
 * **The queue is durable and has more methods.** The notes treat `thread/queue/*` as add/list/delete on loaded threads. Current sources (already in 0.151.0)
   also have `update`, `reorder`, `start` and the `thread/queue/changed` notification. Items for unloaded threads persist and run on resume. Capacity is 100.
-  After an interrupt the queue **pauses** until `thread/queue/start` or a resume. Consequence: an A2A pointer can sit behind an interrupted turn, and the
-  adapter will not unpause it (that would start the human's queued head).
+  After an interrupt the queue **pauses**. Warm and cold resume leave it paused; only `thread/queue/start` releases it (upstream test
+  `interrupt_preserves_queue_and_queue_start_can_resume_a_non_head_item`). Consequence: an A2A pointer can sit behind an interrupted turn, and the adapter
+  will not unpause it (that would start the human's queued head). It detects and reports the stall instead (see the paused-queue bullet above).
 * **Thread unload.** The notes say the thread stayed loaded for 12 minutes or more after detach (0.163.0 daemon). Current docs say an idle thread with no
   subscriber unloads after 60 s by default. The difference is unexplained (version, or the daemon's own subscription). Treat `unloaded` as a normal state.
-* **`codex queue` has an embedded fallback.** It does not always use the daemon. This is the likely mechanism behind Unibro's Windows Desktop result, and it
-  contradicts the kit note "a local Desktop thread is probably not wakeable".
+* **`codex queue` has an embedded fallback, and forbids the risky use of it.** It may be the mechanism behind Unibro's Windows Desktop result, but it
+  refuses to queue through an embedded server while a daemon answers and treats `--no-daemon` as forbidden. So we do not ship it as a normal path.
 * **The Feb 2026 "Desktop uses a stdio child" statement still holds** for local Desktop (README, main), so the control socket does not reach a local Desktop thread.
-* **The daemon README has changed.** It no longer documents the control-socket path or a proxy (those are in `cli/src/main.rs`). It documents the 108-byte
-  Windows AF_UNIX rule and `daemon_updates` policy.
+* **The daemon README** mentions the control socket but does not give the proxy command or the default path (those are in `cli/src/main.rs`). It documents
+  the 108-byte Windows AF_UNIX rule and the `daemon_updates` policy.
 * `thread/inject_items` exists ("append raw Responses API items ... without starting a user turn"). It is rejected for waking: it does not start a turn.
 
 ## 3. Per-platform support matrix
 
 | Platform / mode | Transport | Reaches the Desktop thread? | Adapter default capabilities | Evidence |
 |---|---|---|---|---|
-| **Windows, local Desktop** | `proxy` reaches only a control-socket server (none was found on Rocinante); `embedded` (opt-in) writes the durable queue that Desktop's stdio server is expected to drain | proxy: **no**, unless a daemon owns the thread. embedded: **claimed yes** for a loaded idle thread (Dec 5) | proxy: per probe (all `no` when the socket is missing). embedded: all `queue_only` | unverified; Unibro runs the kit |
-| **macOS, local Desktop** | `socket` (CLI daemon threads); `embedded` (opt-in) for Desktop's private server | socket: only if Desktop's thread lives on the daemon (sources say it does not). embedded: unknown | `queue_only` / `no` | none |
+| **Windows, local Desktop** | `proxy` reaches only a control-socket server (none was found on Rocinante). Embedded: experimental, off, see below | proxy: **no**, unless a daemon owns the thread. embedded: claimed (Dec 5), unproven and forbidden upstream | proxy: per probe (all `no` when the socket is missing) | unverified; the Codex side runs the kit |
+| **macOS, local Desktop** | `socket` (CLI daemon threads) | socket: only if Desktop's thread lives on the daemon (sources say it does not) | `queue_only` / `no` | none |
 | **Linux, local** (Desktop preview, or CLI TUI) | `socket` | CLI TUI on the daemon: **yes** (verified, 0.163.0). Desktop: unknown | `queue_only` until `verified` | CLI verified; Desktop none |
-| **Desktop remote-SSH project** (Linux/macOS host) | `socket` on the **host** (the server Desktop starts with `--listen unix://`) | expected yes: the thread is loaded on the host's control-socket server | `queue_only` until `verified` | unverified. A native Windows host is broken upstream (#22965) |
-| Any platform, Desktop closed | socket/proxy: refused; embedded: queued durably | runs only when the thread is next opened | `no` / `queue_only` | unverified |
+| **Desktop remote-SSH project** | **UNSUPPORTED in v1 (deferred technical debt)** | not tested: no SSH test host, and upstream Windows remote-SSH is broken (openai/codex #22965, open) | all `no`, reason "remote-ssh unsupported in v1" (`mode: remote-ssh`) | none |
+| Any platform, Desktop closed | socket/proxy: refused | nothing is queued | `no` | unverified |
+| Any platform, thread unloaded (`queueWhenUnloaded`) | socket/proxy: queued durably | runs when the thread is next opened: **delivered on reopen, queued, not started, not a wake** | `queue_only` | unverified |
 
 ## 4. Limits
 
 * Nothing here is proven for Desktop. The `yes` capability values must come from the kit's evidence, per platform, transport and version.
-* `embedded` starts a private Codex app server on your `CODEX_HOME`. That is the same thing `codex queue` does, but it is still a second process touching
-  the session store. It is opt-in (`allowEmbeddedServer`). It cannot see whether the owning Desktop is open, loaded or busy, and its version may differ from Desktop's bundled server.
-* A pointer that needs an approval waits for the human. A pointer behind an interrupted turn waits for the next resume or queue start. Neither is unblocked by us.
+* A pointer that needs an approval waits for the human. A pointer behind an interrupted turn waits for an operator's `thread/queue/start`. Neither is unblocked by us.
 * `thread/read` with turns can be large. Status polling is the caller's choice; the adapter itself does not poll.
 * Same-UID hostile processes are out of scope (owner decision), as for the CLI wake.
 * Version gate: `acceptedVersions` must list the build; the default is the only one we verified (`0.163.0`). Anything below 0.148.0 is always refused.
+
+## Experimental: embedded
+
+Off by default. It is not a step of the kit, and the kit has no default path to it. **Upstream forbids this combination and nobody has shown it safe.**
+`codex queue` refuses to queue through an embedded app server while a local daemon answers, and treats `--no-daemon` as forbidden, to avoid writing through
+a separate server. Our `embedded` transport starts a private `codex app-server --listen stdio://` on your real `CODEX_HOME`. That server reads saved logins at
+start, it cannot see whether Desktop's own server has the thread loaded or busy, and Desktop's server is not known to run an item that a different
+server wrote. The hermetic test for it exercises the **fake** only (the fake models both outcomes); it is not evidence about a real Desktop.
+
+It runs only with all of: `allowEmbeddedExperimental: true` (kit: `--allow-embedded-experimental`), an explicit absolute `codexBin` (kit: `--codex`), and
+`desktopCodexVersion` equal to the version the private server reports (kit: `--desktop-codex-version`, from Help, About). It is refused when a daemon pid is
+alive or any control socket answers (Windows: probed through `codex app-server proxy`), when the socket state cannot be verified, on a version mismatch,
+and after `maxEmbeddedSpawns` private servers (the kit uses 1). Status is read over **one** connection. All capabilities stay `queue_only`/`no` until evidence
+exists. We are waiting for the Codex developer's answer before going further.
+
+## Technical debt
+
+* **Remote-SSH verification**: skipped for v1 (no SSH test host; upstream Windows remote-SSH failure openai/codex #22965 is open). The adapter refuses the mode;
+  the Praxis dev platform is expected to pick it up.
+* **Embedded mode**: experimental, off, pending the Codex developer's answers (questions below).
+* **Open races**: the stall detector and the unresolved-send grace use wall-clock thresholds, not queue-history evidence; two worker processes sharing one
+  `stateDir` are not coordinated by a lock; an item that moves from the queue into a turn between two reads is covered by queue-then-turns order, but history
+  lag longer than `absentGraceMs` could still produce a false `absent`; the worker integration (PR #93 `durableSubmit`) is not wired yet.
 
 ## 5. Rollback
 
@@ -144,9 +186,9 @@ threads.
 
 ## 7. Open questions for Unibro
 
-1. On Rocinante, does `probe --try-embedded` report `Desktop-private app server`, and does `queue-test --transport embedded --state loaded` reproduce Dec 5
-   at >= 19/20 in the original thread?
+1. On Rocinante, does `probe` (without embedded) report `Desktop-private app server`? And, for the Codex developer: is queueing through a separate embedded
+   server into a Desktop-held thread supported or safe, given that upstream `codex queue` forbids it?
 2. Which binary ran Dec 5: the MSIX-bundled `codex.exe` or the standalone 0.151.0, and was its `CODEX_HOME` the same as Desktop's?
 3. busy / unloaded / app-closed rows: does a durable item run when the thread is reopened, and is it visible live or only after a reload?
-4. Is there any build where Desktop exposes the control socket locally (a daemon-attached Desktop)? If yes, `proxy` is preferable to `embedded`.
-5. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`?
+4. Is there any build where Desktop exposes the control socket locally (a daemon-attached Desktop)? If yes, `proxy` is the route (embedded stays off).
+5. Remote-SSH from Windows to a Linux host: does the host's `--listen unix://` server list the Desktop thread in `thread/loaded/list`? (Deferred technical debt: unsupported in v1.)

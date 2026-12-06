@@ -30,13 +30,14 @@ function frame(text) {
 
 export async function startFakeAppServer({ socket, version = '0.163.0', threads = {}, onTurnStart = null, startDelayMs = 20, autoStart = true, rejectDuplicateCuid = false, addError = null, loadedPageSize = 0, durableQueue = false } = {}) {
   try { rmSync(socket, { force: true }); } catch {}
-  const T = new Map(); for (const [id, o] of Object.entries(threads)) T.set(id, { id, status: o.status || 'idle', ephemeral: !!o.ephemeral, loaded: o.loaded !== false, queue: [], turns: [], seen: new Set() });
+  const T = new Map(); for (const [id, o] of Object.entries(threads)) T.set(id, { id, status: o.status || 'idle', ephemeral: !!o.ephemeral, loaded: o.loaded !== false, queue: [], turns: [], seen: new Set(), desktopPrivate: !!o.desktopPrivate, paused: !!o.paused });
   const calls = []; const forbidden = []; const clientAnswers = []; const conns = new Set(); let loaded = null;
   const api = { calls, forbidden, clientAnswers, socket, threads: T, version, setLoaded: (l) => { loaded = l; }, listError: null };
   const loadedList = () => loaded || [...T.keys()].filter((k) => T.get(k).loaded);
   const broadcast = (method, params) => { for (const c of conns) if (c.experimental) c.send({ method, params }); };
   const startNext = (th) => {
-    if (!th.loaded || th.status !== 'idle' || !th.queue.length) return;
+    if (!th.loaded || th.status !== 'idle' || !th.queue.length || th.paused) return;
+    if (th.desktopPrivate && !api.desktopSeesStoreWrites) return;   // a Desktop-held private server does NOT necessarily run what another server wrote to the store
     const q = th.queue.shift(); th.status = 'active';
     const turn = { id: randomUUID(), status: 'inProgress', items: [{ type: 'userMessage', id: randomUUID(), clientId: q.clientUserMessageId, content: q.input }] };
     th.turns.push(turn); api.started.push({ threadId: th.id, turnId: turn.id, clientUserMessageId: q.clientUserMessageId, at: Date.now() });
@@ -52,6 +53,10 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
   api.completeAll = (id) => { const th = T.get(id); for (const t of th.turns) t.status = 'completed'; if (!th.human) { th.status = 'idle'; startNext(th); } };
   api.approval = (id) => { for (const c of conns) c.send({ id: 900 + Math.floor(Math.random() * 1000), method: 'item/commandExecution/requestApproval', params: { threadId: id, command: 'rm -rf /' } }); };
   api.dropAll = () => { for (const c of [...conns]) c.sock.destroy(); };
+  // upstream: an interrupt (and a warm or cold resume) leaves the queue PAUSED; only an operator `thread/queue/start` releases it (never sent by the adapter)
+  api.interrupt = (id) => { const th = T.get(id); th.paused = true; th.human = false; th.status = 'idle'; for (const t of th.turns) if (t.status === 'inProgress') t.status = 'interrupted'; };
+  api.queueStart = (id) => { const th = T.get(id); th.paused = false; startNext(th); };
+  api.connections = 0; api.desktopSeesStoreWrites = false;
   api.vanishQueue = (id) => { T.get(id).queue.length = 0; };
 
   function rpc(c, m) {
@@ -71,6 +76,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
     if (m.method === 'thread/queue/add') {
       if (th.ephemeral) return err(-32600, 'ephemeral threads cannot queue');
       if (!th.loaded && !durableQueue) return err(-32600, 'thread not loaded');
+      if (api.holdAdd) return;   // accept nothing, answer nothing: a submit in progress hangs
       if (api.loseNextAdd) { api.loseNextAdd = false; c.sock.destroy(); return; }
       if (addError) return err(-32000, addError);
       if (rejectDuplicateCuid && th.seen.has(p.clientUserMessageId)) return err(-32600, 'duplicate clientUserMessageId');
@@ -94,7 +100,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
         const i = buf.indexOf('\r\n\r\n'); if (i < 0) return;
         const head = buf.subarray(0, i).toString(); buf = buf.subarray(i + 4);
         const k = /sec-websocket-key:\s*(.+)/i.exec(head); if (!k) return sock.destroy();
-        sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash('sha1').update(k[1].trim() + GUID).digest('base64')}\r\n\r\n`); up = true;
+        sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash('sha1').update(k[1].trim() + GUID).digest('base64')}\r\n\r\n`); up = true; api.connections++;
       }
       for (;;) {
         if (buf.length < 2) return; const fin = buf[0] & 0x80; const op = buf[0] & 15; let len = buf[1] & 127; let off = 2;

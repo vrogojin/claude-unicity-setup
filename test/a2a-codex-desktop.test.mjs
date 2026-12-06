@@ -42,7 +42,7 @@ async function server(o = {}) {
     threads: o.threads || { [T1]: { status: 'idle' }, [T2]: { status: 'idle' }, [TITLE]: { status: 'idle', ephemeral: true } } });
   return srv;
 }
-const adapter = (srv, cfg = {}, ctx = {}) => new CodexDesktopAdapter({ transport: 'socket', socket: srv?.socket || newSock(), bindings: { [ID_A]: T1 }, requestTimeoutMs: 1500, absentConfirmMs: 50, stateDir: join(TMP, `st${++sockN}`), ...cfg }, { platform: 'linux', ...ctx });
+const adapter = (srv, cfg = {}, ctx = {}) => new CodexDesktopAdapter({ transport: 'socket', socket: srv?.socket || newSock(), bindings: { [ID_A]: T1 }, requestTimeoutMs: 1500, absentConfirmMs: 50, absentGraceMs: 0, stateDir: join(TMP, `st${++sockN}`), ...cfg }, { platform: 'linux', ...ctx });
 const sub = (a, n = 1, identity = ID_A, extra = {}) => a.submit({ identity, delivery_ref: DREF(n), prompt_ref: PROMPT, ...extra });
 const adds = (srv) => srv.calls.filter((c) => c.method === 'thread/queue/add');
 const allowed = new Set(['initialize', 'thread/loaded/list', 'thread/read', 'thread/queue/add', 'thread/queue/list', 'thread/queue/delete']);
@@ -59,12 +59,12 @@ await t('config: bindings required, exact uuid thread ids, transport rules, over
   assert.ok(validateConfig({ bindings: { [ID_A]: 'most-recent' } }).some((e) => /exact thread id/.test(e)));
   assert.ok(validateConfig({ bindings: { [ID_A]: T1, [ID_B]: T1 } }).some((e) => /one thread per identity/.test(e)));
   assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, transport: 'socket' }, 'win32').some((e) => /not available on Windows/.test(e)));
-  assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, transport: 'embedded', codexBin: '/x/codex' }).some((e) => /allowEmbeddedServer/.test(e)));
+  assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, transport: 'embedded', codexBin: '/x/codex' }).some((e) => /allowEmbeddedExperimental/.test(e)));
   assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, transport: 'proxy' }).some((e) => /codexBin/.test(e)));
   for (const k of ['model', 'effort', 'approvalPolicy', 'sandbox', 'cwd', 'threadId']) assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, [k]: 'x' }).some((e) => e.includes(k)), k);
   assert.ok(validateConfig({ bindings: { [ID_A]: T1 }, acceptedVersions: ['0.147.0'] }).some((e) => /acceptedVersions/.test(e)));
-  assert.deepEqual(validateConfig({ bindings: { [ID_A]: T1 } }, 'linux'), []);
-  assert.deepEqual(validateConfig({ bindings: { [ID_A]: T1 }, codexBin: '/opt/codex/codex' }, 'win32'), []);
+  assert.deepEqual(validateConfig({ bindings: { [ID_A]: T1 }, stateDir: '/x/st' }, 'linux'), []);
+  assert.deepEqual(validateConfig({ bindings: { [ID_A]: T1 }, codexBin: '/opt/codex/codex', stateDir: '/x/st' }, 'win32'), []);
 });
 
 await t('version gate: no queue API before 0.148.0; only accepted versions unless strictVersion:false', async () => {
@@ -254,18 +254,121 @@ await t('proxy transport (Windows route): WebSocket over `codex app-server proxy
   assert.equal((await sub(nobin)).accepted, false);
 });
 
-await t('embedded transport (opt-in, like `codex queue` without a shared server): durable queue reaches the Desktop-owned thread; all queue_only', async () => {
-  const srv = await server({ autoStart: true }); process.env.FAKE_DESKTOP_STORE_SOCK = srv.socket;
+// EMBEDDED mode is experimental and off by default. These tests exercise the ADAPTER'S GUARDS and the FAKE's modelling only; they are NOT evidence
+// that a real Desktop picks up a queue item written by a separate private server (upstream `codex queue` forbids that combination).
+const NOHOME = join(TMP, 'nohome'); mkdirSync(NOHOME, { recursive: true });
+const EMB = { transport: 'embedded', codexBin: FAKE_CODEX2, allowEmbeddedExperimental: true, desktopCodexVersion: '0.163.0', codexHome: NOHOME, socket: undefined };
+const embSpawns = () => (existsSync(ARGV_LOG) ? readFileSync(ARGV_LOG, 'utf-8').trim().split('\n').filter((l) => l.includes('stdio://')).length : 0);
+
+await t('embedded (fake-only modelling): a store write by a private server is only QUEUED; the fake Desktop owner does not run it unless told to; all queue_only', async () => {
+  const srv = await server({ autoStart: true, threads: { [T1]: { status: 'idle', desktopPrivate: true } } }); process.env.FAKE_DESKTOP_STORE_SOCK = srv.socket;
   try {
-    const off = adapter(srv, { transport: 'embedded', codexBin: FAKE_CODEX2 }); assert.match((await sub(off)).error, /allowEmbeddedServer/);
-    const a = adapter(srv, { transport: 'embedded', codexBin: FAKE_CODEX2, allowEmbeddedServer: true });
+    const off = adapter(srv, { transport: 'embedded', codexBin: FAKE_CODEX2 }); assert.match((await sub(off)).error, /allowEmbeddedExperimental/);
+    const a = adapter(srv, EMB);
     assert.equal((await a.probe(ID_A)).state, 'owner_unknown');
     assert.deepEqual(a.capabilities(), { wake_loaded: 'queue_only', wake_busy: 'queue_only', wake_unloaded: 'queue_only', wake_app_closed: 'queue_only' });
-    const r = await sub(a); assert.equal(r.accepted, true); assert.ok(r.queue_receipt);
+    const r = await sub(a); assert.equal(r.accepted, true); assert.ok(r.queue_receipt); assert.equal(r.note, 'queued, not started');
+    await sleep(300); const s0 = await a.status({ queue_receipt: r.queue_receipt }); assert.equal(s0.status, 'queued'); assert.equal(srv.started.length, 0);   // nothing claims a start
+    srv.desktopSeesStoreWrites = true; srv.startNow(T1);   // the fake owner picks it up (UNPROVEN upstream)
+    await waitFor(async () => (await a.status({ queue_receipt: r.queue_receipt })).native_turn_ref); assertNoForbidden(srv);
+    const v = adapter(srv, { ...EMB, verified: { wake_loaded: true } }); await v.probe(ID_A); assert.equal(v.capabilities().wake_loaded, 'yes');
+  } finally { await srv.stop(); }
+});
+
+await t('embedded guards: refused without the flag, without the Desktop version, when a daemon socket answers or its pid is alive, on a version mismatch; one private server per run', async () => {
+  const srv = await server({ threads: { [T1]: { status: 'idle', desktopPrivate: true } } }); process.env.FAKE_DESKTOP_STORE_SOCK = srv.socket;
+  try {
+    const before = embSpawns();
+    const code = async (cfg) => { try { (await connectDesktopRpc(cfg, { platform: 'linux' })).close(); return 'connected'; } catch (e) { return e.code; } };
+    assert.equal(await code({ ...EMB, allowEmbeddedExperimental: undefined }), 'EMBEDDED_DISABLED');
+    assert.equal(await code({ ...EMB, desktopCodexVersion: undefined }), 'EMBEDDED_REFUSED');
+    assert.equal(await code({ ...EMB, socket: srv.socket }), 'EMBEDDED_REFUSED');   // a control socket answers (our fake server)
+    const pidHome = join(TMP, 'pidhome'); mkdirSync(join(pidHome, 'app-server-daemon'), { recursive: true }); writeFileSync(join(pidHome, 'app-server-daemon', 'app-server.pid'), String(process.pid));
+    assert.equal(await code({ ...EMB, codexHome: pidHome }), 'EMBEDDED_REFUSED');   // a live daemon pid
+    assert.equal(embSpawns(), before, 'no private server may be started when a guard refuses');
+    assert.equal(await code({ ...EMB, desktopCodexVersion: '0.170.0', strictVersion: false }), 'VERSION');   // embedded server version differs from Desktop's
+    const one = { ...EMB, maxEmbeddedSpawns: 1 }; const base = embSpawns();
+    assert.equal(await code(one), 'connected'); assert.equal(await code(one), 'EMBEDDED_LIMIT'); assert.equal(embSpawns() - base, 1);
+  } finally { await srv.stop(); }
+});
+
+await t('a child that dies at startup never crashes the process (EPIPE on initialize): embedded and proxy fail cleanly', async () => {
+  const bin = join(TMP, 'dies.sh'); writeFileSync(bin, '#!/bin/sh\nexit 3\n'); chmodSync(bin, 0o755);
+  const script = join(TMP, 'dies.mjs');
+  writeFileSync(script, `import { connectDesktopRpc } from ${JSON.stringify(join(HERE, '..', 'lib', 'a2a-adapters', 'codex-desktop.mjs'))};
+const out = {};
+for (const transport of ['embedded', 'proxy']) {
+  try { await connectDesktopRpc({ transport, codexBin: ${JSON.stringify(bin)}, allowEmbeddedExperimental: true, allowEmbeddedServer: true, desktopCodexVersion: '0.163.0', codexHome: ${JSON.stringify(NOHOME)}, socket: ${JSON.stringify(join(TMP, 'none.sock'))} }, { platform: 'linux', timeoutMs: 3000 }); out[transport] = 'connected'; } catch (e) { out[transport] = e.code; }
+}
+await new Promise((r) => setTimeout(r, 300));
+console.log('RESULT ' + JSON.stringify(out));
+`);
+  const r = await new Promise((resolve) => { const p = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; let e = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { e += d; }); p.on('close', (code) => resolve({ code, o, e })); });
+  assert.equal(r.code, 0, `process crashed: ${r.e.slice(0, 300)}`); assert.match(r.o, /RESULT \{"embedded":"UNREACHABLE","proxy":"UNREACHABLE"\}/);
+});
+
+await t('an oversized never-ending line from the child fails the connection while reading (cap enforced during read)', async () => {
+  const srv = await server(); process.env.FAKE_DESKTOP_STORE_SOCK = srv.socket; process.env.FAKE_CODEX_MODE = 'flood';
+  try {
+    const t0 = Date.now(); let err = null;
+    try { (await connectDesktopRpc({ ...EMB, maxMessageBytes: 1024 * 1024 }, { platform: 'linux', timeoutMs: 8000 })).close(); } catch (e) { err = e; }
+    assert.ok(err && /too_large/.test(err.message), `expected frame_too_large, got ${err && err.message}`); assert.ok(Date.now() - t0 < 6000);
+  } finally { delete process.env.FAKE_CODEX_MODE; await srv.stop(); }
+});
+
+await t('stateDir is REQUIRED: without it nothing can be submitted; an unresolved earlier send is never resubmitted and never "absent" within the grace period', async () => {
+  const srv = await server();
+  try {
+    assert.ok(validateConfig({ bindings: { [ID_A]: T1 } }, 'linux').some((e) => /stateDir/.test(e)));
+    const nost = new CodexDesktopAdapter({ transport: 'socket', socket: srv.socket, bindings: { [ID_A]: T1 } }, { platform: 'linux' });
+    const r0 = await sub(nost); assert.equal(r0.accepted, false); assert.match(r0.error, /stateDir/); assert.equal(adds(srv).length, 0);
+    // default grace: a send that left but is not visible is UNKNOWN (the item may be between queue and turn history), and a retry must not resend
+    const a = adapter(srv, { absentGraceMs: 600000 });
+    srv.dropNextAddResponse = true; const r = await sub(a); assert.equal(r.ambiguous, true);
+    srv.vanishQueue(T1);   // left the queue, not (yet) visible in any turn
+    const rc = await a.reconcile({ identity: ID_A, delivery_ref: DREF(1) }); assert.equal(rc.result, 'unknown');
+    const again = await sub(a); assert.equal(again.accepted, false); assert.equal(again.ambiguous, true); assert.equal(adds(srv).length, 1);
+  } finally { await srv.stop(); }
+});
+
+await t('paused queue (after an interrupt only thread/queue/start releases it): status/submit/probe report it as stalled, capabilities become "no" with a reason; the adapter never sends queue/start', async () => {
+  const srv = await server({ autoStart: true, threads: { [T1]: { status: 'idle', paused: true } } });
+  try {
+    const a = adapter(srv, { stallAfterMs: 100 });
+    const r = await sub(a); assert.equal(r.accepted, true);
+    assert.equal((await a.status({ queue_receipt: r.queue_receipt })).stalled, undefined);   // not yet
+    await sleep(250);
+    const s = await a.status({ queue_receipt: r.queue_receipt }); assert.equal(s.status, 'queued'); assert.equal(s.stalled, true); assert.match(s.detail, /queue_stalled/); assert.match(s.detail, /thread\/queue\/start/);
+    const r2 = await sub(a, 2); assert.equal(r2.accepted, false); assert.equal(r2.busy, true); assert.equal(r2.stalled, true); assert.match(r2.error, /queue_stalled/);
+    assert.deepEqual(a.capabilities(), { wake_loaded: 'no', wake_busy: 'no', wake_unloaded: 'no', wake_app_closed: 'no' }); assert.equal(a.diagnostics().stalled, true);
+    const p = await a.probe(ID_A); assert.equal(p.ok, false); assert.equal(p.state, 'stalled');
+    assert.ok(!srv.calls.some((c) => /queue\/start|turn\//.test(c.method))); assertNoForbidden(srv);
+    srv.queueStart(T1);   // the OPERATOR releases it
     await waitFor(async () => (await a.status({ queue_receipt: r.queue_receipt })).native_turn_ref);
-    assert.equal(srv.started.length, 1); assertNoForbidden(srv);
-    const v = adapter(srv, { transport: 'embedded', codexBin: FAKE_CODEX2, allowEmbeddedServer: true, verified: { wake_loaded: true } }); await v.probe(ID_A);
-    assert.equal(v.capabilities().wake_loaded, 'yes');
+    const p2 = await a.probe(ID_A); assert.equal(p2.ok, true); assert.notEqual(a.capabilities().wake_loaded, 'no');
+  } finally { await srv.stop(); }
+});
+
+await t('close() aborts a submit in progress promptly (ambiguous, reconcile later); a closed adapter sends nothing', async () => {
+  const srv = await server(); const a = adapter(srv, { requestTimeoutMs: 30000 });
+  try {
+    srv.holdAdd = true; const t0 = Date.now(); const pr = sub(a);
+    await waitFor(() => a.live.size > 0); await sleep(150); a.close();
+    const r = await Promise.race([pr, sleep(4000).then(() => 'hung')]);
+    assert.notEqual(r, 'hung', 'submit must not run to its timeout after close()'); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true); assert.ok(Date.now() - t0 < 4000);
+    srv.holdAdd = false; const n0 = adds(srv).length; const after = await sub(a, 2); assert.equal(after.accepted, false); assert.equal(adds(srv).length, n0);
+  } finally { await srv.stop(); }
+});
+
+await t('support tiers and remote-ssh: queue_only states say "queued, not started"; remote-ssh mode is unsupported in v1 (all no, with the reason)', async () => {
+  const srv = await server({ durableQueue: true, threads: { [T1]: { status: 'notLoaded', loaded: false } } });
+  try {
+    const a = adapter(srv, { queueWhenUnloaded: true }); const r = await sub(a); assert.equal(r.accepted, true); assert.equal(r.note, 'queued, not started');
+    assert.equal((await a.status({ queue_receipt: r.queue_receipt })).detail, 'queued, not started'); assert.equal(a.capabilities().wake_unloaded, 'queue_only');
+    assert.ok(!JSON.stringify(r).includes('delivered'));
+    const ssh = adapter(srv, { mode: 'remote-ssh' }); assert.ok(ssh.configErrors().some((e) => /remote-ssh unsupported in v1/.test(e)));
+    assert.deepEqual(ssh.capabilities(), { wake_loaded: 'no', wake_busy: 'no', wake_unloaded: 'no', wake_app_closed: 'no' }); assert.match(ssh.diagnostics().reason, /remote-ssh unsupported in v1/);
+    assert.equal((await sub(ssh, 5)).accepted, false);
   } finally { await srv.stop(); }
 });
 
@@ -303,9 +406,38 @@ await t('kit queue-test: refuses without the typed confirmation; with it, one po
     const no = await kitRun(base, [['Type the LAST 6', 'nope00']]); assert.equal(no.code, 3); assert.equal(adds(srv).length, 0);
     const yes = await kitRun(base, [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'y']]);
     assert.equal(yes.code, 0, yes.err + yes.out.slice(-400)); assert.equal(adds(srv).length, 1);
-    const row = JSON.parse(yes.out.slice(yes.out.lastIndexOf('{\n  "platform"'), yes.out.lastIndexOf('}') + 1));
+    const row = JSON.parse(yes.out.slice(yes.out.lastIndexOf('{\n  "tier"'), yes.out.lastIndexOf('}') + 1));
     assert.equal(row.accepted, 1); assert.equal(row.misses, 0); assert.equal(row.duplicates, 0); assert.equal(typeof row.receiptToTurnStartMs.median, 'number'); assert.equal(row.threadContinuity, 'y');
     assert.ok(!JSON.stringify(srv.calls).includes('CANARY')); assertNoForbidden(srv);
+  } finally { await srv.stop(); }
+});
+
+await t('kit: ONE connection per queue-test run (no reconnect poll storm); embedded is not reachable from any default step', async () => {
+  const srv = await server({ autoStart: true }); const out = join(TMP, 'kitout3'); mkdirSync(out, { recursive: true });
+  try {
+    const base = ['queue-test', '--thread', T1, '--transport', 'socket', '--state', 'loaded', '--sock', srv.socket, '--out', out, '--timeout-sec', '10'];
+    const yes = await kitRun(base, [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'y']]); assert.equal(yes.code, 0, yes.err + yes.out.slice(-300));
+    assert.equal(srv.connections, 1, `the kit opened ${srv.connections} connections`);
+    // embedded: removed flag, no transport value, probe needs the explicit experimental flag + explicit codex + Desktop version
+    assert.equal((await kitRun(['probe', '--thread', T1, '--try-embedded'])).code, 2);
+    const emb = await kitRun(['queue-test', '--thread', T1, '--transport', 'embedded', '--state', 'loaded', '--codex', FAKE_CODEX2]); assert.equal(emb.code, 2); assert.equal(adds(srv).length, 1);
+    assert.equal((await kitRun(['probe', '--thread', T1, '--allow-embedded-experimental'])).code, 2);
+    assert.equal((await kitRun(['probe', '--thread', T1, '--allow-embedded-experimental', '--codex', FAKE_CODEX2])).code, 2);
+  } finally { await srv.stop(); }
+});
+
+await t('kit: a pointer that never starts is NOT retracted automatically; the manual retract command removes exactly it', async () => {
+  const srv = await server({ autoStart: false }); const out = join(TMP, 'kitout4'); mkdirSync(out, { recursive: true });
+  try {
+    const base = ['queue-test', '--thread', T1, '--transport', 'socket', '--state', 'unloaded', '--sock', srv.socket, '--out', out, '--timeout-sec', '10'];
+    const r = await kitRun(base, [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'n']]); assert.equal(r.code, 0, r.err);
+    assert.equal(srv.threads.get(T1).queue.length, 1, 'the pointer must still be queued'); assert.match(r.out, /node desktop-adapter-kit\.mjs retract --thread /);
+    const ref = /--ref ([0-9a-f]{64})/.exec(r.out)[1];
+    srv.threads.get(T1).queue.push({ id: 'human-q', input: [{ type: 'text', text: 'human' }], clientUserMessageId: 'h' });
+    const rr = await kitRun(['retract', '--thread', T1, '--ref', ref, '--transport', 'socket', '--sock', srv.socket, '--out', out], [['Type the LAST 6', T1.slice(-6)]]);
+    assert.equal(rr.code, 0, rr.err); assert.match(rr.out, /"retracted":true/); assert.deepEqual(srv.threads.get(T1).queue.map((q) => q.id), ['human-q']);
+    const auto = await kitRun([...base.slice(0, -2), '--timeout-sec', '10', '--retract-after-sec', '1'], [['Type the LAST 6', T1.slice(-6)], ['Did the pointer', 'n']]);
+    assert.equal(auto.code, 0, auto.err); assert.deepEqual(srv.threads.get(T1).queue.map((q) => q.id), ['human-q']);   // explicit flag retracted its own item only
   } finally { await srv.stop(); }
 });
 

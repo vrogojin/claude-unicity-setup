@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 const argv = process.argv.slice(2);
 if (process.env.FAKE_CODEX_ARGV_LOG) { try { appendFileSync(process.env.FAKE_CODEX_ARGV_LOG, JSON.stringify(argv) + '\n'); } catch {} }
+if (process.env.FAKE_CODEX_MODE === 'exit' && argv[0] !== '--version') process.exit(3);   // dies at startup (initialize write hits EPIPE)
 if (argv[0] === '--version') { console.log(`codex-cli ${process.env.FAKE_CODEX_VERSION || '0.163.0'}`); process.exit(0); }
 
 if (argv[0] === 'app-server' && argv[1] === 'proxy') {
@@ -29,6 +30,7 @@ if (argv[0] === 'app-server' && argv[1] === 'proxy') {
   const { wsConnect } = await import(here);
   let ws;
   try { ws = await wsConnect(process.env.FAKE_DESKTOP_STORE_SOCK, { timeoutMs: 3000 }); } catch (e) { process.stderr.write(`store unreachable: ${e.message}\n`); process.exit(1); }
+  if (process.env.FAKE_CODEX_MODE === 'flood') { process.stdout.write('x'.repeat(3 * 1024 * 1024)); setInterval(() => {}, 1000); }   // a line that never ends
   ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'fake/embedded', params: {} }));
   ws.onmessage = (t) => process.stdout.write(t + '\n');
   ws.onclose = () => process.exit(0);
