@@ -1,12 +1,12 @@
 // a2a-inbox-lock.test.mjs — Inbox.withLock mutual exclusion across REAL processes, including the stale-steal path.
 // Run: node test/a2a-inbox-lock.test.mjs
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync, existsSync, readdirSync, symlinkSync, lstatSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { Inbox, pidNs, bootId } from '../lib/a2a-inbox.mjs';
+import { Inbox, pidNs, bootId, lockLeftoverReports } from '../lib/a2a-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const INBOX = join(HERE, '..', 'lib', 'a2a-inbox.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-inbox-lock-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
@@ -128,6 +128,40 @@ await t('round 21 control: SAME boot id + same pidns + dead pid is still reclaim
   const ib = new Inbox(join(TMP, 'boot21-ctl')); const dir = join(ib.dirs.locks, 'bc.lock'); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 2147483000, host: hostname(), boot: bootId(), ...(pidNs() ? { pidns: pidNs() } : {}), t: Date.now(), token: 'dead' }));
   let ran = false; ib.withLock('bc', () => { ran = true; }, { timeoutMs: 20000 }); assert.ok(ran);
+});
+
+// ---- pilot kit review 5: lock handling never removes a tree and never follows a link (backport of PR #93's lockKind/lockGate/removeLockDir) ----
+const fillDir = (d, n) => { mkdirSync(d, { recursive: true }); for (let i = 0; i < n; i++) writeFileSync(join(d, `v${i}`), `victim ${i}\n`); };
+const snap = (d) => readdirSync(d).sort().map((n) => `${n}=${readFileSync(join(d, n), 'utf-8')}`).join('|');
+await t('R5: lib/a2a-inbox.mjs has no recursive removal at all (no rmSync, no recursive delete)', () => {
+  const src = readFileSync(INBOX, 'utf-8');
+  assert.ok(!/\brmSync\b/.test(src), 'no rmSync'); assert.ok(!/\brm(dir)?Sync\([^)]*recursive/.test(src) && !/force:\s*true/.test(src), 'no recursive delete');
+  assert.deepEqual(src.split('\n').filter((l) => /recursive/.test(l) && !/^\s*\/\//.test(l)).map((l) => l.trim()), ['mkdirSync(dir, { recursive: true, mode });'], 'the only `recursive` left is mkdir -p of the spool');
+});
+await t('R5: a static symlink planted as a lock dir: only the link is unlinked, the lock is taken, the victim (with an owner file) is untouched', () => {
+  const ib = new Inbox(join(TMP, 'r5sym')); const victim = join(TMP, 'r5sym-victim'); fillDir(victim, 50);
+  writeFileSync(join(victim, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: 1, token: 'v' })); const before = snap(victim);
+  symlinkSync(victim, join(ib.dirs.locks, 'rec-s.lock'));
+  let ran = false; ib.withLock('rec-s', () => { ran = true; }, { timeoutMs: 3000 }); assert.ok(ran);
+  assert.equal(snap(victim), before, 'victim byte-identical');
+  assert.ok(lockLeftoverReports().some((r) => r.code === 'not_a_directory_unlinked'));
+});
+await t('R5: a non-empty stale lock dir (dead owner + a subdir) is left alone and withLock fails closed with a clear error; nothing deleted', () => {
+  const ib = new Inbox(join(TMP, 'r5full')); const dir = join(ib.dirs.locks, 'rec-f.lock'); mkdirSync(join(dir, 'sub'), { recursive: true });
+  writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: Date.now(), token: 'dead' })); fillDir(join(dir, 'sub'), 20);
+  let err = null; try { ib.withLock('rec-f', () => { throw new Error('must not run'); }, { timeoutMs: 400 }); } catch (e) { err = e; }
+  assert.ok(err && err.code === 'E_LOCK_CLUTTERED' && /unexpected entries.*nothing was deleted/.test(err.message), String(err && err.message));
+  assert.equal(readdirSync(join(dir, 'sub')).length, 20); assert.ok(existsSync(join(dir, 'owner')), 'not even the owner file was removed');
+});
+await t('R5: the racer: a dead-owner lock whose `sub` appears as a symlink to a 15000-file victim right after the owner unlink -> grave LEFT, victim byte-identical', () => {
+  const ib = new Inbox(join(TMP, 'r5race')); const dir = join(ib.dirs.locks, 'rec-r.lock'); const victim = join(TMP, 'r5race-victim'); fillDir(victim, 15000); const before = snap(victim);
+  mkdirSync(dir); writeFileSync(join(dir, 'owner'), JSON.stringify({ pid: 999999, host: hostname(), t: Date.now(), token: 'dead' }));
+  let fired = 0; globalThis.__a2aInboxLockHook = (ev, p) => { if (ev === 'removing' && !fired && p.includes('.stale.')) { fired++; symlinkSync(victim, join(p, 'sub')); } };
+  let ran = false; try { ib.withLock('rec-r', () => { ran = true; }, { timeoutMs: 3000 }); } finally { delete globalThis.__a2aInboxLockHook; }
+  assert.equal(fired, 1); assert.ok(ran, 'the lock was taken (the stale dir moved aside)');
+  assert.equal(snap(victim), before, 'all 15000 victim files byte-identical');
+  const grave = readdirSync(ib.dirs.locks).find((n) => n.startsWith('rec-r.lock.stale.')); assert.ok(grave, 'the non-empty grave is left for the operator');
+  assert.ok(lstatSync(join(ib.dirs.locks, grave, 'sub')).isSymbolicLink());
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

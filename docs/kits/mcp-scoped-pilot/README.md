@@ -65,7 +65,12 @@ docs do list `enabled_tools` and per-tool `approval_mode`, but they do not defin
   before any read or copy under `state/` or `project/` the tree is checked (read only) to hold only plain files and folders (no symlinks,
   junctions or hard links, every real path inside the pilot directory); and the "global config unchanged" verdict is made only against the
   SHA-256 that YOU copied from `setup`'s output.
-  **The kit never deletes a folder tree.** It deletes only the individual files and folders it created itself, each recorded when it was made
+  **The kit deletes only files and folders it created, identity-checked; lock handling in the inbox never removes trees.** `pilot.mjs` has no
+  recursive delete. The inbox code it runs through (`lib/a2a-inbox.mjs`, used by `inject` and by `verify`'s synthetic messages) removes a
+  stale lock by lstat first (a link or other non-folder at a lock path: only that entry is unlinked, never its target), then `unlink` of the
+  lock's one `owner` file and `rmdir` of the then-empty folder; a lock folder holding anything else is left untouched and the command fails
+  closed (`unexpected error E_LOCK_CLUTTERED`, exit 2, nothing deleted). This is a backport of PR #93's lock hardening (see "Divergence after
+  PR #93 lands"). It deletes only the individual files and folders it created itself, each recorded when it was made
   by name and by file identity (device + inode), together with the identity of the folder holding it. Immediately before each delete it
   re-checks the whole path (no link or junction in any component, the holding folder still the recorded one) and the entry itself (a plain
   single-link file, or a plain folder, with the recorded identity); a link, junction, hard link or replaced folder stops the command at once
@@ -74,7 +79,12 @@ docs do list `enabled_tools` and per-tool `approval_mode`, but they do not defin
   **Residual, stated plainly:** a process that can write the pilot directory can still tamper with files there before teardown (for example
   forge an answer file, or replace a file the kit made: a replaced plain file is then simply left in place). Node has no `unlinkat`, so a
   window of microseconds remains between the last check of an entry and its delete; that is why the kit deletes only its own few dozen entries,
-  each checked right before its delete, and leaves the rest to one manual step after Desktop is quit.
+  each checked right before its delete, and leaves the rest to one manual step after Desktop is quit. In that window a racing process that
+  swaps a just-checked folder for a link can make the kit delete ONE file outside the pilot directory that has the same name as the entry
+  being deleted (for example `config.toml`; if that is your global Codex config, `teardown ... --restore-global` puts the backup back). Never
+  a tree, and never more than that one entry per race.
+  **The manual step is effectively always needed:** a normal run leaves `verify`'s `.probe-*` folder (what the probe server wrote is never
+  deleted by the kit), so plan on the one manual removal after teardown.
 
 ### How to type the commands (Windows, macOS, Linux)
 
@@ -169,7 +179,11 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
    if it is then empty. Usually it is not (Desktop, the MCP server and `verify`'s probe server write there): teardown then prints `KEPT`, the
    leftover names (control characters escaped), and **ONE MANUAL STEP**: after confirming Desktop is fully quit, first a one-line check that
    the folder holds no junction or symlink (PowerShell, cmd and POSIX forms), then the one-line command that removes the pilot directory
-   (PowerShell, cmd and POSIX forms, with the exact path). Do the check first: some shells' recursive delete follows a junction into its target.
+   (cmd, POSIX and PowerShell forms, with the exact path). Do the check first: some shells' recursive delete follows a junction into its target.
+   On Windows use cmd's `rmdir /s /q "<DIR>"` FIRST (it does not follow junctions); use Windows PowerShell 5.1's `Remove-Item -Recurse` only if
+   cmd is unavailable and the check printed nothing. The PowerShell and POSIX lines are printed with SINGLE-quoted literal paths
+   (`-LiteralPath '<DIR>'`): never retype them with double quotes, which expand `$...` inside the path. A normal run always leaves `verify`'s
+   `.probe-*` folder, so expect this manual step every time.
    Any identity mismatch during deletion (a link, junction, hard link or replaced folder): teardown stops at once (exit 2), deletes nothing
    further, and prints the same manual step. Otherwise (global config or backup differs): prints a unified diff of
    ONLY the global config with NO values (only `[section]` headers, key names and `trust_level` values are shown; every other value, comment and
@@ -188,11 +202,12 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
    that entry is the only difference, either keep it (remove the pilot directory by hand) or restore the backup.
    **Residual (documented, not closed):** a process that can write the pilot directory can tamper with files there before teardown. The kit
    deletes only what it created and checks identity, holding folder and path right before each delete, but Node has no `unlinkat`, so a window
-   of microseconds remains between that check and the delete. Quitting Desktop first removes the only expected writer; everything the kit did
-   not create is left for the manual step.
+   of microseconds remains between that check and the delete. A process racing exactly that window (swapping the just-checked holding folder
+   for a link) can make teardown delete ONE outside file with the recorded name, e.g. `config.toml` (`--restore-global` recovers your global
+   config from the backup). Quitting Desktop first removes the only expected writer; everything the kit did not create is left for the manual step.
 
 Exit codes of every step: 0 ok · 1 a check failed / the global config or backup differs from your key · 2 usage, refused, or unexpected error
-(printed as `unexpected error <CODE>` with a hint for EBUSY, EPERM, EACCES and ENOENT; no paths outside the pilot directory, no file contents)
+(printed as `unexpected error <CODE>` with a hint for EBUSY, EPERM, EACCES, ENOENT, E_LOCK_TIMEOUT and E_LOCK_CLUTTERED; no paths outside the pilot directory, no file contents)
 · 3 your input is needed (`--expect-sha256` or `--desktop-closed` missing); nothing was done.
 
 The entry `setup` writes has this shape (absolute paths filled in; Windows paths go in TOML literal strings `'C:\...'`, or basic strings with doubled backslashes if they contain a single quote):
@@ -240,6 +255,14 @@ The scoped branch re-implements the PRE-#93 answer rules (`lib/a2a-session-answe
 provenance check). PR #93 rewrites the same reply block in `lib/a2a-session.mjs` and adds cycle-stamped answers and exit codes 5 and 6. After #93 merges, the scoped
 reply must be re-pointed at the shared publisher (`publishSessionAnswer`); a merge conflict in that area is expected. Until then the two entry points do NOT share one publisher.
 
+**Lock hardening backport.** `lib/a2a-inbox.mjs` on this branch carries a backport of PR #93's lock-removal rules (`lockKind`, `lockGate`, `removeLockDir`,
+`removeEmptyDir`, `parkAside` and their use in `withLock`: no recursive removal, never through a link), plus one stricter rule: a stale lock folder holding anything
+besides its `owner` file is never stolen; the command fails closed with `E_LOCK_CLUTTERED`. Merging PR #93 WILL conflict in that file: resolve by taking #93's version
+(then the stricter rule is gone and such a folder is parked aside as a grave instead, still with nothing deleted). The scoped server's answer write
+(`safeAnswerDir` in `lib/a2a-session-answer.mjs`) lstat-checks every folder from the state root down (real folders owned by you, no links) before it
+creates the folder or the create-once answer file; a planted link gets the generic internal error and nothing is written. Residual: a same-user process that swaps
+a folder between that check and the write can still redirect that one new file.
+
 ## What each outcome decides
 
 | Observation | Decision |
@@ -279,7 +302,8 @@ reply must be re-pointed at the shared publisher (`publishSessionAnswer`); a mer
   not, teardown deletes nothing there and the manual step covers it).
 - **The manual-step commands.** Whether PowerShell's `Get-ChildItem -Attributes ReparsePoint -Recurse` and cmd's `dir /s /b /a:l` list every
   junction on the operator's Windows version, and whether `Remove-Item -Recurse -Force` (Windows PowerShell 5.1) follows a junction, is
-  unverified: run the check first and delete any listed link on its own.
+  unverified: run the check first, delete any listed link on its own, and prefer cmd's `rmdir /s /q` (documented not to follow junctions) over
+  PowerShell 5.1's `Remove-Item -Recurse`. That cmd's `rmdir /s` leaves a junction's target untouched is itself not tested by this kit.
 - **Windows junctions, subst drives and 8.3 names.** Node reports a junction as a symbolic link to `lstat`, so the tree checks refuse it; this is
   tested only with Linux symlinks. Whether `realpath.native` resolves every junction, subst drive, mapped drive or 8.3 short name (`RUNNER~1`) to the
   same long form on the operator's machine, and whether `unlink` on a junction behaves as on Linux, is unverified. Hard-link counts (`nlink`) on

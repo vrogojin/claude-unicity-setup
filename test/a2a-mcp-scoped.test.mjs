@@ -247,7 +247,9 @@ await t('no key material and no paths: in-process fs spy sees only the inbox + s
       srv.handle({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'a2a_reply', arguments: { ref, text: 'again' } } })];
   } finally { for (const n of names) fs[n] = orig[n]; syncBuiltinESMExports(); }
   const root = inboxRootFor(S.state);
-  const allowed = (q) => q === S.state || q.startsWith(join(root, 'inbox')) || q.startsWith(join(root, 'session-answers'));
+  // the answer write lstat()s each ancestor folder itself (safeAnswerDir: no link on the way), never anything inside them
+  const ancestors = [join(S.state, '.claude'), join(S.state, '.claude', 'agent'), root];
+  const allowed = (q) => q === S.state || ancestors.includes(q) || q.startsWith(join(root, 'inbox')) || q.startsWith(join(root, 'session-answers'));
   assert.ok(touched.some((q) => q.startsWith(join(root, 'inbox'))) && touched.some((q) => q.startsWith(join(root, 'session-answers'))), 'the spy saw the real accesses');
   const bad = touched.filter((q) => !allowed(q));
   assert.deepEqual(bad, [], `unexpected fs access: ${bad.join(', ')}`);

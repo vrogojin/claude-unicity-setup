@@ -6,8 +6,9 @@
 //   node test/a2a-pilot-kit.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { statSync, lstatSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, linkSync, realpathSync, chmodSync, cpSync, renameSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { statSync, lstatSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, linkSync, realpathSync, chmodSync, cpSync, renameSync, utimesSync } from 'node:fs';
+import { join, dirname, sep } from 'node:path';
+import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runner } from './lib/share-fakes.mjs';
@@ -152,8 +153,9 @@ await t('full cycle: setup -> inject -> verify (16 PASS) -> status -> teardown r
   assert.equal(sj.injected, true); assert.match(sj.globalConfig, /^unchanged/); assert.equal(sj.answerRecorded, false);
   const k = td(dir); assert.equal(k.status, 0, k.stdout + k.stderr); assert.match(k.stdout, /global config unchanged/);
   assert.deepEqual(readdirSync(dir), [rest[1]], 'every file the kit created is gone (project, state, snapshot, marker, state file); only the probe server\'s leftovers stay');
-  assert.ok(k.stdout.includes(`rm -rf -- "${dir}"`) && k.stdout.includes(`rmdir /s /q "${dir}"`) && k.stdout.includes(`Remove-Item -Recurse -Force "${dir}"`), 'manual removal commands printed');
-  assert.ok(k.stdout.includes(`find "${dir}" -type l`) && k.stdout.includes('-Attributes ReparsePoint') && k.stdout.includes(`dir /s /b /a:l "${dir}"`), 'junction/symlink check commands printed');
+  assert.ok(k.stdout.includes(`rm -rf -- '${dir}'`) && k.stdout.includes(`rmdir /s /q "${dir}"`) && k.stdout.includes(`Remove-Item -LiteralPath '${dir}' -Recurse -Force`), 'manual removal commands printed (single-quoted literals for PowerShell/POSIX)');
+  assert.ok(k.stdout.indexOf('rmdir /s /q') < k.stdout.indexOf('Remove-Item -LiteralPath'), 'cmd rmdir is recommended before PowerShell Remove-Item');
+  assert.ok(k.stdout.includes(`find '${dir}' -type l`) && k.stdout.includes(`Get-ChildItem -LiteralPath '${dir}' -Recurse -Force -Attributes ReparsePoint`) && k.stdout.includes(`dir /s /b /a:l "${dir}"`), 'junction/symlink check commands printed');
   rmSync(dir, { recursive: true });   // the operator's manual step
   assert.equal(globalHash(), before);
 });
@@ -500,6 +502,108 @@ await t('R4-4: --restore-global writes a temp file in the config folder and rena
   // bytes that do not hash to the key: nothing changed, nothing left
   const d3 = realpathSync(tmp('pilot-restore3-')); const g3 = join(d3, 'config.toml'); writeFileSync(g3, 'orig\n');
   assert.throws(() => M.restoreGlobal(g3, Buffer.from('evil\n'), want), /does not hash to your key/); assert.deepEqual(readdirSync(d3), ['config.toml']); assert.equal(readFileSync(g3, 'utf-8'), 'orig\n');
+});
+// ---- review 5: the inbox lock handling the kit runs through (inject / verify's synthetic messages) and the scoped server's write path ----
+const INBOX_SRC = join(HERE, '..', 'lib', 'a2a-inbox.mjs');
+await t('R5-1: the inbox lock code the kit runs through has no recursive removal (no rmSync, no recursive delete)', () => {
+  const src = readFileSync(INBOX_SRC, 'utf-8');
+  assert.ok(!/\brmSync\b/.test(src), 'lib/a2a-inbox.mjs must not call rmSync');
+  assert.ok(!/\brm(dir)?Sync\([^)]*recursive/.test(src) && !/force:\s*true/.test(src), 'no recursive delete in lib/a2a-inbox.mjs');
+  const ans = readFileSync(join(HERE, '..', 'lib', 'a2a-session-answer.mjs'), 'utf-8'); assert.ok(!/recursive:\s*true|\brmSync\b/.test(ans), 'the answer write never mkdir -p\'s through links');
+});
+// A preload (node --import) installs the inbox's test hook in the CLI process: it plays the racer at the exact windows the review named.
+const HOOK = join(ROOT, 'r5-lock-hook.mjs');
+writeFileSync(HOOK, `import { mkdirSync, writeFileSync, renameSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path'; import { hostname } from 'node:os';
+const { HOOK_MODE: mode, HOOK_VICTIM: victim, HOOK_READY: ready, HOOK_MATCH: match = '' } = process.env;
+let planted = false; let swapped = false;
+globalThis.__a2aInboxLockHook = (ev, p) => {
+  if (ev === 'acquire' && !planted && /rec-[0-9a-f]{64}\\.lock$/.test(p) && p.includes(match)) {
+    planted = true;
+    if (mode === 'symlink') symlinkSync(victim, p);                        // a symlink planted as the lock dir
+    else if (mode === 'clutter') renameSync(ready, p);                     // a ready-made folder moved in: no owner, old mtime, sub/ with 15000 names
+    else if (mode === 'dead') { mkdirSync(p); writeFileSync(join(p, 'owner'), JSON.stringify({ pid: 2147483000, host: hostname(), t: Date.now(), token: 'dead' })); }
+  }
+  if (mode === 'clutter' && ev === 'contended' && planted && !swapped) { swapped = true; renameSync(join(p, 'sub'), ready + '.moved'); symlinkSync(victim, join(p, 'sub')); }
+  if (mode === 'dead' && ev === 'removing' && planted && !swapped) { swapped = true; symlinkSync(victim, join(p, 'sub')); }   // after the 1st (only) child unlink
+};
+`);
+const kitHooked = (hookEnv, ...a) => spawnSync(process.execPath, ['--import', HOOK, KIT, ...a], { env: { ...env, ...hookEnv }, encoding: 'utf-8', timeout: 120000 });
+const VICTIM15 = join(ROOT, 'r5-victim-15k'); fill(VICTIM15, 15000, 'victim');
+writeFileSync(join(VICTIM15, 'owner'), JSON.stringify({ pid: 2147483000, host: 'x', t: 1, token: 'victim-owner' }));   // looks like a dead lock if ever followed
+const VICTIM15_TREE = treeOf(VICTIM15);
+const readyLock = (tag) => { const r = join(ROOT, `r5-ready-${tag}`); fill(join(r, 'sub'), 15000, 'planted'); const old = new Date(Date.now() - 600000); utimesSync(r, old, old); return r; };
+for (const op of ['inject', 'verify']) {
+  const prep = () => { const dir = pilotDirOf(kit('setup', '--peer', PEER).stdout); if (op === 'verify') assert.equal(kit('inject', '--pilot', dir).status, 0); return dir; };
+  const match = op === 'verify' ? '.probe-' : `${sep}state${sep}`;
+  await t(`R5-1 ${op}: a static symlink planted as the record lock dir -> only the link is unlinked; the victim (with an owner file) is byte-identical`, () => {
+    const dir = prep(); const r = kitHooked({ HOOK_MODE: 'symlink', HOOK_VICTIM: VICTIM15, HOOK_MATCH: match }, op, '--pilot', dir);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stderr, /not_a_directory_unlinked/);
+    assert.deepEqual(treeOf(VICTIM15), VICTIM15_TREE, 'victim byte-identical');
+  });
+  await t(`R5-1 ${op}: the review's racer (ready-made stale lock with sub/ of 15000 names, sub swapped for a symlink to a 15000-file victim) -> fails closed, NOTHING deleted`, () => {
+    const dir = prep(); const ready = readyLock(op);
+    const r = kitHooked({ HOOK_MODE: 'clutter', HOOK_VICTIM: VICTIM15, HOOK_READY: ready, HOOK_MATCH: match }, op, '--pilot', dir);
+    assert.notEqual(r.status, 0, 'non-zero exit'); assert.match(r.stderr, /E_LOCK_CLUTTERED/); assert.match(r.stderr, /NOTHING was deleted/);
+    assert.deepEqual(treeOf(VICTIM15), VICTIM15_TREE, 'all 15000 victim files byte-identical');
+    assert.equal(readdirSync(`${ready}.moved`).length, 15000, 'the planted names are not deleted either');
+    if (op === 'inject') assert.equal(JSON.parse(readFileSync(join(dir, 'pilot-state.json'), 'utf-8')).injected, false, 'inject did not complete');
+  });
+  await t(`R5-1 ${op}: a dead-owner stale lock whose children are swapped after the 1st unlink (sub -> symlink to the victim) -> lock taken, the grave is LEFT, victim byte-identical`, () => {
+    const dir = prep(); const r = kitHooked({ HOOK_MODE: 'dead', HOOK_VICTIM: VICTIM15, HOOK_MATCH: match }, op, '--pilot', dir);
+    // inject completes; verify's later link check then refuses the probe copy (the grave holds the planted link): also fail closed, nothing deleted
+    if (op === 'inject') assert.equal(r.status, 0, r.stdout + r.stderr); else { assert.equal(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /is a link or junction/); }
+    assert.match(r.stderr, /ENOTEMPTY/, 'the non-empty grave was reported and left');
+    assert.deepEqual(treeOf(VICTIM15), VICTIM15_TREE, 'victim byte-identical');
+  });
+}
+// (B) the scoped server never writes through a link: every component from the state root down is lstat-checked before mkdir / create-once write
+const scopedFixture = (tag) => {
+  const state = join(ROOT, `r5-scoped-${tag}`); mkdirSync(join(state, '.claude', 'agent'), { recursive: true });
+  const ib = new Inbox(inboxRootFor(state)); const id = sha256(Buffer.from(`r5-${tag}`));
+  ib.put({ id, type: 'dm', from: PEER, to: 'x', body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e1', text: 'hi' }), wrap_created_at: 1 }, { route: 'live' });
+  ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', noReply: false } }); ib.stage(id, 'leased'); ib.stage(id, 'dispatched');
+  return { state, id, ref: id.slice(0, 20) };
+};
+const scopedReply = async (state, ref, text = 'PONG') => {
+  const { scopedServer, parseScopedArgs } = await import('../lib/a2a-mcp-scoped.mjs');
+  const p = parseScopedArgs(['--scoped', '--ref', ref, '--peer', PEER, '--state', state]); assert.ok(p.ok, p.error);
+  return scopedServer(p.opts).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'a2a_reply', arguments: { ref, text } } }).result;
+};
+await t('R5-2: a planted `session-answers` symlink to a victim folder -> generic refusal, the victim stays EMPTY', async () => {
+  const F = scopedFixture('sa'); const victim = join(ROOT, 'r5-victim-sa'); mkdirSync(victim);
+  symlinkSync(victim, join(inboxRootFor(F.state), 'session-answers'));
+  const r = await scopedReply(F.state, F.ref);
+  assert.equal(r.isError, true); assert.match(r.content[0].text, /^internal error; nothing was recorded/); assert.ok(!r.content[0].text.includes(ROOT), 'no path');
+  assert.deepEqual(readdirSync(victim), [], 'nothing written into the victim');
+});
+await t('R5-2: a swapped parent (`a2a` -> symlink to another inbox root) -> generic refusal, no session-answers created there', async () => {
+  const F = scopedFixture('par'); const a2a = inboxRootFor(F.state); const elsewhere = join(ROOT, 'r5-victim-a2a');
+  renameSync(a2a, elsewhere); symlinkSync(elsewhere, a2a);
+  const r = await scopedReply(F.state, F.ref);
+  assert.equal(r.isError, true); assert.match(r.content[0].text, /^internal error; nothing was recorded/);
+  assert.ok(!existsSync(join(elsewhere, 'session-answers')), 'no folder created through the link');
+  // control: the same message in a clean root is answered (and the folder is created with plain mkdirs)
+  const C = scopedFixture('ctl'); const ok = await scopedReply(C.state, C.ref); assert.equal(ok.isError, false, ok.content[0].text);
+  assert.ok(lstatSync(join(inboxRootFor(C.state), 'session-answers', `${C.id}.json`)).isFile());
+});
+await t('R5-2: recordSessionAnswer (also behind `a2a-session.mjs reply`) refuses a link anywhere on the way: `.claude` or `agent` swapped', async () => {
+  const { recordSessionAnswer } = await import('../lib/a2a-session-answer.mjs');
+  for (const part of ['.claude', 'agent']) {
+    const F = scopedFixture(`rsa-${part}`); const at = part === '.claude' ? join(F.state, '.claude') : join(F.state, '.claude', 'agent');
+    const moved = join(ROOT, `r5-moved-${part.replace('.', '')}`); renameSync(at, moved); symlinkSync(moved, at);
+    const r = recordSessionAnswer({ project: F.state, msgId: F.id, text: 'x' });
+    assert.equal(r.ok, false); assert.equal(r.code, 1); assert.ok(!existsSync(join(part === '.claude' ? join(moved, 'agent') : moved, 'a2a', 'session-answers')), `${part}: nothing created`);
+  }
+});
+await t('R5-4: manual-step commands quote paths as literals ($, backtick and \' cannot expand); cmd rmdir comes before PowerShell Remove-Item', () => {
+  const d = "/tmp/a$HOME`x'y"; const m = M.manualRemoval(d);
+  assert.ok(m.includes("Get-ChildItem -LiteralPath '/tmp/a$HOME`x''y' -Recurse"), m); assert.ok(m.includes("Remove-Item -LiteralPath '/tmp/a$HOME`x''y' -Recurse -Force"));
+  assert.ok(m.includes("rm -rf -- '/tmp/a$HOME`x'\\''y'")); assert.ok(m.includes("find '/tmp/a$HOME`x'\\''y' -type l"));
+  assert.ok(m.indexOf('rmdir /s /q') < m.indexOf('Remove-Item -LiteralPath'), 'cmd first'); assert.ok(!/Remove-Item -Recurse -Force "/.test(m), 'no double-quoted PowerShell path');
+  const readme = readFileSync(join(dirname(KIT), 'README.md'), 'utf-8');
+  assert.ok(!/never deletes a folder tree/i.test(readme), 'the untrue claim is gone'); assert.match(readme, /lock handling in the inbox never removes trees/);
+  assert.match(readme, /\.probe-\*/); assert.match(readme, /ONE file outside the pilot directory/); assert.match(readme, /backport of PR #93/);
 });
 assert.equal(globalHash(), sha256(Buffer.from(GLOBAL_TEXT)), 'the temp global config is left as the tests found it');
 done();

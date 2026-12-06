@@ -647,18 +647,23 @@ export function status(opt, env = process.env, out = (l) => console.log(l)) {
   return { code: v.ok ? 0 : 1, report };
 }
 // One manual step for everything the kit did not create (written by Desktop, the MCP server, verify's probe server, or the model).
+// Quoting: PowerShell and POSIX get SINGLE-quoted literals (no `$...` / backtick expansion; an embedded ' is doubled / closed-escaped-reopened);
+// PowerShell uses -LiteralPath (no wildcard expansion). cmd keeps double quotes (cmd has no single-quote literal).
+export const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+export const shQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 export function manualRemoval(dir) {
-  const q = `"${dir}"`;
+  const ps = psQuote(dir); const sh = shQuote(dir); const cq = `"${dir}"`;
   return `ONE MANUAL STEP LEFT: the pilot directory still holds files the kit did not create (written by Codex Desktop, the MCP server, verify's
 probe server, or something else). The kit does not delete them. AFTER confirming Codex Desktop is fully quit and no codex process runs:
 1. check that it contains no junction or symlink (no output = none; if one is listed, delete THAT link on its own first, never its target):
-     PowerShell: Get-ChildItem -LiteralPath ${q} -Recurse -Force -Attributes ReparsePoint
-     cmd:        dir /s /b /a:l ${q}
-     POSIX:      find ${q} -type l
-2. then remove the pilot directory with ONE of:
-     PowerShell: Remove-Item -Recurse -Force ${q}
-     cmd:        rmdir /s /q ${q}
-     POSIX:      rm -rf -- ${q}`;
+     PowerShell: Get-ChildItem -LiteralPath ${ps} -Recurse -Force -Attributes ReparsePoint
+     cmd:        dir /s /b /a:l ${cq}
+     POSIX:      find ${sh} -type l
+2. then remove the pilot directory. Windows: use cmd FIRST (rmdir /s does not follow junctions); PowerShell 5.1's Remove-Item -Recurse
+   only if cmd is unavailable and step 1 printed nothing:
+     cmd:        rmdir /s /q ${cq}
+     POSIX:      rm -rf -- ${sh}
+     PowerShell: Remove-Item -LiteralPath ${ps} -Recurse -Force`;
 }
 const inProjectOrState = (rel) => /^(project|state)(\/|$)/.test(rel);
 // Teardown deletions: on an abort, print the manual step too (nothing further is deleted by the kit).
@@ -762,6 +767,8 @@ const HINTS = {
   EPERM: 'the OS refused the operation (a file may be in use, read-only, or being scanned by antivirus): quit Codex Desktop, wait, then retry',
   EACCES: 'permission denied: run as the same user that ran setup, and check that nothing changed the permissions inside the pilot folder',
   ENOENT: 'something the command expected is missing (it may have been removed meanwhile): run status, then retry',
+  E_LOCK_CLUTTERED: 'a lock folder inside the pilot\'s inbox holds files the kit did not make (planted or left by another process). It was left untouched and NOTHING was deleted; stop here, run teardown, then remove the pilot dir by hand (README "Manual removal")',
+  E_LOCK_TIMEOUT: 'a lock inside the pilot\'s inbox is held by another process (quit Codex Desktop and any other pilot command); nothing was deleted; retry, or run teardown',
 };
 export function describeError(e) {
   const code = e && /^[A-Z0-9_]{1,32}$/.test(String(e.code)) ? e.code : 'UNKNOWN';
