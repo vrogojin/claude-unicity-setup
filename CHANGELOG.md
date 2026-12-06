@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **Pilot kit, round 3: the model may write the pilot dir.** `verify`/`status`/`inject`/`teardown` first walk `state/` and `project/` with `lstat` and refuse any
+  symlink, junction or hard link (every realpath inside the pilot dir); `verify` copies the inbox with an explicit link-refusing walker into a random folder INSIDE
+  the pilot dir, removes only that folder, and checks the real answer's stamp against the stamp the probe's own server run wrote. The trust anchor for the global
+  config is the operator: `setup` prints a teardown key (`--expect-sha256 <hex>|none`), `status` and `teardown` require it (exit 3 without it) and compare the
+  current config AND the backup against it; `teardown` also requires `--desktop-closed`. All writes are `O_CREAT|O_EXCL|O_NOFOLLOW` on random names then
+  renamed; the state file's `platform` is ignored; CRLF configs redact usefully; unexpected errors print a code and a hint. README: PowerShell/cmd command lines.
 * **Pilot kit: state file treated as untrusted, no config values printed.** `pilot.mjs teardown --restore-global` now needs `--expect-sha256 <hash printed by setup>`, recomputes the global-config and backup
   paths (they must equal what `pilot-state.json` recorded, else it refuses), never deletes the global config, and `verify` always spawns `process.execPath` (never the state file's node path); the state file is
   schema-validated. The teardown diff prints only section headers, key names and `trust_level` (every value, comment and multi-line continuation redacted). The final cleanup deletes only setup-created files of a

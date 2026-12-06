@@ -6,28 +6,31 @@
 // Run from the repository root:
 //   node docs/kits/mcp-scoped-pilot/pilot.mjs setup    --peer P [--thread T]   create the disposable project + state root in the OS temp dir,
 //                                                     write the PROJECT .codex/config.toml entry, back up the user's global Codex config
-//                                                     (copy + SHA-256, the hash is PRINTED: keep it for --restore-global)
+//                                                     (copy + SHA-256; the hash is PRINTED: the operator keeps it in their OWN notes)
 //   node docs/kits/mcp-scoped-pilot/pilot.mjs inject   --pilot DIR             write ONE synthetic inbound message into the disposable state root
 //   node docs/kits/mcp-scoped-pilot/pilot.mjs verify   --pilot DIR             run the probe client against the registered server (PASS/FAIL)
-//   node docs/kits/mcp-scoped-pilot/pilot.mjs status   --pilot DIR             what exists, whether the global config still matches its backup
-//   node docs/kits/mcp-scoped-pilot/pilot.mjs teardown --pilot DIR [--restore-global --expect-sha256 HEX]
+//   node docs/kits/mcp-scoped-pilot/pilot.mjs status   --pilot DIR --expect-sha256 HEX|none
+//   node docs/kits/mcp-scoped-pilot/pilot.mjs teardown --pilot DIR --expect-sha256 HEX|none --desktop-closed [--restore-global]
 //
-// It NEVER edits the global Codex config on its own. `setup` only READS it (to back it up). The one global change a pilot can need (trusting
-// the project folder) is made by Codex Desktop's own prompt or by the operator by hand; `teardown` then diffs the global config against the
-// backup (key names and section headers only, every value redacted) and `--restore-global --expect-sha256 <hash printed by setup>` (explicit,
-// never automatic) puts the backup back. The kit never DELETES the global config. The snapshot is never deleted while the global config differs.
+// THREAT MODEL. The model (the Codex session) may be able to write anywhere inside the pilot dir and probably the OS temp dir. It must not be
+// able to make the OPERATOR's commands write or delete outside the pilot dir, or fake a clean teardown. Hence:
+//  * pilot-state.json is UNTRUSTED: schema-validated; no path, hash, platform or executable it names is used for any action or verdict.
+//  * the trust anchor for the global config is the SHA-256 the OPERATOR saw printed by `setup` (--expect-sha256): status/teardown compare the
+//    current global config AND the backup against it; the copy written under snapshot/ is a convenience and is never read.
+//  * before reading, copying, writing or deleting anything under state/ or project/, the whole tree is walked with lstat: only plain files
+//    (one link) and plain directories, every realpath inside the pilot dir. Copies are made by an explicit walker, files are opened with
+//    O_NOFOLLOW where the OS has it, and every write is O_CREAT|O_EXCL (+O_NOFOLLOW) on a random name, then renamed.
+//  * residual race (documented in the README): between a check and the operation a writer in the pilot dir can still swap an entry. Node has
+//    no openat/unlinkat, so this is best effort; `teardown` therefore requires --desktop-closed (Codex Desktop and every codex process quit).
+// It NEVER edits the global Codex config on its own (only `teardown --restore-global`, explicitly, with the operator's hash) and never deletes it.
 //
-// The pilot state file (pilot-state.json) is UNTRUSTED input: the model/session may be able to write next to project/. It is schema-validated,
-// and no path, hash or executable it names is ever used for a destructive or executing action: every such path is recomputed from the pilot
-// dir / environment and must EQUAL what was recorded, and a restore needs the operator to type the SHA-256 that setup printed.
-//
-// Exit: 0 ok · 1 a check failed / global config differs · 2 usage or refused.
+// Exit: 0 ok · 1 a check failed / global config differs · 2 usage, refused or unexpected error · 3 operator input needed (nothing was done).
 import { spawn } from 'node:child_process';
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, cpSync, mkdtempSync, rmSync, rmdirSync, unlinkSync, realpathSync, readFileSync, writeFileSync,
-  copyFileSync, chmodSync, openSync, writeSync, closeSync, fsyncSync, constants as FS,
+  lstatSync, mkdirSync, readdirSync, mkdtempSync, rmdirSync, unlinkSync, renameSync, realpathSync, readFileSync,
+  chmodSync, openSync, readSync, writeSync, closeSync, fsyncSync, fstatSync, constants as FS,
 } from 'node:fs';
-import { join, isAbsolute, resolve, sep, basename, dirname } from 'node:path';
+import { join, isAbsolute, resolve, sep, basename, dirname, relative } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -38,23 +41,32 @@ const MCP = join(REPO, 'lib', 'a2a-mcp.mjs');
 const STATE_FILE = 'pilot-state.json';
 const MARKER = '.a2a-pilot-id';
 const SNAP_FILE = 'global-config.toml';
+const SNAP_SHA = 'global-config.sha256';   // convenience copy of the printed hash: NEVER read by this script
 const THREAD_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
-const DIR_RE = /^a2a-pilot-[A-Za-z0-9]{6}$/;   // mkdtemp('a2a-pilot-') -> 6 random alphanumerics (probe scratch dirs never match)
+const DIR_RE = /^a2a-pilot-[A-Za-z0-9]{6}$/;   // mkdtemp('a2a-pilot-') -> 6 random alphanumerics
 const KIT_CMD = 'node docs/kits/mcp-scoped-pilot/pilot.mjs';
 const COMMANDS = ['setup', 'inject', 'verify', 'status', 'teardown'];
+const O_NOFOLLOW = FS.O_NOFOLLOW || 0;   // undefined on Windows: O_EXCL plus the lstat checks remain
+const MAX_ENTRIES = 20000;
 export const USAGE = `usage (from the repository root):
   ${KIT_CMD} setup    --peer <64-hex|npub> [--thread <id>]
   ${KIT_CMD} inject   --pilot <DIR>
   ${KIT_CMD} verify   --pilot <DIR>
-  ${KIT_CMD} status   --pilot <DIR>
-  ${KIT_CMD} teardown --pilot <DIR> [--restore-global --expect-sha256 <SHA-256 printed by setup>]
+  ${KIT_CMD} status   --pilot <DIR> --expect-sha256 <SHA-256 printed by setup | none>
+  ${KIT_CMD} teardown --pilot <DIR> --expect-sha256 <SHA-256 printed by setup | none> --desktop-closed [--restore-global]
 `;
+const OPTIONS = { setup: ['peer', 'thread'], inject: ['pilot', 'state'], verify: ['pilot'], status: ['pilot', 'expect-sha256'], teardown: ['pilot', 'expect-sha256', 'restore-global', 'desktop-closed'] };
+const FLAGS = ['restore-global', 'desktop-closed'];
+const DESKTOP_ACK = 'Before teardown: QUIT Codex Desktop completely (not just the window) and end any codex process that uses the pilot project, then pass --desktop-closed.';
 
 export class PilotError extends Error { constructor(msg, code = 2) { super(msg); this.exitCode = code; } }
 const refuse = (m, c = 2) => { throw new PilotError(m, c); };
 const rp = (p) => realpathSync.native(p);
 const isStr = (v) => typeof v === 'string';
+// The platform: always the real one. A test-only override (for the Windows code-home rule on Linux CI) comes from the OPERATOR's environment,
+// never from the state file.
+export const hostPlatform = (env = process.env) => (env.A2A_PILOT_TEST_PLATFORM === 'win32' ? 'win32' : process.platform);
 
 // ---- pure helpers (exported for tests) ----------------------------------------------------------------------------------------------------
 // A TOML string for ANY text. A literal string ('...') has no escapes, so Windows paths (backslashes, spaces) go in as they are; text that a
@@ -128,7 +140,8 @@ function scanToml(s, st) {
 }
 export function redactTomlLines(text) {
   const st = { depth: 0, ml: null };
-  return String(text).split('\n').map((line) => {
+  return String(text).split('\n').map((raw) => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;   // CRLF (Windows) files: the regexes below must see the line without \r
     if (st.depth > 0 || st.ml) { scanToml(line, st); return line.trim() ? '    <redacted>' : ''; }
     const t = line.trim();
     if (!t) return '';
@@ -168,6 +181,86 @@ export function unifiedDiff(a, b, nameA, nameB, ctx = 3) {
   return out;
 }
 
+// ---- link-refusing filesystem primitives (everything under the pilot dir goes through these) ---------------------------------------------
+const nameIn = (dir, p) => relative(dir, p) || '.';   // messages only ever name paths RELATIVE to the pilot dir
+// p must resolve to itself (no link in any component) and lie inside dir
+function assertReal(dir, p) {
+  let r; try { r = rp(p); } catch (e) { if (e.code === 'ENOENT') refuse(`refusing: ${nameIn(dir, p)} vanished while being checked (is something still using the pilot?)`); throw e; }
+  if (!samePath(r, p) || !isInside(r, dir)) refuse(`refusing: ${nameIn(dir, p)} resolves outside the pilot dir or through a link/junction. Nothing was changed`);
+}
+// Walk a tree with lstat: only plain directories and plain single-link files, each resolving inside dir. Absent root: fine.
+export function validateTree(dir, root, what) {
+  let ls; try { ls = lstatSync(root); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  let count = 0;
+  const walk = (p, l) => {
+    if (++count > MAX_ENTRIES) refuse(`refusing: the ${what} holds too many entries`);
+    const n = nameIn(dir, p);
+    if (l.isSymbolicLink()) refuse(`refusing: ${n} is a link or junction (the ${what} may hold only plain files and folders). Nothing was changed; inspect it and remove it by hand`);
+    if (l.isDirectory()) { assertReal(dir, p); for (const c of readdirSync(p)) { const cp = join(p, c); walk(cp, lstatSync(cp)); } return; }
+    if (!l.isFile()) refuse(`refusing: ${n} is not a plain file (the ${what} may hold only plain files and folders). Nothing was changed`);
+    if (l.nlink > 1) refuse(`refusing: ${n} is a hard link (it has ${l.nlink} names). Nothing was changed; inspect it and remove it by hand`);
+    assertReal(dir, p);
+  };
+  walk(root, ls);
+}
+// Read a plain single-link file inside dir, opened without following a final link; the opened file must be the one lstat saw.
+export function readPlain(dir, f, max, what = 'file') {
+  const l = lstatSync(f);
+  if (l.isSymbolicLink() || !l.isFile() || l.nlink > 1) refuse(`refusing: the ${what} (${nameIn(dir, f)}) is a link or not a plain file`);
+  if (l.size > max) refuse(`refusing: the ${what} (${nameIn(dir, f)}) is too large`);
+  assertReal(dir, f);
+  const fd = openSync(f, FS.O_RDONLY | O_NOFOLLOW);
+  try {
+    const s = fstatSync(fd);
+    if (!s.isFile() || s.nlink > 1 || s.size > max || (l.ino && s.ino && (s.ino !== l.ino || s.dev !== l.dev))) refuse(`refusing: the ${what} (${nameIn(dir, f)}) changed while being read`);
+    const buf = Buffer.alloc(s.size); let off = 0;
+    while (off < s.size) { const r = readSync(fd, buf, off, s.size - off, off); if (!r) break; off += r; }
+    return buf.subarray(0, off);
+  } finally { closeSync(fd); }
+}
+const readPlainOrNull = (dir, f, max, what) => { try { return readPlain(dir, f, max, what); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+// Create a NEW file (never through an existing name or link).
+export function writeNew(f, data) {
+  const fd = openSync(f, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | O_NOFOLLOW, 0o600);
+  try { writeSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
+}
+// Replace dir/name atomically: a random new temp name (O_EXCL|O_NOFOLLOW), fsync, rename. Refuses if the target is a link or not a plain file.
+export function writeAtomic(dir, name, data) {
+  const f = join(dir, name); const t = join(dir, `.${name}.${randomBytes(8).toString('hex')}.tmp`);
+  writeNew(t, data);
+  let l = null; try { l = lstatSync(f); } catch (e) { if (e.code !== 'ENOENT') { unlinkSync(t); throw e; } }
+  if (l && (l.isSymbolicLink() || !l.isFile())) { unlinkSync(t); refuse(`refusing: ${name} is a link or not a plain file; nothing was written`); }
+  renameSync(t, f);
+}
+// Copy a tree with an explicit walker: every entry is lstat-checked, links refused, files read with readPlain and written with writeNew.
+export function copyTree(dir, src, dst, skip = []) {
+  assertReal(dir, src);
+  mkdirSync(dst, { mode: 0o700 });   // not recursive: the destination must be new
+  for (const n of readdirSync(src)) {
+    if (skip.includes(n)) continue;
+    const s = join(src, n); const d = join(dst, n); const l = lstatSync(s);
+    if (l.isSymbolicLink()) refuse(`refusing: ${nameIn(dir, s)} is a link or junction; nothing was copied past it`);
+    if (l.isDirectory()) { copyTree(dir, s, d); continue; }
+    if (!l.isFile()) refuse(`refusing: ${nameIn(dir, s)} is not a plain file`);
+    writeNew(d, readPlain(dir, s, 16 * 1024 * 1024, 'state file'));
+  }
+}
+// Remove a tree inside dir entry by entry. Never descends into a link: a link (only possible through a race after validateTree) is
+// unlinked as a name, which never touches its target. Each entry is re-lstat'ed immediately before its unlink/rmdir.
+export function removeTree(dir, root) {
+  let l; try { l = lstatSync(root); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  if (samePath(root, dir) || !isInside(root, dir)) refuse(`refusing to delete ${nameIn(dir, root)}: not inside the pilot dir`);
+  if (l.isDirectory() && !l.isSymbolicLink()) {
+    assertReal(dir, root);
+    for (const n of readdirSync(root)) removeTree(dir, join(root, n));
+    const again = lstatSync(root); if (again.isSymbolicLink() || !again.isDirectory()) refuse(`refusing: ${nameIn(dir, root)} changed during removal`);
+    rmdirSync(root); return;
+  }
+  const again = lstatSync(root);
+  if (again.isDirectory() && !again.isSymbolicLink()) refuse(`refusing: ${nameIn(dir, root)} changed during removal`);
+  unlinkSync(root);
+}
+
 // ---- state file (UNTRUSTED input) ---------------------------------------------------------------------------------------------------------
 const PLATFORMS = ['win32', 'darwin', 'linux', 'freebsd', 'openbsd', 'netbsd', 'sunos', 'aix', 'android', 'posix'];
 const STATE_KEYS = ['v', 'platform', 'createdAt', 'pilotId', 'peer', 'thread', 'id', 'ref', 'node', 'injected', 'configSha', 'global'];
@@ -176,7 +269,7 @@ export function validateState(st) {
   if (!st || typeof st !== 'object' || Array.isArray(st)) bad('not an object');
   for (const k of Object.keys(st)) if (!STATE_KEYS.includes(k)) bad(`unknown field ${JSON.stringify(k.slice(0, 40))}`);
   if (st.v !== 1) bad('version');
-  if (!PLATFORMS.includes(st.platform)) bad('platform');
+  if (!PLATFORMS.includes(st.platform)) bad('platform');   // informational only: never used
   if (!isStr(st.createdAt) || st.createdAt.length > 40) bad('createdAt');
   if (!isStr(st.pilotId) || !/^[0-9a-f]{32}$/.test(st.pilotId)) bad('pilotId');
   if (!isStr(st.peer) || !HEX64.test(st.peer)) bad('peer');
@@ -194,59 +287,75 @@ export function validateState(st) {
   return st;
 }
 const peerHex = (v) => { const q = String(v || '').trim().toLowerCase(); const h = /^[0-9a-f]{64}$/.test(q) ? q : npubToHex(q); if (!h) refuse('--peer must be a 64-hex key or an npub'); return h; };
-const readSmallFile = (f, max, what) => {
-  let ls; try { ls = lstatSync(f); } catch { refuse(`no ${what} there (run setup first, or the pilot was torn down)`); }
-  if (ls.isSymbolicLink() || !ls.isFile() || ls.size > max) refuse(`refusing: the ${what} is not a plain small file`);
-  return readFileSync(f, 'utf-8');
-};
 // The pilot dir must be a plain (non-link) directory named a2a-pilot-XXXXXX DIRECTLY inside the OS temp dir, holding a marker whose random id
 // equals the state file's pilotId. All paths are recomputed from that dir; the state file's own paths are never used for any action.
 function loadPilot(opt) {
   if (!isStr(opt.pilot) || !isAbsolute(opt.pilot)) refuse('--pilot must be the absolute path that `setup` printed');
-  const given = resolve(opt.pilot); const kind = process.platform;
+  const given = resolve(opt.pilot);
   let ls; try { ls = lstatSync(given); } catch { refuse('no pilot directory there (run setup first, or the pilot was torn down)'); }
   if (ls.isSymbolicLink() || !ls.isDirectory()) refuse('refusing: the pilot path is a link/junction or not a directory');
   const dir = rp(given);
-  if (!samePath(dir, given, kind)) refuse('refusing: the pilot path goes through a link (pass the exact path that setup printed)');
+  if (!samePath(dir, given)) refuse('refusing: the pilot path goes through a link (pass the exact path that setup printed)');
   if (!DIR_RE.test(basename(dir))) refuse('refusing: not a pilot directory (its name must be a2a-pilot-XXXXXX)');
-  if (!samePath(dirname(dir), rp(tmpdir()), kind)) refuse('refusing: the pilot directory is not directly inside the OS temp dir');
-  let st; try { st = JSON.parse(readSmallFile(join(dir, STATE_FILE), 64 * 1024, 'pilot state file')); } catch (e) { if (e instanceof PilotError) throw e; refuse('unrecognised pilot state file'); }
+  if (!samePath(dirname(dir), rp(tmpdir()))) refuse('refusing: the pilot directory is not directly inside the OS temp dir');
+  const rd = (f, max, what) => { try { return readPlain(dir, join(dir, f), max, what).toString('utf-8'); } catch (e) { if (e.code === 'ENOENT') refuse(`no ${what} there (run setup first, or the pilot was torn down)`); throw e; } };
+  let st; const raw = rd(STATE_FILE, 64 * 1024, 'pilot state file'); try { st = JSON.parse(raw); } catch { refuse('unrecognised pilot state file'); }
   validateState(st);
-  if (readSmallFile(join(dir, MARKER), 256, 'pilot marker').trim() !== st.pilotId) refuse('refusing: the pilot marker does not match the state file');
+  if (rd(MARKER, 256, 'pilot marker').trim() !== st.pilotId) refuse('refusing: the pilot marker does not match the state file');
   return { dir, st, project: join(dir, 'project'), state: join(dir, 'state'), snap: join(dir, 'snapshot') };
 }
-// The global config this run would touch: recomputed from the environment, and it must EQUAL what setup recorded (else refuse).
-function globalOf(P, env, platform) {
-  const target = join(codexHomeOf(env, platform), 'config.toml'); const backup = join(P.snap, SNAP_FILE); const g = P.st.global;
+// The global config this run would touch: recomputed from the environment; it must EQUAL what setup recorded (else refuse).
+function globalOf(P, env) {
+  const platform = hostPlatform(env);
+  const target = join(codexHomeOf(env, platform), 'config.toml'); const g = P.st.global;
   if (!samePath(g.path, target, platform)) refuse(`refusing: the state file names a different global config than this run's (${target}). Run from the same account and environment as setup (CODEX_HOME, HOME/USERPROFILE)`);
-  if (g.existed && !samePath(g.backup, backup, platform)) refuse('refusing: the state file names a backup outside this pilot\'s snapshot folder');
-  return { target, backup: g.existed ? backup : null, existed: g.existed, sha256: g.sha256 };
+  return { target, backup: join(P.snap, SNAP_FILE) };
 }
-const saveState = (dir, st) => { const f = join(dir, STATE_FILE); const t = `${f}.tmp`; writeFileSync(t, JSON.stringify(st, null, 2), { mode: 0o600 }); copyFileSync(t, f); rmSync(t, { force: true }); };
-const hashOrNull = (f) => { try { return sha256(readFileSync(f)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+const saveState = (dir, st) => writeAtomic(dir, STATE_FILE, JSON.stringify(st, null, 2));
+const hashOfGlobal = (f) => { try { return sha256(readFileSync(f)); } catch (e) { if (e.code === 'ENOENT') return 'none'; throw e; } };
 const tryChmod = (p, m) => { try { chmodSync(p, m); } catch { /* not supported here (e.g. Windows) */ } };
-const writeNew = (f, text) => { const fd = openSync(f, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL, 0o600); try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); } };
+// The operator's typed anchor: 64 hex (any case) or `none` (there was no global config at setup).
+function expectOf(opt) {
+  if (opt['expect-sha256'] === undefined) return null;
+  const v = String(opt['expect-sha256']).trim().toLowerCase();
+  if (v !== 'none' && !HEX64.test(v)) refuse('--expect-sha256 must be the 64-hex SHA-256 that setup printed, or `none` if setup said there was no global config');
+  return v;
+}
+const needHash = (P, cmd, G, out) => {
+  out(`--expect-sha256 is required: no verdict was made and nothing was changed.\nType the SHA-256 that \`setup\` printed (from your own notes; the state file and snapshot folder are NOT trusted), or \`none\` if setup said there was no global config:\n  ${KIT_CMD} ${cmd} --pilot "${P.dir}" --expect-sha256 <hash from your notes>${cmd === 'teardown' ? ' --desktop-closed' : ''}\nFor comparison only (do NOT type this value unless it equals the one in your notes), the CURRENT global config hashes to: ${hashOfGlobal(G.target)}`);
+  return 3;
+};
+// Compare the current global config AND the backup against the operator's anchor.
+function globalVerdict(P, G, want) {
+  const now = hashOfGlobal(G.target);
+  const bk = readPlainOrNull(P.dir, G.backup, 64 * 1024 * 1024, 'backup');
+  const bkHash = bk ? sha256(bk) : 'none';
+  return { now, bk, bkHash, ok: now === want && bkHash === want };
+}
 
 // ---- setup --------------------------------------------------------------------------------------------------------------------------------
-export function setup(opt, env = process.env, platform = process.platform) {
+export function setup(opt, env = process.env) {
+  const platform = hostPlatform(env);
   const peer = peerHex(opt.peer);
   if (opt.thread !== undefined && !THREAD_RE.test(String(opt.thread))) refuse('--thread must be a short token');
   const codexHome = codexHomeOf(env, platform); const globalCfg = join(codexHome, 'config.toml');
   // realpath.native: the long, canonical form (no Windows 8.3 short names), the same form every later command recomputes
   const dir = rp(mkdtempSync(join(tmpdir(), 'a2a-pilot-'))); tryChmod(dir, 0o700);
-  if (!DIR_RE.test(basename(dir)) || !samePath(dirname(dir), rp(tmpdir()), process.platform)) refuse('refusing: unexpected temp dir layout');
+  if (!DIR_RE.test(basename(dir)) || !samePath(dirname(dir), rp(tmpdir()))) refuse('refusing: unexpected temp dir layout');
   const project = join(dir, 'project'); const state = join(dir, 'state'); const snap = join(dir, 'snapshot');
-  for (const d of [project, state, snap]) { mkdirSync(d, { recursive: true, mode: 0o700 }); tryChmod(d, 0o700); }
+  for (const d of [project, state, snap]) { mkdirSync(d, { mode: 0o700 }); tryChmod(d, 0o700); }
   if (isInside(dir, codexHome, platform) || isInside(codexHome, dir, platform)) refuse('refusing: the temp dir overlaps the Codex home');
   const pilotId = randomBytes(16).toString('hex'); writeNew(join(dir, MARKER), `${pilotId}\n`);
-  // 1. back up the global config BEFORE anything else; record the hash. The global file itself is only read.
-  const existed = existsSync(globalCfg); let backup = null; let sum = null;
-  if (existed) { const buf = readFileSync(globalCfg); sum = sha256(buf); backup = join(snap, SNAP_FILE); writeFileSync(backup, buf, { mode: 0o600 }); if (sha256(readFileSync(backup)) !== sum) refuse('backup verification failed', 1); }
+  // 1. back up the global config BEFORE anything else. The global file itself is only read.
+  let buf = null; try { buf = readFileSync(globalCfg); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const existed = buf !== null; const sum = existed ? sha256(buf) : null; const backup = existed ? join(snap, SNAP_FILE) : null;
+  if (existed) { writeNew(backup, buf); if (sha256(readPlain(dir, backup, 64 * 1024 * 1024, 'backup')) !== sum) refuse('backup verification failed', 1); }
+  writeNew(join(snap, SNAP_SHA), `${sum || 'none'}\n`);   // convenience copy only: never read back
   // 2. the project config entry (the ref is chosen now, so the registered entry can carry it; `inject` uses the same message id)
   const id = randomBytes(32).toString('hex'); const ref = id.slice(0, 20); const node = process.execPath;
   if (!isAbsolute(node)) refuse('the Node executable path is not absolute');
   const text = tomlEntry({ node, state, ref, peer, thread: opt.thread });
-  const cdir = join(project, '.codex'); mkdirSync(cdir, { recursive: true, mode: 0o700 });
+  const cdir = join(project, '.codex'); mkdirSync(cdir, { mode: 0o700 });
   writeNew(join(cdir, 'config.toml'), text);
   const st = { v: 1, platform, createdAt: new Date().toISOString(), pilotId, peer, thread: opt.thread || null, id, ref, node, injected: false,
     configSha: sha256(text), global: { path: globalCfg, existed, sha256: sum, backup } };
@@ -256,23 +365,23 @@ export function setup(opt, env = process.env, platform = process.platform) {
 
 // ---- inject -------------------------------------------------------------------------------------------------------------------------------
 export function inject(opt) {
-  const P = loadPilot(opt); const { st } = P; const kind = process.platform;
+  const P = loadPilot(opt); const { st } = P;
   if (st.injected) refuse('refusing: this pilot already holds its one synthetic message (set up a fresh pilot)');
+  validateTree(P.dir, P.state, 'state root');
   // the target must be INSIDE the disposable state root after realpath
   const root = rp(P.state); let target;
   try { target = rp(isStr(opt.state) ? opt.state : P.state); } catch { refuse('--state does not exist'); }
-  if (!isInside(target, root, kind)) refuse('refusing: the target is outside the disposable state root');
-  if (existsSync(join(target, '.claude', 'agent', 'identity.json'))) refuse('refusing: this state root holds an identity — the pilot needs a DISPOSABLE state root without keys');
-  // create the inbox tree ourselves, then prove (post-realpath) that no component is a symlink that leads out of the disposable root
+  if (!isInside(target, root)) refuse('refusing: the target is outside the disposable state root');
+  if (readPlainOrNull(P.dir, join(target, '.claude', 'agent', 'identity.json'), 1 << 20, 'identity') !== null) refuse('refusing: this state root holds an identity — the pilot needs a DISPOSABLE state root without keys');
+  // create the inbox tree ourselves; every component must be a plain directory inside the disposable root
   const iroot = inboxRootFor(target);
   { let cur = target; for (const part of ['.claude', 'agent', 'a2a']) { cur = join(cur, part); let ls = null; try { ls = lstatSync(cur); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     if (ls && (ls.isSymbolicLink() || !ls.isDirectory())) refuse('refusing: the inbox path leaves the disposable state root (a component is not a plain directory)');
-    if (!ls) mkdirSync(cur, { mode: 0o700 }); } }
-  let real; try { real = rp(iroot); } catch { refuse('inbox root unreadable'); }
-  if (!samePath(real, iroot, kind) || !isInside(real, root, kind)) refuse('refusing: the inbox path leaves the disposable state root');
+    if (!ls) mkdirSync(cur, { mode: 0o700 }); assertReal(P.dir, cur); } }
+  if (!isInside(rp(iroot), root)) refuse('refusing: the inbox path leaves the disposable state root');
   try { if (readdirSync(join(iroot, 'inbox')).some((n) => n.endsWith('.json'))) refuse('refusing: the disposable inbox already holds a message'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const ib = new Inbox(iroot); const id = st.id;
-  const text = isStr(opt.text) ? opt.text : 'Synthetic pilot message. Please answer with one short sentence that contains the word PONG.';
+  const text = 'Synthetic pilot message. Please answer with one short sentence that contains the word PONG.';
   ib.put({ id, type: 'dm', from: st.peer, to: 'synthetic-pilot', body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `pilot-${id.slice(0, 12)}`, text }), wrap_created_at: Math.floor(Date.now() / 1000) }, { route: 'synthetic' });
   ib.stage(id, 'classified', { reason: 'synthetic_pilot' });
   ib.stage(id, 'queued', { verdict: { wake: false, kind: 'a2a.message', skill: '', inReplyTo: '', noReply: false, synthetic: true } });
@@ -303,25 +412,31 @@ const putSynthetic = (ib, id, peer, kind, text) => {
   ib.put({ id, type: 'dm', from: peer, to: 'synthetic-pilot', body: JSON.stringify({ a2a: 1, kind, id: `probe-${id.slice(0, 8)}`, text }), wrap_created_at: 1 }, { route: 'synthetic' });
   ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: false, kind, noReply: kind === 'a2a.reply' } }); ib.stage(id, 'leased'); ib.stage(id, 'dispatched');
 };
+const canon = (o) => JSON.stringify(o, o && typeof o === 'object' ? Object.keys(o).sort() : undefined);
+const parseJson = (b) => { try { return JSON.parse(b.toString('utf-8')); } catch { return null; } };
 
 // ---- verify -------------------------------------------------------------------------------------------------------------------------------
-// Runs against throw-away COPIES of the state root (the probe spends the reply; the pilot's one real reply stays unused), launching the
-// registered server with THIS Node and the registered args (only --state swapped for the copy). Prints PASS/FAIL per check; no secrets, no paths.
-export const VERIFY_CHECKS = 16;
+// Validates state/ and project/ (no links), copies the inbox with a link-refusing walker into a fresh random dir INSIDE the pilot dir, and
+// runs the probe there (the probe spends the reply; the pilot's one real reply stays unused). Only that scratch dir is removed afterwards.
+export const VERIFY_CHECKS = 16;   // +1 once the Desktop session has answered (the real-answer check)
 export async function verify(opt, out = (l) => console.log(l)) {
   const P = loadPilot(opt); const { st } = P;
   if (!st.injected) refuse('run `inject` first');
+  validateTree(P.dir, P.state, 'state root'); validateTree(P.dir, P.project, 'project folder');
+  const srcInbox = inboxRootFor(P.state); assertReal(P.dir, srcInbox);
   let failed = 0; const check = (name, ok) => { out(`${ok ? 'PASS' : 'FAIL'} ${name}`); if (!ok) failed++; };
-  const cfgFile = join(P.project, '.codex', 'config.toml');
+  const cfg = readPlainOrNull(P.dir, join(P.project, '.codex', 'config.toml'), 1 << 20, 'project config');
   const entry = tomlEntry({ node: process.execPath, state: P.state, ref: st.ref, peer: st.peer, thread: st.thread });
-  const intact = hashOrNull(cfgFile) === st.configSha && st.configSha === sha256(entry);
+  const intact = !!cfg && sha256(cfg) === st.configSha && st.configSha === sha256(entry);
   check('registered config entry is intact (matches what setup wrote, with this Node)', intact);
   if (!intact) out('NOTE run verify with the same Node executable that ran setup; a different entry means the registered server is not the one probed');
-  const scratch = rp(mkdtempSync(join(tmpdir(), 'a2a-pilot-probe-'))); const copy = join(scratch, 'state'); const replyRoot = join(scratch, 'reply-state');
+  const scratch = rp(mkdtempSync(join(P.dir, '.probe-'))); tryChmod(scratch, 0o700); assertReal(P.dir, scratch);
+  const copy = join(scratch, 'state'); const replyRoot = join(scratch, 'reply-state');
   const ref = st.ref; const peer = st.peer; const decoy = randomBytes(32).toString('hex');
+  let probeStamp = null; let probeText = null;
   try {
-    cpSync(inboxRootFor(P.state), inboxRootFor(copy), { recursive: true });
-    rmSync(join(inboxRootFor(copy), 'session-answers'), { recursive: true, force: true });   // the copy starts unanswered even after a live answer
+    { let cur = copy; mkdirSync(cur, { mode: 0o700 }); for (const part of ['.claude', 'agent']) { cur = join(cur, part); mkdirSync(cur, { mode: 0o700 }); } }
+    copyTree(P.dir, srcInbox, inboxRootFor(copy), ['session-answers']);   // the copy starts unanswered even after a live answer
     putSynthetic(new Inbox(inboxRootFor(copy)), decoy, peer, 'a2a.message', 'decoy');   // an EXISTING other reference, in the copy only
     const leak = [P.state, P.dir, copy, scratch, homedir(), process.env.HOME, process.env.USERPROFILE].filter((p) => p && p.length > 3);
     const clean = (r) => !leak.some((p) => String(r.text).includes(p));
@@ -348,14 +463,19 @@ export async function verify(opt, out = (l) => console.log(l)) {
         check('reply over the code-point cap (4001) refused', big.isError === true && /too long \(4001 characters/.test(big.text));
         const fat = await c.call('a2a_reply', { ref, text: '\u{1F600}'.repeat(3001) });   // 3001 code points (under 4000) but 12004 UTF-8 bytes
         check('reply over the UTF-8 byte cap refused (under the code-point cap)', fat.isError === true && /too long \(\d+ bytes/.test(fat.text));
-        const ok1 = await c.call('a2a_reply', { ref, text: `PONG ${'\u{1F600}'.repeat(2000)}` });   // 2005 code points = 4005 UTF-16 units: within the cap
+        probeText = `PONG ${randomBytes(8).toString('hex')} ${'\u{1F600}'.repeat(2000)}`;   // 2022 code points: within the cap; unique per run
+        const ok1 = await c.call('a2a_reply', { ref, text: probeText });
         check('first reply recorded (cap counts code points)', ok1.isError === false);
         const ok2 = await c.call('a2a_reply', { ref, text: 'second' });
         check('repeated reply refused', ok2.isError === true && /already answered/.test(ok2.text));
         check('no paths in any output', [w1, w2, w3, r1, big, fat, ok1, ok2].every(clean));
-        // the stamp holds only PUBLIC fields (server name, ref, peer): it tells a server-written file from a bare one, it is NOT authorship proof
-        let stamp = null; try { stamp = JSON.parse(readFileSync(join(inboxRootFor(copy), 'session-answers', `${st.id}.json`), 'utf-8')).stamp; } catch { /* absent */ }
-        check('server-written answer carries its provenance stamp', !!stamp && stamp.server === 'a2a-scoped' && stamp.ref === ref && stamp.peer === peer);
+        // the stamp the server wrote IN THE COPY, read back without following links; it becomes the expected stamp for the real answer
+        validateTree(P.dir, scratch, 'probe copy');
+        const pa = parseJson(readPlainOrNull(P.dir, join(inboxRootFor(copy), 'session-answers', `${st.id}.json`), 1 << 20, 'probe answer') || Buffer.from('null'));
+        const s = pa && pa.stamp;
+        const okProbe = !!s && s.server === 'a2a-scoped' && s.ref === ref && s.peer === peer && pa.text === probeText && pa.via === 'reply';
+        if (okProbe) probeStamp = s;
+        check('server-written answer carries its provenance stamp', okProbe);
       }
     } finally { const code = await c.close(); check('server exits cleanly on stdin close', code === 0); }
     if (!st.thread) {   // a bound message that is itself a peer REPLY: answering it must be refused (no reply-to-reply loops)
@@ -363,17 +483,21 @@ export async function verify(opt, out = (l) => console.log(l)) {
       const c2 = client(argsFor(replyRoot));
       try {
         await c2.init(); const rr = await c2.call('a2a_reply', { ref, text: 'reply to a reply' });
-        check('reply to a peer reply refused (nothing recorded)', rr.isError === true && /cannot reply to a reply/.test(rr.text) && clean(rr) && !existsSync(join(inboxRootFor(replyRoot), 'session-answers', `${st.id}.json`)));
+        let none = false; try { lstatSync(join(inboxRootFor(replyRoot), 'session-answers', `${st.id}.json`)); } catch (e) { none = e.code === 'ENOENT'; }
+        check('reply to a peer reply refused (nothing recorded)', rr.isError === true && /cannot reply to a reply/.test(rr.text) && clean(rr) && none);
       } finally { await c2.close(); }
     }
-  } finally { rmSync(scratch, { recursive: true, force: true }); }
-  // the REAL answer (after the Desktop session answered): only a server-written, stamped file is evidence; a bare file proves nothing
-  const real = join(inboxRootFor(P.state), 'session-answers', `${st.id}.json`);
-  if (existsSync(real)) {
-    let a = null; try { a = JSON.parse(readFileSync(real, 'utf-8')); } catch { /* garbled */ }
-    const s = a && a.stamp; const okStamp = !!s && s.server === 'a2a-scoped' && s.ref === ref && s.peer === peer && a.via === 'reply';
+  } finally { removeTree(P.dir, scratch); }
+  // the REAL answer (after the Desktop session answered): its stamp must EQUAL the one the probe's own server run produced, and it must not be
+  // the probe's answer. A bare file proves nothing; even a matching stamp is public data (README "Unverified").
+  validateTree(P.dir, P.state, 'state root');
+  const realBuf = readPlainOrNull(P.dir, join(srcInbox, 'session-answers', `${st.id}.json`), 1 << 20, 'real answer');
+  if (realBuf) {
+    const a = parseJson(realBuf);
+    if (!probeStamp) out('NOTE the real answer cannot be checked: the probe produced no stamp to compare with (a --thread pilot, or a failed probe)');
+    const okStamp = !!probeStamp && !!a && !!a.stamp && canon(a.stamp) === canon(probeStamp) && a.via === 'reply' && isStr(a.text) && a.text !== probeText;
     check('the pilot\'s real answer carries the server stamp (a file without it was not written by the scoped server)', okStamp);
-    if (!okStamp) out('NOTE an answer file without the stamp may have been hand-written by the model: see "Unverified" in the README');
+    if (!okStamp) out('NOTE an answer file without the expected stamp may have been hand-written by the model: see "Unverified" in the README');
     else out('NOTE the stamp holds only public fields (server, ref, peer): it is not authorship proof; it means something only if the sandbox is shown to block writes to state/ (README "Unverified")');
   } else out('NOTE no real answer recorded yet (the pilot\'s one reply is unused)');
   out(failed ? `${failed} check(s) FAILED` : 'all checks passed');
@@ -381,106 +505,130 @@ export async function verify(opt, out = (l) => console.log(l)) {
 }
 
 // ---- status / teardown --------------------------------------------------------------------------------------------------------------------
-export function status(opt, env = process.env, platform = undefined) {
-  const P = loadPilot(opt); const { st } = P; const G = globalOf(P, env, platform || st.platform);
-  const now = hashOrNull(G.target);
-  return {
+// Returns { code, report } (code 3 = --expect-sha256 missing: no verdict). The verdict compares against the OPERATOR's hash only.
+export function status(opt, env = process.env, out = (l) => console.log(l)) {
+  const P = loadPilot(opt); const { st } = P; const G = globalOf(P, env);
+  const want = expectOf(opt);
+  if (!want) return { code: needHash(P, 'status', G, out), report: null };
+  validateTree(P.dir, P.state, 'state root'); validateTree(P.dir, P.project, 'project folder'); validateTree(P.dir, P.snap, 'snapshot folder');
+  const exists = (f) => { try { lstatSync(f); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
+  const v = globalVerdict(P, G, want);
+  const report = {
     pilot: P.dir, ref: st.ref, thread: st.thread, injected: st.injected,
-    projectConfig: existsSync(join(P.project, '.codex', 'config.toml')), stateRoot: existsSync(P.state),
-    answerRecorded: existsSync(join(inboxRootFor(P.state), 'session-answers', `${st.id}.json`)),
-    globalConfig: now === G.sha256 ? 'unchanged' : 'DIFFERS from the backup', backup: G.backup ? existsSync(G.backup) : 'none (there was no global config)',
+    projectConfig: exists(join(P.project, '.codex', 'config.toml')), stateRoot: exists(P.state),
+    answerRecorded: exists(join(inboxRootFor(P.state), 'session-answers', `${st.id}.json`)),
+    globalConfig: v.now === want ? 'unchanged (matches the SHA-256 you typed)' : 'DIFFERS from the SHA-256 you typed',
+    backup: v.bkHash === want ? 'matches the SHA-256 you typed' : 'DIFFERS from the SHA-256 you typed',
   };
-}
-// Remove a setup-created directory tree (project/ or state/): a plain directory inside the pilot dir, never a link/junction.
-function removeTree(d, P, kind) {
-  let ls; try { ls = lstatSync(d); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
-  if (ls.isSymbolicLink() || !ls.isDirectory()) refuse(`refusing to delete ${d}: not a plain directory`);
-  if (!isInside(rp(d), P.dir, kind) || samePath(rp(d), P.dir, kind)) refuse(`refusing to delete ${d}: not inside the pilot dir`);
-  rmSync(d, { recursive: true, force: true });
+  out(JSON.stringify(report, null, 2));
+  return { code: v.ok ? 0 : 1, report };
 }
 // The last step: only the files setup created are removed, one by one; anything else keeps the pilot dir (and says so).
 function removePilotDir(P, out) {
-  const expected = [STATE_FILE, `${STATE_FILE}.tmp`, MARKER, 'snapshot'];
+  const expected = [STATE_FILE, MARKER, 'snapshot'];
   const extra = readdirSync(P.dir).filter((n) => !expected.includes(n));
   if (extra.length) { out(`KEPT ${P.dir}: it holds entries setup did not create (${extra.slice(0, 5).join(', ')}); check and remove them by hand`); return 1; }
-  if (existsSync(P.snap)) {
-    const ls = lstatSync(P.snap); if (ls.isSymbolicLink() || !ls.isDirectory()) { out(`KEPT ${P.dir}: snapshot is not a plain directory`); return 1; }
-    const inSnap = readdirSync(P.snap); if (inSnap.some((n) => n !== SNAP_FILE)) { out(`KEPT ${P.dir}: the snapshot folder holds unexpected files`); return 1; }
-    if (inSnap.length) { const f = join(P.snap, SNAP_FILE); const fl = lstatSync(f); if (fl.isSymbolicLink() || !fl.isFile()) { out(`KEPT ${P.dir}: the snapshot is not a plain file`); return 1; } unlinkSync(f); }
+  let sl = null; try { sl = lstatSync(P.snap); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (sl) {
+    if (sl.isSymbolicLink() || !sl.isDirectory()) { out(`KEPT ${P.dir}: snapshot is not a plain directory`); return 1; }
+    const inSnap = readdirSync(P.snap); if (inSnap.some((n) => n !== SNAP_FILE && n !== SNAP_SHA)) { out(`KEPT ${P.dir}: the snapshot folder holds unexpected files`); return 1; }
+    for (const n of inSnap) { const f = join(P.snap, n); const fl = lstatSync(f); if (fl.isSymbolicLink() || !fl.isFile()) { out(`KEPT ${P.dir}: snapshot/${n} is not a plain file`); return 1; } unlinkSync(f); }
     rmdirSync(P.snap);
   }
-  for (const n of [`${STATE_FILE}.tmp`, STATE_FILE, MARKER]) { const f = join(P.dir, n); if (existsSync(f)) { const fl = lstatSync(f); if (fl.isSymbolicLink() || !fl.isFile()) { out(`KEPT ${P.dir}: ${n} is not a plain file`); return 1; } unlinkSync(f); } }
+  for (const n of [STATE_FILE, MARKER]) { const f = join(P.dir, n); let fl = null; try { fl = lstatSync(f); } catch (e) { if (e.code !== 'ENOENT') throw e; } if (fl) { if (fl.isSymbolicLink() || !fl.isFile()) { out(`KEPT ${P.dir}: ${n} is not a plain file`); return 1; } unlinkSync(f); } }
   rmdirSync(P.dir);
   out('removed: snapshot and pilot state');
   return 0;
 }
-export function teardown(opt, out = (l) => console.log(l), env = process.env, platform = undefined) {
-  const P = loadPilot(opt); const { st } = P; const kind = process.platform;
-  const G = globalOf(P, env, platform || st.platform);   // validated BEFORE anything is removed
-  // 1. the disposable pieces (paths recomputed from the pilot dir, and checked to be plain directories inside it)
-  for (const d of [P.project, P.state]) removeTree(d, P, kind);
+// Restore the verified backup bytes; never through a link, never creating anything but the config file itself.
+function writeGlobal(target, buf) {
+  let l = null; try { l = lstatSync(target); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (l && (l.isSymbolicLink() || !l.isFile())) refuse('refusing to restore: the global config is a link or not a plain file. Restore it by hand from snapshot/global-config.toml in the pilot dir');
+  const fd = openSync(target, l ? (FS.O_WRONLY | FS.O_TRUNC | O_NOFOLLOW) : (FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | O_NOFOLLOW), 0o600);
+  try { writeSync(fd, buf); fsyncSync(fd); } finally { closeSync(fd); }
+}
+export function teardown(opt, out = (l) => console.log(l), env = process.env) {
+  const P = loadPilot(opt); const G = globalOf(P, env);   // validated BEFORE anything is removed
+  const want = expectOf(opt);
+  if (!want) return needHash(P, 'teardown', G, out);
+  if (!opt['desktop-closed']) { out(`${DESKTOP_ACK}\nNothing was changed. Run again with --desktop-closed once Codex Desktop is fully quit:\n  ${KIT_CMD} teardown --pilot "${P.dir}" --expect-sha256 ${want} --desktop-closed`); return 3; }
+  // 1. the whole tree must hold only plain files and folders BEFORE anything is removed
+  validateTree(P.dir, P.project, 'project folder'); validateTree(P.dir, P.state, 'state root'); validateTree(P.dir, P.snap, 'snapshot folder');
+  for (const d of [P.project, P.state]) removeTree(P.dir, d);
   out('removed: project config entry, disposable project folder, disposable state root');
-  // 2. the global config must be exactly as it was
-  const check = () => hashOrNull(G.target) === G.sha256;
-  if (!check()) {
-    const cur = existsSync(G.target) ? readFileSync(G.target, 'utf-8') : '';
-    const was = G.backup && existsSync(G.backup) ? readFileSync(G.backup, 'utf-8') : '';
-    out(`The global Codex config differs from the backup taken at setup (${G.existed ? 'it existed then' : 'it did not exist then'}).`);
-    out(unifiedDiff(was, cur, 'backup (setup time)', 'current global config'));
+  // 2. the global config AND the backup must equal the hash the operator typed
+  let v = globalVerdict(P, G, want);
+  if (v.ok) { out('global config unchanged (matches the SHA-256 you typed, and so does the backup)'); return removePilotDir(P, out); }
+  if (v.bkHash !== want) out(want === 'none' ? 'A backup exists although you typed `none`.' : 'The BACKUP does not match the SHA-256 you typed (it may have been edited): it will not be restored.');
+  if (v.now === want) { out('The global config itself matches the SHA-256 you typed; only the snapshot does not. The snapshot and state file are KEPT: check the hash in your notes, inspect the pilot folder, and remove it by hand.'); return 1; }
+  if (v.now !== want) {
+    const cur = v.now === 'none' ? '' : readFileSync(G.target, 'utf-8');
+    out(`The global Codex config differs from the SHA-256 you typed (${want === 'none' ? 'there was no global config at setup' : 'it existed at setup'}).`);
+    out(unifiedDiff(v.bk && v.bkHash === want ? v.bk.toString('utf-8') : '', cur, v.bkHash === want ? 'backup (setup time)' : '(no trusted backup)', 'current global config'));
     out('If the only difference is a trust entry for the removed project (Desktop may add one from its own prompt), that is expected.');
-    if (!opt['restore-global']) {
-      out(G.existed
-        ? `Review the diff. To restore the backup run (never done automatically):\n  ${KIT_CMD} teardown --pilot "${P.dir}" --restore-global --expect-sha256 <the SHA-256 that setup printed>\nThe snapshot and state file are KEPT.`
-        : `Review the diff. The global config did not exist at setup; this kit never deletes it. If nothing in it is yours, remove it by hand: ${G.target}\nThen run teardown again. The snapshot and state file are KEPT.`);
-      return 1;
-    }
-    if (!G.existed) { out(`--restore-global does not delete files. The global config did not exist at setup: review it and, if nothing in it is yours, remove it by hand:\n  ${G.target}\nthen run teardown again. The state file is KEPT.`); return 1; }
-    const want = String(opt['expect-sha256'] || '').trim().toLowerCase();
-    if (!HEX64.test(want)) refuse('--restore-global needs --expect-sha256 <the SHA-256 of the backup that setup printed>');
-    if (want !== G.sha256) { out('the SHA-256 you typed is not the one recorded at setup; refusing to restore (the state file may have been edited)'); return 1; }
-    let buf; try { const ls = lstatSync(G.backup); if (ls.isSymbolicLink() || !ls.isFile()) throw new Error('not a file'); buf = readFileSync(G.backup); } catch { out('the backup is missing or not a plain file; refusing to restore'); return 1; }
-    if (sha256(buf) !== want) { out('the backup itself no longer matches the SHA-256 printed at setup; refusing to restore it'); return 1; }
-    writeFileSync(G.target, buf);   // exactly the verified bytes (no second read between check and write)
-    if (!check()) { out('restore did not reproduce the recorded hash; the snapshot is KEPT'); return 1; }
-    out('global config restored from the backup');
-  } else out('global config unchanged (matches the backup hash)');
+  }
+  if (!opt['restore-global']) {
+    out(want === 'none'
+      ? `This kit never deletes the global config. If nothing in it is yours, remove it by hand: ${G.target}\nThen run teardown again. The snapshot and state file are KEPT.`
+      : `Review the diff. To restore the backup run (never done automatically):\n  ${KIT_CMD} teardown --pilot "${P.dir}" --expect-sha256 ${want} --desktop-closed --restore-global\nThe snapshot and state file are KEPT.`);
+    return 1;
+  }
+  if (want === 'none') { out(`--restore-global does not delete files. There was no global config at setup: review it and, if nothing in it is yours, remove it by hand:\n  ${G.target}\nthen run teardown again. The state file is KEPT.`); return 1; }
+  if (v.bkHash !== want) { out('refusing to restore: the backup does not match the SHA-256 you typed. The snapshot is KEPT'); return 1; }
+  writeGlobal(G.target, v.bk);   // exactly the verified bytes (no second read between check and write)
+  v = globalVerdict(P, G, want);
+  if (!v.ok) { out('restore did not reproduce the SHA-256 you typed; the snapshot is KEPT'); return 1; }
+  out('global config restored from the backup');
   return removePilotDir(P, out);
 }
 
 // ---- CLI ----------------------------------------------------------------------------------------------------------------------------------
 export function parseArgs(argv) {
-  const a = [...argv]; const cmd = a.shift(); const opt = {};
+  const a = [...argv]; const cmd = a.shift(); const opt = {}; const allowed = OPTIONS[cmd] || [];
   for (let i = 0; i < a.length; i++) {
-    const k = a[i]; if (!k.startsWith('--')) refuse(`unexpected argument ${k}`);
-    if (k === '--restore-global') opt['restore-global'] = true;
-    else { const v = a[i + 1]; if (!isStr(v) || v.startsWith('--')) refuse(`${k} needs a value`); opt[k.slice(2)] = v; i++; }
+    const k = a[i]; if (!k.startsWith('--')) refuse(`unexpected argument ${k.slice(0, 40)}`);
+    const name = k.slice(2); if (!allowed.includes(name)) refuse(`unknown option --${name.slice(0, 40)} for ${cmd}\n${USAGE}`);
+    if (FLAGS.includes(name)) opt[name] = true;
+    else { const v = a[i + 1]; if (!isStr(v) || v.startsWith('--')) refuse(`${k} needs a value`); opt[name] = v; i++; }
   }
   return { cmd, opt };
+}
+const HINTS = {
+  EBUSY: 'a file is in use: quit Codex Desktop (and any codex/node process using the pilot), wait a few seconds, then run the same command again',
+  EPERM: 'the OS refused the operation (a file may be in use, read-only, or being scanned by antivirus): quit Codex Desktop, wait, then retry',
+  EACCES: 'permission denied: run as the same user that ran setup, and check that nothing changed the permissions inside the pilot folder',
+  ENOENT: 'something the command expected is missing (it may have been removed meanwhile): run status, then retry',
+};
+export function describeError(e) {
+  const code = e && /^[A-Z0-9_]{1,32}$/.test(String(e.code)) ? e.code : 'UNKNOWN';
+  const sys = e && /^[a-z_]{1,24}$/.test(String(e.syscall)) ? ` during ${e.syscall}` : '';
+  return `pilot: unexpected error ${code}${sys}. ${HINTS[code] || 'nothing more is known; run status to see what exists, and report the error code'}`;
 }
 export async function main(argv, env = process.env) {
   if (!COMMANDS.includes(argv[0])) { process.stderr.write(USAGE); return 2; }
   const { cmd, opt } = parseArgs(argv);
-  const forced = opt.platform === 'win32' || opt.platform === 'posix' ? opt.platform : undefined;
   if (cmd === 'setup') {
-    const r = setup(opt, env, forced || process.platform);
+    const r = setup(opt, env);
     console.log(`pilot dir:      ${r.dir}\nproject folder: ${r.project}   (open THIS folder in Codex Desktop)\nstate root:     ${r.state}\nreference:      ${r.ref}`);
-    console.log(`\nGlobal config ${r.existed ? `backed up. SHA-256 (WRITE THIS DOWN; --restore-global asks for it):\n  ${r.sum}\n` : 'does not exist (nothing to back up)'}: ${r.globalCfg}\nThis script never edits it.`);
+    console.log(`\nGlobal config: ${r.globalCfg}\n${r.existed ? 'backed up.' : 'does not exist (nothing to back up).'} This script never edits it.`);
+    console.log(`\nYOUR TEARDOWN KEY (copy it into your OWN notes now, outside the pilot folder; status and teardown ask you to type it):\n  --expect-sha256 ${r.sum || 'none'}`);
+    console.log(`\n${DESKTOP_ACK}`);
     console.log('\nTRUST: Codex loads project config only for a trusted project. Preferred: trust the project folder through Desktop\'s OWN prompt when you open it.\nIf you add it by hand instead, do so now (the backup is already recorded) with exactly:\n');
     console.log(trustSnippet(r.project));
     console.log('Registered entry (project/.codex/config.toml):\n');
     console.log(r.text);
-    console.log(`Next (from the repository root):\n  ${KIT_CMD} inject --pilot "${r.dir}"\n  ${KIT_CMD} verify --pilot "${r.dir}"`);
+    console.log(`Next (from the repository root):\n  ${KIT_CMD} inject --pilot "${r.dir}"\n  ${KIT_CMD} verify --pilot "${r.dir}"\nLater:\n  ${KIT_CMD} status --pilot "${r.dir}" --expect-sha256 ${r.sum || 'none'}\n  ${KIT_CMD} teardown --pilot "${r.dir}" --expect-sha256 ${r.sum || 'none'} --desktop-closed`);
     return 0;
   }
   if (cmd === 'inject') { console.log(JSON.stringify(inject(opt), null, 2)); return 0; }
   if (cmd === 'verify') return (await verify(opt)) ? 1 : 0;
-  if (cmd === 'status') { console.log(JSON.stringify(status(opt, env, forced), null, 2)); return 0; }
-  return teardown(opt, undefined, env, forced);
+  if (cmd === 'status') return status(opt, env).code;
+  return teardown(opt, undefined, env);
 }
 // main-module check through realpath (a symlinked path, a different drive-letter case, subst or a junction must still run the CLI)
 function isMain() {
   try { return !!process.argv[1] && rp(process.argv[1]) === rp(fileURLToPath(import.meta.url)); } catch { return false; }
 }
 if (isMain()) {
-  main(process.argv.slice(2)).then((c) => process.exit(c), (e) => { process.stderr.write(`pilot: ${e instanceof PilotError ? e.message : 'internal error'}\n`); process.exit(e instanceof PilotError ? e.exitCode : 2); });
+  main(process.argv.slice(2)).then((c) => process.exit(c), (e) => { process.stderr.write(`${e instanceof PilotError ? `pilot: ${e.message}` : describeError(e)}\n`); process.exit(e instanceof PilotError ? e.exitCode : 2); });
 }
