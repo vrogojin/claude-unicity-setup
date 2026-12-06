@@ -9,6 +9,9 @@
 #   a2a-bridge.sh status [--json] bridge + registered sessions + delivery queue (exit 0 ok / 4 degraded / 3 down)
 #   a2a-bridge.sh start | stop    start (detached, idempotent) / stop the host bridge
 #   a2a-bridge.sh install-unit | uninstall-unit    systemd --user unit so the bridge starts at boot/login (Linux/WSL)
+#   a2a-bridge.sh prune-gone [--older-than DAYS] [--include-open] [--yes] [--json]
+#         List (dry run, the default) the delivery records whose project directory or .claude/agent/a2a is positively
+#         absent; with --yes delete those older than DAYS (default 30), re-verified one by one. Exit 0 ok / 2 a delete failed.
 set -uo pipefail
 AB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$AB_DIR/team-coord.sh" 2>/dev/null || true
@@ -29,6 +32,7 @@ case "${1:-}" in
   status)     shift; exec "${BR[@]}" status "$@" ;;
   start)      exec "${BR[@]}" start ;;
   stop)       exec "${BR[@]}" stop ;;
+  prune-gone) shift; exec "${BR[@]}" prune-gone "$@" ;;
   install-unit)
     have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '${BR[*]} run' under your own supervisor."; exit 1; }
     tpl=""; for d in "$AB_DIR/../templates/systemd" "$LIB/../claude_conf/templates/systemd"; do [ -f "$d/unicity-a2a-bridge.service" ] && { tpl="$d/unicity-a2a-bridge.service"; break; }; done
@@ -42,5 +46,5 @@ case "${1:-}" in
   uninstall-unit)
     have_systemd && systemctl --user disable --now unicity-a2a-bridge.service >/dev/null 2>&1; rm -f "$UNIT"; have_systemd && systemctl --user daemon-reload
     echo "unit removed (registrations and queue untouched)" ;;
-  *) sed -n 2,13p "$0" ;;
+  *) sed -n 2,16p "$0" ;;
 esac

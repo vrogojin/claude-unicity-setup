@@ -133,17 +133,13 @@ await t('R25-4a: safeDebrisDir / canonicalDirRefusal under a deleted root: absen
   const sw = new BL.DebrisSweeper({ log: () => {} }); sw.sweep(BL.debrisDirsOf(join(gone, 'session-answers'), join(gone, 'session-prompts'), gone));
   assert.equal(sw.totals.refusedDirs, 0, `a deleted project counted as refused: ${JSON.stringify(sw.info.refusedDirs)}`); assert.equal(SD.unsafeDirEvents().count, 0);
 });
-await t('R25-4b: prune with a deleted project root drops the record cleanly (no unsafe_dir, no unsafeDirs bump) and does NOT re-create the project tree', () => {
+await t('R25-4b: prune with a deleted project root KEEPS the record (round 28: never auto-deleted), reports no unsafe_dir, and does NOT re-create the project tree', () => {
   const P = mkWorkerProject(); const r = ready(P, 4); oldRec(P, r); SD._resetUnsafeReportsForTest();
   rmSync(P.base, { recursive: true, force: true });
-  // round 26 (item 1, adapted): a gone project's record is dropped only after >= 2 passes spanning >= 24 h; the first pass only records the first-gone time
-  assert.equal(r.st.prune(7), 0, 'dropped on the first gone observation'); assert.ok(json(r.st.dpath(r.key)).goneFirstAt, 'first-gone time not persisted');
-  const realNow = Date.now; const t0 = realNow(); Date.now = () => t0 + 25 * 3600000; let n;
-  // round 27 (adapted): the drop also needs 24 h of prune's MONOTONIC time and a bounded visit gap - the test seam lets the monotonic clock follow Date.now
-  const prevMono = BL._setPruneMonoForTest ? BL._setPruneMonoForTest(() => Date.now()) : null;
-  if (BL._setPruneMonoForTest) { Date.now = realNow; r.st.prune(7, { passMs: 30 * 3600000 }); Date.now = () => t0 + 25 * 3600000; }   // the first observation by this (mono-instrumented) process
-  try { n = r.st.prune(7, { passMs: 30 * 3600000 }); } finally { Date.now = realNow; if (prevMono) BL._setPruneMonoForTest(prevMono); }
-  assert.equal(n, 1, `record kept: ${JSON.stringify(r.st.pruneInfo)}`); assert.equal(existsSync(r.st.dpath(r.key)), false);
+  // round 28 (adapted): an absent project's record is never deleted by the automatic prune, however many passes or hours (only `a2a-bridge.sh prune-gone` does)
+  const realNow = Date.now; const t0 = realNow(); let n = 0;
+  try { n += r.st.prune(7); Date.now = () => t0 + 25 * 3600000; n += r.st.prune(7); Date.now = () => t0 + 40 * 86400000; n += r.st.prune(7); } finally { Date.now = realNow; }
+  assert.equal(n, 0, `record dropped: ${JSON.stringify(r.st.pruneInfo)}`); assert.ok(existsSync(r.st.dpath(r.key)));
   assert.equal(existsSync(P.project), false, 'prune re-created the deleted project directory'); assert.equal(SD.unsafeDirEvents().count, 0);
 });
 

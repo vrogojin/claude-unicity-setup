@@ -1,7 +1,9 @@
 // a2a-round27.test.mjs - review round 26 of PR #93 (cheap local hardening of prune / worker guard / doctor / sweep / lock code; threat model in
-// docs/a2a-identity-model.md "Threat model and known residuals" and docs/TECH-DEBT.md). One regression test per fixed item; every behavioural test fails on 034a7b7
-// (run with A2A_LIB_DIR=<extract of 034a7b7's lib/>), except R27-5 (a test-quality item: it replaces a vacuous static check, see test/a2a-round23.test.mjs R23-H1m)
-// and R27-7 (documentation). Hermetic.   node test/a2a-round27.test.mjs
+// docs/a2a-identity-model.md "Threat model and known residuals" and docs/TECH-DEBT.md). One regression test per fixed item. Run against 034a7b7
+// (A2A_LIB_DIR=<extract of 034a7b7's lib/>), these PASS on the old code too: R27-3 "missing file" (a negative control: a missing status file was never
+// called malformed), R27-5 (a test-quality item replacing a vacuous static check, see R23-H1m: the old code already refused the symlink), R27-7 (reads docs),
+// and - before round 28 deleted them with the automatic gone-project dropping - R27-1a3 and R27-1b3 (the 24 h drop and the reset on reappearance already
+// existed in 034a7b7). Hermetic.   node test/a2a-round27.test.mjs
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, cpSync, lstatSync, utimesSync, realpathSync, renameSync, chmodSync, symlinkSync } from 'node:fs';
 import fs from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -86,7 +88,7 @@ const doctor = (project, env = {}) => spawnSync(process.execPath, [join(LIB, 'a2
 const repOf = (r) => { let rep = null; try { rep = JSON.parse(r.stdout); } catch { /* crashed */ } assert.ok(rep, `the doctor crashed: ${String(r.stderr).split('\n').slice(0, 3).join(' | ')}`); return rep; };
 const bsf = join(BR, 'bridge-status.json');
 
-console.log('== (1a) gone-project pruning: wall-clock steps alone never drop a record ==');
+console.log('== (1a) gone-project pruning: wall-clock steps never drop a record (round 28: nothing ever does automatically) ==');
 await t('R27-1a: a forward clock correction of 25 h (and of 8 days) after ONE gone observation, with 3 ms of real time elapsed, does not drop the record', () => {
   const P = mkWorkerProject(); const r = ready(P, 1); oldRec(P, r); rmSync(P.base, { recursive: true, force: true });
   const t0 = Date.now();
@@ -94,55 +96,17 @@ await t('R27-1a: a forward clock correction of 25 h (and of 8 days) after ONE go
   MONO += 3; atTime(t0 + 25 * H, () => r.st.prune(7)); assert.ok(kept(r), `dropped after a 25 h wall-clock step with 3 ms of monotonic time: ${JSON.stringify(r.st.pruneInfo)}`);
   MONO += 3; atTime(t0 + 8 * D, () => r.st.prune(7)); assert.ok(kept(r), 'dropped after an 8-day wall-clock step');
 });
-await t('R27-1a2: after a RESTART (a new store, no monotonic evidence) an old persisted first-gone time does not drop the record on the first visits', () => {
-  const P = mkWorkerProject(); const r = ready(P, 2); oldRec(P, r); rmSync(P.base, { recursive: true, force: true });
-  const t0 = Date.now(); const old = new Date(t0 - 3 * D).toISOString();
-  r.st.updateDelivery(r.key, (x) => { x.goneFirstAt = old; x.goneSeen = 7; x.goneLastAt = new Date(t0 - 30 * 60000).toISOString(); return x; });
-  const fresh = new BridgeStore(); atTime(t0, () => fresh.prune(7)); assert.ok(kept(r), 'a restarted bridge dropped the record on its first visit');
-  MONO += 60000; atTime(t0 + 60000, () => fresh.prune(7)); assert.ok(kept(r), 'a restarted bridge dropped the record after 1 minute of monotonic time');
-});
-await t('R27-1a3: hourly passes with real (monotonic) time: kept at 23 h, dropped once 24 h of monotonic and wall time have passed (dropped_gone_project)', () => {
-  const P = mkWorkerProject(); const r = ready(P, 3); oldRec(P, r); rmSync(P.base, { recursive: true, force: true }); const st = new BridgeStore(); const t0 = Date.now();
-  atTime(t0, () => st.prune(7)); hourly(st, t0, 23); assert.ok(kept(r), 'dropped before 24 h');
-  hourly(st, t0 + 23 * H, 2); assert.equal(kept(r), false, `not dropped after 25 h of hourly passes: ${JSON.stringify(st.pruneInfo)}`);
-});
+// R27-1a2, R27-1a3, R27-1b, R27-1b2, R27-1b3 were DELETED in round 28 together with the automatic gone-project dropping they tested (monotonic evidence,
+// visit-gap rule, goneFirstAt/goneSeen/goneLastAt); test/a2a-round28.test.mjs covers the replacement.
 
-console.log('== (1b) the first-gone time does not survive a reappearance / a visit gap / newer activity ==');
-await t('R27-1b: a visit gap larger than two pass intervals restarts the clock (no drop on the visit after the gap)', () => {
-  const P = mkWorkerProject(); const r = ready(P, 4); oldRec(P, r); rmSync(P.base, { recursive: true, force: true }); const st = new BridgeStore(); const t0 = Date.now();
-  atTime(t0, () => st.prune(7)); MONO += 30 * H; atTime(t0 + 30 * H, () => st.prune(7));
-  assert.ok(kept(r), `dropped on the first visit after a 30 h gap: ${JSON.stringify(st.pruneInfo)}`);
-  if (monoSeam) assert.equal(Date.parse(rec(r).goneFirstAt), t0 + 30 * H, 'the clock did not restart after the gap');
-});
-await t('R27-1b2: record activity NEWER than the persisted first-gone time resets it (no drop)', () => {
-  const P = mkWorkerProject(); const r = ready(P, 5); oldRec(P, r, {}, 'ambiguous', 20); rmSync(P.base, { recursive: true, force: true });
-  r.st.updateDelivery(r.key, (x) => { x.goneFirstAt = new Date(Date.now() - 25 * D).toISOString(); x.goneSeen = 3; x.goneLastAt = new Date(Date.now() - 30 * 60000).toISOString(); return x; });
-  r.st.prune(7); assert.ok(kept(r), `a gone-observation OLDER than the record's last activity dropped the record: ${JSON.stringify(r.st.pruneInfo)}`);
-});
-await t('R27-1b3: a project that reappears with its a2a root clears goneFirstAt/goneSeen/goneLastAt', () => {
-  const P = mkWorkerProject(); const r = ready(P, 6); oldRec(P, r, {}, 'started'); const away = `${P.base}.away`; renameSync(P.base, away);
-  r.st.prune(7); assert.ok(rec(r).goneFirstAt, 'first-gone time not recorded'); renameSync(away, P.base);
-  r.st.prune(7); const x = rec(r); assert.equal(x.goneFirstAt, undefined); assert.equal(x.goneSeen, undefined); assert.equal(x.goneLastAt, undefined);
-});
-
-console.log('== (1c) inboxOpenSeen = last observed open, refreshed on every visit ==');
+console.log('== (1c) inboxOpenSeen = observed open while present (written on change only, round 28) ==');
 await t('R27-1c: an open inbox of a record still within its TTL is recorded (inboxOpenSeen); once observed closed it is removed', () => {
   const P = mkWorkerProject(); const r = ready(P, 7); setInbox(P, r, 'started');   // fresh record: NOT past the TTL
   r.st.prune(7); assert.ok(rec(r).inboxOpenSeen, 'an open inbox seen before the TTL was not recorded (a project deleted later would fall to the 24 h rule)');
   setInbox(P, r, 'done'); r.st.prune(7); assert.equal(rec(r).inboxOpenSeen, undefined, 'inboxOpenSeen kept after the inbox was observed closed');
 });
 
-console.log('== (1d) bounded retirement: project present, .claude/agent/a2a positively absent ==');
-await t('R27-1d: a2a root ENOENT: kept at 8 days, retired after the 30-day grace over >= 2 passes (dropped_a2a_root_missing + lost cycle), nothing created', () => {
-  const P = mkWorkerProject(); const r = ready(P, 8); oldRec(P, r, {}, 'ambiguous', 40); const root = inboxRootFor(P.project);
-  rmSync(root, { recursive: true, force: true }); const st = new BridgeStore(); const t0 = Date.now(); const opts = { passMs: 10 * D };   // sparse visits (gap rule: 30 days)
-  atTime(t0, () => st.prune(7, opts)); MONO += 8 * D; atTime(t0 + 8 * D, () => st.prune(7, opts)); assert.ok(kept(r), 'retired after 8 days');
-  MONO += 8 * D; atTime(t0 + 16 * D, () => st.prune(7, opts)); MONO += 8 * D; atTime(t0 + 24 * D, () => st.prune(7, opts)); MONO += 7 * D; atTime(t0 + 31 * D, () => st.prune(7, opts));
-  assert.equal(kept(r), false, `not retired after 31 days: ${JSON.stringify(st.pruneInfo)}`);
-  const line = (st.pruneInfo.droppedA2aMissing || []).find((x) => x.startsWith(`${r.id.slice(0, 20)}:dropped_a2a_root_missing`));
-  assert.ok(line && /lost_cycle=inc:[0-9a-f]+,gen:\d+,state:delivered/.test(line), `no dropped_a2a_root_missing line with the lost cycle: ${JSON.stringify(st.pruneInfo)}`);
-  assert.equal(existsSync(root), false, 'prune re-created the a2a root');
-});
+// R27-1d (the 30-day a2a-root-missing retirement) was DELETED in round 28: such records are never auto-deleted (a2a-bridge.sh prune-gone).
 await t('R27-1d2: EACCES on .claude/agent is distinct: kept past the grace; reported as unavailable for >= 7 days; the doctor shows bridge_prune_project_unavailable', () => {
   if (IS_ROOT || process.platform === 'win32') { console.log('        (skipped: root / no permission bits)'); return; }
   const P = mkWorkerProject(); const r = ready(P, 9); oldRec(P, r, {}, 'ambiguous', 40); const ag = join(P.project, '.claude', 'agent');
@@ -274,7 +238,7 @@ await t('R27-7: concurrency audit / identity model / bridge / TECH-DEBT / CHANGE
   assert.match(audit, /30 s/, 'audit lacks the 30 s minimum guard age');
   assert.doesNotMatch(rd('docs/a2a-identity-model.md'), /or that another uid owns is renamed aside/, 'identity model still says foreign guards are parked');
   for (const f of ['docs/a2a-bridge.md', 'docs/TECH-DEBT.md', 'docs/a2a-identity-model.md', 'CHANGELOG.md', 'AGENTS.md']) assert.doesNotMatch(rd(f), /survives at least 24 h|at least 24 h over 2 passes/, `${f}: unqualified "at least 24 h" claim`);
-  assert.match(rd('docs/TECH-DEBT.md'), /dropped_a2a_root_missing/, 'TECH-DEBT does not describe the bounded a2a-root retirement');
+  assert.match(rd('docs/TECH-DEBT.md'), /prune-gone/, 'TECH-DEBT does not point at prune-gone (round 28: absent projects are never auto-deleted)');
   assert.match(rd('CHANGELOG.md'), /review round 26/, 'CHANGELOG lacks the round-26 entry');
   for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round27\.test\.mjs/, `${f} does not run this test`);
 });
