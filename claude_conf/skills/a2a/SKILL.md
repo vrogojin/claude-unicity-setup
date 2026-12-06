@@ -79,6 +79,24 @@ list or restarting its worker is the owner's call: ask before doing it on someon
 
 A legacy `consult.request` (or any verb other than `a2a.message`) only parks work for the owner and never wakes a session.
 
+## One Unicity ID per session (identity profiles)
+
+A project's `identity.json` is the **legacy project default** (kept as is, one session). Extra sessions get their own ID:
+
+```bash
+bash "$A2A" identity create [--name N] [--register]   # NEW keypair bound to THIS session (keys never printed; --register wakes this interactive session via the bridge)
+bash "$A2A" identity attach                           # resume: re-bind this session to its ID by native session ref (refuses if workspace/OS user/ref differ)
+bash "$A2A" identity attach --id <id8> --operator --confirm-rebind   # operator decision: rebind to another native session / re-attach a revoked ID
+bash "$A2A" identity fork [--from <id8>]              # a forked session gets a NEW ID; the original stays bound to the original session
+bash "$A2A" identity show | list [--json]             # legacy project identities are shown read-only as "legacy"
+bash "$A2A" identity release | revoke --id <id8>      # release keeps keys/spool; revoke (owner or --operator) stops all delivery until an operator re-attaches
+CLAUDE_PROJECT_DIR="$(bash "$A2A" identity root)" ...  # act as THIS session's ID (another session's ID is refused)
+```
+Cross-identity commands (`--id` of an ID this session does not own, `fork --from`, rebind) are refused unless you pass `--operator` (same-user local privilege, not an OS boundary; with no detectable session you are a stranger). A rebind cuts the old session off at once. Sending (`a2a-send`, `a2a-thread resend`) from a profile root is refused unless this session owns the ACTIVE binding (or `--operator`); a worker outside the bridge must be restarted after a rebind, and a hold of days can outlive relay retention.
+Outside Claude Code pass `--adapter claude-headless|codex-cli|codex-desktop|session|other --native-ref <ref> --workspace <dir>`.
+Profiles live in `~/.unicity-a2a/identities/<id8>/` (a state root: use it as `--project`). Each profile has its own registry, grants and
+spool, so authorize peers per profile. Design: `docs/a2a-identity-model.md`.
+
 ## Send in threads and answer a woken pointer (what each command is for)
 
 ```bash
@@ -102,6 +120,18 @@ When a courier pointer wakes your session, close it with exactly one of:
 |---|---|---|
 | a normal `a2a.message` | `a2a-session.mjs reply <id> --text-file - <<'A2A_ANSWER' ... A2A_ANSWER` (quoted heredoc; no inline text; no single quotes) | NO: a terminal reply pinned to that message |
 | a peer REPLY (`a2a.reply`) | `a2a-session.mjs ack <id>` | n/a. `reply` here is refused ("replying to a reply is suppressed"); `ack` on a normal message is refused too |
+
+**Sandbox:** your Bash tool is sandboxed, so `a2a-session.mjs` needs ONLY writes inside the project (never under `~/.local/state`, which it only reads and never creates). Exit codes of `a2a-session.mjs reply` (each code means one thing):
+
+| Exit | Meaning | What you do |
+|---|---|---|
+| 0 | `{"ok":true,"status":"published"}`: the answer is in place for the current delivery | Do not run `reply` again |
+| 1 | The answer could not be written inside the project; nothing was sent | Tell the operator |
+| 2 | Usage error, unknown id, not your message, or your access changed (binding, registration or delivery owner moved) | Stop; it is no longer yours to answer |
+| 3 | Not deliverable and nothing recorded: the answer window ended, the message is closed, or the delivery cycle changed before your answer was recorded | If you get a NEW pointer for the message, answer that one; otherwise tell the operator |
+| 4 | Already answered (one reply per message) | Nothing |
+| 5 | BUSY: an earlier delivery's state is still being cleared by the worker; nothing recorded | Wait ~10 s and run the same command again; tell the operator if it persists |
+| 6 | UNCERTAIN: the answer WAS published, but there is no affirmative evidence it will be relayed (the delivery cycle or binding moved, the message went terminal, the inbox record was unreadable/unknown, or it was consumed without a matching answer) | Do NOT resend for THIS pointer (create-once refuses it anyway). If the cycle changed, your old answer is STALE and is never relayed; the worker then sends a NEW pointer for the same message: if one arrives, answer THAT one (as for exit 3). Check with `a2a-session.mjs read <id>`: it prints a STALE note for a stale answer, and "window ended" after an exit 6 means the worker closed the window (whether your answer was relayed is unknown). Tell the operator if the peer gets no reply |
 
 A multi-turn exchange (a game, a negotiation) therefore needs `a2a-send --thread --reply-to` for EVERY turn: each turn is a
 NEW message that wakes the other side, and the `reply` only closes your own pointer. A closing note that is itself a

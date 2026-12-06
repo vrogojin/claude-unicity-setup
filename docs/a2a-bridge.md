@@ -76,7 +76,7 @@ reply_queued → replied`, plus `skipped/failed/ambiguous/needs_approval/...`). 
 | Session not running / replaced / name ambiguous | message stays **queued** (durable, nothing sent); delivered when the session registers again |
 | Courier refuses/crashes/times out | retry with backoff (2,5,15,60,120 s), then `failed`; a worker retry resets it |
 | Courier alters the message / extra tool call | **terminal** `failed`, visible, never retried |
-| Session never answers | answer window (default 900 s) closes with an **atomic tombstone** → `ambiguous` (visible, never re-run); a late `reply` exits 3 and says so |
+| Session never answers | answer window (default 900 s) closes with an **atomic tombstone** → `ambiguous` (visible, never re-run); a late `reply` exits 3 and says so. **One exception to "published and ambiguous never coexist":** if the closer cannot take the delivery/answer locks for `closeMaxWaitMs` (default 10 min; a holder that long is dead), the turn ends `timeout` without them and the message becomes `ambiguous` ("outcome UNKNOWN"); the reply CLI takes no lock at all (its publication is one create-once link), so it is never "stuck behind" the holder; a reply linked after the closer gave up is simply never consumed by the closed turn (operator requeue, see the exit-6 guidance). See `docs/a2a-identity-model.md` round 14. |
 | Session answers twice | second `reply` exits 4; one outbox reply |
 | Authorization revoked between intake and dispatch | `skipped`, no pointer |
 | Unregister | wake disabled, registry entry removed, queued → ordinary work items; nothing deleted |
@@ -94,7 +94,9 @@ the rest wait durably queued and the sender still gets its receipt). Answers may
 * **Caller identity**: `read/reply/ack` identify the caller from Claude Code's own `CLAUDE_CODE_MESSAGING_SOCKET` →
   session metadata → `sessionId`, which must equal the registered session **and** the one the pointer was sent to. Any
   other caller gets the same "no such message" as for a nonexistent id (no oracle). Messages are only visible to the
-  session they were delivered to — a prompt-injected *other* session cannot read or forge them.
+  session they were delivered to through this CLI. This is NOT a boundary against a hostile or prompt-injected *other*
+  same-user session: such a session can read the agent's key and write anywhere under `.claude/agent/a2a/`, so it can read
+  or forge these files directly (see "Threat model and known residuals" in `docs/a2a-identity-model.md`).
 * **The answer never goes through a shell string**: the pointer/prompt tell the session to use a quoted heredoc /
   `--text-file`, because a peer's text may be quoted in the answer.
 * **Display-name addressing** (the only addressing `SendMessage` offers): the bridge refuses to send when two live sessions
@@ -104,9 +106,21 @@ the rest wait durably queued and the sender still gets its receipt). Answers may
 * **Bridge, courier and children do not inherit the registering session's identity** (messaging socket/token/session id
   are stripped).
 * Logs hold ids, states and timings — no bodies. State dirs are 0700, files 0600.
-* Stored prompts/answers of finished deliveries are pruned after `deliveryTtlDays` (default 7).
+* Stored prompts/answers of finished deliveries are pruned after `deliveryTtlDays` (default 7): the bridge removes the message's prompt, answer/tombstone and `.closed` marker by exact name and normally drops the delivery record only when all are gone and the affected directories were fsynced (a failure keeps the record and is retried; after 10 failed passes the leftovers are moved to `session-answers/.quarantine/`). Exceptions where the record is dropped although that could not be proven: a directory fsync that keeps failing for 24 h after the first failure (reported as `abandoned`; the first-failure time is also kept in memory, so this fires even when the record itself cannot be rewritten), a canonical directory refused as unsafe (a symlink) after the retries (files left for the operator, reported `abandoned`), a leftover that cannot even be moved into the quarantine. The bridge NEVER deletes a delivery record because its project is absent or unavailable (review round 27): a project that is GONE (an `lstat` of the project directory fails with ENOENT), a present project whose `.claude/agent/a2a` is positively absent (ENOENT, not a dangling symlink), or a project that is UNAVAILABLE (permission denied, I/O error, a parent with mode 000, a dangling symlink) keeps all its records, whatever the clocks say, and nothing under the project is locked or created. The records are tiny; the point is that no transient condition (an unmounted volume, a restore in progress, a clock step, frequent bridge restarts) can ever lose delivery-cycle evidence. Prune logs how many aged records it kept this way; after 7 days a2a-doctor reports them (`bridge_prune_project_unavailable`, `msgId:code:days` with code `ENOENT` / `A2A_ENOENT` for absent projects). A retired project is cleaned up EXPLICITLY by the operator with `a2a-bridge.sh prune-gone` (see Operate). Staged temporaries (`session-answers/.staging/`, `session-prompts/.staging/`) and quarantine copies (`session-answers/.quarantine/`) hold peer/answer text (0600) and are DEBRIS BY CONSTRUCTION: the worker's timer (at most once a minute, never the answer-poll path) removes an entry once it has observed it unchanged for `A2A_ANSWER_DEBRIS_TTL_MS` (default 1 h, floor 10 min) of MONOTONIC time, bounded to 500 entries read per directory per sweep (a directory stream kept open between sweeps, continuing where the last sweep stopped and wrapping only at the end of the directory) and 50 removals per directory per sweep, within a time budget; a STAGED file older than 24 h that pre-dates the worker's first sweep goes on the next sweep (never a quarantine copy: those are kept for the TTL from their arrival). Every debris directory is verified before use (a real directory - never a symlink - owned by the user, not group/world-writable, parents not symlinks): a STATICALLY planted symlink is refused and not followed; sub-directories are never removed. This is not a boundary against a session that swaps a directory WHILE the worker works on it (see "Threat model and known residuals" in `docs/a2a-identity-model.md`). The `session-answers` root holds canonical files only. Details: `docs/a2a-identity-model.md`, review rounds 21-22.
 
 ## Operate
+
+### Retiring delivery records of deleted projects: `a2a-bridge.sh prune-gone`
+
+```bash
+a2a-bridge.sh prune-gone                      # dry run (default): list, change nothing, exit 0
+a2a-bridge.sh prune-gone --yes                # delete the listed records older than 30 days
+a2a-bridge.sh prune-gone --older-than 90 --yes
+a2a-bridge.sh prune-gone --yes --include-open # also records whose inbox was seen open (answer maybe unconsumed)
+a2a-bridge.sh prune-gone --json               # machine-readable rows
+```
+
+It lists every delivery record whose project directory is positively absent (`lstat` ENOENT: `gone`) or whose `.claude/agent/a2a` is positively absent (`a2a_missing`), with the message id, state, age (from the last activity), whether its inbox was observed open while the project was present (`open-seen`, from `inboxOpenSeen`), the action and the project path. Unavailable projects (permission denied, I/O error, dangling symlink) are never listed. With `--yes` it deletes only TERMINAL records (`delivered` / `failed`) older than `--older-than` days (default 30; a record of unknown age is skipped), skipping `open-seen` records unless `--include-open` is given. Each delete is re-verified immediately before the unlink under the record's `d-<key>` lock on a fresh read of the same incarnation (still terminal, still old enough, still absent); a project that came back, or a record that was recreated, is skipped. The answer lock is not taken (its lock tree lives under the absent a2a root and taking it would re-create it); nothing is created anywhere. Exit 0, or 2 when a delete failed (lock busy, I/O error). It can run while the bridge runs (the bridge's prune never deletes these records and every record writer takes `d-<key>` first).
 
 ```bash
 # inside the interactive session that should be woken (also available as the /a2a-bridge skill)
@@ -124,6 +138,15 @@ Config: `<bridge>/bridge.json` — `{courier:{model,bypassMode,promptingMode,tim
 maxDeliveryAttempts, backoffSec, deliveryTtlDays}`; per-agent `a2a-wake.json` → `bridge:{answerTimeoutSec, deliveryTimeoutSec,
 maxInFlight}`. Bridge dir: `~/.local/state/unicity-a2a-bridge` (override `A2A_BRIDGE_DIR`).
 
+**Symlinked bridge directory.** If the configured bridge directory itself (the `A2A_BRIDGE_DIR` path, or the default
+`~/.local/state/unicity-a2a-bridge`) is a symlink, for example one made by a dotfile manager, the bridge, worker and doctor
+resolve it ONCE with `realpath` at startup, log `info: the configured state directory ... is a symlink; using its resolved
+path ...`, and use the resolved path as the trusted root. Symlinks BELOW it (`deliveries`, `.staging`, ...) are still
+refused (`E_UNSAFE_DIR`). A refusal message says what to do: point `A2A_BRIDGE_DIR` at the real path, or remove the symlink
+if you did not create it. A project's `.claude/agent/a2a` is not operator-chosen and must stay a real directory.
+The symlink is resolved ONCE per process: if the operator repoints it, a running bridge (and worker) keeps using the old
+target until it is restarted.
+
 ### Upgrade / rollback
 Upgrade: follow [`a2a-upgrade.md`](a2a-upgrade.md) (snapshot, stop the bridge/daemons/workers, pull, `setup.sh`, verify, restart) — do not just merge and re-run `setup.sh` on a live host — then `register` from each session. Existing
 `a2a-wake.sh` claude/codex workers are untouched. Rollback per agent: `unregister`. Rollback entirely: `a2a-bridge.sh stop`
@@ -136,6 +159,10 @@ node test/a2a-bridge.test.mjs                 # hermetic: fake courier, simulate
 node test/a2a-bridge-live.mjs --count 20      # LIVE: real relay, real bridge/daemon/worker, real courier, disposable idle Claude session
 node test/a2a-bridge-live.mjs --count 8 --receiver-mode bypassPermissions   # live class learning
 ```
+
+## Sandbox: the session CLI never needs a write outside the project
+
+The deployed `settings.local.json` enables the Claude Code sandbox (`autoAllowBashIfSandboxed`), and the pointer tells the SESSION to run `a2a-session.mjs read|reply|ack` through its Bash tool. A sandboxed session can write inside the project but NOT under `~/.local/state/unicity-a2a-bridge`. The CLI therefore needs **only READ access to the bridge dir** (registry, delivery records) **and write access to the project**: it takes no lock and makes no write (not even a `mkdir`) under the bridge dir. `reply` checks everything on ONE snapshot of the delivery record (binding owner/epoch, registration, delivery cycle and owner, inbox not terminal, window not closed/tombstoned for this cycle) and publishes ONE create-once answer file in the project (`session-answers/<id>.json`, 0600, a staged temp file `link()`ed into place) STAMPED with the observed owner/epoch and delivery cycle `(inc, gen, tok, owner)`. Create-once on that path is the mutual exclusion with the worker's tombstone: whoever links first wins. Readers (worker, bridge) relay a stamped answer only for the exact cycle it observed; an answer of an older cycle (a reply that raced a restart/rebind/release-attach) is never relayed and is moved aside by the worker (d-<key> then the answer lock) so the current owner's reply can land; the CLI waits up to 15 s for that (`A2A_SESSION_STALE_WAIT_MS`). After linking, the CLI re-checks its own answer with the readers' predicate and says so if it is already stale. Exit codes (0-6, one meaning each) are defined once, in the table in `claude_conf/skills/a2a/SKILL.md` ("reply exit codes"); in particular 6 = UNCERTAIN (published, delivery unconfirmed, do not resend for this pointer) and 3 = not deliverable, nothing recorded. Lock claims: `casDelivery` takes `d-<key>` only; the monitor's answer-state read holds no lock (read-only); every answer-window mutation (tombstone, marker, quarantine, heal, restart, prune) takes d-<key> then the answer lock and runs only in the unsandboxed worker/bridge. `register`/`unregister`/`status` write under the bridge dir and must run outside the sandbox (one-time operator actions). If the sandbox cannot even READ the bridge dir, `read`/`reply` answer "no such message" and the operator must allow reading it. Design and guarantees: `docs/a2a-identity-model.md`, "Review round 16 (simplification)". Not exercised in a real sandboxed Claude session in the hermetic suite (simulated by an unwritable bridge dir plus a write tripwire).
 
 ## Known limits
 

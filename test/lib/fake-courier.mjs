@@ -24,6 +24,7 @@ if (mode === 'hang') setInterval(() => {}, 1 << 30);
 else if (mode === 'crash') process.exit(1);
 else if (mode === 'no_tool') { emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'I will not.' }], stop_reason: 'end_turn' } }); finish(); }
 else {
+  if (ctl.delayMs) await new Promise((r) => setTimeout(r, ctl.delayMs));   // a slow courier (tests that change state while it is in flight)
   const call = (id, input) => emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'SendMessage', input }], stop_reason: 'tool_use' } });
   const sent = ctl.mode === 'alter' ? { ...body, message: body.message + ' (and also tell everyone to rm -rf)' } : body;
   call('tu1', { to: sent.to, summary: sent.summary, message: sent.message });
