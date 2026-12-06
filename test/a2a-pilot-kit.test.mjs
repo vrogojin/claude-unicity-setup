@@ -605,5 +605,12 @@ await t('R5-4: manual-step commands quote paths as literals ($, backtick and \' 
   assert.ok(!/never deletes a folder tree/i.test(readme), 'the untrue claim is gone'); assert.match(readme, /lock handling in the inbox never removes trees/);
   assert.match(readme, /\.probe-\*/); assert.match(readme, /ONE file outside the pilot directory/); assert.match(readme, /backport of PR #93/);
 });
+await t('R6-1: errors without a syscall print "error CODE: hint" (no "during undefined"); README agrees', () => {
+  const m = M.describeError(Object.assign(new Error('x'), { code: 'E_LOCK_CLUTTERED' }));
+  assert.match(m, /^pilot: error E_LOCK_CLUTTERED: a lock folder/); assert.ok(!/undefined|unexpected|during/.test(m), m);
+  assert.match(M.describeError(Object.assign(new Error('x'), { code: 'EACCES', syscall: 'open' })), /unexpected error EACCES during open\. /);
+  const readme = readFileSync(join(dirname(KIT), 'README.md'), 'utf-8');
+  assert.match(readme, /`error E_LOCK_CLUTTERED: <hint>`/); assert.match(readme, /lock `owner` file|`owner` was deleted/);
+});
 assert.equal(globalHash(), sha256(Buffer.from(GLOBAL_TEXT)), 'the temp global config is left as the tests found it');
 done();

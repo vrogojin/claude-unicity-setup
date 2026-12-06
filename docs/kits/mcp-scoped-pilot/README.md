@@ -69,7 +69,7 @@ docs do list `enabled_tools` and per-tool `approval_mode`, but they do not defin
   recursive delete. The inbox code it runs through (`lib/a2a-inbox.mjs`, used by `inject` and by `verify`'s synthetic messages) removes a
   stale lock by lstat first (a link or other non-folder at a lock path: only that entry is unlinked, never its target), then `unlink` of the
   lock's one `owner` file and `rmdir` of the then-empty folder; a lock folder holding anything else is left untouched and the command fails
-  closed (`unexpected error E_LOCK_CLUTTERED`, exit 2, nothing deleted). This is a backport of PR #93's lock hardening (see "Divergence after
+  closed (`error E_LOCK_CLUTTERED: <hint>`, exit 2, nothing deleted). This is a backport of PR #93's lock hardening (see "Divergence after
   PR #93 lands"). It deletes only the individual files and folders it created itself, each recorded when it was made
   by name and by file identity (device + inode), together with the identity of the folder holding it. Immediately before each delete it
   re-checks the whole path (no link or junction in any component, the holding folder still the recorded one) and the entry itself (a plain
@@ -83,6 +83,15 @@ docs do list `enabled_tools` and per-tool `approval_mode`, but they do not defin
   swaps a just-checked folder for a link can make the kit delete ONE file outside the pilot directory that has the same name as the entry
   being deleted (for example `config.toml`; if that is your global Codex config, `teardown ... --restore-global` puts the backup back). Never
   a tree, and never more than that one entry per race.
+  **Second residual (lock code):** in 1 of 15 racing test rounds a victim's file named `owner` was deleted and re-created holding the kit's
+  lock data (a check-to-use race in the inbox lock code). So run the kit only in a disposable profile, on a machine with nothing precious in
+  folders the Codex session could link to.
+  **Third residual (inbox path):** `inject` and `verify` check the inbox path once; after that `lib/a2a-inbox.mjs` creates and writes through
+  whatever is there (folders, record and alias files, quota files, the lock folder and its `owner` file). If the model swaps `inbox/`, `locks/`,
+  `tmp/`, `aliases/` or `quota/` for a link in that window, the inbox code creates new entries (kit-chosen names and contents, possibly leftover
+  temp files; in tests 16-25 per race) in the folder the link points to, so `inject`/`verify` can create files OUTSIDE the pilot directory if the
+  model races them. Nothing existing is overwritten by this, except the lock `owner` file case above. Before every `inject` or `verify`, QUIT
+  Codex Desktop (and every codex process using the project) fully; this matters most in step 6.5, where `verify` is run while Desktop is open.
   **The manual step is effectively always needed:** a normal run leaves `verify`'s `.probe-*` folder (what the probe server wrote is never
   deleted by the kit), so plan on the one manual removal after teardown.
 
@@ -163,7 +172,9 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
       ```
       shows `answerRecorded: true`, and whether the global config and the backup still match YOUR key (exit 0 both match, 1 something differs,
       3 you left out `--expect-sha256`: then it prints no hash at all and asks you to run again with the key printed by setup).
-      Then run `verify` again (17 x PASS expected). With no worker running, nothing was sent anywhere.
+      Then QUIT Codex Desktop completely (and any codex process using the project) BEFORE running `verify` again: `verify` writes through the inbox
+      code, and with a live model session able to swap the inbox folders for links it could make the kit create files outside the pilot directory
+      (see the residuals in "Layout and prerequisites"; nothing existing is overwritten except the lock `owner` case). Then `verify` (17 x PASS expected). With no worker running, nothing was sent anywhere.
 
    Step 6.3 spends the reply of this pilot. A later live run needs a fresh pilot: `teardown`, then `setup` again.
 7. **Teardown. First QUIT Codex Desktop completely** (File, Quit, or the tray icon's Quit; closing the window is not enough) and make sure no
@@ -207,7 +218,7 @@ directory and `<KEY>` is the teardown key, both printed by `setup`).
    config from the backup). Quitting Desktop first removes the only expected writer; everything the kit did not create is left for the manual step.
 
 Exit codes of every step: 0 ok · 1 a check failed / the global config or backup differs from your key · 2 usage, refused, or unexpected error
-(printed as `unexpected error <CODE>` with a hint for EBUSY, EPERM, EACCES, ENOENT, E_LOCK_TIMEOUT and E_LOCK_CLUTTERED; no paths outside the pilot directory, no file contents)
+(printed as `error <CODE>: <hint>`, or `unexpected error <CODE> during <syscall>. <hint>` when a system call is known, with a hint for EBUSY, EPERM, EACCES, ENOENT, E_LOCK_TIMEOUT and E_LOCK_CLUTTERED; no paths outside the pilot directory, no file contents)
 · 3 your input is needed (`--expect-sha256` or `--desktop-closed` missing); nothing was done.
 
 The entry `setup` writes has this shape (absolute paths filled in; Windows paths go in TOML literal strings `'C:\...'`, or basic strings with doubled backslashes if they contain a single quote):

@@ -772,8 +772,9 @@ const HINTS = {
 };
 export function describeError(e) {
   const code = e && /^[A-Z0-9_]{1,32}$/.test(String(e.code)) ? e.code : 'UNKNOWN';
-  const sys = e && /^[a-z_]{1,24}$/.test(String(e.syscall)) ? ` during ${e.syscall}` : '';
-  return `pilot: unexpected error ${code}${sys}. ${HINTS[code] || 'nothing more is known; run status to see what exists, and report the error code'}`;
+  const hint = HINTS[code] || 'nothing more is known; run status to see what exists, and report the error code';
+  if (!(e && typeof e.syscall === 'string' && /^[a-z_]{1,24}$/.test(e.syscall))) return `pilot: error ${code}: ${hint}`;
+  return `pilot: unexpected error ${code} during ${e.syscall}. ${hint}`;
 }
 export async function main(argv, env = process.env) {
   if (!COMMANDS.includes(argv[0])) { process.stderr.write(USAGE); return 2; }
