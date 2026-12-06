@@ -181,7 +181,7 @@ await t('reply: shared rules apply — tombstone (window ended) is code 3, close
     await c.close();
   }
   const rep = mkMessage(S, { kind: 'a2a.reply' }); c = scoped(S, rep.slice(0, 20)); await c.init();
-  const r = await c.call('a2a_reply', { ref: rep.slice(0, 20), text: 'x' }); assert.match(r.text, /peer REPLY/); assert.equal(answerOf(S, rep), null);
+  const r = await c.call('a2a_reply', { ref: rep.slice(0, 20), text: 'x' }); assert.match(r.text, /cannot reply to a reply/); assert.equal(answerOf(S, rep), null);
   await c.close();
 });
 
@@ -287,36 +287,19 @@ await t('--thread pins the exact Codex thread: missing or other thread_id in _me
   assert.equal(answerOf(S, id), null); await c.close();
 });
 
-await t('pilot kit: inject refuses keyed or used roots, config --write is create-once and refuses unsafe dirs, probe passes on a copy', async () => {
-  const S = mkState({ withIdentity: false });
-  const kit = (...args) => spawnSync(process.execPath, [KIT, ...args], { env: { PATH: process.env.PATH, HOME }, encoding: 'utf-8', timeout: 60000 });
-  const keyed = mkState(); assert.equal(kit('inject', '--state', keyed.state, '--peer', PEER).status, 2, 'identity-bearing root refused');
-  const kid = mkMessage(keyed); assert.equal(kit('call', '--state', keyed.state, '--ref', kid.slice(0, 20), '--peer', PEER, '--tool', 'a2a_reply', '--text', 'x').status, 2, 'raw call refuses a keyed root');
-  assert.equal(answerOf(keyed, kid), null);
-  const inj = kit('inject', '--state', S.state, '--peer', PEER); assert.equal(inj.status, 0, inj.stderr);
-  const { ref, pointer } = JSON.parse(inj.stdout); assert.match(ref, /^[0-9a-f]{20}$/);
-  assert.ok(pointer.includes(ref) && !pointer.includes('/'), 'pointer carries the opaque reference only');
-  assert.equal(kit('inject', '--state', S.state, '--peer', PEER).status, 2, 'one synthetic message per root');
-  const D = mkdtempSync(join(ROOT, 'desk-'));
-  const shown = kit('config', '--project', D, '--state', S.state, '--ref', ref, '--peer', PEER); assert.equal(shown.status, 0);
-  assert.match(shown.stdout, /\[mcp_servers\.a2a_pilot\]/); assert.match(shown.stdout, /enabled_tools = \["a2a_read", "a2a_reply"\]/); assert.match(shown.stdout, /"--scoped"/);
-  assert.ok(!existsSync(join(D, '.codex')), 'print-only without --write');
-  assert.equal(kit('config', '--project', D, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 0);
-  assert.equal(readFileSync(join(D, '.codex', 'config.toml'), 'utf-8'), shown.stdout);
-  assert.equal(kit('config', '--project', D, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'create-once');
-  assert.equal(kit('config', '--project', HOME, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, '$HOME refused');
-  assert.equal(kit('config', '--project', S.state, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'project == state refused');
-  const D2 = mkdtempSync(join(ROOT, 'desk-')); const elsewhere = mkdtempSync(join(ROOT, 'elsewhere-')); fs.symlinkSync(elsewhere, join(D2, '.codex'));
-  assert.equal(kit('config', '--project', D2, '--state', S.state, '--ref', ref, '--peer', PEER, '--write').status, 2, 'a symlinked .codex is refused');
-  assert.deepEqual(readdirSync(elsewhere), [], 'nothing written through the symlink');
-  assert.ok(!existsSync(join(HOME, '.codex')), 'nothing written under ~/.codex');
-  const before = snapshot(S);
-  const pr = kit('probe', '--state', S.state, '--ref', ref, '--peer', PEER); assert.equal(pr.status, 0, pr.stdout + pr.stderr);
-  assert.match(pr.stdout, /all checks passed/); assert.equal((pr.stdout.match(/^PASS /gm) || []).length, 12);
-  assert.deepEqual(snapshot(S), before, 'probe ran on a copy: the pilot root is untouched (its one reply is still unused)');
-  // the args in the written entry are exactly what the server accepts
-  const toml = readFileSync(join(D, '.codex', 'config.toml'), 'utf-8'); const args = JSON.parse(toml.match(/^args = (\[.*\])$/m)[1]);
-  const c = client(args.slice(1)); await c.init(); assert.equal((await c.call('a2a_read', { ref })).isError, false); assert.equal(await c.close(), 0);
+await t('reply-to-reply refusal names no ack; caps count code points; answers carry a stamp', async () => {
+  const S = mkState(); const rid = mkMessage(S, { kind: 'a2a.reply' }); const rref = rid.slice(0, 20);
+  const c1 = scoped(S, rref); await c1.init();
+  const rr = await c1.call('a2a_reply', { ref: rref, text: 'x' });
+  assert.equal(rr.isError, true); assert.match(rr.text, /cannot reply to a reply/); assert.ok(!/ack/.test(rr.text), 'scoped mode has no ack: the refusal must not mention it'); await c1.close();
+  const id = mkMessage(S); const ref = id.slice(0, 20); const c = scoped(S, ref); await c.init();
+  const emoji = await c.call('a2a_reply', { ref, text: '\u{1F600}'.repeat(3000) });   // 3000 code points, 6000 UTF-16 units: accepted
+  assert.equal(emoji.isError, false, emoji.text);
+  const a = answerOf(S, id); assert.equal(Array.from(a.text).length, 3000); assert.equal(a.stamp.server, 'a2a-scoped'); assert.equal(a.stamp.ref, ref); assert.equal(a.stamp.peer, PEER);
+  await c.close();
+  const id2 = mkMessage(S); const ref2 = id2.slice(0, 20); const c2 = scoped(S, ref2); await c2.init();
+  const over = await c2.call('a2a_reply', { ref: ref2, text: '\u{1F600}'.repeat(4001) });   // 4001 code points: refused
+  assert.equal(over.isError, true); assert.match(over.text, /too long/); assert.equal(answerOf(S, id2), null); await c2.close();
 });
 
 done();

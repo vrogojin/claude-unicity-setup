@@ -89,6 +89,7 @@ jobs:
           node test/a2a-codex-session.test.mjs
           node test/a2a-mcp.test.mjs
           node test/a2a-mcp-scoped.test.mjs
+          node test/a2a-pilot-kit.test.mjs
 
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |

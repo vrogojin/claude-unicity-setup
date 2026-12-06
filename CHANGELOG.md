@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* **Scoped pilot kit hardened for a Windows Codex Desktop machine.** `docs/kits/mcp-scoped-pilot/pilot.mjs` is now the ONE operator script (`setup|inject|verify|status|teardown`, plain Node, no shell/PowerShell/encoded
+  commands): disposable dirs in the OS temp dir, project-only `.codex/config.toml` (TOML literal strings for Windows paths), a COPY + SHA-256 backup of the global Codex config (never edited by the kit), 14-check `verify`
+  (wrong-ref identical refusals, repeated-reply refusal, answer provenance stamp), `teardown` that diffs the global config, offers `--restore-global`, and never deletes the snapshot on a hash mismatch. Server fixes (scoped mode):
+  reply-to-reply is a plain refusal (no `ack` hint), reply cap counts code points (plus a UTF-8 byte cap), answers carry a `stamp`. README: Windows/macOS/Linux-neutral, expanded unverified list, "Divergence after PR #93". Tests: `node test/a2a-pilot-kit.test.mjs`.
 * **Scoped single-reference MCP mode for a Codex Desktop pilot (hermetic tests only; Desktop behaviour unverified).** `a2a-mcp.mjs --scoped --ref R --peer K --state DIR [--thread T]`
   (`lib/a2a-mcp-scoped.mjs`) exposes exactly `a2a_read` (the one bound message, fenced as UNTRUSTED PEER TEXT, read-only/repeatable) and `a2a_reply` (one answer, max 4000 characters, refused not
   truncated, no `to`: only the bound message's sender, which must equal `--peer`). Every other reference gets the same fixed "no such message" before any disk access. No share/ack/list tools, no
