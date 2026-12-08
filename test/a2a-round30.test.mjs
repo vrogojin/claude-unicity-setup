@@ -94,24 +94,24 @@ function mkRec(n, state, { gone = true } = {}) {
 
 console.log('== (1) Windows / UNC ancestor walk ==');
 const W = (dirs, calls) => ({
-  lstatSync: (p) => { calls.push(p); if (dirs.has(p)) return { isSymbolicLink: () => false, isDirectory: () => true }; throw err('ENOENT'); },
-  statSync: (p) => { if (dirs.has(p)) return { isDirectory: () => true }; throw err('ENOENT'); },
+  lstatSync: (p) => { calls.push(p); if (dirs.has(p) || /^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)$/.test(p)) return { isSymbolicLink: () => false, isDirectory: () => true }; throw err('ENOENT'); },
+  statSync: (p) => { if (dirs.has(p) || /^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)$/.test(p)) return { isDirectory: () => true }; throw err('ENOENT'); },
   realpathSync: (p) => p,
 });
 await t('R30-1a: C:\\work\\project: ancestors are looked up as C:\\work (never \\C:), the missing final component is gone', () => {
   const calls = []; const dirs = new Set(['C:\\work']);
   const p = projectPresenceEx('C:\\work\\project', { path: nodePath.win32, fs: W(dirs, calls) });
-  assert.deepEqual(p, { where: 'gone', code: 'ENOENT' }, JSON.stringify({ p, calls })); assert.deepEqual(calls, ['C:\\work', 'C:\\work\\project']);
+  assert.deepEqual(p, { where: 'gone', code: 'ENOENT' }, JSON.stringify({ p, calls })); assert.deepEqual(calls, ['C:\\', 'C:\\work', 'C:\\work\\project']);   // round 31: the root is verified first
 });
 await t('R30-1b: UNC \\\\server\\share\\work\\project: first lookup is \\\\server\\share\\work, not \\server; a present project is present', () => {
   const calls = []; const base = '\\\\server\\share\\work'; const dirs = new Set([base, `${base}\\project`, `${base}\\project\\.claude`, `${base}\\project\\.claude\\agent`, `${base}\\project\\.claude\\agent\\a2a`]);
   const p = projectPresenceEx(`${base}\\project`, { path: nodePath.win32, fs: W(dirs, calls) });
-  assert.deepEqual(p, { where: 'present', code: null }, JSON.stringify({ p, calls })); assert.equal(calls[0], base, JSON.stringify(calls));
+  assert.deepEqual(p, { where: 'present', code: null }, JSON.stringify({ p, calls })); assert.equal(calls[0], '\\\\server\\share\\'); assert.equal(calls[1], base, JSON.stringify(calls));
   const c2 = []; assert.deepEqual(projectPresenceEx(`${base}\\gone`, { path: nodePath.win32, fs: W(new Set([base]), c2) }), { where: 'gone', code: 'ENOENT' });
 });
 await t('R30-1c: a missing Windows ancestor is unavailable; a root-level project (C:\\proj) needs no ancestor lookup; posix behaviour unchanged', () => {
   assert.equal(projectPresenceEx('C:\\work\\project', { path: nodePath.win32, fs: W(new Set(), []) }).where, 'unavailable');
-  const c = []; assert.equal(projectPresenceEx('C:\\proj', { path: nodePath.win32, fs: W(new Set(), c) }).where, 'gone'); assert.deepEqual(c, ['C:\\proj']);
+  const c = []; assert.equal(projectPresenceEx('C:\\proj', { path: nodePath.win32, fs: W(new Set(), c) }).where, 'gone'); assert.deepEqual(c, ['C:\\', 'C:\\proj']);
   assert.equal(projectPresenceEx(join(G30, 'no-such')).where, 'gone');
 });
 
@@ -192,19 +192,19 @@ await t('R30-4: `a2a-bridge.sh prune-gone` (dry run) makes no mkdir at all (PATH
 });
 
 console.log('== (5) a locks directory that vanishes mid-run is unavailable, not failed ==');
-await t('R30-5a: prune-gone --yes: ENOENT from the lock mkdir -> skip:unavailable, not failed', () => {
+await t('R30-5a: prune-gone --yes: ENOENT under the project tree from the lock mkdir -> skip:unavailable, not failed', () => {
   const BD = freshBridge('5a');
   try {
-    const { r } = mkRec(700, 'delivered'); const st = new BridgeStore(BD, { create: false });
-    const res = patch('mkdirSync', (real, self, a) => { if (/\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; throw e; } return real.apply(self, a); }, () => st.pruneGone({ yes: true }));
+    const { P, r } = mkRec(700, 'delivered'); const P5 = P; const st = new BridgeStore(BD, { create: false });
+    const res = patch('mkdirSync', (real, self, a) => { if (/\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; e.path = join(P5.project, '.claude', 'agent', 'a2a', 'state', 'locks', 'x.lock'); throw e; } return real.apply(self, a); }, () => st.pruneGone({ yes: true }));
     assert.deepEqual(res.failed, [], JSON.stringify(res)); assert.equal(res.rows[0].action, 'skip:unavailable'); assert.equal(res.unavailable, 1); assert.ok(kept(r));
   } finally { restoreBridge(); }
 });
-await t('R30-5b: the automatic prune counts the same ENOENT as unavailable (pruneInfo.failed stays empty)', () => {
+await t('R30-5b: the automatic prune counts an ENOENT under the project tree as unavailable (pruneInfo.failed stays empty)', () => {
   const BD = freshBridge('5b');
   try {
     const P = mkWorkerProject(); const r = ready(P, 710); oldRec(P, r); const st = new BridgeStore(BD);
-    patch('mkdirSync', (real, self, a) => { if (/d-[^/]*\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; throw e; } return real.apply(self, a); }, () => st.prune(7));
+    patch('mkdirSync', (real, self, a) => { if (/d-[^/]*\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; e.path = join(P.project, '.claude', 'agent', 'a2a', 'state', 'locks', 'x'); throw e; } return real.apply(self, a); }, () => st.prune(7));
     assert.deepEqual(st.pruneInfo.failed, [], JSON.stringify(st.pruneInfo)); assert.ok(st.pruneInfo.unavailable >= 1, JSON.stringify(st.pruneInfo));
   } finally { restoreBridge(); }
 });

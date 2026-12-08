@@ -72,7 +72,7 @@ docs/                       specs and operator guides (see the "Spec" column)
   `Inbox.withLock`, `acquireLease`, `claimOutbox`, `pflock.sh`. Lock order for holds: `mf-<mid>` then the outbox record lock.
 * **Change binding validation:** only `lib/a2a-binding.mjs` (`bindingOf`/`bindingProblem`); never parse `binding.json` elsewhere. Tests `a2a-identity`, `a2a-identity-cli`.
 * **Create / list / delete files in a2a state directories (debris, staging, quarantine) or bridge prune/sweep:** go through `safeDebrisDir`/`openSafeDir` in
-  `lib/a2a-safe-dir.mjs`; prune and the DebrisSweeper live in `lib/a2a-bridge-lib.mjs` (`BridgeStore.prune`, which never deletes an absent/unavailable project's records, `projectPresenceEx`, the operator's `BridgeStore.pruneGone` behind `a2a-bridge.sh prune-gone`, `DebrisSweeper`). Read the threat
+  `lib/a2a-safe-dir.mjs`; prune and the DebrisSweeper live in `lib/a2a-bridge-lib.mjs` (`BridgeStore.prune`, which never deletes an absent/unavailable project's records, `projectPresenceEx`, the operator's `BridgeStore.pruneGone` behind `a2a-bridge.sh prune-gone` (strict option validation and a full continuation command, round 31; an ENOENT on the bridge's own lock dir is a failed prune), `DebrisSweeper`). Read the threat
   model in `docs/a2a-identity-model.md` first; regression tests are `test/a2a-round*.test.mjs`.
 * **Change the outbound guard contract:** `lib/a2a-outbound-guard.mjs` + `team-coord.sh` `_tc_sif_outbound_allows` must stay equivalent; tests
   `a2a-outbound-guard`, `sif-guard-transport`, `coord-races`, `a2a-dm-body-file`.
