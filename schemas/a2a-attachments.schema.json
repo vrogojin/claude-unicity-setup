@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/unicitynetwork/claude-unicity-setup/schemas/a2a-attachments.schema.json",
+  "title": "a2a-attachments/1",
+  "description": "Optional manifest that describes the files linked in an A2A Markdown message. It sits in a fenced block whose info string is a2a-attachments. Plain Markdown links stay valid without it (treat them as unverified). Unknown keys are allowed (sender-defined extras) and MUST NOT be needed for safe handling. Everything in it is untrusted peer data. Limits: manifest <= 16384 bytes, at most 4 manifests per message, 32 keys per object, nesting depth 6, no __proto__/constructor/prototype keys (enforced by the reference implementation, lib/a2a-share-lib.mjs).",
+  "type": "object",
+  "required": ["schema", "interpret", "files"],
+  "properties": {
+    "schema": { "const": "a2a-attachments/1" },
+    "interpret": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "How the receiver should read these fields, in the sender's words. Shown to the receiver verbatim as untrusted text." },
+    "files": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "$ref": "#/$defs/file" } }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "size": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "url": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^(https|http|ipfs|file):[^\\s]+$" },
+    "header": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
+    "file": {
+      "type": "object",
+      "required": ["name", "url", "sha256", "size", "mime", "policy"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 255, "description": "Display name only. Receivers sanitise it and never use it as a path." },
+        "url": { "$ref": "#/$defs/url", "description": "https, http (allowlisted hosts only), ipfs://CID (via the receiver's gateway) or file:// (same host, allowlisted share directory only)." },
+        "sha256": { "$ref": "#/$defs/sha256", "description": "SHA-256 of the ORIGINAL file (the plaintext when enc is present)." },
+        "size": { "$ref": "#/$defs/size", "description": "Size in bytes of the original file." },
+        "mime": { "type": "string", "minLength": 3, "maxLength": 127, "pattern": "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$" },
+        "policy": { "enum": ["public", "encrypted", "credentialed"] },
+        "enc": {
+          "type": "object",
+          "description": "Client-side encryption of the stored object (docs/a2a-sharing.md, Encryption). The key travels only here.",
+          "required": ["alg", "key", "chunk", "ciphertext_sha256", "ciphertext_size"],
+          "properties": {
+            "alg": { "const": "AES-256-GCM-STREAM/1" },
+            "key": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "256-bit key, canonical base64url." },
+            "chunk": { "type": "integer", "minimum": 4096, "maximum": 16777216, "description": "Plaintext bytes per record." },
+            "ciphertext_sha256": { "$ref": "#/$defs/sha256" },
+            "ciphertext_size": { "$ref": "#/$defs/size", "description": "8 + size + 16 * max(1, ceil(size / chunk))." }
+          },
+          "additionalProperties": true
+        },
+        "auth": {
+          "type": "object",
+          "description": "How to authenticate the download. type presigned: the URL is the credential. bearer/header/query: token is sent only to the origin of url (header: header name; query: param name, default token). A missing token means the receiver uses its own credential.",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["bearer", "header", "query", "presigned"] },
+            "header": { "$ref": "#/$defs/header" },
+            "param": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+            "token": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f]+$" },
+            "expires": { "type": "string", "format": "date-time", "minLength": 10, "maxLength": 40 }
+          },
+          "if": { "properties": { "type": { "const": "header" } }, "required": ["type"] },
+          "then": { "required": ["header"] },
+          "additionalProperties": true
+        },
+        "note": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "same_host": { "type": "boolean" },
+        "alt_urls": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/url" } }
+      },
+      "allOf": [
+        { "if": { "properties": { "policy": { "const": "encrypted" } }, "required": ["policy"] }, "then": { "required": ["enc"] }, "else": { "not": { "required": ["enc"] } } },
+        { "if": { "properties": { "policy": { "const": "credentialed" } }, "required": ["policy"] }, "then": { "required": ["auth"] } },
+        { "if": { "properties": { "policy": { "const": "public" } }, "required": ["policy"] }, "then": { "not": { "required": ["auth"] } } }
+      ],
+      "additionalProperties": true
+    }
+  }
+}

@@ -107,8 +107,9 @@ await t('prune re-checks under the lock: a record reset after the snapshot is NO
   const st = new BridgeStore(); const P = mkProject(); const id = hex(21); const a = { msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' };
   const put = st.putDelivery(a); st.updateDelivery(put.rec.key, (r) => { r.state = 'failed'; r.createdAt = old(30); r.failedAt = old(30); r.lastError = 'x'; return r; });
   const base = join(P.project, '.claude/agent/a2a'); mkdirSync(join(base, 'session-prompts'), { recursive: true }); writeFileSync(join(base, 'session-prompts', `${id}.txt`), 'p');
-  const realList = st.listDeliveries.bind(st);
-  st.listDeliveries = (f) => { const snap = realList(f); st.ensureDelivery(a); return snap; };   // the worker retry lands right after the pruner's snapshot
+  // the worker retry lands right after the pruner's snapshot read, before it takes the record lock (round 21: prune reads its snapshot itself, no listDeliveries)
+  const ib = st.ib; const realLock = ib.withLock.bind(ib); let injected = false;
+  ib.withLock = (name, fn, o) => { if (!injected && name.startsWith('d-')) { injected = true; st.ensureDelivery(a); } return realLock(name, fn, o); };
   assert.equal(st.prune(7), 0); const d = st.getDelivery(put.rec.key); assert.ok(d); assert.equal(d.state, 'pending'); assert.ok(existsSync(join(base, 'session-prompts', `${id}.txt`)));
 });
 await t('prune ages from last activity (a recently retried old record survives) and keeps records of OPEN messages', () => {
@@ -180,6 +181,37 @@ await t('register does not steal a registration whose session liveness is uncert
   const r = run(); assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /cannot be established/); assert.equal(new BridgeStore().entryFor(P.selfHex).pid, ghost);
   const old1 = new Date(Date.now() - 600000); utimesSync(join(SESS, `${ghost}.json`), old1, old1);   // metadata stale too → definitely gone → replaceable
   assert.equal(run().status, 0); assert.equal(new BridgeStore().entryFor(P.selfHex).pid, ME);
+});
+
+const setBind = (P, o) => writeFileSync(join(P.project, '.claude/agent/binding.json'), JSON.stringify({ id: 'c'.repeat(64), state: 'active', epoch: 1, native_ref: `sid-${ME}`, adapter: 'claude-headless', ...o }));
+await t('R6-b: a revoke between the `sending` stamp and the courier launch: no pointer is sent, the attempt is given back', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, {}); const st = new BridgeStore(); const id = hex(901);
+  const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  const b = new Bridge({ store: st, log: () => {}, supervise: false }); const orig = st.casDelivery.bind(st); let flipped = false;
+  st.casDelivery = (k, ex, fn) => { const r = orig(k, ex, fn); if (!flipped && st.getDelivery(k)?.state === 'sending') { flipped = true; setBind(P, { state: 'revoked', epoch: 2 }); } return r; };   // the revoke lands in the gap after the stamp
+  await b.deliver(st.getDelivery(put.rec.key)); st.casDelivery = orig;
+  assert.ok(flipped, 'revoke injected after the sending stamp'); assert.equal(pointers().length, 0, 'the courier was never launched');
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'the counted attempt was given back'); assert.match(String(d.waitingFor), /binding_revoked/);
+});
+await t('R6-b: a crash AFTER the `sending` stamp (before the re-check) does not keep the counted attempt once recovery runs under a non-active binding', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, { state: 'revoked', epoch: 2 }); const st = new BridgeStore(); const id = hex(902);
+  const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });   // what the crashed bridge left
+  const b = await startBridge(); b.kick(); await sleep(100); b.stop();
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'attempt returned by the recovery'); assert.ok(d.events.some((e) => e.stage === 'recovered_from_sending' && e.attemptReturned)); assert.equal(pointers().length, 0);
+  // control: an ACTIVE binding keeps the count (the pointer may have gone out)
+  const P2 = mkProject(); setBind(P2, {}); const id2 = hex(903); const put2 = st.putDelivery({ msgId: id2, pubkey: P2.selfHex, project: P2.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put2.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
+  const b2 = await startBridge(); b2.kick(); await sleep(100); b2.stop(); assert.ok(st.getDelivery(put2.rec.key).attempts >= 1, 'an active binding keeps the counted attempt');
+});
+
+await t('R8-7: a CORRUPT binding is labelled binding_corrupt (never binding_undefined) and gives the counted attempt back like any non-active binding', async () => {
+  resetFakes(); const P = mkProject(); setBind(P, {}); writeFileSync(join(P.project, '.claude/agent/binding.json'), '{"id":"not a binding"');   // exists but unparseable -> corrupt (fail closed)
+  const st = new BridgeStore(); const put = st.putDelivery({ msgId: hex(904), pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  st.updateDelivery(put.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
+  const b = await startBridge(); b.kick(); await sleep(100); b.stop();
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'given back'); assert.equal(d.waitingFor, 'binding_corrupt'); assert.equal(pointers().length, 0, 'nothing sent');
+  assert.ok(d.events.some((e) => e.stage === 'recovered_from_sending' && e.attemptReturned && e.binding === 'corrupt'));
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED'); process.exit(failed ? 1 : 0);

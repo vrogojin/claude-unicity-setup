@@ -41,7 +41,7 @@ error):
 
 1. **Memory store** — the auto-memory dir for this project
    (`~/.claude/projects/<slug>/memory/`; for concierge:
-   `/home/vrogojin/.claude/projects/-home-vrogojin-concierge/memory/`):
+   `~/.claude/projects/-home-<user>-concierge/memory/`):
    ```bash
    grep -ilE 'kw1|kw2' <memory-dir>/*.md
    ```
