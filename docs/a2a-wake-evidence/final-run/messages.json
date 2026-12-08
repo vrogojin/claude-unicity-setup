@@ -1,0 +1,2402 @@
+[
+  {
+    "idx": 0,
+    "direction": "claude->codex",
+    "cold": true,
+    "id": "0123367f8eb8",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:54:04.955Z",
+      "relay_accepted": "2026-11-30T09:54:05.865Z",
+      "receiver_durable_receipt": "2026-11-30T09:54:05.876Z",
+      "receiver_classified": "2026-11-30T09:54:06.605Z",
+      "receiver_queued": "2026-11-30T09:54:06.526Z",
+      "receiver_dispatched": "2026-11-30T09:54:06.727Z",
+      "receiver_harness_started": "2026-11-30T09:54:06.809Z",
+      "receiver_turn_finished": "2026-11-30T09:54:09.722Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:54:10.663Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:54:10.659Z",
+      "sender_turn_dispatched": "2026-11-30T09:54:11.412Z",
+      "sender_harness_started": "2026-11-30T09:54:12.399Z",
+      "sender_turn_finished": "2026-11-30T09:54:15.334Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 910,
+      "publish_to_durable_intake": 921,
+      "publish_to_queued": 1571,
+      "publish_to_harness_start": 1854,
+      "publish_to_turn_finished": 4767,
+      "publish_to_reply_relay_accepted": 5708,
+      "publish_to_reply_durable_at_sender": 5704,
+      "publish_to_sender_harness_start": 7444,
+      "full_round_trip": 10379
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "ca378ac4063b",
+    "expected": "ACK-CA378AC4063B"
+  },
+  {
+    "idx": 1,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "b3ab7d3744a8",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:54:19.398Z",
+      "relay_accepted": "2026-11-30T09:54:20.308Z",
+      "receiver_durable_receipt": "2026-11-30T09:54:20.310Z",
+      "receiver_classified": "2026-11-30T09:54:21.055Z",
+      "receiver_queued": "2026-11-30T09:54:20.974Z",
+      "receiver_dispatched": "2026-11-30T09:54:21.152Z",
+      "receiver_harness_started": "2026-11-30T09:54:21.173Z",
+      "receiver_turn_finished": "2026-11-30T09:54:23.589Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:54:24.586Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:54:24.581Z",
+      "sender_turn_dispatched": "2026-11-30T09:54:25.345Z",
+      "sender_harness_started": "2026-11-30T09:54:26.342Z",
+      "sender_turn_finished": "2026-11-30T09:54:30.115Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 910,
+      "publish_to_durable_intake": 912,
+      "publish_to_queued": 1576,
+      "publish_to_harness_start": 1775,
+      "publish_to_turn_finished": 4191,
+      "publish_to_reply_relay_accepted": 5188,
+      "publish_to_reply_durable_at_sender": 5183,
+      "publish_to_sender_harness_start": 6944,
+      "full_round_trip": 10717
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "32ba04c852e4",
+    "expected": "ACK-32BA04C852E4"
+  },
+  {
+    "idx": 2,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "b530da018a34",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:54:34.231Z",
+      "relay_accepted": "2026-11-30T09:54:35.182Z",
+      "receiver_durable_receipt": "2026-11-30T09:54:35.182Z",
+      "receiver_classified": "2026-11-30T09:54:35.907Z",
+      "receiver_queued": "2026-11-30T09:54:35.830Z",
+      "receiver_dispatched": "2026-11-30T09:54:36.035Z",
+      "receiver_harness_started": "2026-11-30T09:54:36.057Z",
+      "receiver_turn_finished": "2026-11-30T09:54:37.771Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:54:38.777Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:54:38.772Z",
+      "sender_turn_dispatched": "2026-11-30T09:54:39.523Z",
+      "sender_harness_started": "2026-11-30T09:54:40.613Z",
+      "sender_turn_finished": "2026-11-30T09:54:43.773Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 951,
+      "publish_to_durable_intake": 951,
+      "publish_to_queued": 1599,
+      "publish_to_harness_start": 1826,
+      "publish_to_turn_finished": 3540,
+      "publish_to_reply_relay_accepted": 4546,
+      "publish_to_reply_durable_at_sender": 4541,
+      "publish_to_sender_harness_start": 6382,
+      "full_round_trip": 9542
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "7999ce46f31c",
+    "expected": "ACK-7999CE46F31C"
+  },
+  {
+    "idx": 3,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "5345b7393b81",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:54:47.935Z",
+      "relay_accepted": "2026-11-30T09:54:48.858Z",
+      "receiver_durable_receipt": "2026-11-30T09:54:48.855Z",
+      "receiver_classified": "2026-11-30T09:54:49.551Z",
+      "receiver_queued": "2026-11-30T09:54:49.470Z",
+      "receiver_dispatched": "2026-11-30T09:54:49.644Z",
+      "receiver_harness_started": "2026-11-30T09:54:49.662Z",
+      "receiver_turn_finished": "2026-11-30T09:54:51.176Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:54:52.406Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:54:52.397Z",
+      "sender_turn_dispatched": "2026-11-30T09:54:53.182Z",
+      "sender_harness_started": "2026-11-30T09:54:54.320Z",
+      "sender_turn_finished": "2026-11-30T09:54:57.815Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 923,
+      "publish_to_durable_intake": 920,
+      "publish_to_queued": 1535,
+      "publish_to_harness_start": 1727,
+      "publish_to_turn_finished": 3241,
+      "publish_to_reply_relay_accepted": 4471,
+      "publish_to_reply_durable_at_sender": 4462,
+      "publish_to_sender_harness_start": 6385,
+      "full_round_trip": 9880
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "9b448dd9a3a5",
+    "expected": "ACK-9B448DD9A3A5"
+  },
+  {
+    "idx": 4,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "fca91f2591a9",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:55:02.157Z",
+      "relay_accepted": "2026-11-30T09:55:03.036Z",
+      "receiver_durable_receipt": "2026-11-30T09:55:03.055Z",
+      "receiver_classified": "2026-11-30T09:55:03.750Z",
+      "receiver_queued": "2026-11-30T09:55:03.671Z",
+      "receiver_dispatched": "2026-11-30T09:55:03.849Z",
+      "receiver_harness_started": "2026-11-30T09:55:03.869Z",
+      "receiver_turn_finished": "2026-11-30T09:55:05.845Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:55:06.844Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:55:06.836Z",
+      "sender_turn_dispatched": "2026-11-30T09:55:07.599Z",
+      "sender_harness_started": "2026-11-30T09:55:08.696Z",
+      "sender_turn_finished": "2026-11-30T09:55:13.573Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 879,
+      "publish_to_durable_intake": 898,
+      "publish_to_queued": 1514,
+      "publish_to_harness_start": 1712,
+      "publish_to_turn_finished": 3688,
+      "publish_to_reply_relay_accepted": 4687,
+      "publish_to_reply_durable_at_sender": 4679,
+      "publish_to_sender_harness_start": 6539,
+      "full_round_trip": 11416
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "f59ab3e36afa",
+    "expected": "ACK-F59AB3E36AFA"
+  },
+  {
+    "idx": 5,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "e38e6535131c",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:55:17.968Z",
+      "relay_accepted": "2026-11-30T09:55:18.878Z",
+      "receiver_durable_receipt": "2026-11-30T09:55:18.870Z",
+      "receiver_classified": "2026-11-30T09:55:19.587Z",
+      "receiver_queued": "2026-11-30T09:55:19.507Z",
+      "receiver_dispatched": "2026-11-30T09:55:19.688Z",
+      "receiver_harness_started": "2026-11-30T09:55:19.711Z",
+      "receiver_turn_finished": "2026-11-30T09:55:21.119Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:55:22.510Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:55:22.495Z",
+      "sender_turn_dispatched": "2026-11-30T09:55:23.239Z",
+      "sender_harness_started": "2026-11-30T09:55:24.314Z",
+      "sender_turn_finished": "2026-11-30T09:55:27.583Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 910,
+      "publish_to_durable_intake": 902,
+      "publish_to_queued": 1539,
+      "publish_to_harness_start": 1743,
+      "publish_to_turn_finished": 3151,
+      "publish_to_reply_relay_accepted": 4542,
+      "publish_to_reply_durable_at_sender": 4527,
+      "publish_to_sender_harness_start": 6346,
+      "full_round_trip": 9615
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "f9730644a47e",
+    "expected": "ACK-F9730644A47E"
+  },
+  {
+    "idx": 6,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "b05ba48f7c8b",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:55:31.786Z",
+      "relay_accepted": "2026-11-30T09:55:32.667Z",
+      "receiver_durable_receipt": "2026-11-30T09:55:32.661Z",
+      "receiver_classified": "2026-11-30T09:55:33.376Z",
+      "receiver_queued": "2026-11-30T09:55:33.299Z",
+      "receiver_dispatched": "2026-11-30T09:55:33.471Z",
+      "receiver_harness_started": "2026-11-30T09:55:33.491Z",
+      "receiver_turn_finished": "2026-11-30T09:55:35.573Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:55:36.527Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:55:36.531Z",
+      "sender_turn_dispatched": "2026-11-30T09:55:37.286Z",
+      "sender_harness_started": "2026-11-30T09:55:38.371Z",
+      "sender_turn_finished": "2026-11-30T09:55:41.751Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 881,
+      "publish_to_durable_intake": 875,
+      "publish_to_queued": 1513,
+      "publish_to_harness_start": 1705,
+      "publish_to_turn_finished": 3787,
+      "publish_to_reply_relay_accepted": 4741,
+      "publish_to_reply_durable_at_sender": 4745,
+      "publish_to_sender_harness_start": 6585,
+      "full_round_trip": 9965
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "fd330b611623",
+    "expected": "ACK-FD330B611623"
+  },
+  {
+    "idx": 7,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "625ba6473cf5",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:55:47.327Z",
+      "relay_accepted": "2026-11-30T09:55:48.210Z",
+      "receiver_durable_receipt": "2026-11-30T09:55:48.208Z",
+      "receiver_classified": "2026-11-30T09:55:48.932Z",
+      "receiver_queued": "2026-11-30T09:55:48.853Z",
+      "receiver_dispatched": "2026-11-30T09:55:49.031Z",
+      "receiver_harness_started": "2026-11-30T09:55:49.056Z",
+      "receiver_turn_finished": "2026-11-30T09:55:50.853Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:55:52.012Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:55:52.001Z",
+      "sender_turn_dispatched": "2026-11-30T09:55:52.764Z",
+      "sender_harness_started": "2026-11-30T09:55:53.780Z",
+      "sender_turn_finished": "2026-11-30T09:55:56.785Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 883,
+      "publish_to_durable_intake": 881,
+      "publish_to_queued": 1526,
+      "publish_to_harness_start": 1729,
+      "publish_to_turn_finished": 3526,
+      "publish_to_reply_relay_accepted": 4685,
+      "publish_to_reply_durable_at_sender": 4674,
+      "publish_to_sender_harness_start": 6453,
+      "full_round_trip": 9458
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "8d287f7c39d7",
+    "expected": "ACK-8D287F7C39D7"
+  },
+  {
+    "idx": 8,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "d3d9d249ebb5",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:56:01.911Z",
+      "relay_accepted": "2026-11-30T09:56:02.845Z",
+      "receiver_durable_receipt": "2026-11-30T09:56:02.844Z",
+      "receiver_classified": "2026-11-30T09:56:03.574Z",
+      "receiver_queued": "2026-11-30T09:56:03.493Z",
+      "receiver_dispatched": "2026-11-30T09:56:03.678Z",
+      "receiver_harness_started": "2026-11-30T09:56:03.729Z",
+      "receiver_turn_finished": "2026-11-30T09:56:05.309Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:56:06.488Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:56:06.484Z",
+      "sender_turn_dispatched": "2026-11-30T09:56:07.256Z",
+      "sender_harness_started": "2026-11-30T09:56:08.388Z",
+      "sender_turn_finished": "2026-11-30T09:56:11.382Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 934,
+      "publish_to_durable_intake": 933,
+      "publish_to_queued": 1582,
+      "publish_to_harness_start": 1818,
+      "publish_to_turn_finished": 3398,
+      "publish_to_reply_relay_accepted": 4577,
+      "publish_to_reply_durable_at_sender": 4573,
+      "publish_to_sender_harness_start": 6477,
+      "full_round_trip": 9471
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "a47c6e57e38b",
+    "expected": "ACK-A47C6E57E38B"
+  },
+  {
+    "idx": 9,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "7bde19dcc4f5",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:56:15.657Z",
+      "relay_accepted": "2026-11-30T09:56:16.545Z",
+      "receiver_durable_receipt": "2026-11-30T09:56:16.539Z",
+      "receiver_classified": "2026-11-30T09:56:17.273Z",
+      "receiver_queued": "2026-11-30T09:56:17.192Z",
+      "receiver_dispatched": "2026-11-30T09:56:17.412Z",
+      "receiver_harness_started": "2026-11-30T09:56:17.439Z",
+      "receiver_turn_finished": "2026-11-30T09:56:19.585Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:56:20.559Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:56:20.553Z",
+      "sender_turn_dispatched": "2026-11-30T09:56:21.325Z",
+      "sender_harness_started": "2026-11-30T09:56:22.321Z",
+      "sender_turn_finished": "2026-11-30T09:56:25.846Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 888,
+      "publish_to_durable_intake": 882,
+      "publish_to_queued": 1535,
+      "publish_to_harness_start": 1782,
+      "publish_to_turn_finished": 3928,
+      "publish_to_reply_relay_accepted": 4902,
+      "publish_to_reply_durable_at_sender": 4896,
+      "publish_to_sender_harness_start": 6664,
+      "full_round_trip": 10189
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "5dcc157f5230",
+    "expected": "ACK-5DCC157F5230"
+  },
+  {
+    "idx": 10,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "5e593ef1be4a",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:56:30.464Z",
+      "relay_accepted": "2026-11-30T09:56:31.355Z",
+      "receiver_durable_receipt": "2026-11-30T09:56:31.348Z",
+      "receiver_classified": "2026-11-30T09:56:32.078Z",
+      "receiver_queued": "2026-11-30T09:56:31.986Z",
+      "receiver_dispatched": "2026-11-30T09:56:32.161Z",
+      "receiver_harness_started": "2026-11-30T09:56:32.182Z",
+      "receiver_turn_finished": "2026-11-30T09:56:33.953Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:56:34.928Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:56:34.918Z",
+      "sender_turn_dispatched": "2026-11-30T09:56:35.683Z",
+      "sender_harness_started": "2026-11-30T09:56:36.691Z",
+      "sender_turn_finished": "2026-11-30T09:56:40.182Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 891,
+      "publish_to_durable_intake": 884,
+      "publish_to_queued": 1522,
+      "publish_to_harness_start": 1718,
+      "publish_to_turn_finished": 3489,
+      "publish_to_reply_relay_accepted": 4464,
+      "publish_to_reply_durable_at_sender": 4454,
+      "publish_to_sender_harness_start": 6227,
+      "full_round_trip": 9718
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "85008fd989d9",
+    "expected": "ACK-85008FD989D9"
+  },
+  {
+    "idx": 11,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "476814d55ed0",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:56:44.427Z",
+      "relay_accepted": "2026-11-30T09:56:45.341Z",
+      "receiver_durable_receipt": "2026-11-30T09:56:45.336Z",
+      "receiver_classified": "2026-11-30T09:56:46.059Z",
+      "receiver_queued": "2026-11-30T09:56:45.977Z",
+      "receiver_dispatched": "2026-11-30T09:56:46.168Z",
+      "receiver_harness_started": "2026-11-30T09:56:46.187Z",
+      "receiver_turn_finished": "2026-11-30T09:56:48.493Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:56:49.448Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:56:49.440Z",
+      "sender_turn_dispatched": "2026-11-30T09:56:50.230Z",
+      "sender_harness_started": "2026-11-30T09:56:51.318Z",
+      "sender_turn_finished": "2026-11-30T09:56:54.478Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 914,
+      "publish_to_durable_intake": 909,
+      "publish_to_queued": 1550,
+      "publish_to_harness_start": 1760,
+      "publish_to_turn_finished": 4066,
+      "publish_to_reply_relay_accepted": 5021,
+      "publish_to_reply_durable_at_sender": 5013,
+      "publish_to_sender_harness_start": 6891,
+      "full_round_trip": 10051
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "6f7fab74ded3",
+    "expected": "ACK-6F7FAB74DED3"
+  },
+  {
+    "idx": 12,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "5839147d103d",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:56:59.001Z",
+      "relay_accepted": "2026-11-30T09:57:00.058Z",
+      "receiver_durable_receipt": "2026-11-30T09:57:00.055Z",
+      "receiver_classified": "2026-11-30T09:57:00.828Z",
+      "receiver_queued": "2026-11-30T09:57:00.743Z",
+      "receiver_dispatched": "2026-11-30T09:57:00.971Z",
+      "receiver_harness_started": "2026-11-30T09:57:00.995Z",
+      "receiver_turn_finished": "2026-11-30T09:57:03.026Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:57:04.002Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:57:03.994Z",
+      "sender_turn_dispatched": "2026-11-30T09:57:04.765Z",
+      "sender_harness_started": "2026-11-30T09:57:05.849Z",
+      "sender_turn_finished": "2026-11-30T09:57:09.244Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 1057,
+      "publish_to_durable_intake": 1054,
+      "publish_to_queued": 1742,
+      "publish_to_harness_start": 1994,
+      "publish_to_turn_finished": 4025,
+      "publish_to_reply_relay_accepted": 5001,
+      "publish_to_reply_durable_at_sender": 4993,
+      "publish_to_sender_harness_start": 6848,
+      "full_round_trip": 10243
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "7c506c515c25",
+    "expected": "ACK-7C506C515C25"
+  },
+  {
+    "idx": 13,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "2c5795dbd4eb",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:57:13.656Z",
+      "relay_accepted": "2026-11-30T09:57:14.576Z",
+      "receiver_durable_receipt": "2026-11-30T09:57:14.571Z",
+      "receiver_classified": "2026-11-30T09:57:15.303Z",
+      "receiver_queued": "2026-11-30T09:57:15.208Z",
+      "receiver_dispatched": "2026-11-30T09:57:15.395Z",
+      "receiver_harness_started": "2026-11-30T09:57:15.416Z",
+      "receiver_turn_finished": "2026-11-30T09:57:16.988Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:57:18.230Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:57:18.222Z",
+      "sender_turn_dispatched": "2026-11-30T09:57:19.004Z",
+      "sender_harness_started": "2026-11-30T09:57:19.994Z",
+      "sender_turn_finished": "2026-11-30T09:57:23.880Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 920,
+      "publish_to_durable_intake": 915,
+      "publish_to_queued": 1552,
+      "publish_to_harness_start": 1760,
+      "publish_to_turn_finished": 3332,
+      "publish_to_reply_relay_accepted": 4574,
+      "publish_to_reply_durable_at_sender": 4566,
+      "publish_to_sender_harness_start": 6338,
+      "full_round_trip": 10224
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "152c89e3d410",
+    "expected": "ACK-152C89E3D410"
+  },
+  {
+    "idx": 14,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "ef1943516416",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:57:28.342Z",
+      "relay_accepted": "2026-11-30T09:57:29.285Z",
+      "receiver_durable_receipt": "2026-11-30T09:57:29.279Z",
+      "receiver_classified": "2026-11-30T09:57:30.025Z",
+      "receiver_queued": "2026-11-30T09:57:29.944Z",
+      "receiver_dispatched": "2026-11-30T09:57:30.140Z",
+      "receiver_harness_started": "2026-11-30T09:57:30.162Z",
+      "receiver_turn_finished": "2026-11-30T09:57:32.152Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:57:33.181Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:57:33.174Z",
+      "sender_turn_dispatched": "2026-11-30T09:57:33.962Z",
+      "sender_harness_started": "2026-11-30T09:57:34.958Z",
+      "sender_turn_finished": "2026-11-30T09:57:38.184Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 943,
+      "publish_to_durable_intake": 937,
+      "publish_to_queued": 1602,
+      "publish_to_harness_start": 1820,
+      "publish_to_turn_finished": 3810,
+      "publish_to_reply_relay_accepted": 4839,
+      "publish_to_reply_durable_at_sender": 4832,
+      "publish_to_sender_harness_start": 6616,
+      "full_round_trip": 9842
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "146e28f75449",
+    "expected": "ACK-146E28F75449"
+  },
+  {
+    "idx": 15,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "63bcc94e6ef9",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:57:42.257Z",
+      "relay_accepted": "2026-11-30T09:57:43.207Z",
+      "receiver_durable_receipt": "2026-11-30T09:57:43.211Z",
+      "receiver_classified": "2026-11-30T09:57:43.954Z",
+      "receiver_queued": "2026-11-30T09:57:43.851Z",
+      "receiver_dispatched": "2026-11-30T09:57:44.049Z",
+      "receiver_harness_started": "2026-11-30T09:57:44.068Z",
+      "receiver_turn_finished": "2026-11-30T09:57:45.612Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:57:46.802Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:57:46.815Z",
+      "sender_turn_dispatched": "2026-11-30T09:57:47.596Z",
+      "sender_harness_started": "2026-11-30T09:57:48.768Z",
+      "sender_turn_finished": "2026-11-30T09:57:52.180Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 950,
+      "publish_to_durable_intake": 954,
+      "publish_to_queued": 1594,
+      "publish_to_harness_start": 1811,
+      "publish_to_turn_finished": 3355,
+      "publish_to_reply_relay_accepted": 4545,
+      "publish_to_reply_durable_at_sender": 4558,
+      "publish_to_sender_harness_start": 6511,
+      "full_round_trip": 9923
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "e0ad23a24419",
+    "expected": "ACK-E0AD23A24419"
+  },
+  {
+    "idx": 16,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "91379d0e8a43",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:57:56.322Z",
+      "relay_accepted": "2026-11-30T09:57:57.283Z",
+      "receiver_durable_receipt": "2026-11-30T09:57:57.265Z",
+      "receiver_classified": "2026-11-30T09:57:58.005Z",
+      "receiver_queued": "2026-11-30T09:57:57.909Z",
+      "receiver_dispatched": "2026-11-30T09:57:58.115Z",
+      "receiver_harness_started": "2026-11-30T09:57:58.135Z",
+      "receiver_turn_finished": "2026-11-30T09:57:59.518Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:58:00.906Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:58:00.895Z",
+      "sender_turn_dispatched": "2026-11-30T09:58:01.690Z",
+      "sender_harness_started": "2026-11-30T09:58:02.833Z",
+      "sender_turn_finished": "2026-11-30T09:58:05.884Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 961,
+      "publish_to_durable_intake": 943,
+      "publish_to_queued": 1587,
+      "publish_to_harness_start": 1813,
+      "publish_to_turn_finished": 3196,
+      "publish_to_reply_relay_accepted": 4584,
+      "publish_to_reply_durable_at_sender": 4573,
+      "publish_to_sender_harness_start": 6511,
+      "full_round_trip": 9562
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "658fdbd89cbe",
+    "expected": "ACK-658FDBD89CBE"
+  },
+  {
+    "idx": 17,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "116a204c85ad",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:58:10.199Z",
+      "relay_accepted": "2026-11-30T09:58:11.151Z",
+      "receiver_durable_receipt": "2026-11-30T09:58:11.145Z",
+      "receiver_classified": "2026-11-30T09:58:11.894Z",
+      "receiver_queued": "2026-11-30T09:58:11.812Z",
+      "receiver_dispatched": "2026-11-30T09:58:12.019Z",
+      "receiver_harness_started": "2026-11-30T09:58:12.039Z",
+      "receiver_turn_finished": "2026-11-30T09:58:13.604Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:58:14.802Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:58:14.797Z",
+      "sender_turn_dispatched": "2026-11-30T09:58:15.566Z",
+      "sender_harness_started": "2026-11-30T09:58:16.645Z",
+      "sender_turn_finished": "2026-11-30T09:58:19.723Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 952,
+      "publish_to_durable_intake": 946,
+      "publish_to_queued": 1613,
+      "publish_to_harness_start": 1840,
+      "publish_to_turn_finished": 3405,
+      "publish_to_reply_relay_accepted": 4603,
+      "publish_to_reply_durable_at_sender": 4598,
+      "publish_to_sender_harness_start": 6446,
+      "full_round_trip": 9524
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "78ea6f4ad294",
+    "expected": "ACK-78EA6F4AD294"
+  },
+  {
+    "idx": 18,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "a13c939172ac",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:58:23.957Z",
+      "relay_accepted": "2026-11-30T09:58:24.885Z",
+      "receiver_durable_receipt": "2026-11-30T09:58:24.883Z",
+      "receiver_classified": "2026-11-30T09:58:25.603Z",
+      "receiver_queued": "2026-11-30T09:58:25.523Z",
+      "receiver_dispatched": "2026-11-30T09:58:25.730Z",
+      "receiver_harness_started": "2026-11-30T09:58:25.748Z",
+      "receiver_turn_finished": "2026-11-30T09:58:27.128Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:58:28.595Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:58:28.598Z",
+      "sender_turn_dispatched": "2026-11-30T09:58:29.409Z",
+      "sender_harness_started": "2026-11-30T09:58:30.486Z",
+      "sender_turn_finished": "2026-11-30T09:58:34.074Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 928,
+      "publish_to_durable_intake": 926,
+      "publish_to_queued": 1566,
+      "publish_to_harness_start": 1791,
+      "publish_to_turn_finished": 3171,
+      "publish_to_reply_relay_accepted": 4638,
+      "publish_to_reply_durable_at_sender": 4641,
+      "publish_to_sender_harness_start": 6529,
+      "full_round_trip": 10117
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "a5df2977a22b",
+    "expected": "ACK-A5DF2977A22B"
+  },
+  {
+    "idx": 19,
+    "direction": "claude->codex",
+    "cold": false,
+    "id": "54366f36245f",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:58:38.444Z",
+      "relay_accepted": "2026-11-30T09:58:39.346Z",
+      "receiver_durable_receipt": "2026-11-30T09:58:39.339Z",
+      "receiver_classified": "2026-11-30T09:58:40.070Z",
+      "receiver_queued": "2026-11-30T09:58:39.987Z",
+      "receiver_dispatched": "2026-11-30T09:58:40.175Z",
+      "receiver_harness_started": "2026-11-30T09:58:40.197Z",
+      "receiver_turn_finished": "2026-11-30T09:58:41.778Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:58:42.968Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:58:42.958Z",
+      "sender_turn_dispatched": "2026-11-30T09:58:43.745Z",
+      "sender_harness_started": "2026-11-30T09:58:44.871Z",
+      "sender_turn_finished": "2026-11-30T09:59:11.993Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 902,
+      "publish_to_durable_intake": 895,
+      "publish_to_queued": 1543,
+      "publish_to_harness_start": 1753,
+      "publish_to_turn_finished": 3334,
+      "publish_to_reply_relay_accepted": 4524,
+      "publish_to_reply_durable_at_sender": 4514,
+      "publish_to_sender_harness_start": 6427,
+      "full_round_trip": 33549
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "11eefaf84d5c",
+    "expected": "ACK-11EEFAF84D5C"
+  },
+  {
+    "idx": 0,
+    "direction": "codex->claude",
+    "cold": true,
+    "id": "9ebfc9d81835",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:59:21.785Z",
+      "relay_accepted": "2026-11-30T09:59:22.700Z",
+      "receiver_durable_receipt": "2026-11-30T09:59:22.696Z",
+      "receiver_classified": "2026-11-30T09:59:23.451Z",
+      "receiver_queued": "2026-11-30T09:59:23.368Z",
+      "receiver_dispatched": "2026-11-30T09:59:23.497Z",
+      "receiver_harness_started": "2026-11-30T09:59:24.565Z",
+      "receiver_turn_finished": "2026-11-30T09:59:27.191Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:59:28.132Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:59:28.127Z",
+      "sender_turn_dispatched": "2026-11-30T09:59:28.992Z",
+      "sender_harness_started": "2026-11-30T09:59:29.012Z",
+      "sender_turn_finished": "2026-11-30T09:59:31.166Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 915,
+      "publish_to_durable_intake": 911,
+      "publish_to_queued": 1583,
+      "publish_to_harness_start": 2780,
+      "publish_to_turn_finished": 5406,
+      "publish_to_reply_relay_accepted": 6347,
+      "publish_to_reply_durable_at_sender": 6342,
+      "publish_to_sender_harness_start": 7227,
+      "full_round_trip": 9381
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "a0b8dd52ae13",
+    "expected": "ACK-A0B8DD52AE13"
+  },
+  {
+    "idx": 1,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "b341d814ee6c",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:59:39.450Z",
+      "relay_accepted": "2026-11-30T09:59:40.401Z",
+      "receiver_durable_receipt": "2026-11-30T09:59:40.393Z",
+      "receiver_classified": "2026-11-30T09:59:41.157Z",
+      "receiver_queued": "2026-11-30T09:59:41.074Z",
+      "receiver_dispatched": "2026-11-30T09:59:41.196Z",
+      "receiver_harness_started": "2026-11-30T09:59:42.292Z",
+      "receiver_turn_finished": "2026-11-30T09:59:44.857Z",
+      "receiver_reply_relay_accepted": "2026-11-30T09:59:45.813Z",
+      "sender_reply_durable_receipt": "2026-11-30T09:59:45.810Z",
+      "sender_turn_dispatched": "2026-11-30T09:59:46.655Z",
+      "sender_harness_started": "2026-11-30T09:59:46.677Z",
+      "sender_turn_finished": "2026-11-30T09:59:48.462Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 951,
+      "publish_to_durable_intake": 943,
+      "publish_to_queued": 1624,
+      "publish_to_harness_start": 2842,
+      "publish_to_turn_finished": 5407,
+      "publish_to_reply_relay_accepted": 6363,
+      "publish_to_reply_durable_at_sender": 6360,
+      "publish_to_sender_harness_start": 7227,
+      "full_round_trip": 9012
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "b46c71656e08",
+    "expected": "ACK-B46C71656E08"
+  },
+  {
+    "idx": 2,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "6d67065498c9",
+    "raw": {
+      "publish_attempted": "2026-11-30T09:59:55.946Z",
+      "relay_accepted": "2026-11-30T09:59:56.900Z",
+      "receiver_durable_receipt": "2026-11-30T09:59:56.893Z",
+      "receiver_classified": "2026-11-30T09:59:57.670Z",
+      "receiver_queued": "2026-11-30T09:59:57.584Z",
+      "receiver_dispatched": "2026-11-30T09:59:57.702Z",
+      "receiver_harness_started": "2026-11-30T09:59:58.798Z",
+      "receiver_turn_finished": "2026-11-30T10:00:03.038Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:00:04.037Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:00:04.031Z",
+      "sender_turn_dispatched": "2026-11-30T10:00:04.893Z",
+      "sender_harness_started": "2026-11-30T10:00:04.915Z",
+      "sender_turn_finished": "2026-11-30T10:00:06.748Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 954,
+      "publish_to_durable_intake": 947,
+      "publish_to_queued": 1638,
+      "publish_to_harness_start": 2852,
+      "publish_to_turn_finished": 7092,
+      "publish_to_reply_relay_accepted": 8091,
+      "publish_to_reply_durable_at_sender": 8085,
+      "publish_to_sender_harness_start": 8969,
+      "full_round_trip": 10802
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "f392855dcee1",
+    "expected": "ACK-F392855DCEE1"
+  },
+  {
+    "idx": 3,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "a76f5358994f",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:00:14.644Z",
+      "relay_accepted": "2026-11-30T10:00:15.691Z",
+      "receiver_durable_receipt": "2026-11-30T10:00:15.684Z",
+      "receiver_classified": "2026-11-30T10:00:16.449Z",
+      "receiver_queued": "2026-11-30T10:00:16.364Z",
+      "receiver_dispatched": "2026-11-30T10:00:16.480Z",
+      "receiver_harness_started": "2026-11-30T10:00:17.502Z",
+      "receiver_turn_finished": "2026-11-30T10:00:20.400Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:00:21.363Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:00:21.360Z",
+      "sender_turn_dispatched": "2026-11-30T10:00:22.221Z",
+      "sender_harness_started": "2026-11-30T10:00:22.239Z",
+      "sender_turn_finished": "2026-11-30T10:00:24.012Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 1047,
+      "publish_to_durable_intake": 1040,
+      "publish_to_queued": 1720,
+      "publish_to_harness_start": 2858,
+      "publish_to_turn_finished": 5756,
+      "publish_to_reply_relay_accepted": 6719,
+      "publish_to_reply_durable_at_sender": 6716,
+      "publish_to_sender_harness_start": 7595,
+      "full_round_trip": 9368
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "f7b0650b5a02",
+    "expected": "ACK-F7B0650B5A02"
+  },
+  {
+    "idx": 4,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "9b5d640e257f",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:00:31.947Z",
+      "relay_accepted": "2026-11-30T10:00:32.825Z",
+      "receiver_durable_receipt": "2026-11-30T10:00:32.817Z",
+      "receiver_classified": "2026-11-30T10:00:33.572Z",
+      "receiver_queued": "2026-11-30T10:00:33.487Z",
+      "receiver_dispatched": "2026-11-30T10:00:33.604Z",
+      "receiver_harness_started": "2026-11-30T10:00:34.691Z",
+      "receiver_turn_finished": "2026-11-30T10:00:38.330Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:00:39.368Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:00:39.366Z",
+      "sender_turn_dispatched": "2026-11-30T10:00:40.233Z",
+      "sender_harness_started": "2026-11-30T10:00:40.261Z",
+      "sender_turn_finished": "2026-11-30T10:00:42.180Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 878,
+      "publish_to_durable_intake": 870,
+      "publish_to_queued": 1540,
+      "publish_to_harness_start": 2744,
+      "publish_to_turn_finished": 6383,
+      "publish_to_reply_relay_accepted": 7421,
+      "publish_to_reply_durable_at_sender": 7419,
+      "publish_to_sender_harness_start": 8314,
+      "full_round_trip": 10233
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "51c3e5f86e12",
+    "expected": "ACK-51C3E5F86E12"
+  },
+  {
+    "idx": 5,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "368fe0e2e815",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:00:49.559Z",
+      "relay_accepted": "2026-11-30T10:00:50.452Z",
+      "receiver_durable_receipt": "2026-11-30T10:00:50.447Z",
+      "receiver_classified": "2026-11-30T10:00:51.197Z",
+      "receiver_queued": "2026-11-30T10:00:51.111Z",
+      "receiver_dispatched": "2026-11-30T10:00:51.229Z",
+      "receiver_harness_started": "2026-11-30T10:00:52.424Z",
+      "receiver_turn_finished": "2026-11-30T10:00:55.429Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:00:56.475Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:00:56.458Z",
+      "sender_turn_dispatched": "2026-11-30T10:00:57.298Z",
+      "sender_harness_started": "2026-11-30T10:00:57.319Z",
+      "sender_turn_finished": "2026-11-30T10:00:59.165Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 893,
+      "publish_to_durable_intake": 888,
+      "publish_to_queued": 1552,
+      "publish_to_harness_start": 2865,
+      "publish_to_turn_finished": 5870,
+      "publish_to_reply_relay_accepted": 6916,
+      "publish_to_reply_durable_at_sender": 6899,
+      "publish_to_sender_harness_start": 7760,
+      "full_round_trip": 9606
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "d86fff587e2f",
+    "expected": "ACK-D86FFF587E2F"
+  },
+  {
+    "idx": 6,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "4ec78cd64f7f",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:01:06.380Z",
+      "relay_accepted": "2026-11-30T10:01:07.384Z",
+      "receiver_durable_receipt": "2026-11-30T10:01:07.383Z",
+      "receiver_classified": "2026-11-30T10:01:08.149Z",
+      "receiver_queued": "2026-11-30T10:01:08.066Z",
+      "receiver_dispatched": "2026-11-30T10:01:08.194Z",
+      "receiver_harness_started": "2026-11-30T10:01:09.290Z",
+      "receiver_turn_finished": "2026-11-30T10:01:12.209Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:01:13.161Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:01:13.160Z",
+      "sender_turn_dispatched": "2026-11-30T10:01:14.047Z",
+      "sender_harness_started": "2026-11-30T10:01:14.066Z",
+      "sender_turn_finished": "2026-11-30T10:01:15.875Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 1004,
+      "publish_to_durable_intake": 1003,
+      "publish_to_queued": 1686,
+      "publish_to_harness_start": 2910,
+      "publish_to_turn_finished": 5829,
+      "publish_to_reply_relay_accepted": 6781,
+      "publish_to_reply_durable_at_sender": 6780,
+      "publish_to_sender_harness_start": 7686,
+      "full_round_trip": 9495
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "dc19701e27d8",
+    "expected": "ACK-DC19701E27D8"
+  },
+  {
+    "idx": 7,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "bc884971294b",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:01:22.384Z",
+      "relay_accepted": "2026-11-30T10:01:23.297Z",
+      "receiver_durable_receipt": "2026-11-30T10:01:23.289Z",
+      "receiver_classified": "2026-11-30T10:01:24.031Z",
+      "receiver_queued": "2026-11-30T10:01:23.947Z",
+      "receiver_dispatched": "2026-11-30T10:01:24.077Z",
+      "receiver_harness_started": "2026-11-30T10:01:25.227Z",
+      "receiver_turn_finished": "2026-11-30T10:01:28.968Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:01:29.922Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:01:29.918Z",
+      "sender_turn_dispatched": "2026-11-30T10:01:30.771Z",
+      "sender_harness_started": "2026-11-30T10:01:30.793Z",
+      "sender_turn_finished": "2026-11-30T10:01:32.557Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 913,
+      "publish_to_durable_intake": 905,
+      "publish_to_queued": 1563,
+      "publish_to_harness_start": 2843,
+      "publish_to_turn_finished": 6584,
+      "publish_to_reply_relay_accepted": 7538,
+      "publish_to_reply_durable_at_sender": 7534,
+      "publish_to_sender_harness_start": 8409,
+      "full_round_trip": 10173
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "a75b3c13ebed",
+    "expected": "ACK-A75B3C13EBED"
+  },
+  {
+    "idx": 8,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "00b346248d26",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:01:39.383Z",
+      "relay_accepted": "2026-11-30T10:01:40.656Z",
+      "receiver_durable_receipt": "2026-11-30T10:01:40.635Z",
+      "receiver_classified": "2026-11-30T10:01:41.666Z",
+      "receiver_queued": "2026-11-30T10:01:41.556Z",
+      "receiver_dispatched": "2026-11-30T10:01:41.705Z",
+      "receiver_harness_started": "2026-11-30T10:01:43.224Z",
+      "receiver_turn_finished": "2026-11-30T10:01:45.885Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:01:46.837Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:01:46.853Z",
+      "sender_turn_dispatched": "2026-11-30T10:01:47.766Z",
+      "sender_harness_started": "2026-11-30T10:01:47.786Z",
+      "sender_turn_finished": "2026-11-30T10:01:49.758Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 1273,
+      "publish_to_durable_intake": 1252,
+      "publish_to_queued": 2173,
+      "publish_to_harness_start": 3841,
+      "publish_to_turn_finished": 6502,
+      "publish_to_reply_relay_accepted": 7454,
+      "publish_to_reply_durable_at_sender": 7470,
+      "publish_to_sender_harness_start": 8403,
+      "full_round_trip": 10375
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "e128d3a9d6cf",
+    "expected": "ACK-E128D3A9D6CF"
+  },
+  {
+    "idx": 9,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "f6cc3515237b",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:01:56.969Z",
+      "relay_accepted": "2026-11-30T10:01:57.850Z",
+      "receiver_durable_receipt": "2026-11-30T10:01:57.846Z",
+      "receiver_classified": "2026-11-30T10:01:58.564Z",
+      "receiver_queued": "2026-11-30T10:01:58.478Z",
+      "receiver_dispatched": "2026-11-30T10:01:58.598Z",
+      "receiver_harness_started": "2026-11-30T10:01:59.731Z",
+      "receiver_turn_finished": "2026-11-30T10:02:02.527Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:02:03.548Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:02:03.543Z",
+      "sender_turn_dispatched": "2026-11-30T10:02:04.409Z",
+      "sender_harness_started": "2026-11-30T10:02:04.428Z",
+      "sender_turn_finished": "2026-11-30T10:02:06.138Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 881,
+      "publish_to_durable_intake": 877,
+      "publish_to_queued": 1509,
+      "publish_to_harness_start": 2762,
+      "publish_to_turn_finished": 5558,
+      "publish_to_reply_relay_accepted": 6579,
+      "publish_to_reply_durable_at_sender": 6574,
+      "publish_to_sender_harness_start": 7459,
+      "full_round_trip": 9169
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "3af4cc92c291",
+    "expected": "ACK-3AF4CC92C291"
+  },
+  {
+    "idx": 10,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "4f280b1ac710",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:02:14.277Z",
+      "relay_accepted": "2026-11-30T10:02:15.197Z",
+      "receiver_durable_receipt": "2026-11-30T10:02:15.192Z",
+      "receiver_classified": "2026-11-30T10:02:15.964Z",
+      "receiver_queued": "2026-11-30T10:02:15.880Z",
+      "receiver_dispatched": "2026-11-30T10:02:16.001Z",
+      "receiver_harness_started": "2026-11-30T10:02:17.172Z",
+      "receiver_turn_finished": "2026-11-30T10:02:20.431Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:02:21.400Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:02:21.392Z",
+      "sender_turn_dispatched": "2026-11-30T10:02:22.290Z",
+      "sender_harness_started": "2026-11-30T10:02:22.310Z",
+      "sender_turn_finished": "2026-11-30T10:02:24.369Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 920,
+      "publish_to_durable_intake": 915,
+      "publish_to_queued": 1603,
+      "publish_to_harness_start": 2895,
+      "publish_to_turn_finished": 6154,
+      "publish_to_reply_relay_accepted": 7123,
+      "publish_to_reply_durable_at_sender": 7115,
+      "publish_to_sender_harness_start": 8033,
+      "full_round_trip": 10092
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "03808fe7b12b",
+    "expected": "ACK-03808FE7B12B"
+  },
+  {
+    "idx": 11,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "8d8e71361c1a",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:02:32.419Z",
+      "relay_accepted": "2026-11-30T10:02:33.313Z",
+      "receiver_durable_receipt": "2026-11-30T10:02:33.304Z",
+      "receiver_classified": "2026-11-30T10:02:34.084Z",
+      "receiver_queued": "2026-11-30T10:02:34.000Z",
+      "receiver_dispatched": "2026-11-30T10:02:34.125Z",
+      "receiver_harness_started": "2026-11-30T10:02:35.305Z",
+      "receiver_turn_finished": "2026-11-30T10:02:39.102Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:02:40.091Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:02:40.083Z",
+      "sender_turn_dispatched": "2026-11-30T10:02:40.963Z",
+      "sender_harness_started": "2026-11-30T10:02:40.984Z",
+      "sender_turn_finished": "2026-11-30T10:02:42.925Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 894,
+      "publish_to_durable_intake": 885,
+      "publish_to_queued": 1581,
+      "publish_to_harness_start": 2886,
+      "publish_to_turn_finished": 6683,
+      "publish_to_reply_relay_accepted": 7672,
+      "publish_to_reply_durable_at_sender": 7664,
+      "publish_to_sender_harness_start": 8565,
+      "full_round_trip": 10506
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "f762c5fe7086",
+    "expected": "ACK-F762C5FE7086"
+  },
+  {
+    "idx": 12,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "dbbd94455e75",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:02:51.391Z",
+      "relay_accepted": "2026-11-30T10:02:52.354Z",
+      "receiver_durable_receipt": "2026-11-30T10:02:52.345Z",
+      "receiver_classified": "2026-11-30T10:02:53.114Z",
+      "receiver_queued": "2026-11-30T10:02:53.029Z",
+      "receiver_dispatched": "2026-11-30T10:02:53.160Z",
+      "receiver_harness_started": "2026-11-30T10:02:54.290Z",
+      "receiver_turn_finished": "2026-11-30T10:02:57.137Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:02:58.105Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:02:58.098Z",
+      "sender_turn_dispatched": "2026-11-30T10:02:58.996Z",
+      "sender_harness_started": "2026-11-30T10:02:59.015Z",
+      "sender_turn_finished": "2026-11-30T10:03:01.342Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 963,
+      "publish_to_durable_intake": 954,
+      "publish_to_queued": 1638,
+      "publish_to_harness_start": 2899,
+      "publish_to_turn_finished": 5746,
+      "publish_to_reply_relay_accepted": 6714,
+      "publish_to_reply_durable_at_sender": 6707,
+      "publish_to_sender_harness_start": 7624,
+      "full_round_trip": 9951
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "4eb3efaa2add",
+    "expected": "ACK-4EB3EFAA2ADD"
+  },
+  {
+    "idx": 13,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "de5c8768b680",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:03:08.788Z",
+      "relay_accepted": "2026-11-30T10:03:09.690Z",
+      "receiver_durable_receipt": "2026-11-30T10:03:09.683Z",
+      "receiver_classified": "2026-11-30T10:03:10.473Z",
+      "receiver_queued": "2026-11-30T10:03:10.389Z",
+      "receiver_dispatched": "2026-11-30T10:03:10.505Z",
+      "receiver_harness_started": "2026-11-30T10:03:11.620Z",
+      "receiver_turn_finished": "2026-11-30T10:03:14.336Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:03:15.332Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:03:15.321Z",
+      "sender_turn_dispatched": "2026-11-30T10:03:16.196Z",
+      "sender_harness_started": "2026-11-30T10:03:16.216Z",
+      "sender_turn_finished": "2026-11-30T10:03:18.441Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 902,
+      "publish_to_durable_intake": 895,
+      "publish_to_queued": 1601,
+      "publish_to_harness_start": 2832,
+      "publish_to_turn_finished": 5548,
+      "publish_to_reply_relay_accepted": 6544,
+      "publish_to_reply_durable_at_sender": 6533,
+      "publish_to_sender_harness_start": 7428,
+      "full_round_trip": 9653
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "215edfecc3a2",
+    "expected": "ACK-215EDFECC3A2"
+  },
+  {
+    "idx": 14,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "0d6bf19f98c1",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:03:27.593Z",
+      "relay_accepted": "2026-11-30T10:03:28.519Z",
+      "receiver_durable_receipt": "2026-11-30T10:03:28.513Z",
+      "receiver_classified": "2026-11-30T10:03:29.276Z",
+      "receiver_queued": "2026-11-30T10:03:29.174Z",
+      "receiver_dispatched": "2026-11-30T10:03:29.289Z",
+      "receiver_harness_started": "2026-11-30T10:03:30.464Z",
+      "receiver_turn_finished": "2026-11-30T10:03:34.451Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:03:35.444Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:03:35.434Z",
+      "sender_turn_dispatched": "2026-11-30T10:03:36.279Z",
+      "sender_harness_started": "2026-11-30T10:03:36.299Z",
+      "sender_turn_finished": "2026-11-30T10:03:38.671Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 926,
+      "publish_to_durable_intake": 920,
+      "publish_to_queued": 1581,
+      "publish_to_harness_start": 2871,
+      "publish_to_turn_finished": 6858,
+      "publish_to_reply_relay_accepted": 7851,
+      "publish_to_reply_durable_at_sender": 7841,
+      "publish_to_sender_harness_start": 8706,
+      "full_round_trip": 11078
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "leased",
+      "classified",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "a759bb13a8ba",
+    "expected": "ACK-A759BB13A8BA"
+  },
+  {
+    "idx": 15,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "f016ae4f7db4",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:03:47.205Z",
+      "relay_accepted": "2026-11-30T10:03:48.126Z",
+      "receiver_durable_receipt": "2026-11-30T10:03:48.117Z",
+      "receiver_classified": "2026-11-30T10:03:48.867Z",
+      "receiver_queued": "2026-11-30T10:03:48.781Z",
+      "receiver_dispatched": "2026-11-30T10:03:48.915Z",
+      "receiver_harness_started": "2026-11-30T10:03:50.014Z",
+      "receiver_turn_finished": "2026-11-30T10:03:52.615Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:03:53.565Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:03:53.562Z",
+      "sender_turn_dispatched": "2026-11-30T10:03:54.460Z",
+      "sender_harness_started": "2026-11-30T10:03:54.479Z",
+      "sender_turn_finished": "2026-11-30T10:03:57.167Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 921,
+      "publish_to_durable_intake": 912,
+      "publish_to_queued": 1576,
+      "publish_to_harness_start": 2809,
+      "publish_to_turn_finished": 5410,
+      "publish_to_reply_relay_accepted": 6360,
+      "publish_to_reply_durable_at_sender": 6357,
+      "publish_to_sender_harness_start": 7274,
+      "full_round_trip": 9962
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "afc73c18128a",
+    "expected": "ACK-AFC73C18128A"
+  },
+  {
+    "idx": 16,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "1093afda2843",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:04:05.829Z",
+      "relay_accepted": "2026-11-30T10:04:06.741Z",
+      "receiver_durable_receipt": "2026-11-30T10:04:06.751Z",
+      "receiver_classified": "2026-11-30T10:04:07.508Z",
+      "receiver_queued": "2026-11-30T10:04:07.425Z",
+      "receiver_dispatched": "2026-11-30T10:04:07.539Z",
+      "receiver_harness_started": "2026-11-30T10:04:08.626Z",
+      "receiver_turn_finished": "2026-11-30T10:04:11.366Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:04:12.394Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:04:12.384Z",
+      "sender_turn_dispatched": "2026-11-30T10:04:13.266Z",
+      "sender_harness_started": "2026-11-30T10:04:13.284Z",
+      "sender_turn_finished": "2026-11-30T10:04:15.048Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 912,
+      "publish_to_durable_intake": 922,
+      "publish_to_queued": 1596,
+      "publish_to_harness_start": 2797,
+      "publish_to_turn_finished": 5537,
+      "publish_to_reply_relay_accepted": 6565,
+      "publish_to_reply_durable_at_sender": 6555,
+      "publish_to_sender_harness_start": 7455,
+      "full_round_trip": 9219
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "3edfec137831",
+    "expected": "ACK-3EDFEC137831"
+  },
+  {
+    "idx": 17,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "bd700adee2ea",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:04:23.316Z",
+      "relay_accepted": "2026-11-30T10:04:24.187Z",
+      "receiver_durable_receipt": "2026-11-30T10:04:24.176Z",
+      "receiver_classified": "2026-11-30T10:04:24.963Z",
+      "receiver_queued": "2026-11-30T10:04:24.877Z",
+      "receiver_dispatched": "2026-11-30T10:04:25.010Z",
+      "receiver_harness_started": "2026-11-30T10:04:26.147Z",
+      "receiver_turn_finished": "2026-11-30T10:04:28.675Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:04:29.632Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:04:29.633Z",
+      "sender_turn_dispatched": "2026-11-30T10:04:30.489Z",
+      "sender_harness_started": "2026-11-30T10:04:30.508Z",
+      "sender_turn_finished": "2026-11-30T10:04:32.240Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 871,
+      "publish_to_durable_intake": 860,
+      "publish_to_queued": 1561,
+      "publish_to_harness_start": 2831,
+      "publish_to_turn_finished": 5359,
+      "publish_to_reply_relay_accepted": 6316,
+      "publish_to_reply_durable_at_sender": 6317,
+      "publish_to_sender_harness_start": 7192,
+      "full_round_trip": 8924
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "fbfdc507d1ec",
+    "expected": "ACK-FBFDC507D1EC"
+  },
+  {
+    "idx": 18,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "f45be6ae37d4",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:04:39.940Z",
+      "relay_accepted": "2026-11-30T10:04:40.848Z",
+      "receiver_durable_receipt": "2026-11-30T10:04:40.845Z",
+      "receiver_classified": "2026-11-30T10:04:41.616Z",
+      "receiver_queued": "2026-11-30T10:04:41.526Z",
+      "receiver_dispatched": "2026-11-30T10:04:41.663Z",
+      "receiver_harness_started": "2026-11-30T10:04:42.776Z",
+      "receiver_turn_finished": "2026-11-30T10:04:45.812Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:04:46.776Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:04:46.773Z",
+      "sender_turn_dispatched": "2026-11-30T10:04:47.657Z",
+      "sender_harness_started": "2026-11-30T10:04:47.678Z",
+      "sender_turn_finished": "2026-11-30T10:04:49.478Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 908,
+      "publish_to_durable_intake": 905,
+      "publish_to_queued": 1586,
+      "publish_to_harness_start": 2836,
+      "publish_to_turn_finished": 5872,
+      "publish_to_reply_relay_accepted": 6836,
+      "publish_to_reply_durable_at_sender": 6833,
+      "publish_to_sender_harness_start": 7738,
+      "full_round_trip": 9538
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "7794d5f01f94",
+    "expected": "ACK-7794D5F01F94"
+  },
+  {
+    "idx": 19,
+    "direction": "codex->claude",
+    "cold": false,
+    "id": "f2d64e78d921",
+    "raw": {
+      "publish_attempted": "2026-11-30T10:04:57.721Z",
+      "relay_accepted": "2026-11-30T10:04:58.646Z",
+      "receiver_durable_receipt": "2026-11-30T10:04:58.651Z",
+      "receiver_classified": "2026-11-30T10:04:59.428Z",
+      "receiver_queued": "2026-11-30T10:04:59.343Z",
+      "receiver_dispatched": "2026-11-30T10:04:59.465Z",
+      "receiver_harness_started": "2026-11-30T10:05:00.556Z",
+      "receiver_turn_finished": "2026-11-30T10:05:03.416Z",
+      "receiver_reply_relay_accepted": "2026-11-30T10:05:04.437Z",
+      "sender_reply_durable_receipt": "2026-11-30T10:05:04.439Z",
+      "sender_turn_dispatched": "2026-11-30T10:05:05.318Z",
+      "sender_harness_started": "2026-11-30T10:05:05.340Z",
+      "sender_turn_finished": "2026-11-30T10:05:07.415Z"
+    },
+    "ms": {
+      "publish_to_relay_accepted": 925,
+      "publish_to_durable_intake": 930,
+      "publish_to_queued": 1622,
+      "publish_to_harness_start": 2835,
+      "publish_to_turn_finished": 5695,
+      "publish_to_reply_relay_accepted": 6716,
+      "publish_to_reply_durable_at_sender": 6718,
+      "publish_to_sender_harness_start": 7619,
+      "full_round_trip": 9694
+    },
+    "checks": {
+      "receiverAnswered": true,
+      "replyCarriedAnswer": true,
+      "correlationIntact": true,
+      "originatorHarnessReadIt": true,
+      "exactlyOneReply": true
+    },
+    "outboundStages": [
+      "publish_attempted",
+      "relay_accepted",
+      "receipt_received",
+      "processing",
+      "reply_received",
+      "reply_read_by_harness"
+    ],
+    "receiverStages": [
+      "received",
+      "queued",
+      "classified",
+      "leased",
+      "dispatched",
+      "started",
+      "finished",
+      "reply_queued",
+      "replied"
+    ],
+    "challenge": "c2ea0d214bb1",
+    "expected": "ACK-C2EA0D214BB1"
+  }
+]

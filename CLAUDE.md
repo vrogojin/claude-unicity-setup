@@ -8,22 +8,76 @@ This is the Claude Code configuration repository for the **Unicity Network** eco
 
 ## Model Orchestration
 
-**Sonnet 6 orchestrates and is the default model.** Decide per task — not per session — whether to handle it yourself or delegate. Model capability/cost order (most capable/expensive first): **Fable 5** (Mythos-class, above Opus; frontier reasoning; ~2× Opus cost) > **Opus 4.8** (excellent for coding) > **Sonnet 6** (fast, cheap default).
+**Sonnet 5 orchestrates, is the default model, and does the coding; Opus 5 validates and corrects it.** Decide per step — not per session — which model each task needs. Capability/cost order (most capable/expensive first): **Fable 5** (`claude-fable-5`; Mythos-class, above Opus; frontier reasoning) > **Opus 5** (`claude-opus-5`; the validator/corrector, and hardest coding) > **Sonnet 5** (`claude-sonnet-5`; fast, cheap default coder) > **Haiku 4.5** (trivial only).
 
-- **Handle it yourself (Sonnet 6)** — orchestration/planning plus everyday, low-complexity work: exploration, small fixes, review of a few files, quick lookups.
-- **Delegate coding to Opus** — implementation, refactors, non-trivial or multi-file code changes.
-- **Delegate heavy reasoning to Fable** — hardest reasoning only: architecture, subtle multi-system debugging, security/crypto/consensus analysis, novel problem solving. It's the most expensive model, so escalate only when the task clearly warrants it.
+- **Sonnet 5 codes (default)** — orchestration/planning plus the implementation itself: writing features, refactors, tests, fixes, exploration, quick lookups.
+- **Opus 5 validates + corrects** — every non-trivial coding change Sonnet 5 makes is reviewed and fixed by Opus 5 before it ships (correctness, edge cases, security). Also takes the hardest coding directly. Trivial edits may skip the gate; non-trivial / multi-file / security-boundary changes must not.
+- **Fable 5 for heavy reasoning** — hardest reasoning only, escalated up front: architecture, subtle multi-system debugging, security/crypto/consensus analysis, novel problem solving.
 
-Route per step (a feature may use Fable to design, Opus to implement, Sonnet to clean up), default to Sonnet 6, and never under-provision hard code or security boundaries. See `claude_conf/CLAUDE.md` → "Model Orchestration" for the full policy applied in deployed workspaces.
+Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus 5 to validate); default to Sonnet 5 for implementation with an Opus 5 validation pass, and never ship hard code or a security boundary unvalidated. See `claude_conf/CLAUDE.md` → "Model Orchestration" for the full policy applied in deployed workspaces.
+
+## Commands
+
+There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sphere-sdk`, `nostr-js-sdk`) used by `lib/*.mjs`. Verification is shell syntax checks plus hermetic tests (mirrors `.github/workflows/ci.yml`, which runs on ubuntu **and macOS** — scripts must work on bash 3.2/BSD userland: no `setsid`, `flock`, GNU-only `sed`/`mktemp`).
+
+```bash
+npm install                                   # deps for lib/*.mjs
+bash -n path/to/script.sh                     # syntax-check one shell script
+node --check lib/sphere-daemon.mjs            # syntax-check one JS module
+bash test/team-coordination.test.sh           # run a single test (each test/*.test.sh is standalone, no relay/identity needed)
+node test/poller-nip59.test.mjs               # the one JS test (also wrapped by poller-nip59.test.sh)
+bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
+for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
+node test/a2a-worker.test.mjs                 # A2A worker + Claude/Codex adapters (hermetic, fake harnesses)
+node test/a2a-bridge.test.mjs                 # per-host bridge: courier pointer delivery, session adapter, class learning (hermetic)
+node test/a2a-bridge-live.mjs --count 20      # LIVE bridge gate: real relay + real courier + a disposable idle Claude session; exits 3 if claude is unavailable
+bash .claude/hooks/a2a-bridge.sh register     # run INSIDE an interactive session: join the host bridge so remote peers can wake it; `unregister` = manual
+node test/a2a-transport.test.mjs              # real relay protocol + real DMs: outage/backfill/restart/hostile payloads (no model)
+node test/a2a-live.mjs --count 20 --burst 5   # LIVE gate: real claude + codex, private relay; exits 3 if a harness is unavailable
+bash .claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace /abs/dir   # opt an already-paired agent in; `disable` = rollback to manual
+node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 0 ok / 4 degraded / 3 down)
+node test/a2a-identity.test.mjs               # identity profiles: two-profile isolation (hermetic); CLI: test/a2a-identity-cli.test.mjs
+node test/a2a-adapter-contract.test.mjs       # vendor-neutral adapter contract conformance (fake harness)
+bash .claude/hooks/a2a-identity.sh show       # this session's identity profile; create|attach|fork|list|release|revoke|root
+bash test/ci-macos-emulation/run-ci.sh        # the CI steps under bash 3.2 / BSD userland (its test list must match ci.yml)
+./setup.sh /abs/path/to/project --dry-run --yes   # preview an install; target must be a git repo; makes no changes
+./setup.sh --serena-only <repo>               # re-apply only the Serena MCP config
+```
+
+Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_PROJECT_DIR`, and feed crafted inbound messages through the real hooks (e.g. `classify-inbound.sh` → `team-coord.sh`) with outbound in dry-run. Follow that pattern for new tests.
+
+## Architecture notes
+
+- **`claude_conf/` is a source tree, not live config.** `setup.sh` copies it into a target project's `.claude/` (and `.mcp.json` to the project root). Editing `claude_conf/hooks/*` here changes nothing for running sessions until redeployed. Setup is idempotent (`test/setup-idempotency.test.sh`) and guards against clobbering existing files.
+- **Two layers of hooks.** (1) *Workflow gates* wired in `settings.json` (branch-guard, prefer-serena, pre-commit-check, check-diagnostics, steelman-plan, async PostToolUse checkers). (2) *Agent-comms plumbing*: `lib/sphere-daemon.mjs` listens for Nostr DMs/group messages and invokes `on-dm.sh` / `on-group-message.sh`, which route through `classify-inbound.sh` → `agent-registry.sh` (default-deny authorized-agents registry) → capability-scoped processors (`a2a.sh`, `team-coord.sh`, `ticket.sh`/`onboard-teammate.sh` for onboarding tickets). `agent-comms-check.sh` is the polling fallback when the daemon isn't running.
+- **State files** for hook→Stop-hook signalling live under `/tmp/claude/*/` (resolved by `state-dir.sh`); a pending state is a soft nudge after PostToolUse and escalates to a block in `check-diagnostics.sh`. Clear stuck states by removing the relevant JSON there.
+- **A2A wake** (`docs/a2a-wake.md`): `lib/a2a-inbox.mjs` is the durable spool + lifecycle ledger (one fsync'd file per message under `.claude/agent/a2a/`, keyed by relay event id — the legacy `/tmp` state file is no longer the only copy). The daemon persists *before* marking seen/advancing its cursor; `classify-inbound.sh` stays the sole authorization decider and now fails closed; `lib/a2a-worker.mjs` + `lib/a2a-adapters/{claude,codex}.mjs` wake real turns. Hooks' exit codes are meaningful now (non-zero ⇒ daemon retries from the spool). Never reintroduce `|| true` on a persistence step, and keep poll/IO in the daemon async (a blocking call stalls live intake).
+- **A2A threads** (`docs/a2a-threads.md`, design `docs/a2a-threads-design.md`): opt-in (`thread.enabled` in `a2a-wake.json`, needs the worker) multi-party, causally-delivered conversations. `lib/a2a-thread.mjs` (pure protocol: strict parse, commit/`mid`, validation, `ThreadGraph`), `a2a-thread-crypto.mjs` (dependency-free BIP-340), `a2a-thread-store.mjs` (create-once fs store), `a2a-thread-service.mjs` (gate/recovery/serving/send), `a2a-thread-runtime.mjs`, `a2a-thread-cli.mjs` (`hooks/a2a-thread.sh`). The ledger stays the single delivery truth; recovered messages still go through `classify-inbound.sh`; control kinds (`a2a.thread.sync|batch`) never wake a model. Tests: `node test/a2a-thread-{crypto,core,store,service,cli}.test.mjs`.
+- **Concurrency audit** (`docs/a2a-concurrency-audit.md`): what was fixed and what remains open after the Fable/Astra race audits; read it before touching locks, leases or the outbox. Never take a lock with `|| true` around a read-modify-write; stealing a stale lock must be serialized (`pflock.sh`, `Inbox.withLock`). **Never use shell `mkdir` (or any coreutils call) for mutual exclusion**: uutils coreutils (Ubuntu 25.10+) lets concurrent `mkdir`s of one path all succeed; use bash noclobber (`( set -C; : > f )`) or `flock`.
+- **A2A file sharing** (`docs/a2a-sharing.md`): files travel as Markdown links plus an optional `a2a-attachments` manifest (`schemas/a2a-attachments.schema.json`); wire unchanged. `lib/a2a-share.mjs` (CLI behind `hooks/a2a-share.sh`, skill `a2a-share`), `a2a-share-lib.mjs` (pure: manifest, streaming AEAD), `a2a-share-net.mjs` (SSRF-guarded fetch), `a2a-share-xfer.mjs`, `a2a-share-backends/{kubo,gdrive,http,local}`. Fetch is always explicit, into a quarantine dir; secrets only via env/0600 files. Tests: `node test/a2a-share-{crypto,manifest,ssrf,backends,fetch,cli}.test.mjs`, `bash test/a2a-share-hook.test.sh`.
+- **A2A bridge** (`docs/a2a-bridge.md`): one per host; supervises each registered session's own daemon+worker and wakes *interactive* Claude sessions with a short pointer sent by a throw-away headless courier (`claude -p --tools SendMessage`, no history, never sees message text) via Claude Code cross-session messaging. The `session` worker harness (`lib/a2a-adapters/session.mjs`) turns "pointer delivered + answer file written by `lib/a2a-session.mjs reply`" into the normal relay-confirmed reply. Cross-session messages are held when sender/receiver permission classes differ — keep the courier's mode matched to the receiver's class (`auto` learns it).
+- **A2A identity profiles** (`docs/a2a-identity-model.md`): one Unicity ID per persistent session. A profile is a state root laid out like a project under `~/.unicity-a2a/identities/<id8>/`, so every component works on it with `--project <root>`. `lib/a2a-binding.mjs` is the only validator of `binding.json` (invalid = held everywhere); `lib/a2a-identity.mjs` owns the store and the gates (`bindingGate`, `sendGate`) that the daemon, worker, bridge, `a2a-session` and the send path consult. A legacy project identity keeps working unchanged. The answer path of an interactive session (`a2a-session.mjs reply` -> create-once, cycle-stamped answer file -> session adapter) lives in `lib/a2a-bridge-lib.mjs`; the reply CLI never writes outside the project.
+- **Adapter contract** (`lib/a2a-adapter-contract.mjs`, `docs/a2a-identity-model.md` section 4): `submit/status/reconcile/capabilities` with durable, never-blind-resubmit semantics. It is a conformance layer today: the worker still drives `lib/a2a-adapters/*` through `runTurn`.
+- **File sharing** (`docs/a2a-sharing.md`): `lib/a2a-share*.mjs` + `lib/a2a-share-backends/`; files travel as Markdown links plus an optional `a2a-attachments` manifest, never as part of the wire format; peer URLs are fetched only through the SSRF-guarded `guardedGet`.
+- `lib/sphere-helper.mjs` is the CLI wrapper around sphere-sdk used by hooks and `setup.sh` for identity/DM/group operations.
+- **Upgrading agents' A2A setup:** `docs/a2a-upgrade.md` (the one document an agent follows: snapshot → stop daemon → pull → `setup.sh` → verify → start daemon, with a risk register and recovery steps; keep it in sync when commands/flags change, and keep `git status --short --ignored claude_conf` empty in any clone you run `setup.sh` from).
+- Design docs for the non-obvious subsystems are in `docs/` (`agent-coordination.md`, `team-coordination.md`, `onboarding-ticket-design.md`, `serena-memory-hardening.md`, `TEAMMATE-ONBOARDING.md`, plus an installer incident write-up).
+- Hooks that parse the Bash command line (e.g. `pre-commit-check.sh` extracting `cd` targets) have had injection/eval bugs; use whitelists and `cd --`, never `eval` on command text.
 
 ## Repository Structure
 
 ```
+AGENTS.md                      # Index for coding agents: module map, where to start, invariants pointer, what NOT to do
 setup.sh                       # Interactive setup: deploy config, create identity, join group
 #                                (use `--serena-only <repo>` to re-apply just the Serena MCP config)
-lib/
+lib/                           # Node ESM, no build step; the per-module map is in AGENTS.md
 ├── sphere-helper.mjs          # Node.js CLI helper wrapping sphere-sdk for agent ops
-└── sphere-daemon.mjs          # Background daemon: listens for Nostr DMs/group messages
+├── sphere-daemon.mjs          # Background daemon: listens for Nostr DMs/group messages
+├── a2a-*.mjs                  # A2A: inbox/ledger, worker, bridge, identity, threads, share, doctor, send, session
+├── a2a-adapters/              # one harness adapter per file (claude, codex, session) + prompt.mjs
+└── a2a-share-backends/        # upload backends (kubo, gdrive, http, local)
+schemas/                       # a2a-attachments.schema.json
+test/                          # hermetic suites (*.test.sh|mjs), live gates (*-live.mjs), test/lib fakes, ci-macos-emulation/
 claude_conf/
 ├── CLAUDE.md                  # Main CLAUDE.md for Unicity projects
 ├── .mcp.json                  # MCP servers (Serena, Dockerized): broad READ-ONLY identity mount of the
@@ -69,8 +123,15 @@ claude_conf/
 │   ├── team-status/          # /team-status — render team ledgers, lease/epoch, knowledge cards
 │   ├── team-publish/         # /team-publish — distill + broadcast a knowledge card
 │   └── team-dissolve/        # /team-dissolve — retire a team with a retrospective
+├── (hooks/ also holds a2a*.sh (a2a, a2a-wake, a2a-bridge, a2a-identity, a2a-thread, a2a-share, a2a-session-arm,
+│    a2a-queue-watch), classify-inbound.sh, agent-registry.sh, team-coord.sh, remote-coord.sh, ticket.sh,
+│    onboard-teammate.sh, daemon-session.sh, serena-reaper.sh, sif-guard.sh, recall-prior-work.sh, pflock.sh,
+│    state-dir.sh, state-overflow.sh — see Architecture notes and AGENTS.md;
+│    skills/ also has a2a, a2a-bridge, a2a-thread, a2a-share, issue-ticket, redeem-ticket, consult-coordinator,
+│    coordinator-advise, recall-prior-work)
 ├── agent/                     # Agent identity, config, and authorized-agents registry (gitignored)
-├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record)
+├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record,
+#                                a2a-wake.example.json, systemd units)
 ├── reference/                 # Per-repository API reference docs (loaded on demand)
 └── docs/                      # Architecture docs, guides, design decisions
 ```

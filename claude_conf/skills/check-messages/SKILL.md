@@ -42,9 +42,14 @@ On-demand skill to read and display messages from the UNICITY_DEV_AGENTS group a
 
 4. After displaying, mark all messages as read by updating the state file:
    ```bash
-   jq '.unread = false | .unread_count = 0 | .priority_count = 0 | .messages = [.messages[] | .read = true]' \
-     "$STATE_DIR/agent-messages.json" > "$STATE_DIR/agent-messages.json.tmp" \
-     && mv "$STATE_DIR/agent-messages.json.tmp" "$STATE_DIR/agent-messages.json"
+   # Take the SAME lock the intake hooks and the classifier use, re-read the file fresh under it, publish with tmp + rename.
+   # Never skip the lock: an unlocked rewrite erases messages the daemon appended meanwhile. On timeout do nothing and retry.
+   F="$STATE_DIR/agent-messages.json"
+   ( . "${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/pflock.sh" \
+     && _pflock "$F.lock" 5 \
+     && jq '.unread = false | .unread_count = 0 | .priority_count = 0 | .messages = [.messages[] | .read = true]' "$F" > "$F.tmp.$$" \
+     && mv "$F.tmp.$$" "$F" ) 9>"$F.lock" \
+     || { rm -f "$F.tmp.$$"; echo "mark-read FAILED (lock timeout?) - messages left unread; retry" >&2; }
    ```
 
 5. If there are no messages at all, report: "No messages. Agent inbox is empty."

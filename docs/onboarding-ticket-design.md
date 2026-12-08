@@ -181,7 +181,12 @@ ticket.sh issue --caps deck --ttl 7d \
 - **Shape.** `--scope` must parse as a **non-empty JSON object** within `$TK_SCOPE_MAX_BYTES`
   (default 4096, compacted). Anything else fails the *issue* loudly — nothing is signed,
   published or recorded — rather than persisting garbage a verifier would later have to guess
-  at. The cap matters because the v2 payload is published to a relay.
+  at. The cap counts **bytes** (not characters) and matters because the v2 payload is
+  published to a relay.
+- **Redeem does not carry it.** `scope` is verified and surfaced by `ticket.sh verify` only.
+  Redeeming a ticket authorizes the peer in the registry with `caps` alone; `scope` is never
+  written to the authorized-agents registry, so a consumer must re-read it from the verified
+  ticket on each use.
 
 The top-level key is the **consumer's** namespace (`"amc"` for Agentic Mission Control), which
 keeps two consumers' claims from colliding in one ticket and lets a consumer ignore a scope

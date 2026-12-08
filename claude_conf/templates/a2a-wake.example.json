@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "enabled": true,
+  "harness": "claude",
+  "workspace": "/abs/path/to/a/dedicated/workspace",
+  "session": "a2a-main",
+  "peers": [],
+  "receipts": true,
+  "timeoutSec": 600,
+  "maxDispatchAttempts": 3,
+  "maxReplyAttempts": 6,
+  "maxPerPeerPerMin": 60,
+  "claude": {
+    "model": null,
+    "permissionMode": "default",
+    "allowedTools": [],
+    "maxBudgetUsd": 2
+  },
+  "codex": {
+    "approvalPolicy": "on-request",
+    "sandbox": "workspace-write",
+    "pinnedVersion": "0.163.0"
+  },
+  "thread": {
+    "enabled": false,
+    "gapTimeoutSec": 120,
+    "catchUpSec": 3600,
+    "receiptWaitSec": 90,
+    "contextMessages": 8
+  }
+}

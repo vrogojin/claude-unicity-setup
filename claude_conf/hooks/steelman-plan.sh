@@ -17,7 +17,7 @@ if [ -f "$STATE_FILE" ]; then
   if [ "$(uname)" = "Darwin" ]; then
     FILE_AGE=$(( $(date +%s) - $(stat -f %m "$STATE_FILE") ))
   else
-    FILE_AGE=$(( $(date +%s) - $(stat -c %Y "$STATE_FILE") ))
+    FILE_AGE=$(( $(date +%s) - $(stat -c %Y "$STATE_FILE" 2>/dev/null || stat -f %m "$STATE_FILE") ))   # GNU stat, then BSD/macOS stat
   fi
 
   if [ "$FILE_AGE" -lt 600 ]; then

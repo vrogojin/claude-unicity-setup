@@ -148,9 +148,73 @@ Coordinator legitimacy is a **lease**, not a title:
   it cannot confirm.
 - **Epoch fencing** makes the old coordinator's late messages inert (a lower-epoch
   `task.award` / `coord.lease` / `task.cfp` / `team.snapshot` is ignored on ingest).
-- **Idempotency**: every message is deduplicated by its `id` (`seen.json`); `team.snapshot`
+- **Idempotency**: every message is deduplicated by `(sender transport key 16-hex, envelope id)` (`seen.json`), so a peer-chosen
+  id can never consume another sender's id; `team.snapshot`
   + Lamport clock provide anti-entropy for members that were offline. Per-stage deadlines
   convert loss into timeout, never a hang.
+
+
+### 5.1 Membership and failover (what is automatic, what is manual)
+
+- **Membership** is a set of key-derived npubs (`team.json` `.memberNpubs`), never envelope claims. Seeds: the creator / the
+  inviting coordinator. It grows only from the coordinator's own acts and announcements: `add-member`, `award` (the winner),
+  and the member list carried by `coord.lease` (heartbeat/claim), `task.award` and `team.snapshot`. A roster is adopted only
+  from the **current coordinator while its lease is unexpired**; a claimant or an expired holder cannot grow it (cap 200).
+  We ourselves are always a member.
+- **Legacy teams** (created before `memberNpubs`): `.members[].npub` (the old roster) and anyone a task is assigned to also
+  count as members, so results for tasks awarded before the upgrade are applied, not discarded. Nothing needs migrating.
+- **Bids**: a score must be a plain number in 0..1000000 (else the bid is rejected). `award` without `--winner-npub` picks the
+  best bid **among members only**; if only non-members bid it refuses. Awarding a non-member requires the explicit
+  `award --winner-npub <npub>` and then makes that peer a member (a coordinator decision, not a bid effect).
+- **Failover requirements.** A member can take over a dead coordinator without any manual snapshot **if** it received at least
+  one heartbeat/award/snapshot from the live coordinator (they now carry the roster) and the lease then expired; it must run
+  `claim-coord` -- taking over is a deliberate member action, not automatic. A claim from a
+  peer that is not yet a member is **held** and re-evaluated when the roster grows, not marked seen (rules below). The
+  new coordinator accepts results for awards of the old coordinator from the assignee if it knows it as a member. Still manual:
+  re-CFP of tasks whose award it cannot confirm, and re-inviting peers it never heard of.
+- **Roster adoption**: a roster is adopted only from the current coordinator while its lease is unexpired. An award from
+  a coordinator whose lease is **not currently valid** is not applied for a third party at all: no membership and no task mirror
+  (the assignee field would itself count as membership, so recording it would enrol the winner). Awards under a valid lease enrol
+  the winner and mirror the task; awards to ourselves are always recorded. The award must also pass the coordinator check.
+  Announced roster tokens must be canonical keys (lowercase `npub1...` or 64-hex); names and hex prefixes are dropped at adoption
+  (counts logged) for heartbeats/claims, awards (an award naming a non-key assignee is recorded but enrols nobody) AND snapshots;
+  existing members of legacy teams are untouched. Broadcasts (`team_emit`) go only to roster keys that are AUTHORIZED in our registry by exact key; if the
+  registry is unavailable (`agent-registry.sh registry-ok` exits 5, or the script is missing) nothing is sent and the call returns 3
+  (retry). One failing recipient is logged and does not fail a PURE broadcast (cfp, heartbeat, kb.publish, snapshot) while another
+  one received it. **Target-bearing verbs** (`task.award` -> the winner, `task.result_accept` / `task.result_reject` -> the result's
+  owner, carried as `payload.targetNpub`) must reach their target: if that send fails, is SIF-blocked, or the target is not an
+  authorized recipient, `emit` exits **4** even when others received it, so `/team-work` retries instead of stalling until the lease
+  expires. `reject-result` clears `assigneeNpub` (the task returns to `todo`) but records the owner in `rejectedOwnerNpub`, so re-running
+  `emit "$(reject-result ...)"` after a failed send builds the same envelope with the same `targetNpub` and keeps exiting 4 until the owner
+  is reached. `rejectedOwnerNpub` is only a post-reject fallback: it is honoured only while the task is in `todo`/`rejected`, and is cleared by a new award, a cfp, or a snapshot that assigns the task or moves it out of `todo`, so a stale former owner is never targeted later. A target that is OUR OWN key (given as npub or as 64-hex, compared in canonical hex form) needs no send and does not force exit 4.
+  `emit` exit codes: 0 delivered, 1 nothing delivered, 3 transport/registry unavailable (retry), 4 target not reached (retry).
+- **Registry read errors vs negative answers.** `agent-registry.sh get-authorized` selects and returns the entry from ONE registry
+  read and only returns an entry whose `status` is `authorized` (callers re-verify). A registry that cannot be READ at lookup time
+  (even right after a passing `registry-ok` probe) is distinct from "not authorized": `get-authorized` and `has-cap` exit 5
+  (`has-cap` prints `error`), `status --strict` exits 5 (plain `status` keeps printing `unknown`, exit 0). A broadcast then sends
+  nothing and returns 3; a held event is KEPT, never dropped, until the registry answers. `get-authorized` and `has-cap` read the file ONCE
+  into a snapshot and run the validity check and the lookup on that same copy (each jq status is checked), so a transient failure can never be
+  re-diagnosed by a later healthy read as "no"; an unreadable file, empty file, directory, broken symlink or invalid JSON is exit 5, while a
+  MISSING file is an empty registry (genuine miss, exit 1). `remote-coord.sh` `rc_resolve_target` aborts with status 5 (callers return 3: retry)
+  when `get-authorized` exits 5: nothing is resolved over the network and nothing is sent; only a genuine miss falls back to nametag resolution.
+- **Outbound content guard.** A team/remote-coord send is allowed only if the guard exits 0 AND its whole stdout is exactly one
+  JSON document: the output is slurped as a whole and must be exactly ONE object with `.decision == "pass"` and exactly one top-level `decision`
+  key (so `{} {"decision":"pass"}`, a trailing partial document, or a duplicate-key object blocks, while a clean pass whose `reasons` merely
+  mention the word decision is sent); anything else blocks. A missing guard script blocks only when SIF is enabled and required.
+- **Held events** (`held.json`): a `task.progress`, `task.result` or `coord.lease` from a sender that is not yet a member is held
+  with the sender's transport key. Bounds: 50 entries, **5 per sender** (a sender displaces only its own older entries for the per-sender cap; once the 50-entry total cap is full of
+  OTHER senders' entries, a new entry still evicts the oldest overall, so a flood from many senders can displace anyone's entries), 7 days
+  maximum age; drops are logged as counts only. A dissolved team neither holds nor replays. Replay uses the **same membership
+  predicate** as the hold check (coordinator, `memberNpubs`, legacy roster, task assignees, ourselves) and **re-checks our
+  registry first**: the sender's key must still be `authorized` with the capability its verb needs (`team-coordinate` for
+  progress/lease, `task-bid` for results); otherwise the entry is dropped (a registry that cannot answer keeps the entry for a later
+  attempt). A replayed result is applied only if the task is assigned to that sender (the normal reporter check), so no result is
+  applied from a never-awarded sender. Held entries of a sender denied later are discarded at the next replay, not at the moment of
+  the deny.
+- **Recipients**: broadcast verbs (`claim`, `kb.publish`, ...) go to the union of the key-derived member set and the legacy roster,
+  never to ourselves, **filtered to peers authorized in our own registry** (a roster key announced by a remote coordinator that we
+  have not authorized receives nothing; a registry that cannot answer means nothing is sent and the call fails, so it can be retried).
+  Member-to-coordinator verbs go to the coordinator, and an explicit `--to` is not filtered.
 
 ---
 
@@ -232,3 +296,7 @@ full command list.
 | `<memory>/team/<teamId>/` | durable team store (team.json, tasks.json, ledger.md, progress.md, knowledge/, seen.json, lamport) |
 | `$STATE_DIR/agent-team-events/<id>.json` | inbound team-event queue (drained by `/team-work`) |
 | `test/team-coordination.test.sh` | hermetic E2E proof (cfp→bid→award→result→accept, default-deny, epoch fence, dedup, member side, knowledge cards) |
+
+### Outbound guard output contract
+
+The egress guard must print exactly ONE line of compact JSON (as `sif-guard.sh` does with `jq -c`) whose `.decision` is `pass`. The captured line must also equal its own `jq -c` re-serialization: this rejects duplicate keys at any depth (jq keeps the last one), and pretty-printed or otherwise non-canonical (valid) output is blocked. Target comparisons in `team_emit` are made on canonical identity keys (npub vs hex), so a hex target matches the same peer listed as npub in the roster.

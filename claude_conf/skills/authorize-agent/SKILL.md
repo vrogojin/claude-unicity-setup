@@ -65,9 +65,10 @@ Run `bash "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-registry.sh" caps` for the li
    the name is wrong) — do NOT invent an entry; ask the caller for the exact npub.
    If it prints `ERR:unknown-capability:<x>`, re-prompt with valid capabilities.
    If it prints `ERR: '<name>' is ambiguous … possible impersonation`, the name is
-   claimed by more than one pubkey — **do not guess**. Run `/list-agents` to show the
+   shared by more than one entry (a verified teammate and a pending stranger count too;
+   the name never resolves to the "verified" one) — **do not guess**. Run `/list-agents` to show the
    competing pubkeys (one may be flagged `impersonationSuspect`), confirm with the caller
-   which pubkey is genuine (verify out-of-band), and authorize by that exact pubkey/npub.
+   which pubkey is genuine (verify out-of-band), and authorize BY THAT FULL PUBLIC KEY (64 hex) or npub.
 
 3. On success it echoes the updated entry. Confirm to the caller:
    ```

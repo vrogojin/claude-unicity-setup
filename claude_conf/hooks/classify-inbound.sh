@@ -21,7 +21,16 @@
 #
 # Idempotent: only messages with `.authz == null` are processed, and work items are
 # keyed by a deterministic content hash, so repeated runs never double-process.
-# Always exits 0 (never breaks a daemon hook).
+# EXIT CONTRACT (changed): exits non-zero if ANY message could not be durably classified (a work
+# item / quarantine record / queue event / ledger stage failed to write). Such a message is left
+# `.authz == null` — NOT stamped classified — so the next run retries it; the daemon-side hook
+# propagates the failure and keeps the spool record. It used to swallow every write failure and
+# stamp the message classified anyway, i.e. permanent silent loss.
+#
+# WAKE OWNERSHIP: when `.claude/agent/a2a-wake.json` has `enabled:true`, an authorized, SIF-clean,
+# capability-sufficient plain DM is recorded in the durable ledger as `queued` for the headless
+# A2A worker INSTEAD of a legacy work item — exactly ONE owner per inbox item, so an interactive
+# session running /process-agent-requests and the headless worker can never both consume it.
 set -uo pipefail
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
@@ -44,8 +53,39 @@ WORKITEMS_DIR="$STATE_DIR/agent-workitems"
 QUARANTINE_DIR="$STATE_DIR/agent-quarantine"
 DEFERRED_DIR="$STATE_DIR/agent-deferred"
 SIF_GUARD="$HOOK_DIR/sif-guard.sh"
-LOCK="$STATE_FILE.classify.lock"
+LOCK="$STATE_FILE.lock"   # the SAME lock on-dm.sh / on-group-message.sh take to append: two writers with different locks lose messages (stamp rewrite drops a concurrent append)
 mkdir -p "$WORKITEMS_DIR" "$QUARANTINE_DIR" 2>/dev/null || true
+
+# Durable lifecycle ledger (lib/a2a-inbox.mjs). Located next to the transport helper, exactly as
+# a2a.sh / team-coord.sh resolve it. Absent → ledger disabled and behavior is the legacy path.
+A2A_INBOX_CLI=""
+if type _tc_sphere_helper >/dev/null 2>&1; then
+  _h="$(_tc_sphere_helper 2>/dev/null)"
+  [ -n "$_h" ] && [ -f "$(dirname "$_h")/a2a-inbox.mjs" ] && A2A_INBOX_CLI="$(dirname "$_h")/a2a-inbox.mjs"
+fi
+A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json"
+A2A_WAKE_ON=0
+if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ] \
+   && [ "$(jq -r '.enabled // false' "$A2A_WAKE_CFG" 2>/dev/null)" = "true" ]; then A2A_WAKE_ON=1; fi
+
+# ledger_stage <msgid> <stage> [verdict-json]
+#   rc 0  = stamped, OR nothing to stamp (no id / no ledger / no spool record for this id — then
+#           LEDGER_ABSENT=1 so the wake branch can fall back to the legacy path)
+#   rc !0 = a real failure; the caller sets CLS_FAIL so the message is retried, never stamped.
+LEDGER_ABSENT=0
+ledger_stage() {
+  local mid="$1" st="$2" verdict="${3:-}" rc
+  LEDGER_ABSENT=0
+  [ -n "$A2A_INBOX_CLI" ] || { LEDGER_ABSENT=1; return 0; }
+  [[ "$mid" =~ ^[0-9a-f]{64}$ ]] || { LEDGER_ABSENT=1; return 0; }
+  if [ -n "$verdict" ]; then
+    node "$A2A_INBOX_CLI" stage "$mid" "$st" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" --verdict "$verdict" >/dev/null 2>&1; rc=$?
+  else
+    node "$A2A_INBOX_CLI" stage "$mid" "$st" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1; rc=$?
+  fi
+  if [ "$rc" -eq 3 ]; then LEDGER_ABSENT=1; return 0; fi
+  return "$rc"
+}
 
 # --- Resolve owner identity (to keep owner messages out of the agent pipeline) ---
 CONFIG_FILE="${CLAUDE_PROJECT_DIR:-}"
@@ -78,40 +118,63 @@ now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 # of truth). Called at the end of every run so /authorize-agent + /deny-agent take
 # effect immediately (the pending entry disappears from the Stop gate).
 rebuild_pending_surface() {
-  local items count tmp
-  items="$(bash "$REGISTRY" list pending 2>/dev/null || echo '[]')"
-  [ -n "$items" ] || items='[]'
-  tmp="$PENDING_FILE.tmp.$$"
-  if jq -n --argjson items "$items" --arg now "$(now_iso)" \
-       '{count: ($items|length), pending: $items, updated_at: $now}' > "$tmp" 2>/dev/null; then
-    mv "$tmp" "$PENDING_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
-  else
-    rm -f "$tmp" 2>/dev/null || true
+  # The pending list (full registry entries, intros up to the registry's cap) can exceed 128 KB with a few hundred unknown senders; it
+  # must NEVER be an argv value (E2BIG). It travels through files, each stored intro is capped at 2000 characters, and a failure to
+  # publish the surface is a real error (non-zero return): swallowing it hid every new contact request from the Stop gate.
+  local itmp tmp
+  itmp="$PENDING_FILE.items.$$"; tmp="$PENDING_FILE.tmp.$$"
+  if ! bash "$REGISTRY" list pending > "$itmp" 2>/dev/null; then
+    rm -f "$itmp" "$tmp" 2>/dev/null; echo "classify-inbound: cannot list the pending registry entries — surface NOT updated" >&2; return 1
   fi
+  [ -s "$itmp" ] || echo '[]' > "$itmp"
+  if jq --arg now "$(now_iso)" '{count: length, pending: map(.intro = ((.intro // "") | tostring | .[0:2000])), updated_at: $now}' "$itmp" > "$tmp" 2>/dev/null \
+     && mv "$tmp" "$PENDING_FILE" 2>/dev/null; then
+    rm -f "$itmp" 2>/dev/null; return 0
+  fi
+  rm -f "$itmp" "$tmp" 2>/dev/null
+  echo "classify-inbound: could not write the pending-authorization surface $PENDING_FILE" >&2
+  return 1
+}
+
+# Create-once publication of a COMPLETE temp file: `ln` fails with EEXIST when a racing producer already published (and a consumer may
+# have since advanced) the record, so a processed item is never reset to `queued`. An unconditional `mv` after an existence check could.
+publish_once() {  # <tmpfile> <final>
+  local t="$1" f="$2" rc=0
+  if [ "${A2A_FORCE_NO_LINK:-}" = 1 ] || ! ln "$t" "$f" 2>/dev/null; then
+    # no hard links on this filesystem (or A2A_FORCE_NO_LINK=1): exclusive create of the final name (noclobber)
+    if [ -f "$f" ]; then rc=1; else ( set -C; cat "$t" > "$f" ) 2>/dev/null || rc=1; fi
+  fi
+  rm -f "$t" 2>/dev/null || true
+  [ "$rc" = 0 ] && return 0
+  [ -f "$f" ]   # lost the race to another producer: the record exists, which is the desired end state
 }
 
 # Enqueue a work item for an authorized sender (deterministic id ⇒ no duplicates).
-enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill]
-  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" caps="$8" skill="${9:-}"
+enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill] [msgid]
+  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" caps="$8" skill="${9:-}" msgid="${10:-}"
   local id wf
-  # CONTENT-dedup key = sha1(from|body) — the TIMESTAMP is deliberately EXCLUDED.
-  # The same DM can arrive via BOTH the daemon path and the poll fallback with DIFFERENT
-  # receivedAt timestamps (live evidence: byte-identical body + md5, two `receivedAt`s →
-  # two work items). Keying on from|body collapses those to ONE item, so a duplicated
-  # consult/team-verb/ticket is never double-processed. Distinct control messages from the
-  # same sender carry distinct bodies (the verb + payload IS the body), so this never
-  # collapses genuinely-different intents.
-  id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$id" ] || return 0
+  # DEDUP KEY. With a canonical relay event id (daemon path) the key is that id: the same event
+  # redelivered live/replay/retry collapses to ONE item, while two DISTINCT events whose text is
+  # byte-identical stay distinct (the old sha1(from|body) key merged them — and, because a finished
+  # item is "left in place", silently refused to ever process a legitimate repeat of a request).
+  # Only id-less legacy callers fall back to the content key; for those the TIMESTAMP stays
+  # excluded because the same DM can arrive via daemon AND poll with different receivedAt values.
+  if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
+  else id="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"; fi
+  [ -n "$id" ] || return 1
   wf="$WORKITEMS_DIR/$id.json"
   [ -f "$wf" ] && return 0   # already queued (or already processed & left in place)
+  # the body travels through a FILE (--rawfile), never as an argv value: a 140 KB group body is a single argument over the kernel's 128 KB limit
+  printf '%s' "$body" > "$wf.body.$$" || { rm -f "$wf.body.$$" 2>/dev/null; return 1; }
   jq -nc --arg id "$id" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --argjson caps "$caps" --arg type "$type" --arg group "$group" \
-     --arg body "$body" --arg ts "$ts" --arg skill "$skill" --arg now "$(now_iso)" \
+     --rawfile body "$wf.body.$$" --arg ts "$ts" --arg skill "$skill" --arg now "$(now_iso)" \
      '{id:$id, status:"queued", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, capabilities:$caps, requestedSkill:$skill, type:$type,
        group:$group, body:$body, receivedAt:$ts, classifiedAt:$now}' > "$wf.tmp.$$" 2>/dev/null \
-     && mv "$wf.tmp.$$" "$wf" 2>/dev/null || rm -f "$wf.tmp.$$" 2>/dev/null || true
+     && publish_once "$wf.tmp.$$" "$wf" || { rm -f "$wf.tmp.$$" "$wf.body.$$" 2>/dev/null; return 1; }
+  rm -f "$wf.body.$$" 2>/dev/null
+  return 0
 }
 
 # Quarantine an authorized message the content-guard (SIF) flagged: it is NOT dispatched.
@@ -123,20 +186,24 @@ enqueue_workitem() {  # args: from ts body type group name npub caps_json [skill
 # entry. Distinct flagged messages from the same sender carry distinct bodies, so this
 # never collapses genuinely-different intents.
 quarantine_message() {  # args: from ts body type group name npub sif_verdict_json
-  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" sif="$8"
+  local from="$1" ts="$2" body="$3" type="$4" group="$5" name="$6" npub="$7" sif="$8" msgid="${9:-}"
   local id qf
-  id="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$id" ] || return 0
+  if [[ "$msgid" =~ ^[0-9a-f]{64}$ ]]; then id="$msgid"
+  else id="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"; fi
+  [ -n "$id" ] || return 1
   qf="$QUARANTINE_DIR/$id.json"
   [ -f "$qf" ] && return 0
   echo "$sif" | jq -e . >/dev/null 2>&1 || sif='{}'
+  printf '%s' "$body" > "$qf.body.$$" || { rm -f "$qf.body.$$" 2>/dev/null; return 1; }
   jq -nc --arg id "$id" --arg from "$from" --arg npub "$npub" --arg name "$name" \
-     --arg type "$type" --arg group "$group" --arg body "$body" --arg ts "$ts" \
+     --arg type "$type" --arg group "$group" --rawfile body "$qf.body.$$" --arg ts "$ts" \
      --argjson sif "$sif" --arg now "$(now_iso)" \
      '{id:$id, status:"quarantined", from_pubkey:$from, did:("did:nostr:"+$from), npub:$npub,
        unicityName:$name, type:$type, group:$group, body:$body, receivedAt:$ts,
        quarantinedAt:$now, sif:$sif}' > "$qf.tmp.$$" 2>/dev/null \
-     && mv "$qf.tmp.$$" "$qf" 2>/dev/null || rm -f "$qf.tmp.$$" 2>/dev/null || true
+     && publish_once "$qf.tmp.$$" "$qf" || { rm -f "$qf.tmp.$$" "$qf.body.$$" 2>/dev/null; return 1; }
+  rm -f "$qf.body.$$" 2>/dev/null
+  return 0
 }
 
 # Stash a first-contact / cap-missing COORDINATION envelope so a later `authorize` can
@@ -163,7 +230,7 @@ stash_deferred() {  # from ts body npub name kind eventid
   # arrive via BOTH the daemon path and the poll fallback with DIFFERENT receivedAt
   # timestamps; keying on from|ts|body would then stash it TWICE and replay it twice on a
   # later authorize. Keying on from|body collapses the two delivery paths to ONE stash.
-  [ -n "$eid" ] || eid="$(printf '%s|%s' "$from" "$body" | sha1sum 2>/dev/null | cut -c1-16)"
+  [ -n "$eid" ] || eid="$(printf '%s|%s' "$from" "$body" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"
   [ -n "$eid" ] || return 0
   [[ "$eid" =~ ^[0-9a-f]{1,64}$ ]] || { echo "stash: rejecting non-hex eid '$eid'" >&2; return 0; }
 
@@ -189,11 +256,13 @@ stash_deferred() {  # from ts body npub name kind eventid
       | while IFS= read -r old; do rm -f "$old" 2>/dev/null || true; done
   fi
 
-  jq -nc --arg from "$from" --arg ts "$ts" --arg body "$body" --arg npub "$npub" \
+  printf '%s' "$body" > "$df.body.$$" || { rm -f "$df.body.$$" 2>/dev/null; return 0; }
+  jq -nc --arg from "$from" --arg ts "$ts" --rawfile body "$df.body.$$" --arg npub "$npub" \
      --arg name "$name" --arg kind "$kind" --arg now "$(now_iso)" \
      '{from_pubkey:$from, receivedAt:$ts, body:$body, npub:$npub, unicityName:$name,
        kind:$kind, deferredAt:$now}' > "$df.tmp.$$" 2>/dev/null \
-     && mv "$df.tmp.$$" "$df" 2>/dev/null || rm -f "$df.tmp.$$" 2>/dev/null || true
+     && publish_once "$df.tmp.$$" "$df" || rm -f "$df.tmp.$$" 2>/dev/null || true
+  rm -f "$df.body.$$" 2>/dev/null || true
 }
 
 # Is this envelope kind a coordination verb (team OR peer) we know how to replay later?
@@ -204,19 +273,88 @@ is_coord_verb() {  # kind
   return 1
 }
 
+# Overflowed messages (stamped terminal by the intake hooks / poll merge when the unclassified backlog exceeded its cap) must not be silent: every
+# one that has a canonical id gets ledger stage `review` (reason state_backlog_overflow) so the doctor's messages_review lists it. The stage is
+# idempotent; a per-message marker (authz.ledgered) records that it was done. Bounded per run (CLASSIFY_LEDGER_MAX, default 40, and the time budget)
+# because each stage is a node call; the rest is picked up by the next run. A failed stage is retried next run and never fails the hook.
+overflow_ledger_sweep() {
+  [ -f "$STATE_FILE" ] || return 0
+  local idsf="$STATE_DIR/.ovf-ids.$$" donef="$STATE_DIR/.ovf-done.$$" id n=0 max="${CLASSIFY_LEDGER_MAX:-40}" t0 vdir="$STATE_DIR/ovf-verified" vs="${CLASSIFY_LEDGER_VERIFY_S:-300}" st
+  case "$max" in ''|*[!0-9]*) max=40 ;; esac
+  case "$vs" in ''|*[!0-9]*) vs=300 ;; esac
+  # Every overflow-stamped message with a canonical id: the not-yet-ledgered ones are staged; the already-ledgered ones are VERIFIED against the
+  # ledger itself (an operator `rewind <id> received` while the backlog is still over the cap re-delivers as "duplicate, done", the stamp keeps
+  # ledgered:true, and without this check the record would stay invisible to the doctor's messages_review). A verified id is not re-checked for
+  # CLASSIFY_LEDGER_VERIFY_S seconds (one node call each); the whole pass is bounded by CLASSIFY_LEDGER_MAX and the time budget.
+  jq -r '.messages[]? | select(.authz.status == "overflow") | ((.id // "") + " " + (if .authz.ledgered == true then "1" else "0" end))' "$STATE_FILE" 2>/dev/null \
+    | grep -E '^[0-9a-f]{64} [01]$' > "$idsf" 2>/dev/null
+  if [ ! -s "$idsf" ]; then rm -f "$idsf" "$donef"; return 0; fi
+  : > "$donef"; t0="$(date +%s)"; mkdir -p "$vdir" 2>/dev/null || true
+  local led
+  while IFS=' ' read -r id led; do
+    [ "$n" -lt "$max" ] || break
+    [ $(( $(date +%s) - t0 )) -lt $(( ${CLASSIFY_BUDGET_S:-25} / 2 )) ] || break
+    if [ "$led" = 1 ]; then
+      [ -n "$A2A_INBOX_CLI" ] || continue
+      if [ "$vs" -gt 0 ] && [ -f "$vdir/$id" ] && [ -z "$(find "$vdir/$id" -mmin +$(( (vs + 59) / 60 )) 2>/dev/null)" ]; then continue; fi
+      n=$((n + 1))
+      st="$(node "$A2A_INBOX_CLI" state "$id" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" 2>/dev/null)" || continue
+      if [ "$st" = absent ] || [ "$st" = review ]; then : > "$vdir/$id" 2>/dev/null; continue; fi
+      # the record is NOT in review any more (re-armed): stage it again; the marker stays true
+      ledger_stage "$id" review '{"reason":"state_backlog_overflow"}' && : > "$vdir/$id" 2>/dev/null
+      continue
+    fi
+    if ledger_stage "$id" review '{"reason":"state_backlog_overflow"}'; then printf '%s\n' "$id" >> "$donef"; n=$((n + 1)); fi
+  done < "$idsf"
+  if [ -s "$donef" ]; then
+    (
+      _pflock "$LOCK" 5 2>/dev/null || exit 75
+      jq --rawfile d "$donef" '($d | split("\n") | map(select(. != "")) | map({key: ., value: true}) | from_entries) as $set
+        | .messages |= map(if (.authz.status == "overflow") and ((.id // "") != "") and $set[.id] then .authz.ledgered = true else . end)' "$STATE_FILE" > "$STATE_FILE.tmp.$$" 2>/dev/null \
+        && mv "$STATE_FILE.tmp.$$" "$STATE_FILE" 2>/dev/null || { rm -f "$STATE_FILE.tmp.$$"; exit 74; }
+    ) 9>"$LOCK" || echo "classify-inbound: could not mark overflow ledger entries (retried next run)" >&2
+  fi
+  rm -f "$idsf" "$donef" 2>/dev/null
+  return 0
+}
+overflow_ledger_sweep
+
+# A re-delivered message that carried the overflow stamp is re-evaluated (the hooks strip the stamp and set `reeval`). Its ledger record is
+# terminal `review`/state_backlog_overflow, and a terminal state is sticky — so before classifying it again put the record back to `classified`.
+ledger_rearm() {  # <msgid> ; rc 0 = nothing to do or re-armed
+  local mid="$1" rec
+  [ -n "$A2A_INBOX_CLI" ] && [[ "$mid" =~ ^[0-9a-f]{64}$ ]] || return 0
+  rec="$(node "$A2A_INBOX_CLI" get "$mid" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" 2>/dev/null)" || return 1
+  echo "$rec" | jq -e '(.state == "review") and ((.verdict.reason // .reason // "") == "state_backlog_overflow")' >/dev/null 2>&1 || return 0
+  node "$A2A_INBOX_CLI" rewind "$mid" classified --reason overflow_reevaluated --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1
+}
+
 # Nothing to scan yet — still refresh the surface (reflects registry edits) and exit.
 if [ ! -f "$STATE_FILE" ]; then
-  rebuild_pending_surface
+  rebuild_pending_surface || exit 74
   exit 0
 fi
 
 UNCLASSIFIED="$(jq '[.messages[]? | select(.authz == null)] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
 if ! [ "$UNCLASSIFIED" -gt 0 ] 2>/dev/null; then
-  rebuild_pending_surface
+  rebuild_pending_surface || exit 74
   exit 0
 fi
 
-STAMPS='[]'   # [{from, ts, body, authz}] — applied to the file under lock at the end.
+RC=0          # non-zero if any message could not be durably classified (see EXIT CONTRACT)
+# Stamps ({id, from, ts, body?, authz}, one JSON object per line) accumulate in a FILE and are applied to the state file under the lock at the end.
+# They used to live in a shell variable that was handed to jq as ONE command-line argument: past ~128 KB (a few hundred messages) that exceeds the
+# kernel's per-argument limit (E2BIG), the apply failed, and nothing was ever stamped. Messages are also processed against a TIME BUDGET
+# (newest first, so the message that triggered this hook is always handled), not all at once: a large backlog used to need > 60 s of subprocess
+# work and the daemon killed the hook at its timeout. Whatever is left stays unclassified and is picked up by the next run.
+find "${STATE_DIR:-/tmp}" -maxdepth 1 -name '.classify-stamps.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true   # leftovers of a run that was killed at the daemon's hook timeout
+STAMPS_FILE="$(mktemp "${STATE_DIR:-/tmp}/.classify-stamps.XXXXXX" 2>/dev/null)" || { echo "classify-inbound: cannot create the stamps file" >&2; exit 74; }
+trap 'rm -f "$STAMPS_FILE" 2>/dev/null' EXIT
+STAMP_BODYF="$STATE_DIR/.classify-body.$$"
+trap 'rm -f "$STAMPS_FILE" "$STAMP_BODYF" 2>/dev/null' EXIT
+# the body is only part of a stamp for legacy messages WITHOUT an id (matched by content); it travels via a file, never argv
+stamp_body_file() { if [ -z "$MSGID" ]; then printf '%s' "$BODY" > "$STAMP_BODYF"; else : > "$STAMP_BODYF"; fi; }
+CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0; PENDING_CAP_N=0; PENDING_CAP=0
 
 # Extract the messages to classify in ONE jq pass — the UNCLASSIFIED ones only, compact,
 # one JSON object per line. The previous index loop ran `jq .messages[$i] "$file"` for every
@@ -227,10 +365,13 @@ STAMPS='[]'   # [{from, ts, body, authz}] — applied to the file under lock at 
 # on the small single-message JSON, so the authorization logic below is byte-for-byte unchanged.
 # The message stream is fed on fd 3 (not the loop's stdin) so body commands that read stdin
 # (sif-guard, ticket.sh, …) keep the caller's stdin, exactly as under the old C-style loop.
-UNCLASSIFIED_MSGS="$(jq -c '.messages[]? | select(.authz == null)' "$STATE_FILE" 2>/dev/null)"
+REEVAL_IDS="$(jq -r '.messages[]? | select(.authz == null and .reeval == true) | (.id // "")' "$STATE_FILE" 2>/dev/null | tr '\n' ' ')"
+UNCLASSIFIED_MSGS="$(jq -c '[.messages[]? | select(.authz == null)] | reverse | .[]' "$STATE_FILE" 2>/dev/null)"   # newest first
 
 while IFS= read -r MSG <&3; do
   [ -n "$MSG" ] || continue
+  # time budget: stop taking new messages once it is spent; the rest stays unclassified for the next run (NOT a failure)
+  if [ $(( $(date +%s) - CLS_START )) -ge "$CLS_BUDGET_S" ]; then CLS_LEFT=$((CLS_LEFT + 1)); continue; fi
 
   FROM="$(echo "$MSG" | jq -r '.from // ""')"
   FROMNAME="$(echo "$MSG" | jq -r '.from_name // ""')"
@@ -239,7 +380,10 @@ while IFS= read -r MSG <&3; do
   TS="$(echo "$MSG" | jq -r '.timestamp // ""')"
   TYPE="$(echo "$MSG" | jq -r '.type // ""')"
   GROUP="$(echo "$MSG" | jq -r '.group.name // ""')"
+  GROUP="${GROUP:0:256}"; FROMNAME="${FROMNAME:0:200}"; FROM="${FROM:0:256}"
   PRI="$(echo "$MSG" | jq -r '.priority // false')"
+  CLS_FAIL_T=0   # a TRANSIENT failure (registry lock timeout, rc 75): retried like CLS_FAIL but never counted against CLASSIFY_MAX_FAILS
+  CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
 
   # --- Optional A2A-over-Nostr envelope --------------------------------------
   # The interop direction is A2A schema carried over Nostr. If the body is a JSON
@@ -247,25 +391,52 @@ while IFS= read -r MSG <&3; do
   # capability enum), and a human-readable message. Plain-text bodies fall through.
   # The claimed name is display/intent only — NEVER an identity (that is the pubkey).
   CLAIMED_NAME="$FROMNAME"
+  REARM_GAVE_UP=0
+  case " $REEVAL_IDS " in *" $MSGID "*) [ -n "$MSGID" ] && {
+    # a failing re-arm is retried, but BOUNDED (CLASSIFY_REARM_MAX, default 5 attempts per id): then it gives up, the message is stamped rearmFailed
+    if ledger_rearm "$MSGID"; then rm -f "$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}" 2>/dev/null
+    else
+      mkdir -p "$STATE_DIR/classify-fails" 2>/dev/null || true
+      _rf="$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}"; _rn=$(( $(cat "$_rf" 2>/dev/null || echo 0) + 1 )); echo "$_rn" > "$_rf" 2>/dev/null || true
+      if [ "$_rn" -ge "${CLASSIFY_REARM_MAX:-5}" ]; then REARM_GAVE_UP=1; echo "classify-inbound: ledger re-arm failed $_rn times for message ${MSGID:0:12} — giving up (stamped rearmFailed)" >&2
+      else CLS_FAIL_T=1; fi
+    fi; } ;; esac
   REQ_SKILL=""
   ENV_KIND=""
   ENV_TEAM=""
   ENV_NPUB=""
+  ENV_REPLYTO=""
+  ENV_TOPIC=""
   DISPLAY_BODY="$BODY"
   if echo "$BODY" | jq -e 'type=="object"' >/dev/null 2>&1; then
     ENV_NAME="$(echo "$BODY" | jq -r '(.from // .agentCard.name // .agent.name // .name // "") | tostring' 2>/dev/null)"
-    REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
+    # A thread envelope (has a `thread` object) carries its SIGNED skill in thread.skill; a top-level `skill` is rejected by the strict
+    # thread schema, so for those envelopes ONLY thread.skill counts (never a top-level alias, never the empty top-level).
+    if echo "$BODY" | jq -e '(.thread | type) == "object"' >/dev/null 2>&1; then
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.thread.skill // "") | if type=="string" then . else "" end' 2>/dev/null)"
+      # the genesis topic enters every later prompt: it must pass the same content guard as the text
+      ENV_TOPIC="$(echo "$BODY" | jq -r '(.thread.topic // "") | if type=="string" then . else "" end' 2>/dev/null)"
+    else
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
+    fi
     # Team-coordination envelope verb (kind) — routed capability-gated to the team queue.
     ENV_KIND="$(echo "$BODY" | jq -r '(.kind // "") | tostring' 2>/dev/null)"
     ENV_TEAM="$(echo "$BODY" | jq -r '(.team // "") | tostring' 2>/dev/null)"
     # A self-declared npub in the envelope — display/hint only (identity is the pubkey);
     # used to seed a pending/deferred entry so a later authorize can key it correctly.
     ENV_NPUB="$(echo "$BODY" | jq -r '(.fromNpub // "") | tostring' 2>/dev/null)"
+    ENV_REPLYTO="$(echo "$BODY" | jq -r '(.inReplyTo // "") | tostring' 2>/dev/null)"
+    [ "$ENV_REPLYTO" = "null" ] && ENV_REPLYTO=""
+    # inReplyTo is a peer-controlled correlation label: it later becomes a ledger key and appears in a prompt
+    # header, so only a safe token alphabet is accepted (a crafted "../x" or multi-line value is dropped).
+    [[ "$ENV_REPLYTO" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || ENV_REPLYTO=""
     ENV_MSG="$(echo "$BODY" | jq -r '(.message.text // .message // .task.text // .task // .text // "") | if type=="object" then tojson else tostring end' 2>/dev/null)"
     [ "$REQ_SKILL" = "null" ] && REQ_SKILL=""
     [ "$ENV_KIND" = "null" ] && ENV_KIND=""
     [ "$ENV_TEAM" = "null" ] && ENV_TEAM=""
     [ "$ENV_NPUB" = "null" ] && ENV_NPUB=""
+    # peer-controlled scalars become argv values below: cap them (a name / kind / skill is never legitimately longer)
+    ENV_NAME="${ENV_NAME:0:200}"; REQ_SKILL="${REQ_SKILL:0:256}"; ENV_KIND="${ENV_KIND:0:128}"; ENV_TEAM="${ENV_TEAM:0:256}"; ENV_NPUB="${ENV_NPUB:0:256}"
     { [ -z "$CLAIMED_NAME" ] && [ -n "$ENV_NAME" ] && [ "$ENV_NAME" != "null" ]; } && CLAIMED_NAME="$ENV_NAME"
     { [ -n "$ENV_MSG" ] && [ "$ENV_MSG" != "null" ]; } && DISPLAY_BODY="$ENV_MSG"
   fi
@@ -299,7 +470,7 @@ while IFS= read -r MSG <&3; do
       [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
     fi
     if [ "$SIF_Q" = "1" ]; then
-      quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}"
+      quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
     else
       bash "$HOOK_DIR/ticket.sh" "ingest-${ENV_KIND#ticket.}" "$MSG" >/dev/null 2>&1 || true
     fi
@@ -330,9 +501,9 @@ while IFS= read -r MSG <&3; do
                 [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
               fi
               if [ "$SIF_Q" = "1" ]; then
-                quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}"
+                quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
               else
-                team_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || true
+                team_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
               fi
               AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --arg team "$ENV_TEAM" --argjson q "$SIF_Q" \
                 '{role:"agent", status:"authorized", unicityName:$name, teamVerb:$kind, team:$team, sifQuarantined:($q==1), classified:true}')"
@@ -365,9 +536,9 @@ while IFS= read -r MSG <&3; do
               [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
             fi
             if [ "$SIF_Q" = "1" ]; then
-              quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}"
+              quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
             else
-              rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || true
+              rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
             fi
             AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --argjson q "$SIF_Q" \
               '{role:"agent", status:"authorized", unicityName:$name, peerVerb:$kind, sifQuarantined:($q==1), classified:true}')"
@@ -388,14 +559,66 @@ while IFS= read -r MSG <&3; do
             # NB: sif-guard exits 10 on quarantine (0 on pass). Capture stdout via $() —
             # which ignores the exit code — and do NOT chain `|| echo` (a non-zero exit is
             # the quarantine signal, not a failure, and would corrupt the captured JSON).
-            SIF_OUT="$(printf '%s' "$DISPLAY_BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
+            SIF_TEXT="$DISPLAY_BODY"; [ -n "$ENV_TOPIC" ] && SIF_TEXT="$DISPLAY_BODY"$'\n'"$ENV_TOPIC"
+            SIF_OUT="$(printf '%s' "$SIF_TEXT" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
             [ -n "$SIF_OUT" ] || SIF_OUT='{}'
             [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
           fi
           if [ "$SIF_Q" = "1" ]; then
-            quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT"
+            quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
           else
-            enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL"
+            # --- Single-owner routing (see WAKE OWNERSHIP above). The headless worker takes a
+            # plain DM ONLY when wake is opted in, the DM carries a canonical id, and the sender
+            # holds the capability it needs (requested skill, else `chat`) and passes the optional
+            # peer allowlist. Anything else keeps the legacy work item (interactive review path),
+            # which is exactly where out-of-scope asks get refused. Receipts never wake anything.
+            WAKE=0; WAKE_KIND="${ENV_KIND:-a2a.message}"
+            if [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
+              case "$ENV_KIND" in ""|a2a.message|a2a.reply|a2a.receipt|a2a.thread.sync|a2a.thread.batch|a2a.thread.merge) WAKE=1 ;; esac
+            fi
+            # A2A thread CONTROL kinds (sync request / batch response) are protocol traffic between thread-capable agents: they never wake a
+            # model and never become a legacy work item (even when wake is off). They are handled by the worker's thread service, which re-checks
+            # authorization and membership itself. Anything arriving while wake/the ledger is unavailable is dropped as `loop_suppressed`.
+            # a2a.thread.merge carries no text: it is only meaningful to the thread service. With threads off it must not wake a model.
+            THREADS_ON=0
+            if [ "$A2A_WAKE_ON" = "1" ] && jq -e '.thread.enabled == true' "$A2A_WAKE_CFG" >/dev/null 2>&1; then THREADS_ON=1; fi
+            case "$ENV_KIND" in a2a.thread.sync|a2a.thread.batch|a2a.thread.merge)
+              if [ "$WAKE" != "1" ] || { [ "$ENV_KIND" = "a2a.thread.merge" ] && [ "$THREADS_ON" != "1" ]; }; then
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$ENV_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
+              fi ;;
+            esac
+            if [ "$WAKE" = "2" ]; then :
+            elif [ "$WAKE" = "1" ] && { [ "$WAKE_KIND" = "a2a.receipt" ] || [ "$WAKE_KIND" = "a2a.thread.sync" ] || [ "$WAKE_KIND" = "a2a.thread.batch" ]; }; then
+              ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k}')" || CLS_FAIL=1
+            elif [ "$WAKE" = "1" ]; then
+              NEED_CAP="${REQ_SKILL:-chat}"
+              PEER_OK=1
+              # Destructive/outward capabilities (rebuild-reload-service, review-merge-pr) need OWNER confirmation,
+              # enforced only on the legacy path — a headless wake must never act on them.
+              [ "$(bash "$REGISTRY" is-destructive-cap "$NEED_CAP" 2>/dev/null)" = "yes" ] && PEER_OK=0
+              if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
+                jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
+              fi
+              if [ "$PEER_OK" = "1" ] && echo "$CAPS" | jq -e --arg c "$NEED_CAP" 'index($c)' >/dev/null 2>&1; then
+                VERDICT="$(jq -nc --arg k "$WAKE_KIND" --arg skill "$REQ_SKILL" --arg rt "$ENV_REPLYTO" \
+                  '{wake:true, kind:$k, skill:$skill, inReplyTo:$rt, noReply:($k=="a2a.reply")}')"
+                ledger_stage "$MSGID" queued "$VERDICT" || CLS_FAIL=1
+                # No spool record (message came via the polling fallback) → nowhere durable for the
+                # worker to find it: hand it to the legacy work item instead of stamping it into a void.
+                [ "$LEDGER_ABSENT" = "1" ] && WAKE=0
+              elif [ "$WAKE_KIND" = "a2a.thread.merge" ]; then
+                # A merge carries no text and is only meaningful to the thread service: an ineligible sender (peer allowlist, missing
+                # capability, destructive thread.skill) must NEVER turn it into an (empty) legacy work item. Ignore it.
+                ledger_stage "$MSGID" loop_suppressed "$(jq -nc --arg k "$WAKE_KIND" '{wake:false,kind:$k,ignored:true}')" || CLS_FAIL=1
+                WAKE=2
+              else
+                WAKE=0   # not eligible → legacy work item below
+              fi
+            fi
+            if [ "$WAKE" != "1" ] && [ "$WAKE" != "2" ] && [ "$ENV_KIND" != "a2a.thread.merge" ]; then
+              enqueue_workitem "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$CAPS" "$REQ_SKILL" "$MSGID" || CLS_FAIL=1
+            fi
           fi
           AUTHZJSON="$(jq -nc --arg name "$NAME" --argjson caps "$CAPS" --arg skill "$REQ_SKILL" --argjson q "$SIF_Q" \
             '{role:"agent", status:"authorized", unicityName:$name, capabilities:$caps, requestedSkill:$skill, sifQuarantined:($q==1), classified:true}')"
@@ -403,12 +626,13 @@ while IFS= read -r MSG <&3; do
         ;;
       denied)
         AUTHZJSON='{"role":"agent","status":"denied","classified":true}'
+        ledger_stage "$MSGID" denied '{"reason":"registry_denied"}' || CLS_FAIL=1
         ;;
       *)  # pending | unknown | peer → queue for owner authorization, act on nothing
         # Impersonation guard: a message CLAIMING a name already tied to a DIFFERENT
         # pubkey is a possible impersonation. We surface the discrepancy to the owner and
         # keep it pending — the claimed name never grants anything; only the pubkey does.
-        SUSPECT=""
+        SUSPECT=""; PENDING_CAP=0
         if [ -n "$CLAIMED_NAME" ]; then
           SUSPECT="$(bash "$REGISTRY" find-name "$CLAIMED_NAME" 2>/dev/null \
             | jq -r --arg me "$FROM" '[ .[] | select(.pubkey != $me) ] | (first.pubkey // "")' 2>/dev/null || echo "")"
@@ -418,52 +642,98 @@ while IFS= read -r MSG <&3; do
         [ -n "$SUSPECT" ] && EXTRA+=(--suspect-of "$SUSPECT")
         [ -n "$ENV_NPUB" ] && EXTRA+=(--npub "$ENV_NPUB")
         bash "$REGISTRY" upsert-pending --pubkey "$FROM" --name "$CLAIMED_NAME" \
-          --intro "$DISPLAY_BODY" --type "$TYPE" --group "$GROUP" \
-          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 || true
+          --intro "${DISPLAY_BODY:0:2000}" --type "$TYPE" --group "$GROUP" \
+          ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null 2>&1 \
+          || { URC=$?; if [ "$URC" = 75 ]; then CLS_FAIL_T=1; elif [ "$URC" = 6 ]; then PENDING_CAP=1; else CLS_FAIL=1; fi; }   # registry write failed: leave unclassified, the daemon retries (a lock timeout is transient and not budgeted)
         # First-contact chicken-and-egg (issue #14): a pending sender's opening COORDINATION
         # envelope would otherwise be dropped. Stash it (keyed by hex) so `authorize <sender>`
         # replays it — no manual re-send needed. Only coordination verbs have a replay path.
         DEFERRED=false
+        if [ "$PENDING_CAP" = 1 ]; then
+          # The pending list is full of FRESH entries (flood of throwaway keys): this sender is NOT added to the
+          # owner's list, but the message stays in the ledger for review (a2a-doctor messages_review). Not a failure, not retried.
+          PENDING_CAP_N=$((PENDING_CAP_N + 1))
+          ledger_stage "$MSGID" review '{"reason":"pending_cap_full"}' || CLS_FAIL=1
+          AUTHZJSON='{"role":"agent","status":"pending_cap","classified":true}'
+        else
         if is_coord_verb "$ENV_KIND"; then
           stash_deferred "$FROM" "$TS" "$BODY" "$ENV_NPUB" "$CLAIMED_NAME" "$ENV_KIND" "$MSGID"
           DEFERRED=true
         fi
+        ledger_stage "$MSGID" review '{"reason":"sender_not_authorized"}' || CLS_FAIL=1
         NAME2="$(bash "$REGISTRY" get "$FROM" 2>/dev/null | jq -r '.unicityName // ""' 2>/dev/null || echo "")"
         AUTHZJSON="$(jq -nc --arg name "$NAME2" --arg suspect "$SUSPECT" --argjson deferred "$DEFERRED" \
           '{role:"agent", status:"pending", unicityName:$name, impersonationSuspect:($suspect!=""), deferred:$deferred, classified:true}')"
+        fi
         ;;
     esac
   fi
 
-  STAMPS="$(echo "$STAMPS" | jq -c --arg from "$FROM" --arg ts "$TS" --arg body "$BODY" \
-    --argjson authz "$AUTHZJSON" '. + [{from:$from, ts:$ts, body:$body, authz:$authz}]')"
+  if [ "$CLS_FAIL" != "1" ] && [ "$CLS_FAIL_T" = "1" ]; then
+    echo "classify-inbound: registry lock timeout for message ${MSGID:0:12} — left unclassified for retry (not counted against the retry budget)" >&2
+    RC=1
+    continue
+  fi
+  if [ "$CLS_FAIL" = "1" ]; then
+    # A durable write for this message failed: do NOT stamp it. It stays `.authz == null`, so the
+    # next classifier run (daemon hook retry / poll) retries it; all ids are deterministic, so the
+    # retry is idempotent. The non-zero exit makes the failure visible to the daemon.
+    # Retry budget: a message whose write can NEVER succeed (hostile/odd field values) must not make the
+    # classifier fail forever — that would mark every later, healthy message's hook as failed too. After
+    # CLASSIFY_MAX_FAILS attempts it is stamped with a visible failed verdict (and ledger `failed`).
+    FAILDIR="$STATE_DIR/classify-fails"; mkdir -p "$FAILDIR" 2>/dev/null || true
+    FKEY="${MSGID:-$(printf '%s|%s' "$FROM" "$BODY" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)}"; FKEY="${FKEY//[^A-Za-z0-9]/_}"
+    FN="$(( $(cat "$FAILDIR/$FKEY" 2>/dev/null || echo 0) + 1 ))"; echo "$FN" > "$FAILDIR/$FKEY" 2>/dev/null || true
+    if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
+      echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2
+      ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || true
+      stamp_body_file
+      jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
+        '{id:$id, from:$from, ts:$ts, authz:{role:"agent", status:"classify_failed", classified:true}} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
+      continue
+    fi
+    echo "classify-inbound: durable write failed for message ${MSGID:0:12} (attempt $FN) — left unclassified for retry" >&2
+    RC=1
+    continue
+  fi
+  [ "$REARM_GAVE_UP" = 1 ] && AUTHZJSON="$(printf '%s' "$AUTHZJSON" | jq -c '.rearmFailed = true' 2>/dev/null || printf '%s' "$AUTHZJSON")"
+  stamp_body_file
+  jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
+    --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
 done 3<<< "$UNCLASSIFIED_MSGS"
+[ "$PENDING_CAP_N" -gt 0 ] && echo "classify-inbound: pending cap full — $PENDING_CAP_N message(s) from new senders held out of the owner list (ledger review/pending_cap_full)" >&2
+[ "$CLS_LEFT" -gt 0 ] && echo "classify-inbound: time budget (${CLS_BUDGET_S}s) spent — $CLS_LEFT older message(s) left unclassified for the next run" >&2
 
 # --- Apply authz stamps to the message file atomically (match by content, not index,
 #     so a concurrent append by the daemon is never clobbered) ---
-if [ "$(echo "$STAMPS" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]; then
+if [ -s "$STAMPS_FILE" ]; then
   (
-    _pflock "$LOCK" 5 2>/dev/null || true
+    # never run the read-modify-write without the lock: on timeout report failure (the messages stay unclassified and the daemon retries)
+    _pflock "$LOCK" 5 2>/dev/null || { echo "classify-inbound: lock timeout on $STATE_FILE — stamps NOT applied" >&2; exit 75; }
     if [ -f "$STATE_FILE" ]; then
       TMP="$STATE_FILE.tmp.$$"
-      if jq --argjson stamps "$STAMPS" '
-        .messages |= map(
-          . as $m
-          | if ($m.authz != null) then $m
+      # O(messages + stamps): index the stamps ONCE by message id (id-less legacy messages use a composite content key), then look each
+      # unclassified message up by key. The first stamp for a key wins, as before.
+      if jq --slurpfile stamps "$STAMPS_FILE" '
+        ($stamps | reduce .[] as $s ({};
+            (if (($s.id // "") != "") then "i:" + $s.id else ["c", $s.from, $s.ts, $s.body] | tojson end) as $k
+            | if has($k) then . else . + {($k): $s.authz} end)) as $idx
+        | .messages |= map(
+            if (.authz != null) then .
             else
-              ([ $stamps[]
-                 | select(.from == $m.from and .ts == $m.timestamp and .body == $m.body)
-                 | .authz ] | first) as $a
-              | if $a then ($m + {authz:$a}) else $m end
+              (if ((.id // "") != "") then "i:" + .id else ["c", .from, .timestamp, .body] | tojson end) as $k
+              | if ($idx | has($k)) then (. + {authz: $idx[$k]} | del(.reeval)) else . end
             end)
-      ' "$STATE_FILE" > "$TMP" 2>/dev/null; then
-        mv "$TMP" "$STATE_FILE"
+      ' "$STATE_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$STATE_FILE" 2>/dev/null; then
+        :
       else
         rm -f "$TMP" 2>/dev/null || true
+        echo "classify-inbound: could not apply authz stamps to $STATE_FILE" >&2
+        exit 74
       fi
     fi
-  ) 9>"$LOCK"
+  ) 9>"$LOCK" || { SRC=$?; RC=$SRC; }
 fi
 
-rebuild_pending_surface
-exit 0
+rebuild_pending_surface || { [ "$RC" -ne 0 ] || RC=74; }
+exit "$RC"

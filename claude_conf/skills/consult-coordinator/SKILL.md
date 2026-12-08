@@ -38,7 +38,9 @@ dry-run. Let `RC="$CLAUDE_PROJECT_DIR/.claude/hooks/remote-coord.sh"`.
    for f in "$STATE_DIR/agent-consult-events"/*.json; do
      [ -e "$f" ] || continue
      [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] || continue
-     bash "$RC" ingest "$f"; bash "$RC" event-done "$(jq -r '.id' "$f")"
+     id="$(jq -r '.id' "$f")"
+     # done ONLY after a successful ingest; a failure stays queued for retry (event-fail parks a poison event as `failed` after 5 attempts)
+     if bash "$RC" ingest "$f"; then bash "$RC" event-done "$id"; else bash "$RC" event-fail "$id" "$?"; fi
    done
    ```
    Also heartbeat any claims you hold (`bash "$RC" emit "$(bash "$RC" area-heartbeat

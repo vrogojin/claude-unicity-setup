@@ -23,7 +23,8 @@
 #        explicit SETUP_* env override  >  existing value  >  safe default
 #    ("set but empty" env override clears a value; an UNSET var never does.)
 #
-#    PRESERVED (never silently overwritten):
+#    PRESERVED (never silently overwritten — enforced even if claude_conf/agent/
+#    holds stray copies: the four agent state files are restored after the copy):
 #      .claude/agent/identity.json        keypair + mnemonic + nametag.
 #                                         Regenerated ONLY via FORCE_NEW_IDENTITY=1
 #                                         or an explicit interactive "yes".
@@ -59,6 +60,8 @@
 #      values are filled with safe defaults; a fresh identity is minted ONLY
 #      when none exists. This is the documented safe upgrade path:
 #          git pull && ./setup.sh <target-project-dir> --yes
+#      (on a LIVE host follow docs/a2a-upgrade.md instead: snapshot, stop the
+#      supervisors/worker/daemon first, verify after — a bare pull + setup is not enough)
 #      (--interactive forces prompts even without a TTY, reading stdin.)
 #    --dry-run: prints what a real run WOULD do, faithfully — with an existing
 #      identity/nametag/config it previews KEEPING them — and writes nothing.
@@ -86,7 +89,7 @@
 #
 #  USAGE
 #    First install (human):    ./setup.sh /abs/path/to/project
-#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes
+#    Upgrade (agent/CI-safe):  ./setup.sh /abs/path/to/project --yes   (live host: docs/a2a-upgrade.md)
 #    Preview any run:          ./setup.sh /abs/path/to/project --dry-run
 #    Serena config only:       ./setup.sh /abs/path/to/project --serena-only
 #    One-command onboarding:   ./setup.sh /abs/path/to/project --ticket 'ut2_…'
@@ -572,15 +575,27 @@ fi
 # ============================================================
 info "Phase 1: Deploying configuration files..."
 
+# Tool preflight. The hooks use `jq --rawfile/--slurpfile` (jq >= 1.6) and the daemon/worker need Node >= 20: fail early and clearly instead of
+# failing per message later (every authorized work-item write would fail on jq 1.5).
+if ! command -v jq >/dev/null 2>&1; then die "jq is required (>= 1.6) — install it and re-run"; fi
+_jqv="$(jq --version 2>/dev/null | sed 's/^jq-//')"
+case "$_jqv" in 1.[0-5]|1.[0-5].*|0.*) die "jq $_jqv is too old: the hooks need jq >= 1.6 (--rawfile) — upgrade it and re-run";; esac
+if command -v node >/dev/null 2>&1; then
+  _nv="$(node --version 2>/dev/null | sed 's/^v//; s/\..*//')"
+  case "$_nv" in ''|*[!0-9]*) ;; *) [ "$_nv" -ge 20 ] || warn "node v$_nv found; the daemon and worker need Node >= 20";; esac
+else warn "node not found: the daemon, worker and helper need Node >= 20"; fi
+
 # Validate target is a git repo
 if [ ! -d "$TARGET_DIR/.git" ]; then
   die "Target directory is not a git repository: $TARGET_DIR"
 fi
 
 # Copy claude_conf/ → <target>/.claude/. This refreshes FRAMEWORK-OWNED files
-# only (hooks, skills, settings.json, CLAUDE.md — see header): claude_conf/
-# contains no identity.json/config.json/daemon.json/agent-registry.json, so
-# agent state under .claude/agent/ is never touched by this copy.
+# only (hooks, skills, settings.json, CLAUDE.md — see header). claude_conf/ is NOT
+# supposed to contain identity.json/config.json/daemon.json/agent-registry.json;
+# if a stray (git-ignored) copy exists there the copy would overwrite the project's
+# live state, so those four files are snapshotted before it and restored after it
+# (see AGENT_STATE_FILES below). docs/a2a-upgrade.md has the full procedure.
 if [ -d "$CLAUDE_DIR" ]; then
   if [ "$NONINTERACTIVE" = "true" ]; then
     info "Existing .claude/ found — refreshing framework files (agent identity/config preserved)"
@@ -603,7 +618,51 @@ if [ -f "$CLAUDE_DIR/settings.local.json" ] && jq -e 'type == "object"' "$CLAUDE
   OLD_SETTINGS_LOCAL=$(cat "$CLAUDE_DIR/settings.local.json")
 fi
 
+# AGENT STATE must survive the copy no matter what the source tree contains. claude_conf/agent/ is not supposed to hold identity.json / config.json /
+# daemon.json / agent-registry.json, but a stray (git-ignored, untracked) local copy there would silently overwrite the project's live peer
+# authorizations / identity. Snapshot the project's runtime state files before the copy and put them back after it; a state file that did NOT
+# exist in the project is removed again if the copy brought one in (it is runtime-generated, never framework-owned).
+AGENT_STATE_FILES="identity.json config.json daemon.json agent-registry.json a2a-wake.json"
+AGENT_STATE_SNAP=""
+AGENT_STATE_ARMED=0
+# Put the project's agent state back and remove the snapshot (it holds the real nsec). Runs on EVERY exit once the copy has started
+# (success, set -e abort, INT, TERM). The snapshot is deleted only after the restore succeeded; otherwise it is kept and its path printed.
+_agent_state_restore() {
+  [ "$AGENT_STATE_ARMED" = 1 ] || return 0
+  AGENT_STATE_ARMED=0
+  local f bad=0
+  for f in $AGENT_STATE_FILES; do
+    if [ -f "$AGENT_STATE_SNAP/$f" ]; then
+      if ! cmp -s "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f" 2>/dev/null; then
+        if cp -p "$AGENT_STATE_SNAP/$f" "$CLAUDE_DIR/agent/$f.restore.$$" && mv "$CLAUDE_DIR/agent/$f.restore.$$" "$CLAUDE_DIR/agent/$f"; then
+          warn "restored $f (the framework copy tried to replace it — check $CONF_DIR/agent for a stray file)"
+        else rm -f "$CLAUDE_DIR/agent/$f.restore.$$"; bad=1; fi
+      fi
+    elif [ -f "$CLAUDE_DIR/agent/$f" ]; then
+      if rm -f "$CLAUDE_DIR/agent/$f"; then warn "removed stray $f that the framework copy brought into a project that had none"; else bad=1; fi
+    fi
+  done
+  if [ "$bad" = 0 ]; then rm -rf "$AGENT_STATE_SNAP"
+  else AGENT_STATE_KEEP=1; err "could not restore the agent state — the original files are kept in $AGENT_STATE_SNAP (contains secrets; restore them by hand, then delete it)"; fi
+}
+# A snapshot that was never armed (aborted while it was still being taken: unreadable file, ENOSPC, Ctrl-C) is NOT a restore point (it is partial)
+# and holds secrets: just remove it. Never touch the real agent files in that case.
+_setup_on_exit() {
+  _agent_state_restore
+  [ "${AGENT_STATE_KEEP:-0}" = 1 ] || { [ -n "${AGENT_STATE_SNAP:-}" ] && rm -rf "$AGENT_STATE_SNAP"; }
+  [ -n "${TICKET_TMP:-}" ] && rm -f "$TICKET_TMP"
+  return 0
+}
+trap _setup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$DRY_RUN" != "true" ]; then
+  AGENT_STATE_SNAP="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/unicity-agent-state.XXXXXX")" && chmod 700 "$AGENT_STATE_SNAP" || die "cannot create the agent-state snapshot directory"
+  for f in $AGENT_STATE_FILES; do [ -f "$CLAUDE_DIR/agent/$f" ] && { cp -p "$CLAUDE_DIR/agent/$f" "$AGENT_STATE_SNAP/$f" || die "cannot snapshot $f (nothing was changed)"; }; done
+  AGENT_STATE_ARMED=1   # armed only once the snapshot is COMPLETE: restore must never treat a partial snapshot as 'the project had no such file'
+fi
 run_or_dry cp -r "$CONF_DIR/." "$CLAUDE_DIR/"
+_agent_state_restore
 ok "Copied claude_conf/ → .claude/"
 
 if [ "$DRY_RUN" = "true" ]; then
@@ -1461,7 +1520,7 @@ if [ -n "$TICKET_STR" ] && [ "$DRY_RUN" != "true" ]; then
   # The ticket embeds a bearer SECRET — hand it to ticket.sh via a 0600 file (auto-removed),
   # NOT on argv, so no child process re-exposes it on `ps` / /proc/<pid>/cmdline.
   TICKET_TMP="$(umask 077; mktemp "${TMPDIR:-/tmp}/onboard-ticket.XXXXXX")"
-  trap 'rm -f "$TICKET_TMP"' EXIT
+  # (TICKET_TMP is removed by _setup_on_exit)
   printf '%s' "$TICKET_STR" > "$TICKET_TMP"
   if CLAUDE_PROJECT_DIR="$TARGET_DIR" bash "$CLAUDE_DIR/hooks/ticket.sh" redeem --ticket-file "$TICKET_TMP" --yes; then
     echo ""

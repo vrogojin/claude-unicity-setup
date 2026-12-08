@@ -111,18 +111,43 @@ _rc_ensure_dir() { mkdir -p "$1" 2>/dev/null || true; }
 # write with a non-zero return — callers MUST honor it and NOT mark the driving event as
 # seen, so a write lost to contention is retried, never silently dropped. We never fall
 # through to an unlocked read-modify-write. `_pflock` guarantees mutual exclusion even
-# where flock(1) is absent (macOS) via an atomic mkdir lock — so this path no longer
-# hard-refuses on a missing flock binary (which used to block coordinated writes on Mac).
-_rc_write() {
+# where flock(1) is absent (macOS) via an exclusive-create lock file (bash noclobber).
+# A missing file is initialized UNDER the lock (tmp + rename, existence re-checked), never by an unlocked reader/writer.
+_rc_write_i() {  # _rc_write_i <init-json> <file> <filter> [jq-args...]
+  local init="$1"; shift
   local f="$1"; shift
   local filter="$1"; shift
   local dir; dir="$(dirname "$f")"; _rc_ensure_dir "$dir"
-  [ -f "$f" ] || printf '{}' > "$f"
   local lock="$f.lock" tmp="$f.tmp.$$"
   (
-    _pflock "$lock" 5 || { echo "ERR: lock timeout on $f" >&2; exit 3; }
+    _pflock "$lock" "${TC_LOCK_TIMEOUT:-5}" || { echo "ERR: lock timeout on $f" >&2; exit 3; }
+    if [ ! -f "$f" ]; then
+      printf '%s' "$init" > "$tmp.init" 2>/dev/null && mv "$tmp.init" "$f" 2>/dev/null || { rm -f "$tmp.init"; exit 1; }
+    fi
     if jq "$@" "$filter" "$f" > "$tmp" 2>/dev/null; then mv "$tmp" "$f"; else rm -f "$tmp"; exit 1; fi
   ) 9>"$lock"
+}
+_rc_write() { _rc_write_i '{}' "$@"; }
+
+# Coordination-level mutex (coord.lock): one ingest/consumer at a time per coord store, so the
+# dedup check, the state application and the seen-mark are a single transaction. Lock order is
+# always coord.lock -> <file>.lock; nothing under a file lock takes coord.lock.
+_rc_coord_locked() {  # _rc_coord_locked <command...>
+  local d; d="$(coord_root)"; _rc_ensure_dir "$d"
+  local lock="$d/coord.lock"
+  (
+    _pflock "$lock" "${RC_COORD_LOCK_TIMEOUT:-20}" 2>/dev/null || { echo "ERR: coord lock timeout" >&2; exit 75; }
+    "$@"
+  ) 9>"$lock"
+}
+
+# Portable timestamp arithmetic (no GNU `date -d`): reuse team-coord.sh's integer helpers when
+# sourced, else GNU/BSD date. A failure is returned to the caller (never silently "now").
+_rc_plus_seconds() {  # <seconds, may be negative> -> ISO UTC
+  [[ "${1:-}" =~ ^-?[0-9]+$ ]] || return 1
+  if type _tc_iso_plus_seconds >/dev/null 2>&1; then _tc_iso_plus_seconds "$1"; return; fi
+  local t=$(( $(date -u +%s) + $1 ))
+  date -u -d "@$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -r "$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null
 }
 
 _rc_areas_file()       { printf '%s/areas.json'       "$(coord_root)"; }
@@ -147,19 +172,25 @@ rc_lamport_next() {
   local d; d="$(coord_root)"; _rc_ensure_dir "$d"
   local f="$d/lamport" cur next
   (
-    _pflock "$f.lock" 5 2>/dev/null || true
-    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [ -n "$cur" ] || cur=0
-    next=$((cur+1)); printf '%s' "$next" > "$f"; printf '%s' "$next"
+    _pflock "$f.lock" "${TC_LOCK_TIMEOUT:-5}" 2>/dev/null || exit 3   # fail closed: never advance the clock unlocked
+    cur="$( [ -f "$f" ] && cat "$f" 2>/dev/null || echo 0 )"; [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+    next=$((cur+1)); printf '%s' "$next" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; exit 1; }; printf '%s' "$next"
   ) 9>"$f.lock"
 }
+# Seen entries are "<sender16>:<envelope id>" (new) or a bare envelope id (older): rc_seen_check <key> [<legacy-bare-id>] is true for either.
 rc_seen_check() {
   local f; f="$(_rc_seen_file)"; [ -f "$f" ] || return 1
-  jq -e --arg id "$1" '(.ids // []) | index($id)' "$f" >/dev/null 2>&1
+  jq -e --arg id "$1" --arg old "${2:-$1}" '(.ids // []) | (index($id) != null or index($old) != null)' "$f" >/dev/null 2>&1
+}
+# 16 hex chars of the sender transport key (lowercased) or a hash of a non-key fixture string: the sender half of every dedup key.
+_rc_sender_token() {
+  local f="${1:-}"
+  if [[ "$f" =~ ^[0-9a-fA-F]{64}$ ]]; then printf '%s' "$f" | tr 'A-F' 'a-f' | cut -c1-16
+  else printf 'x%s' "$(printf '%s' "$f" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-15)"; fi
 }
 rc_seen_mark() {
   local f; f="$(_rc_seen_file)"; _rc_ensure_dir "$(dirname "$f")"
-  [ -f "$f" ] || printf '{"ids":[]}' > "$f"
-  _rc_write "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$1"
+  _rc_write_i '{"ids":[]}' "$f" '.ids = ((.ids // []) + [$id] | (if (length>5000) then .[-5000:] else . end))' --arg id "$1"
 }
 
 # ============================================================================
@@ -200,7 +231,7 @@ _rc_npub_authorized() {
 # can never collide with (and thereby hijack) another peer's or our own local claim.
 _rc_peer_area_id() {  # <from_npub> <raw_area> <mid>
   local f="$1" a="$2" m="$3"; [ -n "$a" ] && [ "$a" != "null" ] || a="$m"
-  printf 'ar%s' "$(printf '%s|%s' "$f" "$a" | sha1sum 2>/dev/null | cut -c1-12)"
+  printf 'ar%s' "$(printf '%s|%s' "$f" "$a" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
 }
 
 # The recorded holderNpub of an area (empty if none) — ownership gate for area verbs.
@@ -218,21 +249,29 @@ rc_enqueue_event() {
   local from="$1" ts="$2" env="$3" npub="${4:-}" name="${5:-}"
   _rc_ensure_dir "$CONSULT_EVENTS_DIR"
   local eid; eid="$(printf '%s' "$env" | jq -r '.id // ""' 2>/dev/null)"
-  [ -n "$eid" ] && [ "$eid" != "null" ] || eid="$(printf '%s|%s' "$from" "$env" | sha1sum 2>/dev/null | cut -c1-16)"
-  [ -n "$eid" ] || return 0
+  { [ -n "$eid" ] && [ "$eid" != "null" ] && [[ "$eid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; } || eid="$(printf '%s|%s' "$from" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"   # peer-chosen id must be a safe filename token
+  [ -n "$eid" ] || return 1   # no usable id (no hasher?) must surface as a failure, never as a silent drop
+  # dedup key = (sender key, envelope id): a peer-chosen id must not pre-empt another sender's identical id
+  eid="$(_rc_sender_token "$from")-$eid"
   local ef="$CONSULT_EVENTS_DIR/$eid.json"
   [ -f "$ef" ] && return 0
   local kind cid area
   kind="$(printf '%s' "$env" | jq -r '.kind // ""')"
   cid="$(printf '%s' "$env" | jq -r '.consult // ""')"
   area="$(printf '%s' "$env" | jq -r '.area // ""')"
-  jq -nc --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
+  # The envelope goes in on STDIN (as `.`), never as an argv string: a 140 KB group body is
+  # over the per-argument limit (MAX_ARG_STRLEN 128 KB) and `--argjson env` would E2BIG.
+  printf '%s' "$env" | jq -c --arg id "$eid" --arg from "$from" --arg npub "$npub" --arg name "$name" \
      --arg kind "$kind" --arg cid "$cid" --arg area "$area" \
-     --argjson env "$env" --arg ts "$ts" --arg now "$(rc_now)" \
+     --arg ts "$ts" --arg now "$(rc_now)" \
      '{id:$id, status:"queued", from_pubkey:$from, npub:$npub, unicityName:$name,
-       kind:$kind, consult:$cid, area:$area, envelope:$env,
+       kind:$kind, consult:$cid, area:$area, envelope:.,
        receivedAt:$ts, enqueuedAt:$now}' > "$ef.tmp.$$" 2>/dev/null \
-    && mv "$ef.tmp.$$" "$ef" 2>/dev/null || rm -f "$ef.tmp.$$" 2>/dev/null || true
+    || { rm -f "$ef.tmp.$$" 2>/dev/null; return 1; }  # a failed write MUST surface: classify-inbound then leaves the message unclassified for retry
+  # Create-once: complete temp file + no-replace link (no hard links: noclobber exclusive create); a racing producer can never reset a processed ("done") record to "queued".
+  if { [ "${A2A_FORCE_NO_LINK:-}" != 1 ] && ln "$ef.tmp.$$" "$ef" 2>/dev/null; } \
+     || { [ ! -f "$ef" ] && ( set -C; cat "$ef.tmp.$$" > "$ef" ) 2>/dev/null; }; then rm -f "$ef.tmp.$$" 2>/dev/null
+  else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
   printf '%s' "$eid"
 }
 
@@ -244,7 +283,7 @@ rc_enqueue_event() {
 # apply the matching backend changes". side:remote = they opened it with us (we are
 # the coordinator); side:local = we opened it with a remote coordinator.
 rc_consult_open() {  # --to <npub> --intent I [--areas csv --repos csv --changes J --questions J --urgency u]
-  local to="" intent="" areas="" repos="" changes='[]' questions='[]' urgency="normal"
+  local to="" intent="" areas="" repos="" changes='[]' questions='[]' urgency="normal" _rrc
   while [ $# -gt 0 ]; do case "$1" in
     --to) to="$2"; shift 2;; --intent) intent="$2"; shift 2;; --areas) areas="$2"; shift 2;;
     --repos) repos="$2"; shift 2;; --changes) changes="$2"; shift 2;;
@@ -252,10 +291,11 @@ rc_consult_open() {  # --to <npub> --intent I [--areas csv --repos csv --changes
   [ -n "$to" ] && [ -n "$intent" ] || { echo "ERR: --to <npub|nametag> and --intent required" >&2; return 1; }
   # Accept a nametag as the target: resolve (+cache) to an npub so the stored thread and
   # every later emit reference the canonical key. An npub/hex passes through unchanged.
-  to="$(rc_resolve_target "${to#@}")" || { echo "ERR: could not resolve --to target" >&2; return 1; }
+  to="$(rc_resolve_target "${to#@}")"; _rrc=$?
+  [ "$_rrc" = 0 ] || { echo "ERR: could not resolve --to target" >&2; [ "$_rrc" = 5 ] && return 3; return 1; }
   echo "$changes"   | jq -e . >/dev/null 2>&1 || changes='[]'
   echo "$questions" | jq -e . >/dev/null 2>&1 || questions='[]'
-  local cid; cid="c$(printf '%s%s%s' "$to" "$intent" "$(rc_now)" | sha1sum | cut -c1-10)"
+  local cid; cid="c$(printf '%s%s%s' "$to" "$intent" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"
   local d; d="$(_rc_consults_dir)"; _rc_ensure_dir "$d"
   local areasjson reposjson
   areasjson="$(printf '%s' "$areas" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
@@ -302,7 +342,7 @@ rc_advise() {  # <cid> --advisory TEXT [--conflicts JSON] [--commit "desc|scope"
   local cjson='[]' c desc scope cmid
   for c in ${commits[@]+"${commits[@]}"}; do
     desc="${c%%|*}"; scope="${c#*|}"; [ "$scope" = "$c" ] && scope=""
-    cmid="m$(printf '%s%s' "$cid" "$desc" | sha1sum | cut -c1-8)"
+    cmid="m$(printf '%s%s' "$cid" "$desc" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
     cjson="$(jq -c --arg id "$cmid" --arg d "$desc" --arg s "$scope" '. + [{cmid:$id, description:$d, scope:$s}]' <<<"$cjson")"
     # Mirror into the local commitment ledger (the Stop gate surfaces pending ones).
     _rc_write "$(_rc_commitments_file)" '
@@ -353,7 +393,7 @@ rc_area_upsert() {  # --area ID --scope csv --holder npub [--name N --side remot
   [ -n "$id" ] && [ -n "$holder" ] || { echo "ERR: --area and --holder required" >&2; return 1; }
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=72
   local scopejson; scopejson="$(printf '%s' "$scope" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
+  local exp; exp="$(_rc_plus_seconds $((ttl*3600)))" || { echo "ERR: cannot compute lease expiry" >&2; return 1; }
   _rc_write "$(_rc_areas_file)" '
     .areas = ((.areas // []) | map(select(.areaId != $id)))
     | .areas += [{areaId:$id, scope:$scope, holderNpub:$holder, holderName:$name, side:$side,
@@ -390,7 +430,7 @@ rc_area_ack() {  # <areaId> [advice] — advisory response to a claim: computed 
   local id="$1" advice="${2:-}"
   local scope; scope="$(_rc_areas | jq -r --arg id "$id" '.[] | select(.areaId==$id) | (.scope // []) | join(",")')"
   local overlaps; overlaps="$(rc_area_check "$scope" | jq -c --arg id "$id" 'map(select(.areaId != $id) | {areaId, holderNpub, holderName, scope})')"
-  _rc_area_patch "$id" ".ackAt=\"$(rc_now)\"" >/dev/null 2>&1
+  _rc_area_patch "$id" '.ackAt=$now' --arg now "$(rc_now)" >/dev/null 2>&1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.ack --area "$id" \
     --payload "$(jq -nc --argjson o "${overlaps:-[]}" --arg a "$advice" '{overlaps:$o, advice:$a}')"
@@ -400,13 +440,13 @@ rc_area_heartbeat() {  # <areaId> [--ttl-hours H] — renew our claim's lease; r
   local ttl="${RC_AREA_TTL_HOURS:-72}"
   while [ $# -gt 0 ]; do case "$1" in --ttl-hours) ttl="$2"; shift 2;; *) shift;; esac; done
   [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=72
-  local exp; exp="$(date -u -d "+${ttl} hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
-  _rc_area_patch "$id" ".status=\"active\" | .lease={expiresAt:\"$exp\"} | .heartbeatAt=\"$(rc_now)\"" || return 1
+  local exp; exp="$(_rc_plus_seconds $((ttl*3600)))" || { echo "ERR: cannot compute lease expiry" >&2; return 1; }
+  _rc_area_patch "$id" '.status="active" | .lease={expiresAt:$exp} | .heartbeatAt=$now' --arg exp "$exp" --arg now "$(rc_now)" || return 1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.heartbeat --area "$id" --payload "$(jq -nc --arg e "$exp" '{lease:{expiresAt:$e}}')"
 }
 rc_area_release() {  # <areaId> — local-side release; returns area.release envelope
-  _rc_area_patch "$1" ".status=\"released\" | .releasedAt=\"$(rc_now)\"" || return 1
+  _rc_area_patch "$1" '.status="released" | .releasedAt=$now' --arg now "$(rc_now)" || return 1
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.release --area "$1" --payload '{}'
 }
@@ -419,7 +459,7 @@ rc_reap() {  # stale-claim reaping + durable-store COMPACTION (item 10).
   now="$(rc_now)"
   reap_days="${RC_REAP_DAYS:-7}"; [[ "$reap_days" =~ ^[0-9]+$ ]] || reap_days=7
   edges_max="${RC_EDGES_MAX:-5000}"; [[ "$edges_max" =~ ^[0-9]+$ ]] || edges_max=5000
-  cutoff="$(date -u -d "-${reap_days} days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "1970-01-01T00:00:00Z")"
+  cutoff="$(_rc_plus_seconds $((-reap_days*86400)) 2>/dev/null)" || cutoff="1970-01-01T00:00:00Z"   # on failure nothing is reaped (safe)
 
   # (1)+(2a) areas: expire past-lease actives, then drop long-dead expired/released.
   _rc_write "$(_rc_areas_file)" '
@@ -487,8 +527,8 @@ rc_intent_open() {  # --subject S --area csv [--approach A] [--deadline ISO | --
     --window-mins) window="$2"; shift 2;; *) shift;; esac; done
   [ -n "$subject" ] || { echo "ERR: --subject required" >&2; return 1; }
   [[ "$window" =~ ^[0-9]+$ ]] || window=30
-  [ -n "$deadline" ] || deadline="$(date -u -d "+${window} minutes" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || rc_now)"
-  local iid; iid="i$(printf '%s%s' "$subject" "$(rc_now)" | sha1sum | cut -c1-8)"
+  [ -n "$deadline" ] || deadline="$(_rc_plus_seconds $((window*60)))" || { echo "ERR: cannot compute deadline" >&2; return 1; }
+  local iid; iid="i$(printf '%s%s' "$subject" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local scopejson; scopejson="$(printf '%s' "$scope" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   _rc_write "$(_rc_intents_file)" '
     .intents = ((.intents // []) + [{iid:$iid, side:"local", subject:$i, approach:$a,
@@ -556,7 +596,7 @@ rc_split_propose() {  # --subject S --parts 'npub=slice-desc|scope' [--parts ...
     partition="$(jq -c --arg o "$owner" --arg sl "$slice" --arg sc "$pscope" \
       '. + [{owner:$o, slice:$sl, scope:$sc}]' <<<"$partition")"
   done
-  local sid; sid="s$(printf '%s%s' "$subject" "$(rc_now)" | sha1sum | cut -c1-8)"
+  local sid; sid="s$(printf '%s%s' "$subject" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   _rc_write "$(_rc_splits_file)" '
     .splits = ((.splits // []) + [{sid:$sid, side:"local", subject:$subject, about:$about,
       partition:$p, parallelVersions:($pv=="true"), note:$note, status:"proposed", proposedAt:$now}])' \
@@ -638,7 +678,7 @@ rc_conflict_open() {  # --paths csv --parties csv [--about ref --note T] → rec
     --paths) paths="$2"; shift 2;; --parties) parties="$2"; shift 2;;
     --about) about="$2"; shift 2;; --note) note="$2"; shift 2;; *) shift;; esac; done
   [ -n "$paths" ] || { echo "ERR: --paths required" >&2; return 1; }
-  local kid; kid="k$(printf '%s%s' "$paths" "$(rc_now)" | sha1sum | cut -c1-8)"
+  local kid; kid="k$(printf '%s%s' "$paths" "$(rc_now)" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
   local pj tj
   pj="$(printf '%s' "$paths"   | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
   tj="$(printf '%s' "$parties" | tr ',' '\n' | sed '/^$/d' | jq -R . | jq -sc . 2>/dev/null || echo '[]')"
@@ -723,12 +763,14 @@ rc_envelope() {
   while [ $# -gt 0 ]; do case "$1" in
     --consult) cid="$2"; shift 2;; --area) area="$2"; shift 2;; --payload) payload="$2"; shift 2;; *) shift;; esac; done
   local me name lam mid
-  me="$(rc_self_npub)"; name="$(rc_self_name)"; lam="$(rc_lamport_next)"; mid="$(_rc_uuid)"
+  me="$(rc_self_npub)"; name="$(rc_self_name)"; lam="$(rc_lamport_next)" || { echo "ERR: could not advance the lamport clock (lock)" >&2; return 1; }; mid="$(_rc_uuid)"
   echo "$payload" | jq -e . >/dev/null 2>&1 || payload='{}'
-  jq -nc --arg a2a "1" --arg kind "$kind" --arg id "$mid" --argjson lamport "${lam:-1}" \
+  # The payload can carry a ticket SECRET (ticket.redeem): hand it to jq via the environment,
+  # never --argjson (argv is world-readable via ps / /proc/<pid>/cmdline).
+  RC_ENV_PAYLOAD="$payload" jq -nc --arg a2a "1" --arg kind "$kind" --arg id "$mid" --argjson lamport "${lam:-1}" \
      --arg cid "$cid" --arg area "$area" --arg from "$name" --arg fromNpub "$me" \
-     --argjson payload "$payload" --arg now "$(rc_now)" \
-     '{a2a:$a2a, kind:$kind, id:$id, lamport:$lamport, from:$from, fromNpub:$fromNpub, sentAt:$now}
+     --arg now "$(rc_now)" \
+     '(env.RC_ENV_PAYLOAD | fromjson) as $payload | {a2a:$a2a, kind:$kind, id:$id, lamport:$lamport, from:$from, fromNpub:$fromNpub, sentAt:$now}
       + (if $cid!="" then {consult:$cid} else {} end)
       + (if $area!="" then {area:$area} else {} end)
       + {payload:$payload}'
@@ -753,9 +795,16 @@ rc_resolve_target() {
   esac
   if printf '%s' "$target" | grep -Eiq '^[0-9a-f]{64}$'; then printf '%s' "$target"; return 0; fi
 
-  # Nametag path. Cache hit? (registry resolves a peer by its unicityName.)
-  local cached
-  cached="$(bash "$RC_REGISTRY" get "$target" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+  # Nametag path. Cache hit? Only an AUTHORIZED registry entry is an outbound target by name
+  # (a pending/unknown entry's name is peer-claimed text); the npub is the registry's own
+  # derivation from the entry KEY, never stored text.
+  local cached craw crc
+  craw="$(bash "$RC_REGISTRY" get-authorized "$target" 2>/dev/null)"; crc=$?
+  # get-authorized exit 5 = the registry could not be READ (not a miss): resolving the name over the NETWORK now would send to whoever
+  # currently holds it instead of the authorized peer. Abort with a distinct, retryable status (5); nothing is resolved or sent.
+  if [ "$crc" = 5 ]; then echo "ERR: registry unreadable while resolving '$target' — nothing resolved or sent (retry)" >&2; return 5; fi
+  cached=""
+  [ "$crc" = 0 ] && cached="$(printf '%s' "$craw" | jq -r 'select(.status=="authorized") | .npub // ""' 2>/dev/null || echo "")"   # authorized entries ONLY: a stranger's claimed name must neither win nor make the teammate "ambiguous"
   case "$cached" in
     npub1*) printf '%s' "$cached"; return 0;;
   esac
@@ -793,8 +842,8 @@ rc_emit() {
   else
     [ -n "$to" ] || { echo "ERR: --to <npub|nametag> (or --to-all-peers) required" >&2; return 1; }
     # Accept a nametag (or @nametag) as well as an npub/hex: resolve+cache → npub.
-    local resolved; resolved="$(rc_resolve_target "${to#@}")" \
-      || { echo "ERR: could not resolve recipient '$to' (not an npub/hex, and nametag resolution failed)" >&2; return 1; }
+    local resolved _rrc; resolved="$(rc_resolve_target "${to#@}")"; _rrc=$?
+    [ "$_rrc" = 0 ] || { echo "ERR: could not resolve recipient '$to' (not an npub/hex, and nametag resolution failed)" >&2; [ "$_rrc" = 5 ] && return 3; return 1; }
     recips=("$resolved")
   fi
   local kind; kind="$(jq -r '.kind' <<<"$env")"
@@ -820,22 +869,21 @@ rc_emit() {
   fi
   local n rc=0
   for n in "${recips[@]}"; do
-    if [ -f "$RC_SIF" ]; then
-      # Capture then parse (see the inbound note): sif-guard exits 10 on a flag, which
-      # under `set -o pipefail` would otherwise let `|| echo pass` mislabel it as a pass
-      # and send a flagged message. This egress guard must fail CLOSED on a real flag.
-      local sifout; sifout="$(printf '%s' "$env" | bash "$RC_SIF" check --direction outbound --principal "$n" --source agent-comms 2>/dev/null)"
-      local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-      [ "$dec" = "quarantine" ] && { echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; }
-    fi
+    # Strict outbound guard contract (shared with team-coord/a2a): guard exit 0 AND stdout exactly one line with .decision=="pass";
+    # a missing guard blocks only when SIF is enabled+required. Anything else blocks (fail closed; command-not-found also blocks).
+    if ! _tc_sif_outbound_allows "$RC_SIF" "$n" "$env"; then echo "BLOCKED(sif) → $n : $kind" >&2; rc=1; continue; fi
     if [ "${TEAM_DRY_RUN:-0}" = "1" ]; then
       printf 'DRY-RUN send → %s : %s\n' "$n" "$kind"
     # SECURITY: the envelope may carry a ticket SECRET (ticket.redeem) — pipe it via STDIN,
     # never argv, so it can't be read from `ps` / /proc/<pid>/cmdline during the send window.
-    elif printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" >/dev/null 2>&1; then
-      printf 'sent → %s : %s\n' "$n" "$kind"
     else
-      printf 'FAILED send → %s : %s\n' "$n" "$kind" >&2; rc=1
+      local _dmj _dmrc=0
+      _dmj="$(printf '%s' "$env" | NODE_PATH="$nodepath" node "$helper" send-dm "$n" --identity "$ident" 2>/dev/null)" || _dmrc=$?
+      if [ "$_dmrc" -eq 0 ]; then
+        printf 'sent → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict 0 "$_dmj")"
+      else
+        printf 'FAILED send → %s : %s [%s]\n' "$n" "$kind" "$(_tc_dm_verdict "$_dmrc" "$_dmj")" >&2; rc=1
+      fi
     fi
   done
   return $rc
@@ -858,13 +906,51 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
   mid="$(jq -r '.id // ""' <<<"$env")"
   from_npub="$(jq -r '.fromNpub // ""' <<<"$env")"
   from_name="$(jq -r '.from // ""' <<<"$env")"
-  if [ -z "$from_npub" ] || [ "$from_npub" = "null" ]; then
-    local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
-    [ -n "$fp" ] && from_npub="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null | jq -r '.npub // ""' 2>/dev/null || echo "")"
+  # The envelope's fromNpub is peer-claimed: when the wrapper names the transport pubkey, the
+  # sender's npub is derived from THAT key (registry), and the claim is used only if the
+  # key is unknown to the registry.
+  # With a transport key the identity is ONLY what the key derives to: an unknown key yields "" (never the claim).
+  # The claim survives solely for a bare local envelope or a non-hex test-fixture "key" (a real transport key is 64 hex).
+  local fp; fp="$(jq -r '.from_pubkey // ""' <<<"$ev")"
+  if [ -n "$fp" ] && [ "$fp" != "null" ]; then
+    # derived / definitely unknown (consume) / could not evaluate (registry knows the key, npub derivation failed): rc 75 = retry later
+    local dn dnout dnrc; dnout="$(bash "$RC_REGISTRY" get "$fp" 2>/dev/null)"; dnrc=$?
+    dn="$(jq -r '.npub // ""' <<<"$dnout" 2>/dev/null || echo "")"
+    if [ -n "$dn" ]; then from_npub="$dn"
+    elif [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      if [ "$dnrc" -eq 0 ]; then echo "DEFERRED: $kind — sender npub could not be derived right now (will retry)" >&2; return 75; fi
+      from_npub=""
+    fi
+  fi
+  if [ -z "$from_npub" ] || [ "$from_npub" = "null" ] || ! [[ "$from_npub" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
+    from_npub=""
+  fi
+  # A real transport key whose identity cannot be derived: the ownership gates below treat an empty sender as "unknown, skip the
+  # check", so acting on such a verb would bypass them. Refuse it (consumed, not retried).
+  if [ -z "$from_npub" ] && [[ "$fp" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "IGNORED: $kind — sender identity could not be derived from the transport key" >&2; return 0
+  fi
+  local skey=""
+  if [ -n "$mid" ]; then
+    if [ -n "$fp" ] && [ "$fp" != "null" ]; then skey="$(_rc_sender_token "$fp"):$mid"; else skey="local:$mid"; fi
   fi
   payload="$(jq -c '.payload // {}' <<<"$env")"
   [ -n "$kind" ] || { echo "ERR: no kind" >&2; return 1; }
-  if [ -n "$mid" ] && rc_seen_check "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
+  # Every verb handler hands the payload to jq as an argv string; one over the per-argument
+  # kernel limit (128 KB) would fail with E2BIG on EVERY retry (a poison event). No legitimate
+  # verb payload is anywhere near this size: reject it once, explicitly, and consume the event.
+  local plen; plen="$(printf '%s' "$payload" | wc -c | tr -d ' ')"
+  if [ "${plen:-0}" -gt "${COORD_MAX_PAYLOAD_BYTES:-100000}" ]; then
+    echo "REJECTED: payload of $plen bytes exceeds ${COORD_MAX_PAYLOAD_BYTES:-100000} — verb dropped" >&2
+    return 0
+  fi
+  # ONE transaction under the coord lock: dedup check + state application + seen-mark; two consumers of one event are serialized
+  # (the loser sees DUP). (Locals above are read via dynamic scope.)
+  _rc_coord_locked _rc_ingest_locked
+}
+
+_rc_ingest_locked() {  # runs inside _rc_coord_locked; reads rc_ingest's locals
+  if [ -n "$mid" ] && rc_seen_check "$skey" "$mid"; then echo "DUP: $mid ($kind) ignored"; return 0; fi
   # SECURITY (item 15): track durable-write failures across the handler. A non-zero
   # value at the end means a lock timeout / jq error lost the write → we must NOT mark
   # the event seen, so it is retried on the next drain instead of silently vanishing.
@@ -880,7 +966,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       # owned by a DIFFERENT peer, would otherwise wholesale-overwrite that thread.
       # Namespace any colliding/foreign id by the sender so a peer can only create or
       # refresh ITS OWN thread; merge-patch (never clobber status/advisory) on a resend.
-      [ -n "$cid" ] && [ "$cid" != "null" ] || cid="c$(printf '%s%s' "$from_npub" "$mid" | sha1sum | cut -c1-10)"
+      [ -n "$cid" ] && [ "$cid" != "null" ] || cid="c$(printf '%s%s' "$from_npub" "$mid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"
       local d; d="$(_rc_consults_dir)"; _rc_ensure_dir "$d"
       local cf="$d/$cid.json"
       if [ -f "$cf" ]; then
@@ -888,7 +974,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
         ex_side="$(jq -r '.side // ""' "$cf" 2>/dev/null)"
         ex_owner="$(jq -r '.peerNpub // ""' "$cf" 2>/dev/null)"
         if [ "$ex_side" = "local" ] || { [ -n "$ex_owner" ] && [ "$ex_owner" != "$from_npub" ]; }; then
-          cid="c$(printf '%s|%s' "$from_npub" "$cid" | sha1sum | cut -c1-10)"; cf="$d/$cid.json"
+          cid="c$(printf '%s|%s' "$from_npub" "$cid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-10)"; cf="$d/$cid.json"
         fi
       fi
       if [ -f "$cf" ]; then
@@ -966,11 +1052,12 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       # our local) intent.
       local iid; iid="$(jq -r '.iid // ""' <<<"$payload")"; [ -n "$iid" ] && [ "$iid" != "null" ] || iid="i-$mid"
       _rc_write "$(_rc_intents_file)" '
-        .intents = ((.intents // []) | map(select((.iid==$iid and .side=="remote" and .peerNpub==$from) | not)))
-        | .intents += [{iid:$iid, side:"remote", peerNpub:$from, peerName:$name,
+        ((.intents // []) | map(select(.iid==$iid and .side=="remote" and .peerNpub==$from)) | first // {}) as $old
+        | .intents = ((.intents // []) | map(select((.iid==$iid and .side=="remote" and .peerNpub==$from) | not)))
+        | .intents += [($old + {iid:$iid, side:"remote", peerNpub:$from, peerName:$name,
             subject:($p.subject // $p.intent // ""), approach:($p.approach // ""),
             scope:($p.scope // []), windowUntil:($p.windowUntil // $p.deadline // ""),
-            status:"awaiting-reply", receivedAt:$now}]' \
+            status:($old.status // "awaiting-reply"), receivedAt:($old.receivedAt // $now)})]' \
         --arg iid "$iid" --arg from "$from_npub" --arg name "$from_name" \
         --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
@@ -1055,15 +1142,16 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       if [ -n "$ex_sd" ]; then
         local ex_side="${ex_sd%%|*}" ex_owner="${ex_sd#*|}"
         if [ "$ex_side" = "local" ] || { [ -n "$ex_owner" ] && [ "$ex_owner" != "$from_npub" ]; }; then
-          sid="s$(printf '%s|%s' "$from_npub" "$sid" | sha1sum | cut -c1-8)"
+          sid="s$(printf '%s|%s' "$from_npub" "$sid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
         fi
       fi
       _rc_write "$(_rc_splits_file)" '
-        .splits = ((.splits // []) | map(select(.sid != $sid)))
-        | .splits += [{sid:$sid, side:"remote", peerNpub:$from, peerName:$name,
+        ((.splits // []) | map(select(.sid==$sid)) | first // {}) as $old
+        | .splits = ((.splits // []) | map(select(.sid != $sid)))
+        | .splits += [($old + {sid:$sid, side:"remote", peerNpub:$from, peerName:$name,
             subject:($p.subject // ""), about:($p.about // ""), partition:($p.partition // []),
             parallelVersions:($p.parallelVersions // false), note:($p.note // ""),
-            status:"proposed", receivedAt:$now}]' \
+            status:($old.status // "proposed"), receivedAt:($old.receivedAt // $now)})]' \
         --arg sid "$sid" --arg from "$from_npub" --arg name "$from_name" \
         --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
@@ -1095,13 +1183,14 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
       local kid; kid="$(jq -r '.kid // ""' <<<"$payload")"; [ -n "$kid" ] && [ "$kid" != "null" ] || kid="k-$mid"
       local ex_ko; ex_ko="$(_rc_conflicts | jq -r --arg k "$kid" '(first(.[] | select(.kid==$k))) as $x | if $x==null then "" else ($x.peerNpub // "-") end')"
       if [ -n "$ex_ko" ] && [ "$ex_ko" != "$from_npub" ]; then
-        kid="k$(printf '%s|%s' "$from_npub" "$kid" | sha1sum | cut -c1-8)"
+        kid="k$(printf '%s|%s' "$from_npub" "$kid" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-8)"
       fi
       _rc_write "$(_rc_conflicts_file)" '
-        .conflicts = ((.conflicts // []) | map(select(.kid != $kid)))
-        | .conflicts += [{kid:$kid, side:"remote", peerNpub:$from, paths:($p.paths // []),
-            parties:($p.parties // []), note:($p.note // ""), stage:"clean",
-            status:"open", receivedAt:$now}]' \
+        ((.conflicts // []) | map(select(.kid==$kid)) | first // {}) as $old
+        | .conflicts = ((.conflicts // []) | map(select(.kid != $kid)))
+        | .conflicts += [($old + {kid:$kid, side:"remote", peerNpub:$from, paths:($p.paths // []),
+            parties:($p.parties // []), note:($p.note // ""), stage:($old.stage // "clean"),
+            status:($old.status // "open"), receivedAt:($old.receivedAt // $now)})]' \
         --arg kid "$kid" --arg from "$from_npub" --argjson p "$payload" --arg now "$(rc_now)" || wrc=$?
       rc_render >/dev/null 2>&1 || true
       echo "CONFLICT opened: $kid on $(jq -r '(.paths // []) | join(", ")' <<<"$payload") — reconcile via /coordinator-advise (ladder: clean → auto-merge → ai-resolve → re-plan)";;
@@ -1131,7 +1220,7 @@ rc_ingest() {  # <event-json-or-file-or-->  (event = the queued wrapper OR a raw
     echo "WRITE-FAILED(rc=$wrc): $kind not durably recorded — NOT marking seen (will retry)" >&2
     return 1
   fi
-  [ -n "$mid" ] && rc_seen_mark "$mid" >/dev/null 2>&1
+  if [ -n "$mid" ]; then rc_seen_mark "$skey" >/dev/null 2>&1 || { echo "WRITE-FAILED: seen-mark for $mid" >&2; return 1; }; fi
   return 0
 }
 
@@ -1224,7 +1313,7 @@ rc_replay_deferred() {  # <hex>
       local dec; dec="$(printf '%s' "$sifout" | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
       if [ "$dec" = "quarantine" ]; then
         _rc_ensure_dir "$qdir"
-        local qid; qid="$(printf '%s|%s|%s' "$hex" "$ts" "$env" | sha1sum 2>/dev/null | cut -c1-16)"
+        local qid; qid="$(printf '%s|%s|%s' "$hex" "$ts" "$env" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-16)"
         jq -nc --arg id "$qid" --arg from "$hex" --arg npub "$npub" --arg name "$name" \
            --arg body "$env" --arg kind "$kind" --arg now "$(rc_now)" \
            '{id:$id, status:"quarantined", from_pubkey:$from, npub:$npub, unicityName:$name,
@@ -1237,10 +1326,11 @@ rc_replay_deferred() {  # <hex>
     fi
 
     if rc_is_verb "$kind"; then
-      rc_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1))
+      rc_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1)) || enq_failed=1
     else
-      team_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1))
+      team_enqueue_event "$hex" "$ts" "$env" "$npub" "$name" >/dev/null 2>&1 && n=$((n+1)) || enq_failed=1
     fi
+    [ "${enq_failed:-0}" = 1 ] && { enq_failed=0; continue; }   # enqueue FAILED: keep the stash so a later replay retries (never a silent drop)
     rm -f "$f" 2>/dev/null || true
   done
   rmdir "$d" 2>/dev/null || true
@@ -1292,9 +1382,23 @@ _rc_cli() {
       _rc_ensure_dir "$CONSULT_EVENTS_DIR"
       local out='[]' f
       for f in "$CONSULT_EVENTS_DIR"/*.json; do [ -e "$f" ] || continue
-        [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
+        [ "$(jq -r '.status // "queued"' "$f")" = "${1:-queued}" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
       printf '%s\n' "$out";;
-    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t" && mv "$f.t" "$f"; echo done; };;
+    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f"; echo done; };;
+    event-fail)  # event-fail <id> [ingest-rc]: ingest failed -> count the attempt; a poison event goes terminal `failed` (kept, never deleted)
+      local f="$CONSULT_EVENTS_DIR/${1:-}.json" frc="${2:-1}"
+      [ -f "$f" ] || { echo "ERR: no such event ${1:-}" >&2; return 1; }
+      case "$frc" in ''|*[!0-9]*) frc=1;; esac
+      # rc 75 = lock timeout: transient contention, NOT an attempt (separate, much larger budget so it cannot loop forever either).
+      jq --argjson rc "$frc" '
+        if $rc == 75 then
+          .transientFailures = ((.transientFailures // 0) + 1)
+          | if .transientFailures >= 50 then .status = "failed" | .failedAt = (now|todate) | .failReason = "lock timeout x50" else . end
+        else
+          .attempts = ((.attempts // 0) + 1) | .lastFailRc = $rc
+          | if .attempts >= 5 then .status = "failed" | .failedAt = (now|todate) | .failReason = "ingest failed x5" else . end
+        end' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f" || { rm -f "$f.t.$$"; return 1; }
+      jq -r 'if .status == "failed" then "failed" else "retry" end' "$f";;
     enqueue-event) rc_enqueue_event "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"; echo;;
     render) rc_render; echo "rendered $(coord_root)/coord.md";;
     *)
@@ -1321,7 +1425,7 @@ Commands:
   edge-add <from> duplicates|supersedes|blocks|conflicts-with <to> [note] | edges [filter]
   peers | envelope <kind> [--consult C --area A --payload JSON]
   emit <env-json> --to <npub|nametag> | --to-all-peers   (nametag → npub via sphere-helper, cached in registry)
-  ingest <event-json|file|-> | events | event-done <id>
+  ingest <event-json|file|-> | events [status] | event-done <id> | event-fail <id> [rc]
   enqueue-event <from_pubkey> <ts> <envelope-json> [npub] [name]
   render
 Env: COORD_ROOT, RC_AREA_TTL_HOURS, TEAM_SELF_NPUB, TEAM_SELF_NAME, TEAM_IDENTITY_FILE, TEAM_DRY_RUN=1

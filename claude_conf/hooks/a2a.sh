@@ -107,23 +107,36 @@ a2a_check() {
   fi
   local n; n="$(printf '%s' "$poll" | jq '.messages | length')"
   local sd sf; sd="$(_a2a_state_dir)"; sf="$sd/agent-messages.json"; mkdir -p "$sd"
-  [ -f "$sf" ] || printf '{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}' > "$sf"
   # Merge only messages whose id is not already in the state file (dedup — an improvement over
-  # the cooldown-poll path, which can double-append). Then hand off to the classifier.
-  local merged
-  merged="$(jq --argjson poll "$poll" '
-    (.messages | map(.id) ) as $have
-    | ($poll.messages | map(select((.id // "") as $i | ($i=="" or (($have|index($i))==null))))) as $fresh
-    | .messages += $fresh
-    | .unread = ((.unread) or (($fresh|length)>0))
-    | .unread_count = (.unread_count + ($fresh|length))
-    | .priority_count = (.priority_count + ($fresh|map(select(.priority==true))|length))
-    | ._a2a_fresh = ($fresh|length)
-  ' "$sf")"
-  local fresh; fresh="$(printf '%s' "$merged" | jq '._a2a_fresh')"
-  printf '%s' "$merged" | jq 'del(._a2a_fresh)' > "$sf.tmp.$$" && mv "$sf.tmp.$$" "$sf"
+  # the cooldown-poll path, which can double-append). The WHOLE read-merge-write runs under the SAME lock the intake hooks and the
+  # classifier take ($sf.lock): CURRENT is read fresh under it and published with tmp + rename, so a concurrent daemon append is never lost.
+  local fresh mrc=0 lock="$sf.lock" pollf="$sf.poll.$$"
+  # the poll can exceed the kernel's 128 KB per-argument limit: it goes to jq as a FILE (--slurpfile), never as an argv value
+  printf '%s' "$poll" > "$pollf" || { _a2a_err "cannot stage the poll result"; return 74; }
+  fresh="$( (
+    trap 'rm -f "$pollf" "$sf.tmp.$$" 2>/dev/null' EXIT
+    _pflock "$lock" "${A2A_LOCK_TIMEOUT:-5}" 2>/dev/null || { echo "a2a check: lock timeout on $sf — poll result NOT merged (re-run)" >&2; exit 75; }
+    if [ -f "$sf" ]; then cur="$(cat "$sf")"; else cur='{"unread":false,"unread_count":0,"priority_count":0,"messages":[]}'; fi
+    printf '%s' "$cur" | jq -e . >/dev/null 2>&1 || { echo "a2a check: $sf is not valid JSON — NOT merged" >&2; exit 70; }
+    merged="$(printf '%s' "$cur" | jq --slurpfile pollf "$pollf" '
+      ($pollf[0] // {messages: []}) as $poll
+      | (.messages | map(.id) ) as $have
+      | ($poll.messages | map(select((.id // "") as $i | ($i=="" or (($have|index($i))==null))))) as $fresh
+      | .messages += $fresh
+      | .unread = ((.unread) or (($fresh|length)>0))
+      | .unread_count = (.unread_count + ($fresh|length))
+      | .priority_count = (.priority_count + ($fresh|map(select(.priority==true))|length))
+      | ._a2a_fresh = ($fresh|length)
+    ')" || exit 70
+    printf '%s' "$merged" | jq 'del(._a2a_fresh)' > "$sf.tmp.$$" && mv "$sf.tmp.$$" "$sf" || { rm -f "$sf.tmp.$$"; exit 74; }
+    printf '%s' "$merged" | jq '._a2a_fresh'
+  ) 9>"$lock" )" || mrc=$?
+  rm -f "$pollf" 2>/dev/null
+  if [ "$mrc" -ne 0 ]; then _a2a_err "could not merge the poll into $sf (rc=$mrc)"; return "$mrc"; fi
   if [ -f "$A2A_HOOK_DIR/classify-inbound.sh" ]; then
-    CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
+    local crc=0
+    CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || crc=$?
+    [ "$crc" -eq 0 ] || { _a2a_err "classify-inbound failed (rc=$crc): merged messages stay unclassified; re-run 'a2a check'"; return "$crc"; }
   fi
   echo "checked: $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
   echo "  read them:  /check-messages    ·    coordination queue: /coordinator-advise (or /consult-coordinator)"
@@ -182,12 +195,18 @@ a2a_verify() {
   local target="${peer:-$npub}" thex nonce
   nonce="a2a-verify-$(date +%s)-$RANDOM"
   echo "  sending probe DM → ${peer:+peer }${peer:-self} ($target)…"
-  if ! printf '%s' "$nonce" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" >/dev/null 2>&1; then
-    echo "  [FAIL] send          could not publish DM to $target"
-    echo "         → relay unreachable ($relay) or identity/helper broken. Check network + RELAY_URL."
+  local _vj _vrc=0
+  _vj="$(printf '%s' "$nonce" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" 2>/dev/null)" || _vrc=$?
+  if [ "$_vrc" -ne 0 ]; then
+    echo "  [FAIL] send          could not publish DM to $target: $(_tc_dm_verdict "$_vrc" "$_vj")"
+    case "$_vrc" in
+      3) echo "         → the relay answered but REFUSED the event (policy/auth/allow-list on $relay).";;
+      2) echo "         → no relay OK for the event (timeout/closed/wrong id): relay slow or access-controlled. Check network + RELAY_URL.";;
+      *) echo "         → relay unreachable ($relay) or identity/helper broken. Check network + RELAY_URL.";;
+    esac
     echo "── RESULT: FAIL (send) ──────────────────────────────────────"; return 1
   fi
-  echo "  [ok] send            probe published; waiting up to ${timeout}s for it to come back…"
+  echo "  [ok] send            probe accepted by the relay; waiting up to ${timeout}s for it to come back…"
 
   if [ -n "$peer" ]; then
     echo "  [note] --peer set: the return leg needs $peer to echo (their daemon/'a2a check' up)."
@@ -271,12 +290,24 @@ a2a_ingest() {  # ingest-redeem|ingest-grant|ingest-deny  --from H --body J
 # dm — send a plain human DM (SIF egress-guarded, optional first-contact intro). Body via
 # STDIN to the helper (never argv — mirrors rc_emit's secret-safe send).
 # ══════════════════════════════════════════════════════════════════════════════════════
+# Config read when the guard script is missing: the project's, else the hook tree's own (team-coord.sh defaults to the team identity dir).
+_a2a_sif_cfg() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ -f "$CLAUDE_PROJECT_DIR/.claude/agent/config.json" ]; then printf '%s' "$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
+  else printf '%s' "$A2A_HOOK_DIR/../agent/config.json"; fi
+}
+
 a2a_dm() {
-  local intro=1 ; local to="" ; local body_file="" ; local -a words=()
+  local intro=1 ; local to="" ; local body_file="" ; local dash=0 ; local -a words=()
   while [ $# -gt 0 ]; do case "$1" in
     --no-intro)  intro=0; shift;;
     --body-file) body_file="${2:-}"; shift; [ $# -gt 0 ] && shift;;
+    # A bare `-` AFTER the peer is the documented "read the message from stdin" form (same as --body-file -).
+    -) if [ -z "$to" ]; then to="$1"; else dash=1; fi; shift;;
     *) if [ -z "$to" ]; then to="$1"; else words+=("$1"); fi; shift;; esac; done
+  if [ "$dash" = 1 ]; then
+    [ "${#words[@]}" -eq 0 ] && [ -z "$body_file" ] || { _a2a_err "a2a dm: a bare '-' (read stdin) cannot be combined with message words or --body-file"; return 1; }
+    body_file="-"
+  fi
   [ -n "$to" ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
   # Message body from EITHER positional words OR --body-file <path> ('-'/'/dev/stdin' = stdin);
   # never both. Mirrors sphere-helper send-dm's --body-file|stdin (avoids flag text sent literally).
@@ -289,11 +320,12 @@ a2a_dm() {
       [ -f "$body_file" ] || { _a2a_err "a2a dm: --body-file '$body_file' not found"; return 1; }
       msg="$(cat -- "$body_file")"
     fi
-    [ -n "$msg" ] || { _a2a_err "a2a dm: empty message body from --body-file"; return 1; }
+    [ -n "$msg" ] || { _a2a_err "a2a dm: empty message body (stdin or --body-file) — nothing sent"; return 1; }
   else
     [ "${#words[@]}" -gt 0 ] || { _a2a_err "usage: a2a dm <peer-name-or-npub> {<message…>|--body-file <path>|-} [--no-intro]"; return 1; }
     msg="${words[*]}"
   fi
+  type _tc_sif_outbound_allows >/dev/null 2>&1 || { _a2a_err "outbound blocked: content guard unavailable (team-coord.sh not loaded) — NOT sent"; return 1; }
   local npub; npub="$(rc_resolve_target "${to#@}" 2>/dev/null)" || { _a2a_err "could not resolve '$to' to an npub (pass a raw npub for a brand-new peer)"; return 1; }
   # First-contact intro unless suppressed and unless we already know this peer.
   local known; known="$(bash "$A2A_REGISTRY" get "$npub" 2>/dev/null | jq -r '.status // ""' 2>/dev/null || echo "")"
@@ -301,16 +333,22 @@ a2a_dm() {
   if [ "$intro" = "1" ] && [ -z "$known" ]; then
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
-  # Egress content-guard (fail-closed on quarantine).
-  if [ -f "$A2A_SIF" ]; then
-    local dec; dec="$(printf '%s' "$body" | bash "$A2A_SIF" check --direction outbound --principal "$npub" --source agent-comms 2>/dev/null | jq -r '.decision // "pass"' 2>/dev/null || echo pass)"
-    [ "$dec" = "quarantine" ] && { _a2a_err "outbound blocked by content-guard — NOT sent"; return 1; }
-  fi
+  # Egress content-guard: the ONE shared contract (team-coord.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
+  _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || {
+    if [ -f "$A2A_SIF" ]; then _a2a_err "outbound blocked by content-guard — NOT sent"; else _a2a_err "outbound blocked: content guard required but not installed — NOT sent"; fi
+    return 1
+  }
   local id; id="$(_a2a_identity)"
-  if printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" >/dev/null 2>&1; then
-    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')"
+  local sres sev sconf
+  local srcode=0
+  sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)" || srcode=$?
+  if [ "$srcode" -eq 0 ]; then
+    # Say what the transport actually reported: relay acceptance (OK for the exact event id) is not the recipient's ingestion.
+    sev="$(printf '%s' "$sres" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"; sconf="$(_tc_dm_verdict 0 "$sres")"
+    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')${sev:+ event ${sev}…} [relay accepted; this command cannot confirm the recipient inbox received it]"
   else
-    _a2a_err "send failed (transport). Try: a2a verify"; return 1
+    # NOT sent as far as we can prove: 3 = the relay rejected it, 2 = submitted but the relay never confirmed (it may still hold it; a blind re-send can duplicate), other = transport failure.
+    _a2a_err "$(_tc_dm_verdict "$srcode" "$sres"). $( [ "$srcode" = 2 ] && echo 'Check recipient before re-sending; ' )Try: a2a verify"; return 1
   fi
 }
 
@@ -368,6 +406,9 @@ a2a.sh — one turnkey entry point for every A2A operation. All resolution is ba
   a2a check [--since EPOCH|--all]    drain inbound NOW: poll+merge+route (ticket ingest + coordination queue)
   a2a verify [--peer NPUB] [--timeout N]   end-to-end round-trip self-test, loud diagnosis
   a2a daemon {status|start|stop|restart}   session-managed message daemon
+  a2a wake-allow <peer-name|64-hex> [--no-restart]   let one more authorized peer wake this agent (edits a2a-wake.json, restarts the worker)
+
+  a2a identity {create|attach|fork|show|list|release|revoke|root} [...]   per-session Unicity IDs (docs/a2a-identity-model.md)
 
   # one-time invite tickets (mutual auto-authorization)
   a2a issue [--caps c,c] [--ttl 15m] [--bind NPUB] [--name L] [--v1]
@@ -400,6 +441,8 @@ _a2a_cli() {
     check)         a2a_check "$@";;
     verify)        a2a_verify "$@";;
     daemon)        a2a_daemon "$@";;
+    wake-allow)    bash "$A2A_HOOK_DIR/a2a-wake.sh" allow-peer "$@";;   # let one more authorized peer wake this agent (+ worker restart)
+    identity)      bash "$A2A_HOOK_DIR/a2a-identity.sh" "$@";;   # per-session identity profiles: create|attach|fork|show|list|release|revoke|root
     issue)         a2a_issue "$@";;
     redeem)        a2a_redeem "$@";;
     revoke)        a2a_revoke "$@";;

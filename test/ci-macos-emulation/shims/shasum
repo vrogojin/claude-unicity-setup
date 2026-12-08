@@ -1,0 +1,3 @@
+#!/bin/sh
+# BSD/perl shasum: default SHA-1, "<hash>  <file|->" layout
+exec /bin/busybox sha1sum "$@"

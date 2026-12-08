@@ -32,8 +32,10 @@ STATE_DIR="$( . "$CLAUDE_PROJECT_DIR/.claude/hooks/state-dir.sh" 2>/dev/null && 
 for f in "$STATE_DIR/agent-team-events"/*.json; do
   [ -e "$f" ] || continue
   [ "$(jq -r '.status // "queued"' "$f")" = "queued" ] || continue
-  bash "$TC" ingest "$f"                       # applies bid/award/progress/result/lease/kb/snapshot
-  id="$(jq -r '.id' "$f")"; bash "$TC" event-done "$id"
+  id="$(jq -r '.id' "$f")"
+  # applies bid/award/progress/result/lease/kb/snapshot. Mark done ONLY after a successful ingest; a failed one stays queued and is
+  # retried on the next drain (event-fail counts the attempt and parks a poison event as `failed` after 5, kept for operator review).
+  if bash "$TC" ingest "$f"; then bash "$TC" event-done "$id"; else bash "$TC" event-fail "$id" "$?"; fi
 done
 ```
 Each event is SIF-clean (guarded at classify time), deduplicated by message id, and
@@ -86,6 +88,10 @@ Check role: `bash "$TC" get <teamId> | jq -r .role`.
   ```bash
   bash "$TC" emit <teamId> "$(bash "$TC" award <teamId> <taskId>)"     # auto-picks top score
   ```
+  `emit` exits **4** when the award (or an accept/reject) did not reach its named target even though other members got it,
+  and 3 when the registry/transport is unavailable: both mean *retry the same emit next pass* (the task stays awarded locally).
+  The retry keeps the guarantee for a reject too: `reject-result` records the former owner in `rejectedOwnerNpub`, so re-emitting (or
+  regenerating with `reject-result`) still targets that owner and exits 4 until it is reached. A registry read error is also exit 3 (never "not authorized").
   Award **only one** holder per overlapping scope (the ready-set is already serialized;
   never award two live tasks that share an exclusive scope).
 - **Review submitted results** (`state == submitted`). Read the result artifact and judge

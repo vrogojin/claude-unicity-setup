@@ -1,0 +1,135 @@
+[2026-11-30T09:53:57.440Z] Starting sphere-daemon for /tmp/a2a-live-VbRaF7/codex-agent/project
+[2026-11-30T09:53:57.445Z] Poll interval: 5s
+[2026-11-30T09:53:57.445Z] Relays: ws://127.0.0.1:18490
+[2026-11-30T09:53:57.446Z] Daemon running (PID 2050831)
+[2026-11-30T09:53:57.447Z] Loaded 0 previously-seen event id(s)
+[2026-11-30T09:53:57.447Z] Poll cursor: 1796032432 (2026-11-30T09:53:52.000Z)
+[2026-11-30T09:53:57.450Z] Polling for messages...
+[2026-11-30T09:53:57.457Z] Starting live relay watcher (sphere-helper watch)...
+[2026-11-30T09:53:57.459Z] Interval poll active (belt for live mode (60s))
+[2026-11-30T09:53:58.210Z] watch: [sphere-helper] watch: streaming 1 relay(s) for 06470dc968d9…
+[2026-11-30T09:53:58.276Z] watch: [sphere-helper] watch: subscribed on ws://127.0.0.1:18490
+[2026-11-30T09:53:58.341Z] No new messages
+[2026-11-30T09:54:06.607Z] live: dm 4e9787a68d from 582ff3bbb2
+[2026-11-30T09:54:21.056Z] live: dm e0f7908b8b from 582ff3bbb2
+[2026-11-30T09:54:35.908Z] live: dm dc46a492a2 from 582ff3bbb2
+[2026-11-30T09:54:49.552Z] live: dm b582270985 from 582ff3bbb2
+[2026-11-30T09:54:57.468Z] Polling for messages...
+[2026-11-30T09:54:58.434Z] No new messages (4 already seen)
+[2026-11-30T09:55:03.752Z] live: dm 8438f88b13 from 582ff3bbb2
+[2026-11-30T09:55:19.588Z] live: dm e65d4ead9e from 582ff3bbb2
+[2026-11-30T09:55:33.377Z] live: dm 9d803b8865 from 582ff3bbb2
+[2026-11-30T09:55:48.933Z] live: dm dc76ae6034 from 582ff3bbb2
+[2026-11-30T09:55:57.476Z] Polling for messages...
+[2026-11-30T09:55:58.569Z] No new messages (8 already seen)
+[2026-11-30T09:56:03.575Z] live: dm ecf4663bd2 from 582ff3bbb2
+[2026-11-30T09:56:17.275Z] live: dm 7e32373ed2 from 582ff3bbb2
+[2026-11-30T09:56:32.079Z] live: dm 877b911095 from 582ff3bbb2
+[2026-11-30T09:56:46.060Z] live: dm 3566343de4 from 582ff3bbb2
+[2026-11-30T09:56:57.488Z] Polling for messages...
+[2026-11-30T09:56:59.149Z] No new messages (12 already seen)
+[2026-11-30T09:57:00.830Z] live: dm 4cda3897e6 from 582ff3bbb2
+[2026-11-30T09:57:15.304Z] live: dm a378997d19 from 582ff3bbb2
+[2026-11-30T09:57:30.026Z] live: dm 9cab54f4dd from 582ff3bbb2
+[2026-11-30T09:57:43.955Z] live: dm 8ae58bdf9d from 582ff3bbb2
+[2026-11-30T09:57:57.489Z] Polling for messages...
+[2026-11-30T09:57:58.007Z] live: dm cb53b009a1 from 582ff3bbb2
+[2026-11-30T09:57:58.823Z] No new messages (17 already seen)
+[2026-11-30T09:58:11.896Z] live: dm d074bb695c from 582ff3bbb2
+[2026-11-30T09:58:25.604Z] live: dm 202bf58dd5 from 582ff3bbb2
+[2026-11-30T09:58:40.071Z] live: dm ab4b207eb1 from 582ff3bbb2
+[2026-11-30T09:58:57.488Z] Polling for messages...
+[2026-11-30T09:58:58.809Z] No new messages (20 already seen)
+[2026-11-30T09:59:25.083Z] live: dm e690a79d9d from 582ff3bbb2
+[2026-11-30T09:59:26.042Z] live: dm 8a8c44703c from 582ff3bbb2
+[2026-11-30T09:59:28.884Z] live: dm bbee5416ad from 582ff3bbb2
+[2026-11-30T09:59:42.826Z] live: dm 97ad845e01 from 582ff3bbb2
+[2026-11-30T09:59:43.750Z] live: dm d0c1649981 from 582ff3bbb2
+[2026-11-30T09:59:46.571Z] live: dm 39a0ceaf30 from 582ff3bbb2
+[2026-11-30T09:59:57.499Z] Polling for messages...
+[2026-11-30T09:59:59.325Z] live: dm dacccdc93a from 582ff3bbb2
+[2026-11-30T09:59:59.326Z] No new messages (26 already seen)
+[2026-11-30T10:00:00.241Z] live: dm 8485f92b5d from 582ff3bbb2
+[2026-11-30T10:00:04.782Z] live: dm 725a5a3894 from 582ff3bbb2
+[2026-11-30T10:00:18.130Z] live: dm f104c07ce2 from 582ff3bbb2
+[2026-11-30T10:00:19.041Z] live: dm 8c8a48b35a from 582ff3bbb2
+[2026-11-30T10:00:22.136Z] live: dm 210ed3cf7f from 582ff3bbb2
+[2026-11-30T10:00:35.229Z] live: dm c825905984 from 582ff3bbb2
+[2026-11-30T10:00:36.150Z] live: dm bfa5b4b40b from 582ff3bbb2
+[2026-11-30T10:00:40.140Z] live: dm 630e264fe3 from 582ff3bbb2
+[2026-11-30T10:00:52.892Z] live: dm 78f50404b1 from 582ff3bbb2
+[2026-11-30T10:00:53.867Z] live: dm 42facfc876 from 582ff3bbb2
+[2026-11-30T10:00:57.210Z] live: dm 011e098d7f from 582ff3bbb2
+[2026-11-30T10:00:57.500Z] Polling for messages...
+[2026-11-30T10:00:59.329Z] No new messages (38 already seen)
+[2026-11-30T10:01:09.816Z] live: dm d02125d457 from 582ff3bbb2
+[2026-11-30T10:01:10.738Z] live: dm d40cb34744 from 582ff3bbb2
+[2026-11-30T10:01:13.945Z] live: dm 9e949176c9 from 582ff3bbb2
+[2026-11-30T10:01:25.687Z] live: dm 6fd0780934 from 582ff3bbb2
+[2026-11-30T10:01:26.543Z] live: dm cc8b26b0ae from 582ff3bbb2
+[2026-11-30T10:01:30.668Z] live: dm 367d45d842 from 582ff3bbb2
+[2026-11-30T10:01:43.711Z] live: dm bb90de341d from 582ff3bbb2
+[2026-11-30T10:01:44.800Z] live: dm 5b27712234 from 582ff3bbb2
+[2026-11-30T10:01:47.622Z] live: dm 88db4ffacc from 582ff3bbb2
+[2026-11-30T10:01:57.509Z] Polling for messages...
+[2026-11-30T10:02:00.301Z] live: dm 636ed5a4c5 from 582ff3bbb2
+[2026-11-30T10:02:00.302Z] No new messages (47 already seen)
+[2026-11-30T10:02:01.209Z] live: dm 0d2792fb63 from 582ff3bbb2
+[2026-11-30T10:02:04.303Z] live: dm 83f497b845 from 582ff3bbb2
+[2026-11-30T10:02:17.691Z] live: dm f729c382ce from 582ff3bbb2
+[2026-11-30T10:02:18.626Z] live: dm e27799996c from 582ff3bbb2
+[2026-11-30T10:02:22.173Z] live: dm 27398e45d7 from 582ff3bbb2
+[2026-11-30T10:02:35.756Z] live: dm 48fce75bc2 from 582ff3bbb2
+[2026-11-30T10:02:36.639Z] live: dm 7df112ad7c from 582ff3bbb2
+[2026-11-30T10:02:40.847Z] live: dm f3690c4856 from 582ff3bbb2
+[2026-11-30T10:02:54.870Z] live: dm 350517f7b6 from 582ff3bbb2
+[2026-11-30T10:02:55.848Z] live: dm 37e5f730a9 from 582ff3bbb2
+[2026-11-30T10:02:57.511Z] Polling for messages...
+[2026-11-30T10:02:58.894Z] live: dm 401c16d75c from 582ff3bbb2
+[2026-11-30T10:02:59.773Z] No new messages (59 already seen)
+[2026-11-30T10:03:12.158Z] live: dm a6c544405e from 582ff3bbb2
+[2026-11-30T10:03:13.046Z] live: dm f8e1a207f8 from 582ff3bbb2
+[2026-11-30T10:03:16.095Z] live: dm 1e31514df7 from 582ff3bbb2
+[2026-11-30T10:03:30.987Z] live: dm 18e875cb9a from 582ff3bbb2
+[2026-11-30T10:03:31.870Z] live: dm e670ad1b6e from 582ff3bbb2
+[2026-11-30T10:03:36.178Z] live: dm d4dec67a87 from 582ff3bbb2
+[2026-11-30T10:03:50.519Z] live: dm 8532f05e5b from 582ff3bbb2
+[2026-11-30T10:03:51.477Z] live: dm d315ab5672 from 582ff3bbb2
+[2026-11-30T10:03:54.347Z] live: dm 319aa3ccf4 from 582ff3bbb2
+[2026-11-30T10:03:57.514Z] Polling for messages...
+[2026-11-30T10:04:00.015Z] No new messages (68 already seen)
+[2026-11-30T10:04:09.173Z] live: dm 9e8c439ae5 from 582ff3bbb2
+[2026-11-30T10:04:10.171Z] live: dm ae8f1503c1 from 582ff3bbb2
+[2026-11-30T10:04:13.150Z] live: dm 124af111f2 from 582ff3bbb2
+[2026-11-30T10:04:26.675Z] live: dm 629f37b0fe from 582ff3bbb2
+[2026-11-30T10:04:27.571Z] live: dm a1547d8d3c from 582ff3bbb2
+[2026-11-30T10:04:30.379Z] live: dm af046d90b3 from 582ff3bbb2
+[2026-11-30T10:04:43.309Z] live: dm e31126ec41 from 582ff3bbb2
+[2026-11-30T10:04:44.196Z] live: dm ef4457a49e from 582ff3bbb2
+[2026-11-30T10:04:47.542Z] live: dm e1288c1318 from 582ff3bbb2
+[2026-11-30T10:04:57.519Z] Polling for messages...
+[2026-11-30T10:05:00.202Z] No new messages (77 already seen)
+[2026-11-30T10:05:01.223Z] live: dm 39ed8c076a from 582ff3bbb2
+[2026-11-30T10:05:02.162Z] live: dm 018955cd61 from 582ff3bbb2
+[2026-11-30T10:05:05.214Z] live: dm 84de8f0af2 from 582ff3bbb2
+[2026-11-30T10:05:09.207Z] live: dm 7303a8aea6 from 582ff3bbb2
+[2026-11-30T10:05:10.200Z] live: dm 257c67e8ce from 582ff3bbb2
+[2026-11-30T10:05:11.176Z] live: dm 46075531e9 from 582ff3bbb2
+[2026-11-30T10:05:12.184Z] live: dm dab81cc93f from 582ff3bbb2
+[2026-11-30T10:05:13.163Z] live: dm dfe85b2dc4 from 582ff3bbb2
+[2026-11-30T10:05:37.831Z] live: dm 1541863807 from 582ff3bbb2
+[2026-11-30T10:05:38.762Z] live: dm f951b7d9a6 from 582ff3bbb2
+[2026-11-30T10:05:42.064Z] live: dm 7f6b21ffe0 from 582ff3bbb2
+[2026-11-30T10:05:43.056Z] live: dm a8d5d3f7a4 from 582ff3bbb2
+[2026-11-30T10:05:44.039Z] live: dm be8cd51d5b from 582ff3bbb2
+[2026-11-30T10:05:46.262Z] live: dm 82c5d34e41 from 582ff3bbb2
+[2026-11-30T10:05:47.178Z] live: dm 46754d8c47 from 582ff3bbb2
+[2026-11-30T10:05:48.090Z] live: dm 9ac91a9667 from 582ff3bbb2
+[2026-11-30T10:05:50.272Z] live: dm 6dbb18d51d from 582ff3bbb2
+[2026-11-30T10:05:51.186Z] live: dm 61e24c8c3f from 582ff3bbb2
+[2026-11-30T10:05:52.102Z] live: dm 63b520966b from 582ff3bbb2
+[2026-11-30T10:05:54.163Z] live: dm 5d732b75da from 582ff3bbb2
+[2026-11-30T10:05:55.003Z] live: dm fb8588814e from 582ff3bbb2
+[2026-11-30T10:05:55.919Z] live: dm e58a4dfed9 from 582ff3bbb2
+[2026-11-30T10:05:57.521Z] Polling for messages...
+[2026-11-30T10:05:57.834Z] Shutting down...

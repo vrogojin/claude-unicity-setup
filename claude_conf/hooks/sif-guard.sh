@@ -24,6 +24,8 @@
 # Exit:   0 = pass (allow)   ·   10 = quarantine (flagged, or fail-closed guard error)
 # Stdout: JSON verdict {status, decision, reasons[], detail}
 set -uo pipefail
+# Everything this script creates (request body, config with the bearer token, response) is private to the owner.
+umask 077
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
@@ -90,27 +92,91 @@ _failmode() {
 [ -n "$SIF_URL" ] || _failmode "no sif.url configured"
 command -v curl >/dev/null 2>&1 || _failmode "curl not available"
 
-REQ="$(jq -nc --arg c "$BODY" --arg src "$SOURCE" --arg dir "$DIRECTION" --arg p "$PRINCIPAL" \
-  '{content:$c, text:$c, source:$src, direction:$dir, principal:$p}')"
+# The request is built by jq from the body FILE (--rawfile) and sent with --data-binary @file: neither the body nor the request is ever an
+# argv value. (jq escapes a DEL byte as a 6-character \u007f, so an 11 KB body of them is a 70 KB request, and a body twice in it exceeded
+# the kernel's 128 KB per-argument limit: curl failed with E2BIG and the guard fell into its fail-open/fail-closed error path, letting a
+# flagged message through.)
+# ONE private directory (mktemp -d => mode 0700, created atomically by us) holds every file: request, curl config (bearer token),
+# response. No predictable sibling paths, nothing inherits a lax umask, and the whole directory goes away on every exit path.
+SIF_DIR=""; SIF_CPID=""
+_sif_cleanup() {
+  if [ -n "$SIF_CPID" ]; then kill "$SIF_CPID" 2>/dev/null; wait "$SIF_CPID" 2>/dev/null; fi
+  [ -n "$SIF_DIR" ] && rm -rf "$SIF_DIR" 2>/dev/null
+}
+trap _sif_cleanup EXIT
+# Stale sweep: a SIGKILLed run cannot clean up, so remove OLD private dirs it left (body + bearer config). Only real directories (not
+# symlinks) named exactly sif-guard.XXXXXX, owned by us, older than 60 minutes, directly inside our TMPDIR; never recursing through a symlink.
+_sif_sweep() {
+  local root="${TMPDIR:-/tmp}" d
+  [ -d "$root" ] || return 0
+  find -H "$root" -maxdepth 1 -type d -name 'sif-guard.??????' -user "$(id -u)" -mmin +60 2>/dev/null | while IFS= read -r d; do
+    [ -L "$d" ] && continue
+    case "${d##*/}" in sif-guard.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) rm -rf "$d" 2>/dev/null;; esac
+  done
+}
+_sif_sweep
+trap 'exit 130' INT
+trap 'exit 143' TERM
+SIF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sif-guard.XXXXXX" 2>/dev/null)" || { SIF_DIR=""; _failmode "cannot create a private temp directory"; }
+chmod 700 "$SIF_DIR" 2>/dev/null
+SIF_TMP="$SIF_DIR/body"
+printf '%s' "$BODY" > "$SIF_TMP" || _failmode "cannot write the request body"
+jq -nc --rawfile c "$SIF_TMP" --arg src "$SOURCE" --arg dir "$DIRECTION" --arg p "${PRINCIPAL:0:256}" \
+  '{content:$c, text:$c, source:$src, direction:$dir, principal:$p}' > "$SIF_DIR/req" 2>/dev/null || _failmode "cannot build the guard request"
 TIMEOUT_S=$(( (SIF_TIMEOUT_MS + 999) / 1000 )); [ "$TIMEOUT_S" -ge 1 ] || TIMEOUT_S=1
 
-HDR=(-H "Content-Type: application/json")
-[ -n "$SIF_TOKEN" ] && HDR+=(-H "Authorization: Bearer $SIF_TOKEN")
-[ -n "$SIF_HOST" ]  && HDR+=(-H "Host: $SIF_HOST")
+# The bearer token goes in a curl CONFIG file (curl -K: works on every curl, unlike `-H @file` which needs >= 7.55 and is otherwise sent
+# as literal header text), never on argv (ps / /proc cmdline).
+_cfgq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+: > "$SIF_DIR/curl.cfg"
+if [ -n "$SIF_TOKEN" ]; then
+  case "$SIF_TOKEN" in *$'\n'*|*$'\r'*) _failmode "sif.token contains a newline";; esac
+  printf 'header = "Authorization: Bearer %s"\n' "$(_cfgq "$SIF_TOKEN")" >> "$SIF_DIR/curl.cfg" || _failmode "cannot write the curl config"
+fi
+if [ -n "$SIF_HOST" ]; then
+  case "$SIF_HOST" in *$'\n'*|*$'\r'*) _failmode "sif.host_header contains a newline";; esac
+  printf 'header = "Host: %s"\n' "$(_cfgq "$SIF_HOST")" >> "$SIF_DIR/curl.cfg"
+fi
 
-RESP="$(curl -sS --max-time "$TIMEOUT_S" -X POST "${HDR[@]}" -d "$REQ" "$SIF_URL" 2>/dev/null)" \
-  || _failmode "curl failed contacting $SIF_URL"
-[ -n "$RESP" ] || _failmode "empty guard response"
-echo "$RESP" | jq -e . >/dev/null 2>&1 || _failmode "non-JSON guard response"
-
-# Liberal flag detection across plausible SIF response shapes (fail-closed reading:
-# the guard blocks on a flag).
-FLAGGED="$(echo "$RESP" | jq -r '
-  ((.flagged==true) or (.blocked==true) or (.allowed==false) or (.safe==false)
-   or ((.action   // "")|ascii_downcase=="block")
-   or ((.decision // "")|ascii_downcase|test("block|deny|quarantine"))
-   or ((.verdict  // "")|ascii_downcase|test("block|unsafe|malicious|deny")))
-' 2>/dev/null || echo "false")"
+# curl runs in the background + `wait` so a SIGTERM/SIGINT is handled at once (and the trap can kill it) instead of after curl returns.
+curl -sS --max-time "$TIMEOUT_S" -X POST -K "$SIF_DIR/curl.cfg" -H "Content-Type: application/json" \
+  --data-binary @"$SIF_DIR/req" -o "$SIF_DIR/resp" -w '%{http_code}' "$SIF_URL" > "$SIF_DIR/status" 2>/dev/null &
+SIF_CPID=$!
+wait "$SIF_CPID"; CRC=$?
+SIF_CPID=""
+[ "$CRC" -eq 0 ] || _failmode "curl failed contacting $SIF_URL"
+HTTP="$(cat "$SIF_DIR/status" 2>/dev/null)"
+case "$HTTP" in 2[0-9][0-9]) ;; *) _failmode "guard returned HTTP ${HTTP:-?}";; esac
+[ -s "$SIF_DIR/resp" ] || _failmode "empty guard response"
+# The body must be EXACTLY ONE JSON document (a stream like `{"flagged":true}\n{"flagged":false}` is rejected, never read as clean).
+jq -e -s 'length==1 and (.[0]|type=="object")' "$SIF_DIR/resp" >/dev/null 2>&1 || _failmode "guard response is not exactly one JSON object"
+# ONE jq program with explicit type handling: booleans for flagged/blocked/allowed/safe, strings for action/decision/verdict. Output is
+# `flag` (a genuine flag), `clean` (a recognised clean verdict) or `bad` (no verdict field, a wrong type or an unrecognised value). Only `flag`
+# quarantines unconditionally; `bad` and any jq error go through _failmode (required => quarantine, otherwise logged fail-open).
+VERDICT_CLASS="$(jq -r -s '
+  .[0] as $o
+  | ["flagged","blocked","allowed","safe"] as $bk
+  | ["action","decision","verdict"] as $sk
+  | [$bk[] | . as $k | select($o|has($k))] as $bp
+  | [$sk[] | . as $k | select($o|has($k))] as $sp
+  | if (($bp|length)+($sp|length))==0 then "bad"
+    elif ([$bp[] | . as $k | select(($o[$k]|type)!="boolean")] | length) > 0 then "bad"
+    elif ([$sp[] | . as $k | select(($o[$k]|type)!="string")] | length) > 0 then "bad"
+    elif (($o.flagged==true) or ($o.blocked==true) or ($o.allowed==false) or ($o.safe==false)
+          or (($o.action   // "")|ascii_downcase|test("^(block|deny|quarantine)$"))
+          or (($o.decision // "")|ascii_downcase|test("block|deny|quarantine"))
+          or (($o.verdict  // "")|ascii_downcase|test("block|unsafe|malicious|deny"))) then "flag"
+    elif ([$sp[] | . as $k | select(($o[$k]|gsub("^\\s+|\\s+$";"")|length)==0)] | length) > 0 then "bad"
+    elif ([ (select($o|has("action"))   | $o.action   | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|none)$")|not)),
+            (select($o|has("decision")) | $o.decision | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|approve|approved)$")|not)),
+            (select($o|has("verdict"))  | $o.verdict  | ascii_downcase | select(test("^(allow|allowed|pass|passed|ok|clean|safe|benign)$")|not)) ] | length) > 0 then "bad"
+    else "clean" end' "$SIF_DIR/resp" 2>/dev/null)" || VERDICT_CLASS="bad"
+RESP="$(cat "$SIF_DIR/resp")"
+case "$VERDICT_CLASS" in
+  flag|clean) ;;
+  *) _failmode "guard response has no recognised verdict (missing field, wrong type or unknown value)";;
+esac
+FLAGGED=false; [ "$VERDICT_CLASS" = flag ] && FLAGGED=true
 REASONS="$(echo "$RESP" | jq -r '[(.reasons // .rules // .categories // .labels // [])[]? | tostring] | join("|")' 2>/dev/null || echo "")"
 
 if [ "$FLAGGED" = "true" ]; then

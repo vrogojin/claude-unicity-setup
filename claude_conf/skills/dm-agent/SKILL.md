@@ -60,11 +60,14 @@ and its actual role, so the remote knows who is reaching out and why.
      check --direction outbound --principal "<recipient-npub>" --source agent-comms)
    echo "$SIF" | jq -r '.decision'   # "pass" → send · "quarantine" → refuse
    ```
+   Send ONLY IF the guard exited 0 AND its whole stdout is exactly one line of JSON with
+   `.decision == "pass"`; a non-zero exit, empty/multi-line/unparseable output or any other
+   decision blocks. If `sif-guard.sh` is missing and sif is enabled+required, do not send.
    On `quarantine`, tell the caller: "Outbound message blocked by the content-guard
    (reasons: …). Not sent." and stop. (With SIF disabled/keyless this returns `pass`, so
    it is a no-op on dev.)
 
-5. Send it:
+5. Send it. **If A2A threads are enabled** (`"thread": {"enabled": true}` in `.claude/agent/a2a-wake.json`) and the recipient is an authorized peer, do NOT use the raw helper below: every message must belong to a thread and reference what it answers. Use the `a2a-thread` skill (`$SEND --thread <tid> --reply-to <mid>` to continue, `$SEND --new-thread --topic "<phrase>" --to <peer>` to begin; `a2a-thread.sh list --with <peer>` first). The raw helper is for first contact with a peer that is not authorized yet, or a peer that cannot speak threads.
    ```bash
    node "$CLAUDE_PROJECT_DIR/../lib/sphere-helper.mjs" send-dm \
      "<recipient-npub>" "<final-message>" \
@@ -72,9 +75,9 @@ and its actual role, so the remote knows who is reaching out and why.
    ```
    If the helper is not found there, try `"$CLAUDE_PROJECT_DIR/lib/sphere-helper.mjs"`.
 
-6. Confirm to the caller:
+6. Check the helper's exit code. Exit 0 (`status: sent`) = the relay accepted the exact event. Exit 3 (`rejected`) = refused by the relay (report `reason`). Exit 2 (`unconfirmed`) = submitted, relay never confirmed (may still be delivered; do not blindly re-send). Only on exit 0 confirm to the caller:
    ```
-   Sent to <name-or-npub-short>. (first-contact intro included / continuing thread)
+   Sent to <name-or-npub-short> (relay accepted). (first-contact intro included / continuing thread)
    ```
 
 ## Handshake & challenges

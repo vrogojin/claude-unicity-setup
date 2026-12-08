@@ -18,9 +18,23 @@ Fold it into install — a single command past `git clone`:
 
 ## After an existing setup
 
+Prefer the `--ticket-file` form: a ticket is a bearer secret, and `ticket.sh redeem 'ut2_…'` would put it on the
+command line (visible in `ps` / `/proc/<pid>/cmdline` and shell history). `--ticket-file` takes a **path**, so write the
+ticket to a private (0600) temp file read from stdin, redeem, then delete it. Keep it all in the one block above (a variable
+assigned inside a `( … )` subshell is not visible after it, so splitting create / redeem / `rm` into separate statements would pass an
+empty path and leave the secret on disk):
+
 ```bash
-bash .claude/hooks/ticket.sh redeem 'ut2_…'    # [--relay <url>] if issued on a non-default relay
+(
+  umask 077
+  f="$(mktemp "${TMPDIR:-/tmp}/ticket.XXXXXX")" || exit 1
+  trap 'rm -f "$f"' EXIT                                  # creation, redemption and cleanup share ONE scope: removed on every exit path
+  cat > "$f"                                              # paste the ticket, then Ctrl-D
+  bash .claude/hooks/ticket.sh redeem --ticket-file "$f"  # [--relay <url>] if issued on a non-default relay
+)
 ```
+
+(The positional form `bash .claude/hooks/ticket.sh redeem 'ut2_…'` still works but exposes the secret on argv; avoid it on shared hosts.)
 
 (Long `unicity-ticket:v1.…` strings from older issuers redeem with the same commands.)
 
@@ -37,3 +51,9 @@ success it prints `MUTUAL AUTH OK`.
 - Then: start the daemon and `/consult-coordinator <issuer-name> "what I intend to work on"`.
 - Sanity check: the ticket string's issuer/name is shown at redeem time — confirm it's who
   you expect before proceeding (a ticket is a bearer credential).
+
+## Then enable wake for the issuer (separate gate)
+
+Redeeming makes you mutually authorized, not mutually wakeable. Run `bash .claude/hooks/a2a.sh wake-allow <issuer-name-or-64-hex>`
+(adds the issuer to your wake list and restarts your worker) and ask the issuer to do the same for you. The issuer ticket
+must have granted `chat`; otherwise ask them to `a2a authorize <you> chat`. See the `a2a` skill.

@@ -1,0 +1,29 @@
+#!/bin/bash
+# a2a-thread.sh — operator/skill entry point for A2A threads (docs/a2a-threads-design.md).
+#
+#   a2a-thread.sh list [--json]                    every thread (topic, messages, heads, gaps)
+#   a2a-thread.sh show <tid|prefix> [--text] [--json]   topological view of one thread
+#   a2a-thread.sh gaps [tid|prefix] [--json]       missing (cited but never seen) messages
+#   a2a-thread.sh pending [--json]                 undelivered (message, recipient) pairs
+#   a2a-thread.sh resend [--tid T] [--all] [--json]     re-send pending pairs (identical bytes)
+#   a2a-thread.sh release <outboxId> --reviewed   re-screen + re-arm a content_guard_quarantine record (never bypasses the guard)
+#   a2a-thread.sh peer <hex|npub|name> --capable|--legacy   record whether a peer speaks threads
+#   a2a-thread.sh verify <tid|prefix> [--json]     re-validate every stored message (read-only)
+# Exit: 0 ok / 2 usage or refusal / 3 not found / 4 verify found problems.
+set -uo pipefail
+AT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+. "$AT_DIR/team-coord.sh" 2>/dev/null || true
+PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AT_DIR/../.." 2>/dev/null && pwd)}"
+err() { echo "ERROR(a2a-thread): $*" >&2; }
+helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
+[ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
+LIB="$(cd "$(dirname "$helper")" && pwd)"
+NODE="$(command -v node)" || { err "node not found"; exit 3; }
+[ -f "$LIB/a2a-thread-cli.mjs" ] || { err "a2a-thread-cli.mjs not found next to $helper (re-run setup.sh)"; exit 3; }
+export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+TH=("$NODE" "$LIB/a2a-thread-cli.mjs")
+
+case "${1:-}" in
+  list|show|gaps|pending|resend|release|peer|verify) cmd="$1"; shift; exec "${TH[@]}" "$cmd" --project "$PROJECT" "$@" ;;
+  *) sed -n 2,13p "$0"; exit 2 ;;
+esac

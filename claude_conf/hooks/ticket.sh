@@ -47,7 +47,34 @@ _tk_now_iso()   { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 _tk_tickets_file()     { printf '%s/tickets.json'          "$(coord_root)"; }
 _tk_redemptions_file() { printf '%s/redemptions.json'      "$(coord_root)"; }
 _tk_attempts_file()    { printf '%s/ticket-attempts.json'  "$(coord_root)"; }
-_tk_sha256() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+# Portable sha256 hex of a string: GNU sha256sum, else shasum (stock macOS), else openssl, else node. All print the same lowercase hex.
+_tk_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else printf '%s' "$1" | node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(0)).digest("hex")+"\n")'
+  fi
+}
+# Portable base64url (padded, single line) encode/decode of stdin. GNU basenc when present (stock macOS has none), else node (always
+# required by this project). Byte-identical output; decode stays strict (rejects non-base64url input) on both paths.
+_tk_b64url_enc() {
+  if command -v basenc >/dev/null 2>&1; then basenc --base64url -w0
+  else node -e 'process.stdout.write(require("fs").readFileSync(0).toString("base64").replace(/\+/g,"-").replace(/\//g,"_"))'
+  fi
+}
+_tk_b64url_dec() {
+  # Both paths accept the same SAFE superset: whitespace/newlines are stripped BEFORE decoding (a wrapped or newline-terminated ticket),
+  # then the text must be strict padded base64url (alphabet [A-Za-z0-9_-], '=' only as 0-2 trailing pad chars, length % 4 == 0). GNU basenc
+  # alone would also accept concatenated padded chunks (YQ==YQ==); the shell check below rejects them on BOTH paths.
+  local s; s="$(tr -d ' \t\r\n')"
+  case "$s" in *[!A-Za-z0-9_=-]*) return 1;; esac
+  local core="${s%%=*}"; local pad="${s#"$core"}"
+  case "$pad" in ""|"="|"==") ;; *) return 1;; esac
+  [ $(( ${#s} % 4 )) -eq 0 ] || return 1
+  if command -v basenc >/dev/null 2>&1; then printf '%s' "$s" | basenc --decode --base64url 2>/dev/null
+  else printf '%s' "$s" | node -e 'const s=require("fs").readFileSync(0).toString("latin1"); process.stdout.write(Buffer.from(s.replace(/-/g,"+").replace(/_/g,"/"),"base64"))' 2>/dev/null
+  fi
+}
 _tk_warn()   { echo "WARN(ticket): $*" >&2; }
 _tk_err()    { echo "ERROR(ticket): $*" >&2; }
 
@@ -74,7 +101,9 @@ _tk_validate_scope() {  # <json>
     || { _tk_err "--scope is an EMPTY object — omit --scope instead"; return 1; }
   # Size cap: the v2 payload is encrypted and PUBLISHED to a relay, so an unbounded scope is
   # a self-inflicted relay rejection at issue time (or worse, at redeem time).
-  local n="${#compact}"
+  # Count BYTES, not characters: the relay limit is on wire size, and multibyte UTF-8
+  # would otherwise slip under a character count (wc -c is byte-exact in every locale).
+  local n; n="$(printf '%s' "$compact" | LC_ALL=C wc -c | tr -d ' ')"
   [ "$n" -le "$TK_SCOPE_MAX_BYTES" ] \
     || { _tk_err "--scope is ${n}B, over the ${TK_SCOPE_MAX_BYTES}B cap (raise \$TK_SCOPE_MAX_BYTES if you really mean it)"; return 1; }
   printf '%s' "$compact"
@@ -116,7 +145,19 @@ _tk_ttl_to_exp() {
 }
 
 # epoch → ISO for the ledger; ISO compare done lexically (both are Z-UTC).
-_tk_epoch_to_iso() { date -u -d "@$1" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || python3 -c "import time;print(time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime($1)))"; }
+# epoch seconds -> ISO-8601 UTC. GNU `date -d @N`, then BSD/macOS `date -r N`, then pure bash arithmetic (civil-from-days): NEVER rely on python3
+# (not guaranteed on macOS) — an empty result here made every ticket look expired ("expired" denies) on a Mac without Xcode tools.
+_tk_epoch_to_iso() {
+  local t="$1" s days rem z era doe yoe y doy mp d m
+  case "$t" in ''|*[!0-9]*) return 1;; esac
+  s="$(date -u -d "@$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)" && [ -n "$s" ] && { printf '%s\n' "$s"; return 0; }
+  s="$(date -u -r "$t" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)" && [ -n "$s" ] && { printf '%s\n' "$s"; return 0; }
+  days=$(( t / 86400 )); rem=$(( t % 86400 )); z=$(( days + 719468 )); era=$(( z / 146097 )); doe=$(( z - era * 146097 ))
+  yoe=$(( (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 )); y=$(( yoe + era * 400 )); doy=$(( doe - (365 * yoe + yoe / 4 - yoe / 100) ))
+  mp=$(( (5 * doy + 2) / 153 )); d=$(( doy - (153 * mp + 2) / 5 + 1 )); if [ "$mp" -lt 10 ]; then m=$(( mp + 3 )); else m=$(( mp - 9 )); fi
+  [ "$m" -le 2 ] && y=$(( y + 1 ))
+  printf '%04d-%02d-%02dT%02d:%02d:%02dZ\n' "$y" "$m" "$d" $(( rem / 3600 )) $(( rem % 3600 / 60 )) $(( rem % 60 ))
+}
 
 # ── rate limit (issuer side; before any secret comparison) ───────────────────────────
 # Returns 0 = under limit (proceed), 1 = over limit (silent drop, no deny/oracle).
@@ -210,11 +251,12 @@ tk_issue() {
   if [ "$fmt" = "1" ]; then
     # ── v1 (legacy, self-contained): payload embeds the secret; nothing touches the relay.
     local payload
-    payload="$(jq -nc --argjson v 1 --arg tid "$tid" --arg iss "$iss" --arg issName "$issName" \
-        --argjson relays "$relaysJson" --arg secret "$secret" --argjson caps "$capsJson" \
+    # secret via the environment (env.TKSEC), never --arg: argv is world-readable.
+    payload="$(TKSEC="$secret" jq -nc --argjson v 1 --arg tid "$tid" --arg iss "$iss" --arg issName "$issName" \
+        --argjson relays "$relaysJson" --argjson caps "$capsJson" \
         --argjson grantBack "$grantJson" --argjson exp "$exp" --arg bind "$bindHex" --arg label "$label" \
         --argjson scope "$scopeJson" \
-        '{v:$v, tid:$tid, iss:$iss, issName:$issName, relays:$relays, secret:$secret, caps:$caps, grantBack:$grantBack, exp:$exp, bind:$bind, label:$label}
+        '{v:$v, tid:$tid, iss:$iss, issName:$issName, relays:$relays, secret:env.TKSEC, caps:$caps, grantBack:$grantBack, exp:$exp, bind:$bind, label:$label}
          + (if $scope == null then {} else {scope:$scope} end)')"
     event="$(_tk_run_helper_stdin "$payload" ticket-sign --identity "$(_tk_identity)")" || { _tk_err "ticket-sign failed"; return 1; }
   else
@@ -255,7 +297,7 @@ tk_issue() {
   if [ "$fmt" = "1" ]; then
     # Emit the self-contained v1 string. Keep base64url padding (basenc --decode needs it)
     # and -w0 for a single unwrapped line.
-    local eventB64; eventB64="$(printf '%s' "$event" | jq -c . | basenc --base64url -w0)"
+    local eventB64; eventB64="$(printf '%s' "$event" | jq -c . | _tk_b64url_enc)"
     printf 'unicity-ticket:v1.%s\n' "$eventB64"
   else
     printf 'ut2_%s\n' "$secret"
@@ -271,7 +313,7 @@ _tk_decode() {  # <ticket-string>
   local t="$1"
   case "$t" in unicity-ticket:v1.*) ;; *) _tk_err "not a v1 unicity ticket"; return 1;; esac
   local b64="${t#unicity-ticket:v1.}"
-  local ev; ev="$(printf '%s' "$b64" | basenc --decode --base64url 2>/dev/null)" || { _tk_err "ticket is not valid base64url"; return 1; }
+  local ev; ev="$(printf '%s' "$b64" | _tk_b64url_dec)" || { _tk_err "ticket is not valid base64url"; return 1; }
   printf '%s' "$ev" | jq -e . >/dev/null 2>&1 || { _tk_err "ticket does not decode to JSON"; return 1; }
   printf '%s' "$ev"
 }
@@ -385,7 +427,7 @@ tk_redeem() {
     --arg exp "$expIso" --arg now "$(_tk_now_iso)" || { _tk_err "could not record redemption"; return 1; }
 
   # Send the signed redeem DM.
-  local redeemPayload; redeemPayload="$(jq -nc --arg tid "$tid" --arg secret "$secret" --arg npub "$(rc_self_npub)" --arg name "$(rc_self_name 2>/dev/null || echo agent)" '{tid:$tid, secret:$secret, npub:$npub, name:$name}')"
+  local redeemPayload; redeemPayload="$(TKSEC="$secret" jq -nc --arg tid "$tid" --arg npub "$(rc_self_npub)" --arg name "$(rc_self_name 2>/dev/null || echo agent)" '{tid:$tid, secret:env.TKSEC, npub:$npub, name:$name}')"
   _tk_emit "ticket.redeem" "$redeemPayload" "$issHex" || { _tk_err "could not send redeem (transport). Re-run after the daemon is up."; return 1; }
   echo "redeem sent to $issName — waiting for grant (up to ${timeout}s)…" >&2
 
@@ -598,7 +640,7 @@ tk_self_test() {
   ev2="$(_tk_run_helper_stdin "$p2" ticket2-sign --identity "$id")"
   TICKET_RELAY_STUB="$tmp/relay" _tk_run_helper_stdin "$ev2" relay-publish >/dev/null 2>&1
   evs2="$(TICKET_RELAY_STUB="$tmp/relay" _tk_run_helper relay-fetch --dtag "$(_tk_sha256 "$sec2")" 2>/dev/null)"
-  ok2="$(_tk_run_helper_stdin "$(printf '%s' "$evs2" | jq -c --arg s "$sec2" '{secret:$s,events:.events}')" ticket2-verify 2>/dev/null | jq -r .valid)"
+  ok2="$(_tk_run_helper_stdin "$(printf '%s' "$evs2" | TKSEC="$sec2" jq -c '{secret:env.TKSEC,events:.events}')" ticket2-verify 2>/dev/null | jq -r .valid)"
   rm -rf "$tmp"
   [ "$ok" = "true" ] && [ "$ok2" = "true" ] \
     && echo "self-test OK (v1 sign→verify + v2 sign→publish→fetch→verify round-trips)" \

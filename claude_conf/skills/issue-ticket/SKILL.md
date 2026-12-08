@@ -15,6 +15,7 @@ or `/redeem-ticket`) ends up **mutually authorized** with you — no npub-copyin
 bash .claude/hooks/ticket.sh issue \
   --name "dev-2 peer"        # [--bind <npub>] to lock it to one known npub
 # Defaults: --caps consult,claim-area (least privilege) · --ttl 15m (minutes, not a day).
+# Add `chat` (and `--grant-back chat`) when the peer must WAKE you or be woken by you: consult,claim-area alone cannot.
 # Widen deliberately, e.g. --caps consult,claim-area,task-bid --ttl 2h, when you mean to.
 # [--v1] emits the legacy long self-contained format for peers on pre-v2 framework code.
 ```
@@ -56,3 +57,9 @@ When they redeem, you auto-authorize them with `--caps`, they auto-authorize you
 
 Caps are validated against the registry enum; a destructive cap only permits *asking* —
 execution still needs owner confirmation.
+
+## After the peer redeems (wake is a separate gate)
+
+The ticket authorizes the peer in the registry only. To let its messages wake you, add its key to your wake list and
+restart your worker: `bash .claude/hooks/a2a.sh wake-allow <name-or-64-hex>` (the peer does the same for you).
+Full sequence and checks: the `a2a` skill, "Pair two agents so they wake each other".

@@ -1,0 +1,19 @@
+# Unicity A2A intake daemon (relay subscription → durable spool). Rendered by `a2a-wake.sh install-units`.
+[Unit]
+Description=Unicity A2A daemon (@KEY@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT@
+Environment=CLAUDE_PROJECT_DIR=@PROJECT@
+Environment=TEAM_SPHERE_HELPER=@LIB@/sphere-helper.mjs
+Environment=NODE_PATH=@LIB@/../node_modules
+Environment=PATH=@PATH@
+ExecStart=@NODE@ @LIB@/sphere-daemon.mjs start --project @PROJECT@ --live
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

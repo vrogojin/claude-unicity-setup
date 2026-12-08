@@ -26,6 +26,9 @@ jobs:
         with:
           node-version: '20'
 
+      - name: "Install dependencies (the SDK must resolve - setup.sh's transport preflight, the helper and several suites need it)"
+        run: npm ci --no-audit --no-fund
+
       - name: Report shell + userland (macos-latest ships bash 3.2)
         run: |
           echo "bash: $(/bin/bash --version | head -1)"
@@ -57,10 +60,77 @@ jobs:
             test/portable-lock.test.sh \
             test/ticket-secret-gen.test.sh \
             test/gitignore-append.test.sh \
-            test/remote-sync-fetch-failure.test.sh; do
+            test/remote-sync-fetch-failure.test.sh \
+            test/a2a-intake-durability.test.sh \
+            test/a2a-wake-ops.test.sh \
+            test/a2a-thread-classifier.test.sh \
+            test/a2a-dm-body-file.test.sh \
+            test/shell-registry-races.test.sh \
+            test/coord-races.test.sh \
+            test/intake-limits.test.sh \
+            test/sif-guard-limits.test.sh test/sif-guard-transport.test.sh \
+            test/setup-idempotency.test.sh \
+            test/a2a-daemon-lifecycle.test.sh \
+            test/team-coordination.test.sh \
+            test/onboarding-ticket.test.sh \
+            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
+          exit $rc
+
+      - name: A2A worker + adapters (hermetic, fake harnesses)
+        run: node test/a2a-worker.test.mjs
+
+      - name: "A2A bridge (hermetic - fake courier, session simulated through the real a2a-session CLI)"
+        run: |
+          node test/a2a-bridge.test.mjs
+          node test/a2a-bridge-races.test.mjs
+
+      - name: "A2A identities + adapter contract (hermetic - real keys, private mini-relay, fake harnesses)"
+        run: |
+          node test/a2a-identity-cli.test.mjs
+          node test/a2a-adapter-contract.test.mjs
+          node test/a2a-identity.test.mjs
+          node test/a2a-round8.test.mjs
+          node test/a2a-round9.test.mjs
+          node test/a2a-round10.test.mjs
+          node test/a2a-round11.test.mjs
+          node test/a2a-round12.test.mjs
+          node test/a2a-round13.test.mjs
+          node test/a2a-round17.test.mjs
+          node test/a2a-round18.test.mjs
+          node test/a2a-round19.test.mjs
+          node test/a2a-round20.test.mjs
+          node test/a2a-round21.test.mjs
+          node test/a2a-round22.test.mjs
+          node test/a2a-round23.test.mjs
+          node test/a2a-round24.test.mjs
+          node test/a2a-round25.test.mjs
+          node test/a2a-round26.test.mjs
+          node test/a2a-round27.test.mjs
+          node test/a2a-round28.test.mjs
+          node test/a2a-round29.test.mjs
+          node test/a2a-round30.test.mjs
+          node test/a2a-round31.test.mjs
+          node test/a2a-round32.test.mjs
+          node test/a2a-round33.test.mjs
+
+      - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
+        run: |
+          rc=0
+          for t in test/a2a-thread-crypto.test.mjs test/a2a-thread-core.test.mjs test/a2a-thread-store.test.mjs \
+                   test/a2a-thread-service.test.mjs test/a2a-thread-cli.test.mjs test/a2a-thread-worker.test.mjs \
+                   test/a2a-thread-prompt.test.mjs test/a2a-inbox-lock.test.mjs \
+                   test/a2a-thread-races.test.mjs test/a2a-core-races.test.mjs test/a2a-daemon-races.test.mjs \
+                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs test/a2a-scale.test.mjs \
+                   test/a2a-share-crypto.test.mjs test/a2a-share-manifest.test.mjs test/a2a-share-ssrf.test.mjs test/a2a-share-backends.test.mjs test/a2a-share-fetch.test.mjs test/a2a-share-cli.test.mjs test/a2a-share-kubo-real.test.mjs test/a2a-relay-ack.test.mjs; do
+            echo "== $t =="
+            if [ ! -f "$t" ]; then echo "  MISSING $t"; rc=1; continue; fi
+            if node "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
+          done
+          # end-to-end 10 msg/min conversation through the real hooks (CPU heavy: a reduced size in CI, 120 locally)
+          echo "== soak =="; if node test/a2a-conversation-soak.test.mjs --n 60; then echo "  PASS soak"; else echo "  FAIL soak"; rc=1; fi
           exit $rc
 
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
