@@ -28,7 +28,7 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 worker adapter for an INTERACTIVE Codex session attached through the shared Codex App Server daemon.
 
 * exports: `CodexSessionAdapter`, `TESTED_VERSION`, `pointerText`, `validateConfig`
-* imports: `a2a-bridge-lib.mjs`, `a2a-codex-lib.mjs`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-lib.mjs`, `a2a-safe-dir.mjs`
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
@@ -80,7 +80,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 
 one A2A bridge per host.
 
-* exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `retractCodexQueued`, `waitWorkerGone`
+* exports: `Bridge`, `bindingHold`, `clearCodexAddAttempted`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `retractCodexQueued`, `waitWorkerGone`
 * imports: `a2a-bridge-lib.mjs`, `a2a-codex-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-codex-session.test.mjs`, `a2a-identity.test.mjs`
@@ -118,7 +118,7 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
+* imported by tests: `a2a-codex-session.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-inbox.mjs`
 
@@ -153,7 +153,7 @@ THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread 
 
 * exports: `O_NOFOLLOW`, `_forceNoProcfsForTest`, `_resetUnsafeReportsForTest`, `canonicalDirRefusal`, `myUid`, `openSafeDir`, `reportUnsafeDir`, `resolveOperatorRoot`, `safeDebrisDir`, `setOperatorRootLogger`, `setUnsafeDirReporter`, `unsafeDirEvents`, `unsafeDirHint`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
 
 ### `lib/a2a-send.mjs`
 

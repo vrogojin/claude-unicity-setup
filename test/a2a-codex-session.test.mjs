@@ -17,7 +17,8 @@ import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
 import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256, _setDirSyncForTest, authorizeCall, readMessage } from '../lib/a2a-codex-lib.mjs';
-import { retractCodexQueued } from '../lib/a2a-bridge.mjs';
+import { retractCodexQueued, clearCodexAddAttempted, Bridge } from '../lib/a2a-bridge.mjs';
+import { IdentityStore } from '../lib/a2a-identity.mjs';
 import { wsConnect } from '../lib/a2a-ws.mjs';
 import net from 'node:net';
 import { CodexSessionAdapter, pointerText, validateConfig } from '../lib/a2a-adapters/codex-session.mjs';
@@ -521,7 +522,7 @@ await t('adapter contract: a guard refusal before the queue add is a definite `h
     const r1 = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {}, guard: () => false });
     assert.equal(r1.status, 'held'); assert.ok(!r1.ambiguous); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
     let n = 0; const id2 = hex(983); inboxPut(P, id2);
-    const r2 = await mkAdapter(P, { deliveryTimeoutSec: 30 }).runTurn({ prompt: 'p', msgId: id2, meta: {}, guard: () => ++n <= 2 });   // passes the two pre-send checks, then refuses while waiting
+    const r2 = await mkAdapter(P, { deliveryTimeoutSec: 30 }).runTurn({ prompt: 'p', msgId: id2, meta: {}, guard: () => ++n <= 3 });   // passes the three pre-send checks (start, before the write-ahead, right before the add), then refuses while waiting
     assert.equal(r2.status, 'held'); assert.equal(r2.ambiguous, true); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1);
     const v = contractView('codex-session', mkAdapter(P), { readFile: () => '' }); assert.deepEqual(v.problems, []);
     assert.deepEqual(v.shim().capabilities(), HARNESSES['codex-session'].capabilities);
@@ -701,6 +702,109 @@ await t('opus nit: worker owned() fails closed when the claim cannot be read; do
   // doctor stays a STATIC assertion on purpose: no hermetic behavioural difference exists (the bridge dir is env-selected in every test, so a HOME-derived path
   // and bridgeRoot() resolve identically unless HOME itself is the variable under test).
   const doc = readFileSync(join(REPO, 'lib/a2a-doctor.mjs'), 'utf-8'); assert.ok(/resolve\(bridgeRoot\(\), 'registry\.json'\)/.test(doc)); assert.ok(!/process\.env\.HOME \|\| ''/.test(doc), 'no HOME-based bridge path');
+});
+
+await t('round3 P1-1: ownership lost while the write-ahead update is blocked -> zero queue/add, record stays unproven (never resent), definite refusal', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1100); inboxPut(P, id); let lost = false; const a = mkAdapter(P); const orig = a.cd.update.bind(a.cd);
+    a.cd.update = (...x) => { const r = orig(...x); if (r && r.addAttempted) lost = true; return r; };   // the claim is taken over while the write-ahead is (slowly) written
+    const r1 = await a.runTurn({ prompt: 'p', msgId: id, meta: {}, owned: () => !lost });
+    assert.equal(r1.status, 'held'); assert.equal(r1.startedAt, null); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+    assert.equal(P.cd.get(id).addAttempted, true, 'left unproven');
+    const r2 = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {} }); assert.equal(r2.status, 'timeout'); assert.match(r2.error, /UNKNOWN/); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0, 'never resent');
+    // same for the worker guard (binding change)
+    const id2 = hex(1101); inboxPut(P, id2); P.cd.update(id, (r) => { r.state = 'closed'; return r; }); P.ib.update(id, (r) => { r.state = 'review'; return r; }); let g = true; const b = mkAdapter(P); const o2 = b.cd.update.bind(b.cd);
+    b.cd.update = (...x) => { const r = o2(...x); if (r && r.addAttempted) g = false; return r; };
+    const r3 = await b.runTurn({ prompt: 'p', msgId: id2, meta: {}, guard: () => g }); assert.equal(r3.status, 'held'); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+  } finally { await srv.stop(); }
+});
+await t('round3 P1-1: ownership lost while the retraction lookup runs -> zero queue/delete, pointer left queued for the next owner', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1102); inboxPut(P, id); let lost = false; let after = Infinity; const a = mkAdapter(P, { deliveryTimeoutSec: 1 });
+    const orig = CodexRpc.prototype.request;
+    CodexRpc.prototype.request = function (m, ...x) { if (m === 'thread/queue/list' && Date.now() > after) lost = true; return orig.call(this, m, ...x); };
+    try {
+      const pr = a.runTurn({ prompt: 'p', msgId: id, meta: {}, owned: () => !lost });
+      await waitFor(() => srv.threads.get(THREAD).queue.length === 1); P.cd.update(id, (r) => { r.submissionId = 'unknown'; return r; });   // lookup by clientUserMessageId is needed
+      after = Date.parse(P.cd.get(id).queuedAt) + 1000; const r = await pr;
+      assert.ok(['held', 'failed'].includes(r.status)); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/delete').length, 0, 'no delete after ownership was lost');
+      assert.equal(srv.threads.get(THREAD).queue.length, 1); assert.equal(P.cd.get(id).state, 'queued');
+    } finally { CodexRpc.prototype.request = orig; }
+  } finally { await srv.stop(); }
+});
+await t('round3 P1-2: a rebind drops a stale CODEX registration (threadId) and reconcile stops/restarts its worker for the new binding', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); bindProject(P);
+  const OTHER = '01a23da9-1878-7880-b4bf-aaaaaaaaaaaa';
+  // (a) IdentityStore: the rebind away from THREAD removes the codex registration
+  new IdentityStore(join(TMP, 'idroot'))._dropStaleRegistration({ id: P.selfHex }, THREAD); assert.equal(new BridgeStore().entryFor(P.selfHex), null, 'codex registration dropped');
+  // (b) Bridge.reconcile: a stale codex entry (binding now belongs to OTHER) is dropped and its children stopped; a re-registration for the new thread replaces the old children
+  new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: THREAD, socket: sock, registeredAt: new Date().toISOString() }; });
+  const killed = []; const fake = (tag) => ({ proc: { kill: () => killed.push(tag) }, restarts: 0, next: 0 });
+  const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); b.ensure = () => {};
+  b.children.set(P.selfHex, { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') });
+  bindProject(P, { native_ref: OTHER }); b.reconcile();
+  assert.equal(new BridgeStore().entryFor(P.selfHex), null, 'stale codex registration dropped'); assert.deepEqual(killed.sort(), ['d', 'w']); assert.ok(!b.children.has(P.selfHex));
+  killed.length = 0; bindProject(P, { native_ref: OTHER });
+  new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: OTHER, socket: sock, registeredAt: new Date().toISOString() }; });
+  b.children.set(P.selfHex, { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') }); b.reconcile();
+  assert.deepEqual(killed.sort(), ['d', 'w'], 'the old worker (previous owner) is stopped'); assert.equal(b.children.get(P.selfHex).native, OTHER, 'fresh children for the new thread');
+  assert.ok(new BridgeStore().entryFor(P.selfHex), 'the new registration stays');
+});
+await t('round3 P1-3: restart cleanup never unlinks through a symlinked session-answers directory', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1103); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); P.cd.update(id, (r) => { r.state = 'closed'; return r; });
+    const root = inboxRootFor(P.project); const out = join(P.base, 'outside'); mkdirSync(out); const victim = join(out, `${id}.json`); writeFileSync(victim, JSON.stringify({ tombstone: true, closedAt: 'x' }));
+    rmSync(join(root, 'session-answers'), { recursive: true }); symlinkSync(out, join(root, 'session-answers'));
+    const r = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {} });
+    assert.ok(existsSync(victim), 'the file outside the state root is untouched'); assert.match(r.error, /stale_answer_cleanup_failed/); assert.equal(P.cd.get(id).cycle, put.rec.cycle, 'cycle not advanced'); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+  } finally { await srv.stop(); }
+});
+await t('round3 nit 1: a connection already closed after the thread check is replaced BEFORE the write-ahead; a close before the write clears the flag (nothing sent)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  const origConnect = CodexRpc.connect; let mode = 'first';
+  CodexRpc.connect = async (...x) => {
+    const c = await origConnect.apply(CodexRpc, x);
+    if (mode === 'first') mode = 'ok'; else if (mode !== 'all') return c;
+    const oreq = c.request.bind(c); c.request = async (m, ...y) => { if (mode === 'all' && m === 'thread/queue/add') throw new Error('daemon_connection_closed'); const v = await oreq(m, ...y); if (m === 'thread/read') c.closed = true; return v; };   // "closed" as seen right after the thread check
+    return c;
+  };
+  try {
+    const id = hex(1104); inboxPut(P, id); const r1 = await mkAdapter(P, { deliveryTimeoutSec: 1 }).runTurn({ prompt: 'p', msgId: id, meta: {} });
+    assert.notEqual(r1.status, 'timeout', r1.error); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1, 'sent exactly once over the fresh connection');
+    mode = 'all'; const id2 = hex(1105); inboxPut(P, id2); P.cd.update(id, (r) => { r.state = 'closed'; return r; }); P.ib.update(id, (r) => { r.state = 'review'; return r; });
+    const r2 = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id2, meta: {} });
+    assert.equal(r2.status, 'failed', r2.error); assert.equal(P.cd.get(id2).addAttempted, undefined, 'flag cleared: nothing left this process'); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1);
+    mode = 'ok'; const r3 = await mkAdapter(P, { deliveryTimeoutSec: 1 }).runTurn({ prompt: 'p', msgId: id2, meta: {} }); assert.notEqual(r3.status, 'timeout', r3.error); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 2, 'the retry sends');
+  } finally { CodexRpc.connect = origConnect; await srv.stop(); }
+});
+await t('round3 nit 2: the operator clears an unproven queue-add flag (needs --operator; only a `sending` record with the flag); the next attempt may then send', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1106); inboxPut(P, id); srv.dropAddResponse = true; await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {} }); srv.dropAddResponse = false; srv.vanishQueue(THREAD);
+    assert.equal(P.cd.get(id).addAttempted, true);
+    const cli = (args) => run([join(REPO, 'lib/a2a-bridge.mjs'), ...args]);
+    assert.equal((await cli(['codex-clear-add', '--project', P.project, '--msg', id])).status, 2, 'refused without --operator'); assert.equal(P.cd.get(id).addAttempted, true);
+    const ok = await cli(['codex-clear-add', '--project', P.project, '--msg', id.slice(0, 16), '--operator']); assert.equal(ok.status, 0, ok.stderr); assert.equal(P.cd.get(id).addAttempted, undefined);
+    assert.equal((await clearCodexAddAttempted(P.project, id)).ok, false, 'nothing left to clear'); assert.equal((await clearCodexAddAttempted(P.project, 'zz')).ok, false);
+    const r = await mkAdapter(P, { deliveryTimeoutSec: 1 }).runTurn({ prompt: 'p', msgId: id, meta: {} }); assert.notEqual(r.status, 'timeout', r.error); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 2, 'the cleared message is sent again');
+  } finally { await srv.stop(); }
+});
+await t('round3 nit 3: unregister counts only REAL retractions (a record the session already read is not counted)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1107); inboxPut(P, id); const a = mkAdapter(P, { deliveryTimeoutSec: 30 }); const pr = a.runTurn({ prompt: 'p', msgId: id, meta: {} }); await waitFor(() => srv.threads.get(THREAD).queue.length === 1); a.close(); await pr;
+    P.cd.update(id, (r) => { r.readTurnId = 'T1'; return r; });
+    assert.equal(await retractCodexQueued(P.project, { threadId: THREAD, socket: sock, project: P.project }), 0); assert.equal(P.cd.get(id).state, 'queued', 'a read record is not retracted');
+  } finally { await srv.stop(); }
+});
+await t('round3 nit 4: prune takes its answer lock with create:false - a missing lock directory is never rebuilt and the record is kept', async () => {
+  const P = mkProject({ register: false }); const root = inboxRootFor(P.project); const old = '2020-01-01T00:00:00.000Z';
+  const id = hex(1108); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); P.cd.update(id, (r) => { r.state = 'closed'; r.updatedAt = old; return r; }); writeFileSync(join(root, 'session-answers', `${id}.json`), '{}');
+  rmSync(P.ib.dirs.locks, { recursive: true, force: true });
+  assert.equal(P.cd.prune(7, () => false), 0); assert.ok(!existsSync(P.ib.dirs.locks), 'no lock directory (state tree) created by prune'); assert.ok(P.cd.get(id), 'record kept'); assert.ok(existsSync(join(root, 'session-answers', `${id}.json`)));
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');

@@ -7,6 +7,7 @@
 #         and switches this agent's wake config to the `session` harness. Grants/identity/relays are untouched.
 #   a2a-bridge.sh unregister      roll this agent back to MANUAL processing (queued work becomes ordinary work items)
 #   a2a-bridge.sh status [--json] bridge + registered sessions + delivery queue (exit 0 ok / 4 degraded / 3 down)
+#   a2a-bridge.sh codex-clear-add --msg ID --operator   clear a Codex delivery's unproven queue-add flag (docs/a2a-codex-session.md), then a2a-worker.mjs requeue ID
 #   a2a-bridge.sh start | stop    start (detached, idempotent) / stop the host bridge
 #   a2a-bridge.sh install-unit | uninstall-unit    systemd --user unit so the bridge starts at boot/login (Linux/WSL)
 #   a2a-bridge.sh prune-gone [--older-than DAYS] [--include-open] [--yes] [--limit N] [--budget-sec N] [--after KEY] [--json]
@@ -49,6 +50,7 @@ case "${1:-}" in
   status)     shift; exec "${BR[@]}" status "$@" ;;
   start)      shift; exec "${BR[@]}" start "$@" ;;
   stop)       shift; exec "${BR[@]}" stop "$@" ;;
+  codex-clear-add) shift; exec "${BR[@]}" codex-clear-add --project "$PROJECT" "$@" ;;
   prune-gone) shift; exec "${BR[@]}" prune-gone "$@" ;;
   install-unit)
     have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '${BR[*]} run' under your own supervisor."; exit 1; }
