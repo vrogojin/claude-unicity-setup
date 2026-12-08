@@ -36,7 +36,9 @@ FW="$TMP/feat"; git -C "$R" worktree add -q -b feat "$FW" 2>/dev/null
 EVIL="$R/sub\\..\\..\\feat\\evil.txt"
 chk "POSIX backslash path is not misresolved (still blocked)" 'BRANCH_GUARD_UNAME=Linux guard "$EVIL" | grep -q "\"block\""'
 chk "feature worktree backslash path allowed under simulated MINGW" '[ -z "$(BRANCH_GUARD_UNAME=MINGW64_NT-10.0 guard "${FW//\//\\}\\f.txt")" ]'
-chk "Windows drive-form path normalized even on POSIX uname" '[ -z "$(BRANCH_GUARD_UNAME=Linux guard "C:\\nonexistent\\x.txt")" ]'
+guard_in_main() { jq -nc --arg f "$1" '{tool_input:{file_path:$f}}' | ( cd "$R" && CLAUDE_PROJECT_DIR="$R" BRANCH_GUARD_UNAME=Linux bash "$SRC_HOOKS/branch-guard.sh" ); }
+chk "POSIX: relative UNC-form name inside main is NOT rewritten into a feature worktree (blocked)" 'guard_in_main "\\${FW//\//\\}\\x.ts" | grep -q "\"block\""'
+chk "POSIX: relative drive-form name inside main is NOT rewritten (blocked)" 'mkdir -p "$R/C:" && guard_in_main "C:\\..\\..\\feat\\x.ts" | grep -q "\"block\""'
 
 echo "── classify-inbound: unattributable sender ──"
 HOOKS="$TMP/hooks"; cp -r "$SRC_HOOKS" "$HOOKS"

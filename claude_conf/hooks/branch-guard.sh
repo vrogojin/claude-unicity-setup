@@ -15,13 +15,10 @@ FILE=$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.path /
 # On Windows (Git Bash) the path arrives backslash-spelled. `dirname` then returns "." and
 # the worktree lookup below inspects the wrong repository, so the guard reads "allowed" for
 # every file. Normalize once here (bash 3.2-safe pattern substitution).
-# Only on Windows shells or for Windows-form paths (drive `C:\` / UNC `\\`): on POSIX a backslash is a
-# legal filename character, so rewriting it would make the guard resolve a different path than the write.
+# Only on a Windows shell (MINGW/MSYS/CYGWIN uname): on POSIX a backslash is a legal filename character and a
+# `C:\...` or `\\...` string is a RELATIVE name, so rewriting it would make the guard resolve a different path than the write.
 case "${BRANCH_GUARD_UNAME:-$(uname -s 2>/dev/null)}" in
   MINGW*|MSYS*|CYGWIN*) FILE=${FILE//\\//} ;;
-  *) case "$FILE" in
-       [A-Za-z]:\\*|\\\\*) FILE=${FILE//\\//} ;;
-     esac ;;
 esac
 
 # Branch of the worktree containing $1 (walk up to an existing dir first, since
