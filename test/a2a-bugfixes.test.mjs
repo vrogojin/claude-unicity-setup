@@ -93,4 +93,12 @@ await t('B6: no personal home path is hard-coded in deployed hooks or skills', (
   assert.deepEqual(bad, []);
 });
 
+await t('B7: the harness-registry test never touches the operator bridge directory (HOME and XDG_STATE_HOME are scratch dirs, A2A_BRIDGE_DIR unset)', () => {
+  const home = join(TMP, 'home7'); mkdirSync(home); const xdg = join(TMP, 'xdg7'); mkdirSync(xdg);
+  const env = { ...process.env, HOME: home, XDG_STATE_HOME: xdg, TMPDIR: TMP }; delete env.A2A_BRIDGE_DIR;
+  const r = spawnSync(process.execPath, [join(HERE, 'a2a-harnesses.test.mjs')], { encoding: 'utf-8', env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(readdirSync(xdg), [], 'created under XDG_STATE_HOME'); assert.deepEqual(readdirSync(home), [], 'created under HOME');
+});
+
 console.log(`\n${failed ? 'FAILED' : 'ALL PASSED'} (${passed} passed, ${failed} failed)`); process.exit(failed ? 1 : 0);

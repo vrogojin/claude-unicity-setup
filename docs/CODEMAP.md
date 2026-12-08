@@ -191,8 +191,8 @@ pure helpers for A2A file sharing (docs/a2a-sharing.md): the streaming AEAD, the
 
 * exports: `AUTH_TYPES`, `DEFAULT_INTERPRET`, `DecryptStream`, `ENC_ALG`, `EncryptStream`, `LIMITS`, `POLICIES`, `SCHEMA_ID`, `ShareError`, `Tap`, `cleanText`, `composeMarkdown`, `encryptedSize`, `extractFromMessage`, `guessMime`, `keyToString`, `newKey`, `parseDuration`, `parseKey`, `parseManifest`, `readSecretFile`, `redactText`, `redactUrl`, `sanitizeFilename`, `schemaText`, `secretsOf`, `summarize`, `validateManifest`
 * imports: (none)
-* imported by: `a2a-share-backends/gdrive.mjs`, `a2a-share-backends/http.mjs`, `a2a-share-backends/index.mjs`, `a2a-share-backends/kubo.mjs`, `a2a-share-backends/local.mjs`, `a2a-share-net.mjs`
-* imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-crypto.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`
+* imported by: `a2a-share-backends/gdrive.mjs`, `a2a-share-backends/http.mjs`, `a2a-share-backends/index.mjs`, `a2a-share-backends/kubo.mjs`, `a2a-share-backends/local.mjs`, `a2a-share-net.mjs`, `a2a-share-xfer.mjs`, `a2a-share.mjs`
+* imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-crypto.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`, `a2a-share-manifest.test.mjs`
 
 ### `lib/a2a-share-net.mjs`
 
@@ -208,7 +208,7 @@ HTTP(S) client for A2A file sharing: `request` (streaming, pinned address) and t
 the two data paths: `uploadFile` (file -> [encrypt] -> backend -> manifest) and `fetchEntry` (URL -> quarantine file).
 
 * exports: `fetchEntry`, `uploadFile`
-* imports: `a2a-share-net.mjs`
+* imports: `a2a-share-lib.mjs`, `a2a-share-net.mjs`
 * imported by: `a2a-share.mjs`
 * imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`
 
@@ -217,7 +217,7 @@ the two data paths: `uploadFile` (file -> [encrypt] -> backend -> manifest) and 
 share large files and binaries between A2A agents as ordinary Markdown links + an optional manifest (docs/a2a-sharing.md).
 
 * exports: `main`
-* imports: `a2a-share-backends/index.mjs`, `a2a-share-xfer.mjs`
+* imports: `a2a-share-backends/index.mjs`, `a2a-share-lib.mjs`, `a2a-share-xfer.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-thread-cli.mjs`
@@ -272,7 +272,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
 * imported by: `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
-* imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
+* imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`
 
@@ -287,7 +287,7 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 
 generates docs/CODEMAP.md from the source: for every lib module its summary line, exports, local imports and importers; for every hook script its summary line and the scripts it sources.
 
-* exports: `generate`
+* exports: `generate`, `importsOf`
 * imports: (none)
 * imported by: (entry point or run directly)
 * imported by tests: `codemap-fresh.test.mjs`
@@ -296,7 +296,7 @@ generates docs/CODEMAP.md from the source: for every lib module its summary line
 
 ratcheting file-size lint: docs/size-baseline.json records the line count of every lib module, hook script and setup.sh.
 
-* exports: `compare`, `measure`
+* exports: `baselineProblem`, `compare`, `measure`
 * imports: (none)
 * imported by: (entry point or run directly)
 * imported by tests: `codemap-fresh.test.mjs`
@@ -308,7 +308,7 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
 * exports: `BACKFILL_MAX_AGE_S`, `BACKFILL_MAX_BACKOFF_MS`, `BACKFILL_MIN_GAP_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquirePidfile`, `atomicWrite`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookLockState`, `inflightHookCount`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `makePidIdentity`, `markStopping`, `nextCursor`, `parsePidfile`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readGenerational`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirFor`, `writeGenerational`
 * imports: `a2a-identity.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
-* imported by tests: `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`
+* imported by tests: `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`, `poller-nip59.test.mjs`
 
 ### `lib/sphere-helper.mjs`
 

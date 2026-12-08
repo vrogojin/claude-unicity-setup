@@ -15,6 +15,7 @@ import { SessionAdapter } from '../lib/a2a-adapters/session.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const LIB = join(HERE, '..', 'lib');
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-harn-'))); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+process.env.A2A_BRIDGE_DIR = join(TMP, 'bridge'); // SessionAdapter creates the bridge dir: never the operator's real ~/.local/state/unicity-a2a-bridge
 let failed = 0, passed = 0;
 async function t(name, fn) { try { await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n     ${e.stack.split('\n').slice(0, 4).join('\n     ')}`); } }
 const proj = (cfg) => { const p = mkdtempSync(join(TMP, 'p-')); mkdirSync(join(p, '.claude', 'agent'), { recursive: true }); const ws = mkdtempSync(join(TMP, 'ws-')); writeFileSync(join(p, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ workspace: ws, ...cfg })); return p; };

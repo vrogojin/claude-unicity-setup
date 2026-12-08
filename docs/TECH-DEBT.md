@@ -1,6 +1,6 @@
 # Technical debt register
 
-This file lists known gaps that the owner decided to defer. Each entry says what is missing and why it is deferred. The A2A threat model these items belong to is in [`a2a-identity-model.md`](a2a-identity-model.md#threat-model-and-known-residuals). In short: the Claude Code sandbox has no read deny-list, so a hostile session in the project can read `identity.json` and impersonate the agent. The A2A state under `.claude/agent/a2a` is therefore not a security boundary against such a session. The items in the first section matter only for accidents and for the residual hardening value of the A2A state.
+This file lists known gaps that the owner decided to defer. Each entry says what is missing and why it is deferred. Every item here is owner-approved for deferral and is meant to be worked later by automation on the Praxis dev platform (nothing in this file is scheduled by hand). The A2A threat model these items belong to is in [`a2a-identity-model.md`](a2a-identity-model.md#threat-model-and-known-residuals). In short: the Claude Code sandbox has no read deny-list, so a hostile session in the project can read `identity.json` and impersonate the agent. The A2A state under `.claude/agent/a2a` is therefore not a security boundary against such a session. The items in the first section matter only for accidents and for the residual hardening value of the A2A state.
 
 ## A2A state-file hardening (deferred after PR #93 review round 23, owner decision 2026-12-06)
 
@@ -36,6 +36,7 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - Adapter-contract dispatch: the worker builds and conformance-checks the `legacyShim` view of each harness (`contractView`) and reports it, but dispatch, reconcile and recovery still use the adapters' own `runTurn`/`reconcile`, because the ledger needs the answer text and the recovery rules the shim does not carry. Routing dispatch through `submit/status/reconcile` (and stamping the `adapter_accepted` milestone and the queued receipt) needs its own PR with the live gate `test/a2a-identity-live.mjs`.
 - `a2a-wake.sh` still has no `--harness session` (the bridge owns that mode); the registry marks `session` as not enable-able.
 - Doctor and bridge do not iterate the registry: they only report the configured harness name, and the bridge writes the literal `session` harness when registering. Both are single literals, not switch statements.
+- Behaviour bugs found by the structure audit, each to be fixed in its own step and never folded into a refactor: (B1) thread-service `atomicWrite` has no fsync and a fixed temporary name; (B2) inbox `pidAlive(0)` returns true; (B3) inbox `npubToHex` lacks the padding check; (B4) `a2a-share.mjs` main detection is not realpath-based (it silently does nothing under a symlinked TMPDIR); (B5) `team_enqueue_event` has no create-once fallback (classify-inbound retries forever on filesystems without hard links); (B6) a personal home path is hard-coded in a deployed hook (`onboard-teammate.sh`).
 
 ## Added after PR #93 review round 24
 

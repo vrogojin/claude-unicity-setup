@@ -450,6 +450,47 @@ rc_area_release() {  # <areaId> — local-side release; returns area.release env
   rc_render >/dev/null 2>&1 || true
   rc_envelope area.release --area "$1" --payload '{}'
 }
+# _rc_reap_event_dir <dir> <cutoff-iso> — delete processed (status:done) queue events
+# older than the cutoff. The drain marks events status:done IN PLACE (event-done) and
+# nothing removed them, so agent-consult-events/ (and agent-team-events/) grew without
+# bound. Only terminal `done` files are touched (queued/failed are never deleted), and
+# `done` is final, so a concurrent event-done/event-fail cannot race the delete. The scan
+# is serialized per dir with _pflock (fail closed: on lock timeout NOTHING is reaped and
+# the caller gets rc 75; never an unlocked sweep).
+_rc_reap_event_dir() {
+  local dir="$1" cutoff="$2"
+  [ -d "$dir" ] || return 0
+  [ -n "$cutoff" ] || return 1
+  (
+    _pflock "$dir.reap.lock" "${RC_EVENT_REAP_LOCK_TIMEOUT:-5}" 2>/dev/null || exit 75
+    local f st ts
+    for f in "$dir"/*.json; do [ -e "$f" ] || continue
+      st="$(jq -r '.status // ""' "$f" 2>/dev/null)"; [ "$st" = "done" ] || continue
+      ts="$(jq -r '.processedAt // ""' "$f" 2>/dev/null)"
+      if [ -z "$ts" ] || [ "$ts" \< "$cutoff" ]; then rm -f "$f" 2>/dev/null; fi
+    done
+    exit 0
+  ) 9>"$dir.reap.lock"
+}
+# _rc_reap_events [force] — reap both queue dirs with an RC_EVENT_REAP_HOURS (default 24) TTL.
+# Without `force` it is throttled (RC_EVENT_REAP_EVERY seconds, default 600) via a stamp file so
+# the opportunistic call from event-done does not re-scan the dir on every drained event.
+_rc_reap_events() {
+  local hours cut rc=0 stamp now last every
+  hours="${RC_EVENT_REAP_HOURS:-24}"; [[ "$hours" =~ ^[0-9]+$ ]] || hours=24
+  if [ "${1:-}" != "force" ]; then
+    every="${RC_EVENT_REAP_EVERY:-600}"; [[ "$every" =~ ^[0-9]+$ ]] || every=600
+    stamp="$CONSULT_EVENTS_DIR.reap.stamp"; now="$(date -u +%s)"
+    last="$(cat "$stamp" 2>/dev/null || echo 0)"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [ $((now - last)) -ge "$every" ] || return 0
+    printf '%s' "$now" > "$stamp" 2>/dev/null || true
+  fi
+  cut="$(_rc_plus_seconds $((-hours*3600)) 2>/dev/null)" || return 1   # no usable cutoff => reap nothing
+  _rc_reap_event_dir "$CONSULT_EVENTS_DIR" "$cut" || rc=$?
+  if [ -n "${TEAM_EVENTS_DIR:-}" ]; then _rc_reap_event_dir "$TEAM_EVENTS_DIR" "$cut" || rc=$?; fi
+  return $rc
+}
+
 rc_reap() {  # stale-claim reaping + durable-store COMPACTION (item 10).
   # (1) expire active claims past their lease, and (2) actually DELETE long-terminal
   # records (expired/released areas, agreed/closed splits, resolved conflicts, closed
@@ -503,6 +544,9 @@ rc_reap() {  # stale-claim reaping + durable-store COMPACTION (item 10).
   if [ -f "$ef" ] && [ "$(wc -l < "$ef" 2>/dev/null || echo 0)" -gt "$edges_max" ]; then
     tail -n "$edges_max" "$ef" > "$ef.tmp.$$" 2>/dev/null && mv "$ef.tmp.$$" "$ef" 2>/dev/null || rm -f "$ef.tmp.$$" 2>/dev/null || true
   fi
+
+  # (2g) processed inbound queue events (consult + team): a done event is a spent artifact.
+  _rc_reap_events force || echo "WARN: event-queue reap skipped (lock timeout or no cutoff)" >&2
 
   rc_render >/dev/null 2>&1 || true
   rc_area_list expired | jq -r 'map(.areaId) | join(" ")'
@@ -827,6 +871,37 @@ rc_resolve_target() {
     bash "$RC_REGISTRY" upsert-peer --npub "$npub" --name "$target" >/dev/null 2>&1 || true
   fi
   printf '%s' "$npub"
+}
+
+# _rc_self_side — is THIS instance the coordinator (holds threads peers opened WITH us,
+# side:remote) or a remote peer (opened threads with a coordinator, side:local)?
+# Resolution: explicit RC_SELF_SIDE -> config .coordination.role -> derived from the coord
+# store (a side:local thread and no side:remote one => remote), default coordinator.
+# Advisory only: it selects which skill the Stop-gate suggests, so a wrong guess is low-harm.
+_rc_self_side() {
+  case "${RC_SELF_SIDE:-}" in coordinator|remote) printf '%s' "$RC_SELF_SIDE"; return;; esac
+  local cfg role
+  cfg="$( { type _tc_agent_dir >/dev/null 2>&1 && _tc_agent_dir; } 2>/dev/null)/config.json"
+  if [ -f "$cfg" ]; then
+    role="$(jq -r '.coordination.role // ""' "$cfg" 2>/dev/null || echo "")"
+    case "$role" in coordinator|remote) printf '%s' "$role"; return;; esac
+  fi
+  local rem=0 loc=0 d f s more
+  d="$(_rc_consults_dir)"
+  if [ -d "$d" ]; then
+    for f in "$d"/*.json; do [ -e "$f" ] || continue
+      s="$(jq -r '.side // ""' "$f" 2>/dev/null)"
+      [ "$s" = "remote" ] && rem=$((rem+1)); [ "$s" = "local" ] && loc=$((loc+1))
+    done
+  fi
+  more="$( { _rc_intents; _rc_splits; } | jq -s 'add // []' 2>/dev/null || echo '[]')"
+  rem=$((rem + $(printf '%s' "$more" | jq '[.[]|select(.side=="remote")]|length' 2>/dev/null || echo 0)))
+  loc=$((loc + $(printf '%s' "$more" | jq '[.[]|select(.side=="local")]|length' 2>/dev/null || echo 0)))
+  if [ "$rem" -eq 0 ] && [ "$loc" -gt 0 ]; then printf 'remote'; else printf 'coordinator'; fi
+}
+# _rc_advise_skill — the slash-command this instance runs to process pending peer traffic.
+_rc_advise_skill() {
+  case "$(_rc_self_side)" in remote) printf '/consult-coordinator';; *) printf '/coordinator-advise';; esac
 }
 
 rc_emit() {
@@ -1384,7 +1459,9 @@ _rc_cli() {
       for f in "$CONSULT_EVENTS_DIR"/*.json; do [ -e "$f" ] || continue
         [ "$(jq -r '.status // "queued"' "$f")" = "${1:-queued}" ] && out="$(jq -c --slurpfile e "$f" '. + [$e[0] | {id,kind,consult,area,from_pubkey,npub,unicityName}]' <<<"$out")"; done
       printf '%s\n' "$out";;
-    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f"; echo done; };;
+    event-done) local f="$CONSULT_EVENTS_DIR/${1:-}.json"; [ -f "$f" ] && { jq '.status="done"|.processedAt=(now|todate)' "$f" > "$f.t.$$" && mv "$f.t.$$" "$f"; echo done; _rc_reap_events || true; };;   # opportunistic, throttled, best-effort cleanup (not a read-modify-write)
+    self-side) _rc_self_side; echo;;
+    advise-skill) _rc_advise_skill; echo;;
     event-fail)  # event-fail <id> [ingest-rc]: ingest failed -> count the attempt; a poison event goes terminal `failed` (kept, never deleted)
       local f="$CONSULT_EVENTS_DIR/${1:-}.json" frc="${2:-1}"
       [ -f "$f" ] || { echo "ERR: no such event ${1:-}" >&2; return 1; }
@@ -1425,10 +1502,10 @@ Commands:
   edge-add <from> duplicates|supersedes|blocks|conflicts-with <to> [note] | edges [filter]
   peers | envelope <kind> [--consult C --area A --payload JSON]
   emit <env-json> --to <npub|nametag> | --to-all-peers   (nametag → npub via sphere-helper, cached in registry)
-  ingest <event-json|file|-> | events [status] | event-done <id> | event-fail <id> [rc]
+  ingest <event-json|file|-> | events [status] | event-done <id> | event-fail <id> [rc] | self-side | advise-skill
   enqueue-event <from_pubkey> <ts> <envelope-json> [npub] [name]
   render
-Env: COORD_ROOT, RC_AREA_TTL_HOURS, TEAM_SELF_NPUB, TEAM_SELF_NAME, TEAM_IDENTITY_FILE, TEAM_DRY_RUN=1
+Env: COORD_ROOT, RC_AREA_TTL_HOURS, RC_EVENT_REAP_HOURS, RC_SELF_SIDE, TEAM_SELF_NPUB, TEAM_SELF_NAME, TEAM_IDENTITY_FILE, TEAM_DRY_RUN=1
 EOF
       return 1;;
   esac
