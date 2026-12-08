@@ -20,6 +20,7 @@ import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha25
 import { wsConnect } from '../lib/a2a-ws.mjs';
 import net from 'node:net';
 import { CodexSessionAdapter, pointerText, validateConfig } from '../lib/a2a-adapters/codex-session.mjs';
+import { contractView, HARNESSES } from '../lib/a2a-harnesses.mjs';
 import { handle as mcpHandle } from '../lib/a2a-mcp.mjs';
 import { startFakeAppServer } from './lib/fake-app-server.mjs';
 
@@ -470,6 +471,59 @@ await t('register: one identity per Codex thread (a second agent cannot bind the
     const toml = JSON.parse(r1.stdout).mcpConfig; assert.ok(toml.includes(`"--project", ${JSON.stringify(A.project)}`)); assert.match(toml, /env = \{ A2A_BRIDGE_DIR = /);
     const r2 = await run([BRIDGE, 'register', '--harness', 'codex', '--project', B.project, '--thread-id', THREAD, '--socket', sock, '--no-start', '--takeover']); assert.equal(r2.status, 2); assert.match(r2.stderr, /already registered for another agent/);
     assert.equal(new BridgeStore().entryFor(B.selfHex), null);
+  } finally { await srv.stop(); }
+});
+
+console.log('\n── stamped answers (identity binding + delivery cycle) and the adapter contract ──');
+const bindProject = (P, o = {}) => writeFileSync(join(P.project, '.claude/agent/binding.json'), JSON.stringify({ id: P.selfHex, host: 'h', os_principal: 'u', adapter: 'codex-cli', native_ref: THREAD, workspace: P.project, state_root: P.project, created: new Date().toISOString(), state: 'active', epoch: 1, ...o }));
+await t('stamped answer: under an active binding the MCP reply carries owner + epoch + cycle and is relayed once', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); bindProject(P);
+  const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, onTurnStart: modelFor(P.project) });
+  try {
+    const w = await startWorker(P); const id = queue(P, 7, 'CHALLENGE:stamped'); await settleAll(w, P);
+    assert.equal(P.sent().filter((s) => JSON.stringify(s).includes('ANSWER(stamped)')).length, 1, 'relayed once');
+    const a = JSON.parse(readFileSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`), 'utf-8'));
+    assert.equal(a.owner, THREAD); assert.equal(a.epoch, 1); assert.ok(a.cycle && typeof a.cycle.inc === 'string' && a.cycle.gen === 0, JSON.stringify(a.cycle));
+    assert.equal(P.cd.get(id).inc, a.cycle.inc);
+  } finally { await srv.stop(); }
+});
+await t('stamped answer: a binding owned by another session, or a released binding, refuses the MCP reply as "no such message" (2)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock });
+  const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(980); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{}', wrap_created_at: 1 }, { route: 'live' });
+    const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'prompt');
+    const nonce = put.rec.nonce; const call = (n, args) => mcpCall(P.project, n, args, { turnId: 'turn-1' });
+    const p = { id: id.slice(0, 20), nonce };
+    P.ib.update(id, (r) => { r.state = 'dispatched'; return r; }); const rd0 = call('a2a_read', p); assert.ok(!rd0.isError, rd0.text);
+    bindProject(P, { native_ref: 'some-other-session' }); const r1 = call('a2a_reply', { ...p, text: 'x' }); assert.ok(r1.isError); assert.match(r1.text, /no such message/);
+    bindProject(P, { state: 'released' }); const r2 = call('a2a_reply', { ...p, text: 'x' }); assert.ok(r2.isError); assert.match(r2.text, /no such message/);
+    assert.ok(!existsSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`)), 'nothing recorded');
+  } finally { await srv.stop(); }
+});
+await t('stamped answer: an UNSTAMPED answer under a binding, and an answer of a PREVIOUS cycle, are never read as the answer (stale), and a new cycle clears them', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); bindProject(P);
+  const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(981); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{}', wrap_created_at: 1 }, { route: 'live' });
+    const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); const ad = mkAdapter(P); const af = ad.answerPath(id);
+    writeFileSync(af, JSON.stringify({ text: 'FORGED', repliedAt: 'x' })); assert.equal(ad.readAnswer(id), null, 'unstamped answer under a binding'); assert.equal(ad.kindOf(id), 'stale');
+    rmSync(af);
+    writeFileSync(af, JSON.stringify({ text: 'OLD', owner: THREAD, epoch: 1, cycle: { inc: put.rec.inc, gen: 0, tok: null, owner: null } })); assert.equal(ad.readAnswer(id).text, 'OLD', 'same cycle: live');
+    P.cd.update(id, (r) => { r.gen = 1; r.cycle = 2; r.state = 'closed'; return r; }); assert.equal(ad.readAnswer(id), null, 'previous cycle: stale'); assert.equal(ad.kindOf(id), 'stale');
+  } finally { await srv.stop(); }
+});
+await t('adapter contract: a guard refusal before the queue add is a definite `held` (nothing sent); a refusal while waiting is `held` + ambiguous; registry/contract view is conformant', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(982); inboxPut(P, id);
+    const r1 = await mkAdapter(P).runTurn({ prompt: 'p', msgId: id, meta: {}, guard: () => false });
+    assert.equal(r1.status, 'held'); assert.ok(!r1.ambiguous); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 0);
+    let n = 0; const id2 = hex(983); inboxPut(P, id2);
+    const r2 = await mkAdapter(P, { deliveryTimeoutSec: 30 }).runTurn({ prompt: 'p', msgId: id2, meta: {}, guard: () => ++n <= 2 });   // passes the two pre-send checks, then refuses while waiting
+    assert.equal(r2.status, 'held'); assert.equal(r2.ambiguous, true); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1);
+    const v = contractView('codex-session', mkAdapter(P), { readFile: () => '' }); assert.deepEqual(v.problems, []);
+    assert.deepEqual(v.shim().capabilities(), HARNESSES['codex-session'].capabilities);
   } finally { await srv.stop(); }
 });
 

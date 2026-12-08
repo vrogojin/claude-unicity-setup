@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* **Codex interactive session wake rebased onto the harness registry, the adapter contract and stamped answers.** `codex-session` is registered in `lib/a2a-harnesses.mjs`; the adapter honours the worker `guard()`; `a2a_reply`/`a2a_ack` publish owner/epoch/cycle-stamped answers that every reader validates with bridge-lib `answerRead` (a binding-less or previous-cycle answer is never relayed). See `docs/a2a-codex-session.md`.
 * **Interactive Codex wake (C2), opt-in, hermetic tests only, not yet verified against a real Codex.** New `codex-session` worker harness: an
   authorized DM puts a pointer-only message into the bound Codex thread's queue on the shared Codex App Server daemon (`thread/queue/add` with
   `threadId` + `clientUserMessageId` only; never `turn/start|steer|interrupt`, never override fields, approvals never answered, version-gated to the pinned
