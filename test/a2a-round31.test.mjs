@@ -118,7 +118,7 @@ await t('R31-1b: --json carries olderThanDays (effective) and continueArgs with 
     mk(820, 100); mk(821, 100); new BridgeStore(BD);
     const j = JSON.parse(cli(BD, '--older-than', '90', '--limit', '1', '--include-open', '--budget-sec', '12', '--json').stdout);
     assert.equal(j.olderThanDays, 90); assert.equal(j.truncated, true);
-    assert.deepEqual(j.continueArgs.slice(0, 8), ['prune-gone', '--older-than', '90', '--include-open', '--limit', '1', '--budget-sec', '12']);
+    assert.deepEqual(j.continueArgs.slice(0, 9), ['prune-gone', '--json', '--older-than', '90', '--include-open', '--limit', '1', '--budget-sec', '12']);   // round 32: --json is preserved
     assert.match(j.continueArgs[j.continueArgs.length - 1], KEYRE);
     assert.equal(JSON.parse(cli(BD, '--json').stdout).olderThanDays, 30);
   } finally { restoreBridge(); }
@@ -178,7 +178,7 @@ console.log('== (4) strict option validation ==');
 await t('R31-4: --after must be a delivery key; --after --yes, typos and bad numbers are exit 1 with a message', () => {
   const BD = freshBridge('4'); new BridgeStore(BD);
   const bad = [['--after', 'typo'], ['--after', '--yes'], ['--after'], ['--after', 'abc.json'], ['--older-than', 'abc'], ['--older-than', '-1'], ['--older-than', 'Infinity'], ['--limit', '0'], ['--limit', '1.5'], ['--limit'], ['--limit', '--yes'], ['--budget-sec', '0'], ['--budget-sec', 'x'], ['--budget-sec', '']];
-  for (const a of bad) { const o = cli(BD, ...a); assert.equal(o.status, 1, `${a.join(' ')}: ${o.status} ${o.stdout}${o.stderr}`); assert.match(o.stderr + o.stdout, /--(after|older-than|limit|budget-sec) takes/, a.join(' ')); }
+  for (const a of bad) { const o = cli(BD, ...a); assert.equal(o.status, 1, `${a.join(' ')}: ${o.status} ${o.stdout}${o.stderr}`); assert.match(o.stderr + o.stdout, /--(after|older-than|limit|budget-sec) (takes|needs a value)/, a.join(' ')); }
   const good = cli(BD, '--after', `${'a'.repeat(64)}.${'b'.repeat(16)}.json`, '--older-than', '0', '--limit', '3', '--budget-sec', '1.5'); assert.equal(good.status, 0, good.stderr + good.stdout);
 });
 
