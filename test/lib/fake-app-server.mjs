@@ -47,6 +47,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
   api.setBusy = (id) => { const th = T.get(id); th.status = 'active'; th.human = true; };
   api.finishTurn = (id) => { const th = T.get(id); th.human = false; th.status = 'idle'; if (autoStart) setTimeout(() => startNext(th), startDelayMs); };
   api.startNow = (id) => startNext(T.get(id));
+  api.injectTurn = (id, text) => { T.get(id).turns.push({ id: randomUUID(), status: 'completed', items: [{ type: 'userMessage', id: randomUUID(), content: [{ type: 'text', text }] }] }); };
   api.started = [];
   api.loadThread = (id) => { const th = T.get(id); th.loaded = true; if (th.status === 'notLoaded') th.status = 'idle'; if (autoStart) setTimeout(() => startNext(th), startDelayMs); };
   api.unloadThread = (id) => { const th = T.get(id); th.loaded = false; };
