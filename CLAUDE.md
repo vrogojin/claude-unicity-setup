@@ -37,6 +37,10 @@ node test/a2a-transport.test.mjs              # real relay protocol + real DMs: 
 node test/a2a-live.mjs --count 20 --burst 5   # LIVE gate: real claude + codex, private relay; exits 3 if a harness is unavailable
 bash .claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace /abs/dir   # opt an already-paired agent in; `disable` = rollback to manual
 node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 0 ok / 4 degraded / 3 down)
+node test/a2a-identity.test.mjs               # identity profiles: two-profile isolation (hermetic); CLI: test/a2a-identity-cli.test.mjs
+node test/a2a-adapter-contract.test.mjs       # vendor-neutral adapter contract conformance (fake harness)
+bash .claude/hooks/a2a-identity.sh show       # this session's identity profile; create|attach|fork|list|release|revoke|root
+bash test/ci-macos-emulation/run-ci.sh        # the CI steps under bash 3.2 / BSD userland (its test list must match ci.yml)
 ./setup.sh /abs/path/to/project --dry-run --yes   # preview an install; target must be a git repo; makes no changes
 ./setup.sh --serena-only <repo>               # re-apply only the Serena MCP config
 ```
@@ -51,7 +55,11 @@ Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_
 - **A2A wake** (`docs/a2a-wake.md`): `lib/a2a-inbox.mjs` is the durable spool + lifecycle ledger (one fsync'd file per message under `.claude/agent/a2a/`, keyed by relay event id — the legacy `/tmp` state file is no longer the only copy). The daemon persists *before* marking seen/advancing its cursor; `classify-inbound.sh` stays the sole authorization decider and now fails closed; `lib/a2a-worker.mjs` + `lib/a2a-adapters/{claude,codex}.mjs` wake real turns. Hooks' exit codes are meaningful now (non-zero ⇒ daemon retries from the spool). Never reintroduce `|| true` on a persistence step, and keep poll/IO in the daemon async (a blocking call stalls live intake).
 - **A2A threads** (`docs/a2a-threads.md`, design `docs/a2a-threads-design.md`): opt-in (`thread.enabled` in `a2a-wake.json`, needs the worker) multi-party, causally-delivered conversations. `lib/a2a-thread.mjs` (pure protocol: strict parse, commit/`mid`, validation, `ThreadGraph`), `a2a-thread-crypto.mjs` (dependency-free BIP-340), `a2a-thread-store.mjs` (create-once fs store), `a2a-thread-service.mjs` (gate/recovery/serving/send), `a2a-thread-runtime.mjs`, `a2a-thread-cli.mjs` (`hooks/a2a-thread.sh`). The ledger stays the single delivery truth; recovered messages still go through `classify-inbound.sh`; control kinds (`a2a.thread.sync|batch`) never wake a model. Tests: `node test/a2a-thread-{crypto,core,store,service,cli}.test.mjs`.
 - **Concurrency audit** (`docs/a2a-concurrency-audit.md`): what was fixed and what remains open after the Fable/Astra race audits; read it before touching locks, leases or the outbox. Never take a lock with `|| true` around a read-modify-write; stealing a stale lock must be serialized (`pflock.sh`, `Inbox.withLock`). **Never use shell `mkdir` (or any coreutils call) for mutual exclusion**: uutils coreutils (Ubuntu 25.10+) lets concurrent `mkdir`s of one path all succeed; use bash noclobber (`( set -C; : > f )`) or `flock`.
+- **A2A file sharing** (`docs/a2a-sharing.md`): files travel as Markdown links plus an optional `a2a-attachments` manifest (`schemas/a2a-attachments.schema.json`); wire unchanged. `lib/a2a-share.mjs` (CLI behind `hooks/a2a-share.sh`, skill `a2a-share`), `a2a-share-lib.mjs` (pure: manifest, streaming AEAD), `a2a-share-net.mjs` (SSRF-guarded fetch), `a2a-share-xfer.mjs`, `a2a-share-backends/{kubo,gdrive,http,local}`. Fetch is always explicit, into a quarantine dir; secrets only via env/0600 files. Tests: `node test/a2a-share-{crypto,manifest,ssrf,backends,fetch,cli}.test.mjs`, `bash test/a2a-share-hook.test.sh`.
 - **A2A bridge** (`docs/a2a-bridge.md`): one per host; supervises each registered session's own daemon+worker and wakes *interactive* Claude sessions with a short pointer sent by a throw-away headless courier (`claude -p --tools SendMessage`, no history, never sees message text) via Claude Code cross-session messaging. The `session` worker harness (`lib/a2a-adapters/session.mjs`) turns "pointer delivered + answer file written by `lib/a2a-session.mjs reply`" into the normal relay-confirmed reply. Cross-session messages are held when sender/receiver permission classes differ — keep the courier's mode matched to the receiver's class (`auto` learns it).
+- **A2A identity profiles** (`docs/a2a-identity-model.md`): one Unicity ID per persistent session. A profile is a state root laid out like a project under `~/.unicity-a2a/identities/<id8>/`, so every component works on it with `--project <root>`. `lib/a2a-binding.mjs` is the only validator of `binding.json` (invalid = held everywhere); `lib/a2a-identity.mjs` owns the store and the gates (`bindingGate`, `sendGate`) that the daemon, worker, bridge, `a2a-session` and the send path consult. A legacy project identity keeps working unchanged. The answer path of an interactive session (`a2a-session.mjs reply` -> create-once, cycle-stamped answer file -> session adapter) lives in `lib/a2a-bridge-lib.mjs`; the reply CLI never writes outside the project.
+- **Adapter contract** (`lib/a2a-adapter-contract.mjs`, `docs/a2a-identity-model.md` section 4): `submit/status/reconcile/capabilities` with durable, never-blind-resubmit semantics. It is a conformance layer today: the worker still drives `lib/a2a-adapters/*` through `runTurn`.
+- **File sharing** (`docs/a2a-sharing.md`): `lib/a2a-share*.mjs` + `lib/a2a-share-backends/`; files travel as Markdown links plus an optional `a2a-attachments` manifest, never as part of the wire format; peer URLs are fetched only through the SSRF-guarded `guardedGet`.
 - `lib/sphere-helper.mjs` is the CLI wrapper around sphere-sdk used by hooks and `setup.sh` for identity/DM/group operations.
 - **Upgrading agents' A2A setup:** `docs/a2a-upgrade.md` (the one document an agent follows: snapshot → stop daemon → pull → `setup.sh` → verify → start daemon, with a risk register and recovery steps; keep it in sync when commands/flags change, and keep `git status --short --ignored claude_conf` empty in any clone you run `setup.sh` from).
 - Design docs for the non-obvious subsystems are in `docs/` (`agent-coordination.md`, `team-coordination.md`, `onboarding-ticket-design.md`, `serena-memory-hardening.md`, `TEAMMATE-ONBOARDING.md`, plus an installer incident write-up).
@@ -63,9 +71,14 @@ Tests are hermetic: they copy `claude_conf/hooks` into a temp dir, fake `CLAUDE_
 AGENTS.md                      # Index for coding agents: module map, where to start, invariants pointer, what NOT to do
 setup.sh                       # Interactive setup: deploy config, create identity, join group
 #                                (use `--serena-only <repo>` to re-apply just the Serena MCP config)
-lib/
+lib/                           # Node ESM, no build step; the per-module map is in AGENTS.md
 ├── sphere-helper.mjs          # Node.js CLI helper wrapping sphere-sdk for agent ops
-└── sphere-daemon.mjs          # Background daemon: listens for Nostr DMs/group messages
+├── sphere-daemon.mjs          # Background daemon: listens for Nostr DMs/group messages
+├── a2a-*.mjs                  # A2A: inbox/ledger, worker, bridge, identity, threads, share, doctor, send, session
+├── a2a-adapters/              # one harness adapter per file (claude, codex, session) + prompt.mjs
+└── a2a-share-backends/        # upload backends (kubo, gdrive, http, local)
+schemas/                       # a2a-attachments.schema.json
+test/                          # hermetic suites (*.test.sh|mjs), live gates (*-live.mjs), test/lib fakes, ci-macos-emulation/
 claude_conf/
 ├── CLAUDE.md                  # Main CLAUDE.md for Unicity projects
 ├── .mcp.json                  # MCP servers (Serena, Dockerized): broad READ-ONLY identity mount of the
@@ -111,11 +124,15 @@ claude_conf/
 │   ├── team-status/          # /team-status — render team ledgers, lease/epoch, knowledge cards
 │   ├── team-publish/         # /team-publish — distill + broadcast a knowledge card
 │   └── team-dissolve/        # /team-dissolve — retire a team with a retrospective
-├── (hooks/ also holds a2a*.sh, classify-inbound.sh, agent-registry.sh, team-coord.sh, ticket.sh,
-│    onboard-teammate.sh, serena-reaper.sh, sif-guard.sh, recall-prior-work.sh — see Architecture notes;
-│    skills/ also has a2a, issue-ticket, redeem-ticket, consult-coordinator, coordinator-advise, recall-prior-work)
+├── (hooks/ also holds a2a*.sh (a2a, a2a-wake, a2a-bridge, a2a-identity, a2a-thread, a2a-share, a2a-session-arm,
+│    a2a-queue-watch), classify-inbound.sh, agent-registry.sh, team-coord.sh, remote-coord.sh, ticket.sh,
+│    onboard-teammate.sh, daemon-session.sh, serena-reaper.sh, sif-guard.sh, recall-prior-work.sh, pflock.sh,
+│    state-dir.sh, state-overflow.sh — see Architecture notes and AGENTS.md;
+│    skills/ also has a2a, a2a-bridge, a2a-thread, a2a-share, issue-ticket, redeem-ticket, consult-coordinator,
+│    coordinator-advise, recall-prior-work)
 ├── agent/                     # Agent identity, config, and authorized-agents registry (gitignored)
-├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record)
+├── templates/                 # Seed files setup.sh copies into targets (ROADMAP.md skeleton, roadmap memory record,
+#                                a2a-wake.example.json, systemd units)
 ├── reference/                 # Per-repository API reference docs (loaded on demand)
 └── docs/                      # Architecture docs, guides, design decisions
 ```

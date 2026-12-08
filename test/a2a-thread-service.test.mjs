@@ -1147,11 +1147,11 @@ t('FIX21 heal() is cheap: 3,000 healthy manifests => no signature validations, s
   }
   let rounds = 0; const total = { messages: 0, outbox: 0, pins: 0 };
   for (;;) {
-    const r = A.svc.heal(); rounds++;
+    const r = A.svc.heal({ budgetMs: 2 }); rounds++;   // a tiny explicit budget: slicing must not depend on how fast the runner is (a fast CI box finished 3,000 manifests in ONE 50 ms pass)
     for (const k of Object.keys(total)) total[k] += r[k];
-    if (r.done || rounds > 200) break;
+    if (r.done || rounds > 2000) break;
   }
-  assert.ok(rounds > 1 && rounds <= 200, `heal is sliced into bounded passes and finishes (${rounds} calls)`); assert.deepEqual(total, { messages: 0, outbox: 0, pins: 0 });
+  assert.ok(rounds > 1 && rounds <= 2000, `heal is sliced into bounded passes and finishes (${rounds} calls)`); assert.deepEqual(total, { messages: 0, outbox: 0, pins: 0 });
   assert.equal(A.svc._counters.healValidated, 0, 'healthy manifests never reach validateEnvelope / signature verification');
   // a genuinely broken own message is still repaired (and only that one is validated)
   const made = A.svc.createMessage({ to: [X.hex], text: 'will break' });

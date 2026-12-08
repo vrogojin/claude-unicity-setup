@@ -358,5 +358,6 @@ To clear a pending-authorization block without deciding: `/deny-agent <name-or-n
 - `docs/a2a-upgrade.md` — **Upgrade instructions for agents**: pull/redeploy, restart, choose worker vs bridge, verify, roll back, troubleshoot
 - `docs/a2a-wake.md` / `docs/a2a-bridge.md` — A2A wake design: durable spool + worker (Claude/Codex), per-host bridge for interactive Claude sessions
 - `docs/a2a-threads.md` — A2A threads: wire format, receiver semantics, recovery, operations, security model, developer guide
+- `docs/a2a-sharing.md` — A2A file sharing: Markdown links + `a2a-attachments` manifest, policies (public/encrypted/credentialed), backends (Kubo, Drive, HTTP/presigned, local), SSRF-guarded fetch, threat model; skill `/a2a-share`
 - `docs/team-coordination.md` — Self-organizing teams (Contract-Net over A2A): verbs+capability gate, DAG auctions, coordinator lease/epoch fencing, knowledge cards
 - `reference/<repo>.md` — Per-repository API reference (see `reference/TEMPLATE.md` for format)

@@ -28,6 +28,8 @@ No free-floating messages. Answering a woken *thread* message with the reply com
 5. A plain message is refused (`a2a-send` exit 2) unless you pass `--legacy`. Use `--legacy` only for a peer that cannot speak
    threads or a first-contact handshake with someone not yet authorized. Tell your operator when you do.
 
+Files and binaries are sent as links plus a manifest inside an ordinary thread message: see `/a2a-share` (`docs/a2a-sharing.md`).
+
 ## 0b. A legacy (thread-less) message arrived
 
 The prompt says `LEGACY MESSAGE`. The peer has not upgraded (or, if the prompt says it has used threads before, it sent this one without a thread: ask it to resend), so the message is an orphan: no topic, no references, no signed
