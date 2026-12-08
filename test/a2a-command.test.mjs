@@ -13,6 +13,8 @@ import { CommandAdapter, validateConfig } from '../lib/a2a-adapters/command.mjs'
 import { groupAlive } from '../lib/a2a-adapters/proc.mjs';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
+import { legacyShim, validateAdapter, validateStatusResult, submitWithReconcile } from '../lib/a2a-adapter-contract.mjs';
+import { markerFor } from '../lib/a2a-adapters/prompt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const FAKE = join(HERE, 'lib/fake-cmd.mjs');
@@ -209,6 +211,20 @@ await t('config: shell launcher / --yes refused by loadWakeConfig and check-harn
   const P = mkProject({ command: { argv: ['bash', '-c', 'cat'] } }); const lc = loadWakeConfig(P.project); assert.equal(lc.ok, false); assert.match(lc.errors.join(), /shell/);
   const r = spawnSync('node', [join(REPO, 'lib/a2a-worker.mjs'), 'check-harness', '--project', P.project, '--harness', 'command', '--config', JSON.stringify({ argv: ['aider', '--yes'] })], { encoding: 'utf-8' });
   assert.equal(r.status, 2); assert.match(r.stderr, /refused/);
+});
+
+await t('adapter contract: legacyShim over the command adapter conforms (submit/status/reconcile/capabilities); a duplicate delivery runs ONE command', async () => {
+  const { a, ws, base, log } = mk('echo');
+  const ID = 'abcdef12', REF = 'e'.repeat(64);
+  const pf = join(base, 'prompt.txt'); writeFileSync(pf, `hello ${markerFor(REF)}\n`);
+  const sh = legacyShim(a, { readFile: (f) => readFileSync(f, 'utf-8'), markerFor, caps: { wake_loaded: 'yes', wake_busy: 'no', wake_unloaded: 'yes', wake_app_closed: 'no' } });
+  assert.deepEqual(validateAdapter(sh), []);
+  const args = { identity: ID, delivery_ref: REF, message_ref: REF, prompt_ref: pf };
+  const r = await submitWithReconcile(sh, args); assert.equal(r.outcome, 'accepted'); assert.ok(r.native_turn_ref);
+  const st = await sh.status({ native_turn_ref: r.native_turn_ref }); assert.deepEqual(validateStatusResult(st), []); assert.equal(st.status, 'completed');
+  const again = await sh.submit(args); assert.equal(again.native_turn_ref, r.native_turn_ref);
+  assert.equal(log().filter((e) => e.ev === 'start' || e.pid).length <= 1, true);
+  assert.equal((await sh.reconcile({ identity: ID, message_ref: REF })).result, 'found');
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');

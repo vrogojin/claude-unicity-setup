@@ -464,5 +464,43 @@ console.log('\n── doctor ──');
   });
 }
 
+console.log('\n── stamped answers (identity binding + delivery cycle) and the adapter contract ──');
+{
+  const { contractView, HARNESSES } = await import('../lib/a2a-harnesses.mjs');
+  const OCS = 'ses_ABCDEFGH1234';
+  const bindP = (P, o = {}) => writeFileSync(join(P.project, '.claude/agent/binding.json'), JSON.stringify({ id: SELF, host: 'h', os_principal: 'u', adapter: 'opencode', native_ref: OCS, workspace: P.project, state_root: P.project, created: new Date().toISOString(), state: 'active', epoch: 1, ...o }));
+  await t('stamped answer: a reply under an active binding carries owner + epoch + cycle (exit 0), the reader accepts it, a second reply is exit 4', async () => {
+    const srv = await newServer({ password: PW }); const P = mkProject({ srv }); await registerP(P, srv); bindP(P); openRec(P, 51);
+    const a = mkAdapter(P); await turn(a, hex(51)); const [, id, nonce] = /id ([0-9a-f]{20}), nonce ([0-9a-f]{24})/.exec(srv.posts[0].text);
+    assert.equal((await sessionCli(['read', id, '--nonce', nonce])).code, 0);
+    const r1 = await sessionCli(['reply', id, '--nonce', nonce, '--text-file', '-'], 'stamped answer'); assert.equal(r1.code, 0, r1.err);
+    const doc = JSON.parse(readFileSync(join(inboxRootFor(P.project), 'session-answers', `${hex(51)}.json`), 'utf-8'));
+    assert.equal(doc.owner, OCS); assert.equal(doc.epoch, 1); assert.ok(doc.cycle && doc.cycle.gen === 0 && typeof doc.cycle.inc === 'string', JSON.stringify(doc.cycle));
+    assert.equal(a.readAnswer(hex(51)).text, 'stamped answer', 'the adapter reader accepts it');
+    assert.equal((await sessionCli(['reply', id, '--nonce', nonce, '--text-file', '-'], 'again')).code, 4);
+  });
+  await t('stamped answer: a binding of another session, or a released one, refuses the reply as "no such message" (exit 2); nothing is recorded', async () => {
+    const srv = await newServer({ password: PW }); const P = mkProject({ srv }); await registerP(P, srv); openRec(P, 52);
+    const a = mkAdapter(P); await turn(a, hex(52)); const [, id, nonce] = /id ([0-9a-f]{20}), nonce ([0-9a-f]{24})/.exec(srv.posts[0].text);
+    assert.equal((await sessionCli(['read', id, '--nonce', nonce])).code, 0);
+    bindP(P, { native_ref: 'ses_SOMEONEELSE1' }); const r1 = await sessionCli(['reply', id, '--nonce', nonce, '--text-file', '-'], 'x'); assert.equal(r1.code, 2); assert.match(r1.err, /no such message/);
+    bindP(P, { state: 'released' }); const r2 = await sessionCli(['reply', id, '--nonce', nonce, '--text-file', '-'], 'x'); assert.equal(r2.code, 2);
+    assert.ok(!existsSync(join(inboxRootFor(P.project), 'session-answers', `${hex(52)}.json`)));
+  });
+  await t('stamped answer: an UNSTAMPED answer under a binding and an answer of a PREVIOUS cycle are stale (never read as the answer)', async () => {
+    const srv = await newServer({ password: PW }); const P = mkProject({ srv }); await registerP(P, srv); bindP(P); openRec(P, 53);
+    const a = mkAdapter(P); await turn(a, hex(53)); const od = new oc.OcDeliveries(inboxRootFor(P.project)); const af = a.answerPath(hex(53)); const inc = od.get(hex(53)).inc;
+    writeFileSync(af, JSON.stringify({ text: 'FORGED' })); assert.equal(a.readAnswer(hex(53)), null); assert.equal(a.kindOf(hex(53)), 'stale'); rmSync(af);
+    writeFileSync(af, JSON.stringify({ text: 'OLD', owner: OCS, epoch: 1, cycle: { inc, gen: 0, tok: null, owner: null } })); assert.equal(a.readAnswer(hex(53)).text, 'OLD');
+    od.update(hex(53), (r) => { r.gen = 1; r.cycle = 2; return r; }); assert.equal(a.readAnswer(hex(53)), null); assert.equal(a.kindOf(hex(53)), 'stale');
+  });
+  await t('adapter contract: a guard refusal before the POST is a definite `held` (nothing posted); the contract view is conformant', async () => {
+    const srv = await newServer({ password: PW }); const P = mkProject({ srv }); await registerP(P, srv); openRec(P, 54);
+    const a = mkAdapter(P); const r1 = await a.runTurn({ prompt: 'p', msgId: hex(54), meta: { peer: PEER, kind: 'a2a.message' }, guard: () => false });
+    assert.equal(r1.status, 'held'); assert.ok(!r1.ambiguous); assert.equal(srv.posts.length, 0, 'nothing posted');
+    const v = contractView('opencode-session', mkAdapter(P), { readFile: () => '' }); assert.deepEqual(v.problems, []); assert.deepEqual(v.shim().capabilities(), HARNESSES['opencode-session'].capabilities);
+  });
+}
+
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);

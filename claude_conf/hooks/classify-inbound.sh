@@ -448,7 +448,13 @@ while IFS= read -r MSG <&3; do
   # .authz==null forever, which defeated the UNCLASSIFIED>0 early-exit above and forced a
   # full O(messages) rescan on every daemon hook / poll.) It still creates NO pending entry
   # and no gate, so the no-peer self-test never raises a phantom unknown-agent request. ---
-  if [ -n "$SELF_HEX" ] && [ "$FROM" = "$SELF_HEX" ]; then
+  # --- Unattributable: no transport pubkey. Identity here IS the signing key, never a payload
+  # claim, so such a message has no identity and cannot be authorized. It used to be filed as
+  # FROM="unknown" and queued as a pending peer that could never be resolved (rebuilt every
+  # poll). Stamp it classified+denied: it stays readable in the inbox, nothing is acted upon. ---
+  if [ -z "$FROM" ]; then
+    AUTHZJSON='{"role":"unattributable","status":"denied","classified":true,"note":"no transport pubkey; identity is the signing key, so this cannot be authorized"}'
+  elif [ -n "$SELF_HEX" ] && [ "$FROM" = "$SELF_HEX" ]; then
     AUTHZJSON='{"role":"self","status":"self","classified":true}'
   # --- Owner: never enters the agent-authorization pipeline ---
   elif [ "$PRI" = "true" ] \
@@ -476,7 +482,7 @@ while IFS= read -r MSG <&3; do
     fi
     AUTHZJSON="$(jq -nc --arg kind "$ENV_KIND" --argjson q "$SIF_Q" '{role:"agent", ticketVerb:$kind, sifQuarantined:($q==1), classified:true}')"
   else
-    [ -n "$FROM" ] || FROM="unknown"
+    # $FROM is non-empty here: the unattributable branch above claims that case.
     ST="$(bash "$REGISTRY" status "$FROM" 2>/dev/null || echo unknown)"
     case "$ST" in
       authorized)
@@ -721,7 +727,7 @@ if [ -s "$STAMPS_FILE" ]; then
         | .messages |= map(
             if (.authz != null) then .
             else
-              (if ((.id // "") != "") then "i:" + .id else ["c", .from, .timestamp, .body] | tojson end) as $k
+              (if ((.id // "") != "") then "i:" + .id else ["c", (.from // ""), (.timestamp // ""), (.body // "")] | tojson end) as $k
               | if ($idx | has($k)) then (. + {authz: $idx[$k]} | del(.reeval)) else . end
             end)
       ' "$STATE_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$STATE_FILE" 2>/dev/null; then

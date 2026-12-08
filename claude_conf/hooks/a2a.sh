@@ -195,12 +195,18 @@ a2a_verify() {
   local target="${peer:-$npub}" thex nonce
   nonce="a2a-verify-$(date +%s)-$RANDOM"
   echo "  sending probe DM → ${peer:+peer }${peer:-self} ($target)…"
-  if ! printf '%s' "$nonce" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" >/dev/null 2>&1; then
-    echo "  [FAIL] send          could not publish DM to $target"
-    echo "         → relay unreachable ($relay) or identity/helper broken. Check network + RELAY_URL."
+  local _vj _vrc=0
+  _vj="$(printf '%s' "$nonce" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" 2>/dev/null)" || _vrc=$?
+  if [ "$_vrc" -ne 0 ]; then
+    echo "  [FAIL] send          could not publish DM to $target: $(_tc_dm_verdict "$_vrc" "$_vj")"
+    case "$_vrc" in
+      3) echo "         → the relay answered but REFUSED the event (policy/auth/allow-list on $relay).";;
+      2) echo "         → no relay OK for the event (timeout/closed/wrong id): relay slow or access-controlled. Check network + RELAY_URL.";;
+      *) echo "         → relay unreachable ($relay) or identity/helper broken. Check network + RELAY_URL.";;
+    esac
     echo "── RESULT: FAIL (send) ──────────────────────────────────────"; return 1
   fi
-  echo "  [ok] send            probe published; waiting up to ${timeout}s for it to come back…"
+  echo "  [ok] send            probe accepted by the relay; waiting up to ${timeout}s for it to come back…"
 
   if [ -n "$peer" ]; then
     echo "  [note] --peer set: the return leg needs $peer to echo (their daemon/'a2a check' up)."
@@ -334,12 +340,15 @@ a2a_dm() {
   }
   local id; id="$(_a2a_identity)"
   local sres sev sconf
-  if sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)"; then
-    # Say what the transport actually reported: a submission is not the recipient's ingestion. event id (when the helper gives one) + whether the relay confirmed storing it.
-    sev="$(printf '%s' "$sres" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"; sconf="$(printf '%s' "$sres" | jq -r 'if .relay_confirmed == true then "relay-confirmed" else "submitted, relay not confirmed" end' 2>/dev/null)"
-    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')${sev:+ event ${sev}…}${sconf:+ [${sconf}; this command cannot confirm the recipient inbox received it]}"
+  local srcode=0
+  sres="$(printf '%s' "$body" | _a2a_run_helper send-dm "$npub" --identity "$id" --relay "$(_a2a_relay)" 2>/dev/null)" || srcode=$?
+  if [ "$srcode" -eq 0 ]; then
+    # Say what the transport actually reported: relay acceptance (OK for the exact event id) is not the recipient's ingestion.
+    sev="$(printf '%s' "$sres" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"; sconf="$(_tc_dm_verdict 0 "$sres")"
+    echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')${sev:+ event ${sev}…} [relay accepted; this command cannot confirm the recipient inbox received it]"
   else
-    _a2a_err "send failed (transport). Try: a2a verify"; return 1
+    # NOT sent as far as we can prove: 3 = the relay rejected it, 2 = submitted but the relay never confirmed (it may still hold it; a blind re-send can duplicate), other = transport failure.
+    _a2a_err "$(_tc_dm_verdict "$srcode" "$sres"). $( [ "$srcode" = 2 ] && echo 'Check recipient before re-sending; ' )Try: a2a verify"; return 1
   fi
 }
 
@@ -397,6 +406,9 @@ a2a.sh — one turnkey entry point for every A2A operation. All resolution is ba
   a2a check [--since EPOCH|--all]    drain inbound NOW: poll+merge+route (ticket ingest + coordination queue)
   a2a verify [--peer NPUB] [--timeout N]   end-to-end round-trip self-test, loud diagnosis
   a2a daemon {status|start|stop|restart}   session-managed message daemon
+  a2a wake-allow <peer-name|64-hex> [--no-restart]   let one more authorized peer wake this agent (edits a2a-wake.json, restarts the worker)
+
+  a2a identity {create|attach|fork|show|list|release|revoke|root} [...]   per-session Unicity IDs (docs/a2a-identity-model.md)
 
   # one-time invite tickets (mutual auto-authorization)
   a2a issue [--caps c,c] [--ttl 15m] [--bind NPUB] [--name L] [--v1]
@@ -429,6 +441,8 @@ _a2a_cli() {
     check)         a2a_check "$@";;
     verify)        a2a_verify "$@";;
     daemon)        a2a_daemon "$@";;
+    wake-allow)    bash "$A2A_HOOK_DIR/a2a-wake.sh" allow-peer "$@";;   # let one more authorized peer wake this agent (+ worker restart)
+    identity)      bash "$A2A_HOOK_DIR/a2a-identity.sh" "$@";;   # per-session identity profiles: create|attach|fork|show|list|release|revoke|root
     issue)         a2a_issue "$@";;
     redeem)        a2a_redeem "$@";;
     revoke)        a2a_revoke "$@";;

@@ -27,10 +27,11 @@ Send a direct message to the configured owner via Nostr transport.
    ```
    If the helper is not found at that path, try `"$CLAUDE_PROJECT_DIR/lib/sphere-helper.mjs"` instead.
 
-6. Confirm delivery to the user:
+6. Read the helper's exit code and JSON. Exit 0 / `status: sent` = the relay accepted the exact event: confirm to the user:
    ```
-   Message sent to @owner-nametag (npub1...short).
+   Message sent to @owner-nametag (npub1...short) [relay accepted; not proof the owner has read it].
    ```
+   Exit 3 / `status: rejected` = the relay refused it (show `reason`); exit 2 / `status: unconfirmed` = submitted but the relay never confirmed (it may still hold it: do not blindly re-send). Never say "sent" for either.
 
 7. If sending fails, report the error and suggest checking:
    - Is the identity file present? (`ls .claude/agent/identity.json`)

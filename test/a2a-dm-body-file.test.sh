@@ -111,10 +111,10 @@ if [ "$rc" -ne 0 ] && [ ! -f "$SBX/cap10" ] && printf '%s' "$OUT" | grep -qi "ba
 # 11. the confirmation reports what the transport said: event id and relay confirmation when the helper provides them.
 cat > "$SBX/fake-helper2.mjs" <<'EOF2'
 import { readFileSync } from 'node:fs';
-if (process.argv[2] === 'send-dm') { readFileSync(0, 'utf-8'); console.log(JSON.stringify({ status: 'sent', event_id: 'ab'.repeat(32), relay_confirmed: true })); }
+if (process.argv[2] === 'send-dm') { readFileSync(0, 'utf-8'); console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', event_id: 'ab'.repeat(32), relay_confirmed: true })); }
 EOF2
 OUT="$(TEAM_SPHERE_HELPER="$SBX/fake-helper2.mjs" bash "$A2A" dm "$PEER" "hi" --no-intro 2>&1)"
-if printf '%s' "$OUT" | grep -q 'event abababababababab' && printf '%s' "$OUT" | grep -q 'relay-confirmed'; then ok "confirmation includes event id + relay confirmation"; else bad "confirmation lacks event id/relay status: $OUT"; fi
+if printf '%s' "$OUT" | grep -q 'event abababababababab' && printf '%s' "$OUT" | grep -q 'relay accepted'; then ok "confirmation includes event id + relay confirmation"; else bad "confirmation lacks event id/relay status: $OUT"; fi
 
 # 12. DF-4: the egress content guard fails CLOSED. sif-guard exits 10 on a quarantine verdict; under `set -o pipefail` the old
 # `guard | jq ... || echo pass` made dec "quarantine\npass" (!= "quarantine") and the flagged message was SENT.
