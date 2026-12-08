@@ -74,7 +74,7 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
 
 * exports: `CORRUPT`, `HEX64`, `NATIVE_REF`, `STATES`, `bindingCorruptHint`, `bindingDiagnosis`, `bindingFileOf`, `bindingOf`, `bindingProblem`, `hasBinding`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-codex-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
 
 ### `lib/a2a-bridge-lib.mjs`
 
@@ -99,7 +99,7 @@ one A2A bridge per host.
 shared pieces of the interactive Codex wake (docs/a2a-codex-session.md): * CodexRpc: JSON-RPC over WebSocket on the Codex App Server control socket, with a HARD method allow-list * version gate for the experimental `t...
 
 * exports: `ALLOWED_METHODS`, `CodexDeliveries`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `authorizeCall`, `checkSocket`, `codexDirs`, `codexEntry`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`, `threadState`, `uuidForCycle`, `versionGate`, `versionOf`, `withRpc`
-* imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-ws.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-ws.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
@@ -118,7 +118,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 * exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `isHarness`, `validateHarnessConfig`
 * imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
 * imported by: `a2a-worker.mjs`
-* imported by tests: `a2a-harnesses.test.mjs`
+* imported by tests: `a2a-codex-session.test.mjs`, `a2a-harnesses.test.mjs`
 
 ### `lib/a2a-identity.mjs`
 
