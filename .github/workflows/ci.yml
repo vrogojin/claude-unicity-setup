@@ -88,6 +88,7 @@ jobs:
           node test/a2a-bridge-races.test.mjs
           node test/a2a-codex-session.test.mjs
           node test/a2a-codex-desktop.test.mjs
+          node test/a2a-desktop-receipt.test.mjs
 
       - name: "A2A identities + adapter contract (hermetic - real keys, private mini-relay, fake harnesses)"
         run: |

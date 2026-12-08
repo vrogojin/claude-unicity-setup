@@ -170,6 +170,18 @@ alive or any control socket answers (Windows: probed through `codex app-server p
 and after `maxEmbeddedSpawns` private servers (the kit uses 1). Status is read over **one** connection. All capabilities stay `queue_only`/`no` until evidence
 exists. We are waiting for the Codex developer's answer before going further.
 
+## Experimental: observe `receipt` (no proxy, hermetic-tested only)
+
+`codexDesktop.observe: "receipt"` (explicit; `auto` never picks it; `bundled-cli` transport; Windows OK) queues the pointer with `codex queue` and observes nothing:
+status/reconcile report the queue as `unobserved`, and `started` comes ONLY from an authenticated claim. Submit issues a single-use nonce bound to (thread, marker)
+(only its hash is stored) and puts it in the pointer. Run the a2a MCP server with `A2A_DESKTOP_STATE_DIR=<codexDesktop.stateDir>`: `a2a_read` then takes the thread and
+turn id ONLY from the harness-written `_meta["x-codex-turn-metadata"]` (never a tool argument), verifies the nonce, and the first valid claim writes a create-once receipt
+(`cdx-receipt-<marker>.json`: thread, turn, time). Wrong/absent metadata, nonce or thread, a second or racing claim are refused with no body. A receipt proves pickup, not completion.
+Before returning text `a2a_read` consults the durable ledger by signed inner MID (a repeated pointer returns `duplicate:true`, no body) and checks causal parents (absent parent:
+gap result + one bounded `a2a.thread.sync` request via the outbox, no body, item stays recoverable). Submit is per-thread serial in this mode and on the blind path:
+any record for the thread in `intent|accepted|ambiguous` without a claim receipt answers `busy:true` with no CLI call; an operator releases a never-claimed one with
+`clearAccepted` (or `clearAmbiguous` for intent/ambiguous) after checking Desktop. A crash at submission leaves `intent`, i.e. ambiguous: never resent. UNVERIFIED against a live Desktop.
+
 ## Technical debt
 
 * **Remote-SSH verification**: skipped for v1 (no SSH test host; upstream Windows remote-SSH failure openai/codex #22965 is open). The adapter refuses the mode;

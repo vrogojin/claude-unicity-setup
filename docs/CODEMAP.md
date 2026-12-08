@@ -28,9 +28,9 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 A2A adapter for an EXISTING Codex Desktop thread (design + evidence: docs/a2a-codex-desktop.md).
 
 * exports: `CAP_KEYS`, `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `connectDesktopRpc`, `controlSocketAnswers`, `cuidFor`, `defaultControlSocket`, `findInQueue`, `findTurn`, `listQueue`, `markerFor`, `parseRef`, `pointerText`, `receiptOf`, `threadState`, `turnRefOf`, `turnStatus`, `validateConfig`, `versionDecision`
-* imports: `a2a-codex-lib.mjs`, `a2a-ws.mjs`
+* imports: `a2a-codex-lib.mjs`, `a2a-desktop-receipt.mjs`, `a2a-ws.mjs`
 * imported by: (entry point or run directly)
-* imported by tests: `a2a-codex-desktop.test.mjs`
+* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-receipt.test.mjs`
 
 ### `lib/a2a-adapters/codex-session.mjs`
 
@@ -103,6 +103,15 @@ shared pieces of the interactive Codex wake (docs/a2a-codex-session.md): * Codex
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
+### `lib/a2a-desktop-receipt.mjs`
+
+EXPERIMENTAL no-proxy "claim receipt" backend for the Codex Desktop adapter (docs/a2a-codex-desktop.md, observe:'receipt').
+
+* exports: `claimReceipt`, `createOnce`, `desktopRead`, `issueNonce`, `receiptByTurn`, `turnIdentity`
+* imports: `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-mcp.mjs`
+* imported by tests: `a2a-desktop-receipt.test.mjs`
+
 ### `lib/a2a-doctor.mjs`
 
 READ-ONLY health/status for the A2A wake pipeline.
@@ -135,17 +144,17 @@ durable inbound A2A spool + lifecycle ledger.
 
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
 * imports: (none)
-* imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-codex-session-live.mjs`, `a2a-codex-session.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-desktop-receipt.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-codex-session-live.mjs`, `a2a-codex-session.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/a2a-mcp.mjs`
 
 stdio MCP server through which a registered INTERACTIVE Codex session reads and answers A2A messages.
 
 * exports: `TOOLS`, `callTool`, `handle`
-* imports: `a2a-codex-lib.mjs`
+* imports: `a2a-codex-lib.mjs`, `a2a-desktop-receipt.mjs`
 * imported by: (entry point or run directly)
-* imported by tests: `a2a-codex-session.test.mjs`
+* imported by tests: `a2a-codex-session.test.mjs`, `a2a-desktop-receipt.test.mjs`
 
 ### `lib/a2a-outbound-guard.mjs`
 
@@ -271,8 +280,8 @@ zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids.
 
 * exports: `pubkeyXOnly`, `schnorrSign`, `schnorrVerify`, `sha256hex`
 * imports: (none)
-* imported by: `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread.mjs`, `sphere-helper.mjs`
-* imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-crypto.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-worker.test.mjs`, `nostr-event-verify.test.mjs`
+* imported by: `a2a-desktop-receipt.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread.mjs`, `sphere-helper.mjs`
+* imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-crypto.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-worker.test.mjs`, `nostr-event-verify.test.mjs`
 
 ### `lib/a2a-thread-runtime.mjs`
 
@@ -298,7 +307,7 @@ durable filesystem persistence for A2A threads (design: docs/a2a-threads-design.
 
 * exports: `ThreadStore`
 * imports: `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-thread-runtime.mjs`
+* imported by: `a2a-desktop-receipt.mjs`, `a2a-thread-runtime.mjs`
 * imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-store.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-thread.mjs`
@@ -307,8 +316,8 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
-* imported by: `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
-* imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
+* imported by: `a2a-desktop-receipt.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
+* imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`
 
