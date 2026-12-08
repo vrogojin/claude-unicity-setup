@@ -31,11 +31,10 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 
 - God files: `a2a-bridge-lib.mjs`, `a2a-worker.mjs`, `a2a-thread-service.mjs`, `sphere-daemon.mjs` and `sphere-helper.mjs` exceed 850 lines each and mix several concerns. Split them by responsibility.
 - Duplicated primitives: several atomic-write, create-once, fsync-dir and JSON-read helpers exist across modules. Consolidate them into one module.
-- Harness registry: harnesses (claude, codex, session) are wired by hand in the worker. A registry would let adapters declare themselves.
-- Adapter-contract wiring: `lib/a2a-adapter-contract.mjs` checks the contract in tests only. Wire it into adapter loading.
-- A generated CODEMAP plus a ratcheting size lint: generate `AGENTS.md`'s module map from the source, and fail CI when a file grows past its recorded size.
-- Round-test consolidation: `test/a2a-round*.test.mjs` are review-round snapshots. Fold them into subsystem test files (debris, prune, window, identity) without losing coverage.
-- Behaviour bugs found by the structure audit, each to be fixed in its own step and never folded into a refactor: (B1) thread-service `atomicWrite` has no fsync and a fixed temporary name; (B2) inbox `pidAlive(0)` returns true; (B3) inbox `npubToHex` lacks the padding check; (B4) `a2a-share.mjs` main detection is not realpath-based (it silently does nothing under a symlinked TMPDIR); (B5) `team_enqueue_event` has no create-once fallback (classify-inbound retries forever on filesystems without hard links); (B6) a personal home path is hard-coded in a deployed hook (`onboard-teammate.sh`).
+- Round-test consolidation: `test/a2a-round*.test.mjs` are review-round snapshots. Fold them into subsystem test files (debris, prune, window, identity) without losing coverage. Deferred on purpose: the shared helpers differ subtly per file (temp roots, fake clocks, fence setup) and the only safe extraction needs the per-file PASS lists compared under coverage, which is a PR of its own.
+- Adapter-contract dispatch: the worker builds and conformance-checks the `legacyShim` view of each harness (`contractView`) and reports it, but dispatch, reconcile and recovery still use the adapters' own `runTurn`/`reconcile`, because the ledger needs the answer text and the recovery rules the shim does not carry. Routing dispatch through `submit/status/reconcile` (and stamping the `adapter_accepted` milestone and the queued receipt) needs its own PR with the live gate `test/a2a-identity-live.mjs`.
+- `a2a-wake.sh` still has no `--harness session` (the bridge owns that mode); the registry marks `session` as not enable-able.
+- Doctor and bridge do not iterate the registry: they only report the configured harness name, and the bridge writes the literal `session` harness when registering. Both are single literals, not switch statements.
 
 ## Added after PR #93 review round 24
 
