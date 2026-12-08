@@ -1,6 +1,6 @@
 # Technical debt register
 
-This file lists known gaps that the owner decided to defer. Each entry says what is missing and why it is deferred. The A2A threat model these items belong to is in [`a2a-identity-model.md`](a2a-identity-model.md#threat-model-and-known-residuals). In short: the Claude Code sandbox has no read deny-list, so a hostile session in the project can read `identity.json` and impersonate the agent. The A2A state under `.claude/agent/a2a` is therefore not a security boundary against such a session. The items in the first section matter only for accidents and for the residual hardening value of the A2A state.
+This file lists known gaps that the owner decided to defer. Each entry says what is missing and why it is deferred. Every item here is owner-approved for deferral and is meant to be worked later by automation on the Praxis dev platform (nothing in this file is scheduled by hand). The A2A threat model these items belong to is in [`a2a-identity-model.md`](a2a-identity-model.md#threat-model-and-known-residuals). In short: the Claude Code sandbox has no read deny-list, so a hostile session in the project can read `identity.json` and impersonate the agent. The A2A state under `.claude/agent/a2a` is therefore not a security boundary against such a session. The items in the first section matter only for accidents and for the residual hardening value of the A2A state.
 
 ## A2A state-file hardening (deferred after PR #93 review round 23, owner decision 2026-12-06)
 
