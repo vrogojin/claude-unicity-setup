@@ -89,8 +89,8 @@ one A2A bridge per host.
 
 shared pieces of the interactive Codex wake (docs/a2a-codex-session.md): * CodexRpc: JSON-RPC over WebSocket on the Codex App Server control socket, with a HARD method allow-list * version gate for the experimental `t...
 
-* exports: `ALLOWED_METHODS`, `CodexDeliveries`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `authorizeCall`, `checkSocket`, `codexDirs`, `codexEntry`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`, `threadState`, `uuidForCycle`, `versionGate`, `versionOf`, `withRpc`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-ws.mjs`
+* exports: `ALLOWED_METHODS`, `CodexDeliveries`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `_setDirSyncForTest`, `authorizeCall`, `bindingBlocks`, `checkSocket`, `codexDirs`, `codexEntry`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`, `threadState`, `uuidForCycle`, `versionGate`, `versionOf`, `withRpc`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`, `a2a-ws.mjs`
 * imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
@@ -153,7 +153,7 @@ THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread 
 
 * exports: `O_NOFOLLOW`, `_forceNoProcfsForTest`, `_resetUnsafeReportsForTest`, `canonicalDirRefusal`, `myUid`, `openSafeDir`, `reportUnsafeDir`, `resolveOperatorRoot`, `safeDebrisDir`, `setOperatorRootLogger`, `setUnsafeDirReporter`, `unsafeDirEvents`, `unsafeDirHint`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
 
 ### `lib/a2a-send.mjs`
 

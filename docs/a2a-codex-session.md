@@ -1,7 +1,8 @@
 # A2A: waking an interactive Codex session (C2)
 
-Status: **implemented and hermetically tested; NOT verified against a real Codex yet.** The opt-in live gate
-(`test/a2a-codex-session-live.mjs`) exists but has not been run. Until it passes, treat this path as unproven. Design inputs: the
+Status: **implemented and hermetically tested; verified live on one host (Codex 0.163.0, CLI TUI, disposable `CODEX_HOME`)** - see "Risks and what is unverified"
+for the results and for what is still unproven (Codex Desktop, cross-host, other versions). The opt-in live gate
+(`test/a2a-codex-session-live.mjs`) is not part of CI. Design inputs: the
 Stage 0 spike (Codex 0.163.0 pin and 0.173.0), the research reports, and [`a2a-codex-handoff.md`](a2a-codex-handoff.md) item C2.
 
 Nothing changes on the wire, in `classify-inbound.sh`, the registry, the spool, the ledger stages or the reply path. The worker owns ordering,

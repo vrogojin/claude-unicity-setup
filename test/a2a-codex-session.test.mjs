@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
-import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256 } from '../lib/a2a-codex-lib.mjs';
+import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256, _setDirSyncForTest } from '../lib/a2a-codex-lib.mjs';
 import { wsConnect } from '../lib/a2a-ws.mjs';
 import net from 'node:net';
 import { CodexSessionAdapter, pointerText, validateConfig } from '../lib/a2a-adapters/codex-session.mjs';
@@ -525,6 +525,91 @@ await t('adapter contract: a guard refusal before the queue add is a definite `h
     const v = contractView('codex-session', mkAdapter(P), { readFile: () => '' }); assert.deepEqual(v.problems, []);
     assert.deepEqual(v.shim().capabilities(), HARNESSES['codex-session'].capabilities);
   } finally { await srv.stop(); }
+});
+
+console.log('\n── review round: binding gate, unproven retraction, wait fencing, safe prune, durability, fail-closed ──');
+await t('P1-a: after a revoke / rebind a registered thread can neither read plaintext nor register; registration is refused up front', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); bindProject(P);
+  const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(990); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{}', wrap_created_at: 1 }, { route: 'live' });
+    const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'SECRET-PLAINTEXT');
+    P.ib.update(id, (r) => { r.state = 'dispatched'; return r; }); const p = { id: id.slice(0, 20), nonce: put.rec.nonce };
+    for (const b of [{ state: 'revoked' }, { native_ref: 'some-other-session' }, { state: 'released' }]) {
+      bindProject(P, b); const rd = mcpCall(P.project, 'a2a_read', p, { turnId: 'T1' }); assert.ok(rd.isError, JSON.stringify(b)); assert.ok(!String(rd.text).includes('SECRET-PLAINTEXT')); assert.match(rd.text, /no such message/);
+    }
+    bindProject(P); assert.ok(!mcpCall(P.project, 'a2a_read', p, { turnId: 'T1' }).isError, 'active owner still reads');
+    freeThread(THREAD); bindProject(P, { native_ref: 'some-other-session' });
+    const r = await run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start']);
+    assert.equal(r.status, 2); assert.match(r.stderr, /not active or is bound to another session/); assert.equal(new BridgeStore().entryFor(P.selfHex)?.harness === 'codex', false, 'nothing registered');
+    bindProject(P, { state: 'revoked' }); const r2 = await run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start']); assert.equal(r2.status, 2);
+  } finally { await srv.stop(); }
+});
+await t('P1-b: a failed deletion plus empty history polls is NOT proof of non-execution: never `retracted`, no new pointer, outcome timeout (-> ambiguous)', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(991); inboxPut(P, id);
+    const a1 = mkAdapter(P, { deliveryTimeoutSec: 30 }); const pr = a1.runTurn({ prompt: 'p', msgId: id, meta: {} }); await waitFor(() => srv.threads.get(THREAD).queue.length === 1); a1.close(); await pr;
+    srv.vanishQueue(THREAD);   // the item left the queue; it is not in any turn either (history lag / removed by someone else)
+    P.cd.update(id, (r) => { r.queuedAt = new Date(Date.now() - 5000).toISOString(); return r; });
+    const r = await mkAdapter(P, { deliveryTimeoutSec: 1 }).runTurn({ prompt: 'p', msgId: id, meta: {} });
+    assert.equal(r.status, 'timeout'); assert.equal(r.startedAt, null); assert.match(r.error, /UNKNOWN/);
+    assert.notEqual(P.cd.get(id).state, 'retracted'); assert.equal(P.cd.get(id).state, 'queued');
+    assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/add').length, 1, 'no second pointer');
+  } finally { await srv.stop(); }
+});
+await t('P1-c: close() cancels answer waits; an old waiter never tombstones a successor cycle (E_FENCE) and keeps its own cycle stamp', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); bindProject(P);
+  const id = hex(992); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  const fence = { inc: put.rec.inc, gen: 0, tok: null, owner: null };
+  // (1) close() cancels the wait and writes nothing
+  const a1 = mkAdapter(P, { answerTimeoutSec: 30 }); const w1 = a1.awaitAnswer({ msgId: id, timeoutMs: 30000, delivery: fence }); await sleep(50); a1.close();
+  const r1 = await w1; assert.equal(r1.status, 'cancelled'); assert.ok(!existsSync(a1.answerPath(id)), 'no tombstone written by a closed adapter');
+  // (2) the cycle moved on while the wait ran: the old waiter is fenced and the successor cycle is untouched
+  const a2 = mkAdapter(P, { answerTimeoutSec: 1 }); const w2 = a2.awaitAnswer({ msgId: id, timeoutMs: 1000, delivery: fence });
+  P.cd.update(id, (r) => { r.gen = 1; r.cycle = 2; r.state = 'sending'; return r; });
+  await assert.rejects(w2, (e) => e.code === 'E_FENCE'); assert.ok(!existsSync(a2.answerPath(id)), 'successor cycle not tombstoned'); assert.equal(P.cd.get(id).state, 'sending', 'successor record not closed');
+  // (3) with the cycle intact the tombstone carries the ORIGINAL fence stamp
+  const id3 = hex(993); inboxPut(P, id3); const p3 = P.cd.ensure({ msgId: id3, threadId: THREAD, project: P.project });
+  const a3 = mkAdapter(P, { answerTimeoutSec: 1 }); const r3 = await a3.awaitAnswer({ msgId: id3, timeoutMs: 1000, delivery: { inc: p3.rec.inc, gen: 0, tok: null, owner: null } });
+  assert.equal(r3.status, 'timeout'); const tomb = JSON.parse(readFileSync(a3.answerPath(id3), 'utf-8')); assert.equal(tomb.tombstone, true); assert.equal(tomb.inc, p3.rec.inc); assert.equal(tomb.gen, 0); assert.equal(P.cd.get(id3).state, 'closed');
+});
+await t('P1-d: prune never follows a symlinked prompts/answers directory (nothing outside the project is deleted); a real layout still prunes', async () => {
+  const P = mkProject({ register: false }); const root = inboxRootFor(P.project); const out = join(P.base, 'outside'); mkdirSync(out);
+  const id = hex(994); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); P.cd.update(id, (r) => { r.state = 'closed'; r.updatedAt = '2020-01-01T00:00:00.000Z'; return r; });
+  writeFileSync(join(out, `${id}.txt`), 'precious'); writeFileSync(join(out, `${id}.json`), 'precious');
+  rmSync(join(root, 'session-prompts'), { recursive: true }); symlinkSync(out, join(root, 'session-prompts'));
+  assert.equal(P.cd.prune(7, () => false), 0, 'refused'); assert.ok(existsSync(join(out, `${id}.txt`)) && existsSync(join(out, `${id}.json`)), 'outside files untouched'); assert.ok(P.cd.get(id), 'record kept');
+  rmSync(join(root, 'session-prompts')); mkdirSync(join(root, 'session-prompts'), { mode: 0o700 });
+  rmSync(join(root, 'session-answers'), { recursive: true }); symlinkSync(out, join(root, 'session-answers'));
+  assert.equal(P.cd.prune(7, () => false), 0, 'refused'); assert.ok(existsSync(join(out, `${id}.json`)), 'answers symlink not followed');
+  rmSync(join(root, 'session-answers')); mkdirSync(join(root, 'session-answers'), { mode: 0o700 }); writeFileSync(join(root, 'session-answers', `${id}.json`), '{}'); writeFileSync(join(root, 'session-prompts', `${id}.txt`), 'x');
+  assert.equal(P.cd.prune(7, () => false), 1); assert.equal(P.cd.get(id), null); assert.ok(!existsSync(join(root, 'session-answers', `${id}.json`)) && !existsSync(join(root, 'session-prompts', `${id}.txt`)));
+});
+await t('P2: a genuine directory-fsync failure (EIO) propagates from the durable record write; the real primitive works otherwise', async () => {
+  const P = mkProject({ register: false }); const id = hex(995);
+  const old = _setDirSyncForTest(() => { throw Object.assign(new Error('boom'), { code: 'EIO' }); });
+  try { assert.throws(() => P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }), (e) => e.code === 'EIO'); } finally { _setDirSyncForTest(old); }
+  const put = P.cd.ensure({ msgId: hex(996), threadId: THREAD, project: P.project }); assert.equal(put.created, true);
+});
+await t('opus nit: a new delivery cycle removes the stale answer/tombstone under the answer lock', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(997); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); const ad = mkAdapter(P, { deliveryTimeoutSec: 1 }); const af = ad.answerPath(id);
+    P.cd.update(id, (r) => { r.state = 'closed'; return r; }); writeFileSync(af, JSON.stringify({ tombstone: true, closedAt: 'x', inc: put.rec.inc, gen: 0 }));
+    const lockSrc = readFileSync(join(REPO, 'lib/a2a-adapters/codex-session.mjs'), 'utf-8'); assert.ok(/withAnswerLock\(this\.ctx\.project, this\.answerPath\(msgId\)/.test(lockSrc));
+    await ad.runTurn({ prompt: 'p', msgId: id, meta: {} }); assert.notEqual(ad.kindOf(id), 'tombstone', 'stale tombstone cleared for the new cycle');
+  } finally { await srv.stop(); }
+});
+await t('opus nit: worker owned() fails closed when the claim cannot be read; doctor uses bridgeRoot() instead of a home-grown path', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const w = await startWorker(P); let owned = null; w.adapter.runTurn = async (a) => { owned = a.owned; return { status: 'busy', error: 'x', turnId: a.msgId }; };
+    queue(P, 41, 'x'); await w.drain(); await w.pump(); await waitFor(() => owned);
+    assert.equal(typeof owned, 'function'); const orig = w.ib.get.bind(w.ib); w.ib.get = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
+    assert.equal(owned(), false, 'a read error is not "still owned"'); w.ib.get = orig;
+  } finally { await srv.stop(); }
+  const doc = readFileSync(join(REPO, 'lib/a2a-doctor.mjs'), 'utf-8'); assert.ok(/resolve\(bridgeRoot\(\), 'registry\.json'\)/.test(doc)); assert.ok(!/process\.env\.HOME \|\| ''/.test(doc), 'no HOME-based bridge path');
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
