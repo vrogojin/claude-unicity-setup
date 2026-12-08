@@ -13,7 +13,8 @@
 #         List (dry run, the default; read-only, creates nothing) the delivery records whose project directory or
 #         .claude/agent/a2a is positively absent; with --yes delete those older than DAYS (default 30), re-verified one by
 #         one (needs the existing bridge state; creates only lock entries in its state/locks). --limit: CANDIDATE rows per run
-#         (default 5000; skips never count); --budget-sec: scan time budget (default 30); --after KEY: continue a stopped scan. Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
+#         (default 5000; skips never count); --budget-sec: scan time budget (default 30); --after KEY: continue a stopped scan. `--older-than 0` = ALL AGES (removes the age floor; with --yes it warns on stderr; max 36500). Options are `--name value` or `--name=value`; an unknown/repeated option or a missing value is a usage error (exit 1, nothing deleted).
+#         Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
 set -uo pipefail
 AB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 # round 30: `prune-gone` is dispatched BEFORE sourcing team-coord.sh -> state-dir.sh (which runs `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
@@ -27,7 +28,8 @@ if [ "${1:-}" = "prune-gone" ]; then
   if [ -z "$_pg_h" ]; then for _pg_c in "$_pg_proj/../lib/sphere-helper.mjs" "$_pg_proj/lib/sphere-helper.mjs" "$AB_DIR/../../lib/sphere-helper.mjs" "$AB_DIR/../../../lib/sphere-helper.mjs"; do [ -f "$_pg_c" ] && { _pg_h="$_pg_c"; break; }; done; fi
   [ -n "$_pg_h" ] || { echo "ERROR(a2a-bridge): cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)" >&2; exit 3; }
   _pg_lib="$(cd "$(dirname "$_pg_h")" && pwd)"; _pg_node="$(command -v node)" || { echo "ERROR(a2a-bridge): node not found" >&2; exit 3; }
-  shift; NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
+  shift; case "$0" in */*) _pg_inv="bash $0" ;; *) _pg_inv="$0" ;; esac
+  A2A_BRIDGE_INVOKED_AS="$_pg_inv" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
 . "$AB_DIR/team-coord.sh" 2>/dev/null || true
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
