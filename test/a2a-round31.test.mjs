@@ -106,7 +106,7 @@ await t('R31-1a: `--yes --older-than 90 --limit 1` stops early; the printed hint
     for (;;) {
       const m = /continue with: (.*)$/m.exec(out.stdout); if (!m) break;
       const hint = m[1]; assert.match(hint, /--older-than 90/, hint); assert.match(hint, /--limit 1\b/, hint); assert.match(hint, /--yes/, hint);
-      const args = hint.split(' ').slice(1); out = spawnSync(process.execPath, [join(LIB, 'a2a-bridge.mjs'), 'prune-gone', ...args], { encoding: 'utf-8', env: { ...process.env, A2A_BRIDGE_DIR: BD }, timeout: 60000 });
+      const args = hint.split(' ').slice(hint.split(' ').indexOf('prune-gone') + 1); out = spawnSync(process.execPath, [join(LIB, 'a2a-bridge.mjs'), 'prune-gone', ...args], { encoding: 'utf-8', env: { ...process.env, A2A_BRIDGE_DIR: BD }, timeout: 60000 });
       assert.equal(out.status, 0, out.stderr + out.stdout); if (++guard > 8) assert.fail('no progress');
     }
     assert.ok(old.every((r) => !kept(r)), 'an old record survived'); assert.ok(kept(mid), 'the 50-day record (excluded by --older-than 90) was deleted by the hint');
@@ -167,7 +167,7 @@ await t('R31-3c: ENOENT on the BRIDGE\'s own lock directory is a FAILED prune (p
     const { r } = mk(840, 100); const st = new BridgeStore(BD, { create: false });
     const bridgeLock = join(BD, 'state', 'locks', `d-${r.key}.lock`);
     const res = patch('mkdirSync', (real, self, a) => { if (/\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; e.path = bridgeLock; throw e; } return real.apply(self, a); }, () => st.pruneGone({ yes: true }));
-    assert.equal(res.failed.length, 1, JSON.stringify(res)); assert.equal(res.rows[0].action, 'failed:ENOENT'); assert.equal(res.unavailable, 0); assert.ok(kept(r));
+    assert.equal(res.failed.length, 1, JSON.stringify(res)); assert.equal(res.rows[0].action, 'failed:bridge_lock_dir_missing'); assert.equal(res.unavailable, 0); assert.ok(kept(r));
     const P = mkWorkerProject(); const r2 = ready(P, 841); oldRec(P, r2); const st2 = new BridgeStore(BD);
     patch('mkdirSync', (real, self, a) => { if (/d-[^/]*\.lock$/.test(String(a[0]))) { const e = err('ENOENT'); e.syscall = 'mkdir'; e.path = join(BD, 'state', 'locks', 'd-x.lock'); throw e; } return real.apply(self, a); }, () => st2.prune(7));
     assert.ok(st2.pruneInfo.failed.some((x) => /ENOENT/.test(x)), JSON.stringify(st2.pruneInfo)); assert.equal(st2.pruneInfo.unavailable, 0);

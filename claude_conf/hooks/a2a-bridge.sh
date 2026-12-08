@@ -28,8 +28,8 @@ if [ "${1:-}" = "prune-gone" ]; then
   if [ -z "$_pg_h" ]; then for _pg_c in "$_pg_proj/../lib/sphere-helper.mjs" "$_pg_proj/lib/sphere-helper.mjs" "$AB_DIR/../../lib/sphere-helper.mjs" "$AB_DIR/../../../lib/sphere-helper.mjs"; do [ -f "$_pg_c" ] && { _pg_h="$_pg_c"; break; }; done; fi
   [ -n "$_pg_h" ] || { echo "ERROR(a2a-bridge): cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)" >&2; exit 3; }
   _pg_lib="$(cd "$(dirname "$_pg_h")" && pwd)"; _pg_node="$(command -v node)" || { echo "ERROR(a2a-bridge): node not found" >&2; exit 3; }
-  shift; case "$0" in */*) _pg_inv="bash $0" ;; *) _pg_inv="$0" ;; esac
-  A2A_BRIDGE_INVOKED_AS="$_pg_inv" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
+  shift
+  A2A_BRIDGE_INVOKED_AS="$0" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
 . "$AB_DIR/team-coord.sh" 2>/dev/null || true
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
