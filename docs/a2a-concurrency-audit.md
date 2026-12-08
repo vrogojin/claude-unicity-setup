@@ -49,8 +49,14 @@ containers can share a hostname and state dir), so a record from another boot, n
 | **ownerless** lock dir (holder died between `mkdir` and its owner write) | wall age >= `ownerlessMs` (2 s) AND 2 s of monotonic observation of that same incarnation (inode + mtime); the count starts the first time the process sees it and is kept across `withLock` calls, so a caller with a 250 ms timeout builds it up over repeated calls |
 | **not `sameLocal`** (another host, boot or pid namespace) | lock: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation; lease: wall expiry |
 
-A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is removed after 5 s of wall age AND 5 s of monotonic observation of that
-same guard. The `lock timeout` error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`). The outbox send
+A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is reclaimed (`reclaimGuard`) once its AGE is at least 30 s AND this process has
+observed that same guard incarnation unchanged for 5 s of monotonic time. AGE is the larger of its wall age (clamped at 0: an mtime in the future counts as
+"now", so clock skew or a backward step never extends the block) and this process's monotonic observation of it, which is kept across `withLock` calls (a
+sequence of short-timeout callers builds it up); so a dead stealer's guard blocks for at most 30 s of observation by one process. A guard owned by another
+uid is never read, renamed or removed. The `lock timeout` error names the holder (`held by pid <pid> on host <host> <pidns>, acquired <ISO>, age <N>s`) followed
+by what is known about it (`holder alive`, `holder NOT running`, or `liveness unknown` for another host); for a lock directory owned by another uid it says
+that the holder was not inspected (live or crashed is unknown) and that it blocks until its owner releases it or the operator removes it (a2a-doctor:
+`lock_foreign_owner` after 10 minutes). The outbox send
 claim (`outboxStale` / `claimTtlMs`, `lib/a2a-thread-runtime.mjs`) follows the same principle and the same liveness rule: the claim records `claimPid`, host, boot and, on Linux, the process start time `claimSt`; it is reclaimable after `CLAIM_STALE_MS` (120 s) when `pidGone(pid, st)` (dead, zombie or reused pid), another host or boot (a pid there proves nothing), and after `CLAIM_HARD_MS` (1 h) of silence when its sender is a live process on this host and boot (also a claim without `claimSt`, as on macOS). Holds and rearms re-check the observed claim (token and `sendingAt`) inside the record lock (`sameClaim`). Tests:
 `test/a2a-core-races.test.mjs` section 6, `test/a2a-inbox-lock.test.mjs`, `test/a2a-worker-drain.test.mjs` section 1.
 

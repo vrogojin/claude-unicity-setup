@@ -4,6 +4,9 @@
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
+#   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
+#                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
+#                                  (backed up, atomic) and restarts the worker, which reads the file only at start
 #   a2a-wake.sh status [--json]    read-only health (a2a-doctor)
 #   a2a-wake.sh install-units      systemd --user units: start at boot/login, restart on failure (Linux/WSL)
 #   a2a-wake.sh uninstall-units    stop + remove the units
@@ -95,7 +98,11 @@ case "${1:-}" in
       [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
       exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
     fi
-    case "$H" in claude|codex) ;; *) err "--harness claude|codex|codex-session required"; exit 2;; esac
+    # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
+    # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
+    grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the harness check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
+    _hm="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --harness "$H" 2>&1 >/dev/null)" || { err "${_hm:---harness claude|codex required}"; exit 2; }
+
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
@@ -128,6 +135,46 @@ case "${1:-}" in
     "$NODE" "$LIB/a2a-worker.mjs" rollback --project "$PROJECT"
     echo "wake DISABLED. Queued items were converted to ordinary work items for /process-agent-requests; nothing was deleted."
     echo "In-flight/ambiguous/needs_approval items remain in the ledger (see: a2a-wake.sh status). Re-enable any time with: a2a-wake.sh enable …" ;;
+  allow-peer)
+    shift; WHO="${1:-}"; RESTART=1
+    [ -n "$WHO" ] || { err "usage: a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]"; exit 2; }
+    shift; case "${1:-}" in --no-restart) RESTART=0;; "") : ;; *) err "unknown option $1"; exit 2;; esac
+    [ -f "$CFG" ] || { err "no $CFG: enable wake first (a2a-wake.sh enable ...)"; exit 2; }
+    ENTRY=""
+    # a hex-looking argument must be a COMPLETE key: the registry matches key PREFIXES, so a mistyped 63-char key would silently pick a peer
+    if [[ "$WHO" =~ ^[0-9a-fA-F]+$ ]] && [ "${#WHO}" -ne 64 ]; then err "'$WHO' looks like a pubkey but has ${#WHO} characters (need 64): copy the full key from a2a.sh peers"; exit 2; fi
+    if [[ "$WHO" =~ ^[0-9a-fA-F]{64}$ ]]; then HEX="$(printf '%s' "$WHO" | tr 'A-F' 'a-f')"
+    else
+      ENTRY="$(CLAUDE_PROJECT_DIR="$PROJECT" bash "$AW_HOOK_DIR/agent-registry.sh" get "$WHO" 2>/dev/null)"
+      HEX="$(printf '%s' "$ENTRY" | jq -r '.pubkey // empty' 2>/dev/null)"
+    fi
+    [[ "$HEX" =~ ^[0-9a-f]{64}$ ]] || { err "cannot resolve '$WHO' to a 64-hex pubkey (use the full key from: a2a.sh peers; never retype it)"; exit 2; }
+    if [ -z "$ENTRY" ]; then ENTRY="$(CLAUDE_PROJECT_DIR="$PROJECT" bash "$AW_HOOK_DIR/agent-registry.sh" get "$HEX" 2>/dev/null)"; fi
+    if ! printf '%s' "$ENTRY" | jq -e '.status=="authorized" and (.capabilities|index("chat"))' >/dev/null 2>&1; then
+      echo "WARNING(a2a-wake): ${HEX:0:8}... is not an authorized peer holding the \"chat\" capability, so its messages still will not wake you. Grant it: a2a.sh authorize $HEX chat" >&2
+    fi
+    if [ "$(jq -r '(.peers // []) | length' "$CFG")" = "0" ]; then
+      echo "a2a-wake: \"peers\" is empty, which already allows EVERY authorized peer to wake you; nothing to add (adding one key would RESTRICT wake to that key)."; exit 0
+    fi
+    if jq -e --arg h "$HEX" '.peers | index($h)' "$CFG" >/dev/null 2>&1; then echo "a2a-wake: ${HEX:0:8}... is already in peers"
+    else
+      tmp="$CFG.tmp.$$"; cp -p "$CFG" "$CFG.bak-allow-peer" || { err "could not back up $CFG"; exit 1; }
+      jq --arg h "$HEX" '.peers = ((.peers // []) + [$h] | unique)' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG" || { rm -f "$tmp"; err "could not update $CFG"; exit 1; }
+      echo "a2a-wake: added ${HEX:0:8}... to peers (previous file: $CFG.bak-allow-peer)"
+    fi
+    if [ "$RESTART" = 1 ]; then
+      if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user restart "unicity-a2a-worker-$KEY.service" && echo "a2a-wake: worker restarted (systemd)"
+      else
+        _wpid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
+        if [ -z "$_wpid" ] || ! kill -0 "$_wpid" 2>/dev/null; then
+          echo "a2a-wake: no worker is running; the new peer list takes effect when you start it (a2a-wake.sh status)"
+        elif [ ! -e "$MARK" ]; then
+          # a hand-started worker has no supervisor: stopping it would leave the agent unwakeable
+          err "worker pid $_wpid is not supervised (no bridge/service marker), so it was NOT stopped; restart it yourself: the new peer list is only read at worker start"; exit 3
+        elif stop_worker; then echo "a2a-wake: worker stopped; the bridge / supervise loop respawns it within ~30s with the new list (check: a2a-wake.sh status)"
+        else err "worker did not stop; restart it yourself, the new peer list is only read at worker start"; exit 3; fi
+      fi
+    else echo "a2a-wake: NOT restarted: the worker reads peers only at start; restart it before testing"; fi ;;
   status) shift; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" "$@" ;;
   install-units) cmd_install_units ;;
   uninstall-units) cmd_uninstall_units ;;
