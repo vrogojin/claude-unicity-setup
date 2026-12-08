@@ -25,6 +25,13 @@ await t('B1: thread-service atomicWrite never follows a planted file at a predic
   assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.tmp') && !f.startsWith('rescan.' + process.pid + '.tmp')).filter((f) => f !== `rescan.${process.pid}.tmp`), []);
 });
 
+await t('B1b: atomicWrite unlinks its temp on ANY failure and rethrows the original error', () => {
+  const dir = join(TMP, 'b1b'); mkdirSync(dir); const path = join(dir, 'rescan');
+  assert.throws(() => atomicWrite(path, 12345), (e) => e instanceof TypeError);   // writeSync rejects a non-string AFTER the temp was created
+  assert.deepEqual(readdirSync(dir), [], 'no leaked temp');
+  // NOT covered: that fsync is issued on the file and the directory (no portable spy on the ESM-internal calls); asserted by review only.
+});
+
 await t('B2: pidAlive refuses 0, negatives and non-integers (kill(0) signals the whole group)', () => {
   assert.equal(pidAlive(0), false); assert.equal(pidAlive(-1), false); assert.equal(pidAlive(1.5), false); assert.equal(pidAlive('12'), false); assert.equal(pidAlive(NaN), false);
   assert.equal(pidAlive(process.pid), true);
@@ -39,7 +46,9 @@ await t('B3: npubToHex rejects non-zero padding and over-long padding, accepts t
   const key = Buffer.from('0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', 'hex');
   assert.equal(npubToHex(encode(to5(key))), key.toString('hex'));
   assert.equal(npubToHex(encode(to5(key, 1))), null, 'non-zero padding bit');
-  assert.equal(npubToHex(encode([...to5(key), 0])), null, 'an extra 5-bit group is padding of 5 bits');
+  for (const pad of [1, 2, 4, 8]) assert.equal(npubToHex(encode(to5(key, pad))), null, `non-zero padding value ${pad}`);
+  const key2 = Buffer.alloc(32, 0xff); assert.equal(npubToHex(encode(to5(key2))), key2.toString('hex'), 'all-ones key with zero padding stays valid');
+  assert.equal(npubToHex(encode(to5(key2, 15))), null, 'all four padding bits set');
 });
 
 await t('B4: a2a-share runs when invoked through a symlink to the script', () => {
@@ -60,6 +69,21 @@ await t('B5: team_enqueue_event publishes create-once when hard links are unavai
   const r = spawnSync('bash', ['-c', script, '_', join(ROOT, 'claude_conf', 'hooks')], { encoding: 'utf-8', env });
   assert.match(r.stdout, /rc1=0/, r.stdout + r.stderr); assert.match(r.stdout, /queued=queued/);
   assert.match(r.stdout, /rc2=0/); assert.match(r.stdout, /after=done/, 'a second enqueue never rewrites a consumed record');
+});
+
+await t('B5b: a failed copy on the no-hard-link path removes our partial record and fails (never reports success)', () => {
+  const proj = join(TMP, 'proj2'); mkdirSync(join(proj, '.claude', 'agent'), { recursive: true });
+  const me = 'npub1coordAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+  writeFileSync(join(proj, '.claude', 'agent', 'identity.json'), JSON.stringify({ npub: me, agent_nametag: 'bug-test' }));
+  writeFileSync(join(proj, '.claude', 'agent', 'config.json'), '{"agent_nametag":"bug-test"}');
+  const bin = join(TMP, 'bin2'); mkdirSync(bin);
+  writeFileSync(join(bin, 'ln'), '#!/bin/sh\nexit 1\n'); chmodSync(join(bin, 'ln'), 0o755);
+  writeFileSync(join(bin, 'cat'), '#!/bin/sh\nfor a in "$@"; do case "$a" in *.tmp.*) printf PARTIAL; exit 1;; esac; done\nexec /bin/cat "$@"\n'); chmodSync(join(bin, 'cat'), 0o755);
+  const home = join(TMP, 'home2'); mkdirSync(home);
+  const script = '. "$1/team-coord.sh" >/dev/null 2>&1; e=\'{"id":"'+EVID+'b","kind":"team.invite","team":"t","payload":{"n":1}}\'; team_enqueue_event pkhex 2026-01-01T00:00:00Z "$e" npub1x nm >/dev/null; echo "rc=$?"; f="$TEAM_EVENTS_DIR/$(_tc_sender_token pkhex)-'+EVID+'b.json"; [ -e "$f" ] && echo present || echo absent';
+  const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CLAUDE_PROJECT_DIR: proj, TEAM_ROOT: join(TMP, 'teamstore2'), TEAM_SELF_NPUB: me, TEAM_SELF_NAME: 'bug-test', TEAM_DRY_RUN: '1', AGENT_REGISTRY_FILE: join(proj, '.claude', 'agent', 'agent-registry.json') };
+  const r = spawnSync('bash', ['-c', script, '_', join(ROOT, 'claude_conf', 'hooks')], { encoding: 'utf-8', env });
+  assert.match(r.stdout, /rc=1/, r.stdout + r.stderr); assert.match(r.stdout, /absent/);
 });
 
 await t('B6: no personal home path is hard-coded in deployed hooks or skills', () => {

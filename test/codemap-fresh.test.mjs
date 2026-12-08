@@ -1,7 +1,7 @@
 // codemap-fresh.test.mjs — docs/CODEMAP.md is exactly what lib/gen-codemap.mjs generates from the source (deterministic, no timestamps),
 // and the ratcheting size lint (lib/size-lint.mjs) fails on growth / unrecorded files and passes (saying so) on shrinkage. Hermetic.
 //   node test/codemap-fresh.test.mjs
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -41,6 +41,15 @@ await t('size lint in a scratch tree: ratchet behaviour end to end', () => {
   assert.equal(run('--update').status, 1, 'growth is refused without --allow-growth'); assert.equal(run('--update', '--allow-growth').status, 0); assert.equal(run().status, 0);
   writeFileSync(join(root, 'lib', 'y.mjs'), 'q\n'); r = run(); assert.equal(r.status, 1); assert.match(r.stderr, /not in the baseline/);
   assert.ok(Object.keys(measure(root)).includes('lib/y.mjs'));
+});
+await t('run through a symlinked path: size-lint still detects growth (exit 1) and gen-codemap --check still reports', () => {
+  const root = join(TMP, 'tree2'); mkdirSync(join(root, 'lib'), { recursive: true }); mkdirSync(join(root, 'docs'), { recursive: true });
+  const link = join(TMP, 'lint-link.mjs'); symlinkSync(LINT, link);
+  const run = (...a) => spawnSync(process.execPath, [link, ...a], { encoding: 'utf-8', env: { ...process.env, SIZE_LINT_ROOT: root } });
+  const f = join(root, 'lib', 'x.mjs'); writeFileSync(f, 'a\nb\n'); assert.equal(run('--update').status, 0);
+  writeFileSync(f, 'a\nb\nc\n'); const r = run(); assert.equal(r.status, 1, 'growth must fail through a symlink, not exit 0 silently'); assert.match(r.stderr, /grew past/);
+  const gl = join(TMP, 'gen-link.mjs'); symlinkSync(join(ROOT, 'lib', 'gen-codemap.mjs'), gl);
+  const g = spawnSync(process.execPath, [gl, '--check'], { encoding: 'utf-8' }); assert.equal(g.status, 0, g.stderr); assert.match(g.stdout, /fresh/);
 });
 
 console.log(`\n${failed ? 'FAILED' : 'ALL PASSED'} (${passed} passed, ${failed} failed)`); process.exit(failed ? 1 : 0);

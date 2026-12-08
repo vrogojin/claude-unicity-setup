@@ -368,10 +368,13 @@ team_enqueue_event() {
   if ln "$ef.tmp.$$" "$ef" 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
   elif [ -f "$ef" ]; then rm -f "$ef.tmp.$$" 2>/dev/null; return 0   # a racing producer (or consumer) already published it
   else
-    # No hard links here (vboxsf, some FUSE): create-once with a noclobber copy of the COMPLETE temp file (never overwrites); a failed copy
-    # leaves no partial record and surfaces as a failure so classify-inbound retries.
-    if ( set -C; cat "$ef.tmp.$$" > "$ef" ) 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
-    else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
+    # No hard links here (vboxsf, some FUSE). Guarantee: we never overwrite an existing record, and a failed copy never leaves a record
+    # behind. Not guaranteed on this path (unlike ln): a concurrent reader may briefly see our exclusively-created file while it is still
+    # being filled. Ownership is decided by the exclusive create itself: only the creator ever removes the file.
+    if ( set -C; : > "$ef" ) 2>/dev/null; then
+      if cat "$ef.tmp.$$" > "$ef" 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
+      else rm -f "$ef" "$ef.tmp.$$" 2>/dev/null; return 1; fi   # copy failed (disk full): remove OUR partial file, surface the failure so classify-inbound retries
+    else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi   # lost the create race: the winner's record stands
   fi
   printf '%s' "$eid"
 }
