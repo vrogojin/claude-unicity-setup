@@ -366,7 +366,13 @@ team_enqueue_event() {
   # Create-once: publish the COMPLETE temp file with a no-replace link. A racing producer (or a
   # consumer that already flipped the record to "done") can never be overwritten back to "queued".
   if ln "$ef.tmp.$$" "$ef" 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
-  else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
+  elif [ -f "$ef" ]; then rm -f "$ef.tmp.$$" 2>/dev/null; return 0   # a racing producer (or consumer) already published it
+  else
+    # No hard links here (vboxsf, some FUSE): create-once with a noclobber copy of the COMPLETE temp file (never overwrites); a failed copy
+    # leaves no partial record and surfaces as a failure so classify-inbound retries.
+    if ( set -C; cat "$ef.tmp.$$" > "$ef" ) 2>/dev/null; then rm -f "$ef.tmp.$$" 2>/dev/null
+    else rm -f "$ef.tmp.$$" 2>/dev/null; [ -f "$ef" ] || return 1; return 0; fi
+  fi
   printf '%s' "$eid"
 }
 

@@ -45,7 +45,7 @@ done
 # If given a nametag instead of an npub, resolve it -> npub via the Sphere SDK.
 if [ -z "$npub" ] && [ -n "$nametag" ]; then
   HELPER="$(command -v sphere-helper.mjs 2>/dev/null || true)"
-  [ -n "$HELPER" ] || for p in /home/vrogojin/claude_unicity_setup/lib/sphere-helper.mjs "$HOME"/claude*unicity*setup/lib/sphere-helper.mjs; do
+  [ -n "$HELPER" ] || for p in "$HOME"/claude*unicity*setup/lib/sphere-helper.mjs; do
     [ -f "$p" ] && { HELPER="$p"; break; }; done
   [ -n "$HELPER" ] || { echo "ERR: sphere-helper.mjs not found to resolve nametag '$nametag'" >&2; exit 1; }
   echo "== Resolving nametag '$nametag' -> npub via the Sphere SDK ..."
