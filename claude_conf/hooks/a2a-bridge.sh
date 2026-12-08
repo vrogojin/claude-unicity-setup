@@ -13,10 +13,10 @@
 #         List (dry run, the default; read-only, creates nothing) the delivery records whose project directory or
 #         .claude/agent/a2a is positively absent; with --yes delete those older than DAYS (default 30), re-verified one by
 #         one (needs the existing bridge state; creates only lock entries in its state/locks). --limit: CANDIDATE rows per run
-#         (default 5000; skips never count); --budget-sec: scan time budget (default 30); --after KEY: continue a stopped scan. `--older-than 0` = ALL AGES (removes the age floor; with --yes it warns on stderr; max 36500). Options are `--name value` or `--name=value`; an unknown/repeated option or a missing value is a usage error (exit 1, nothing deleted).
+#         (default 5000; skips never count); --budget-sec: scan time budget (default 30); --after KEY: continue a stopped scan. `--older-than 0` = ALL AGES (removes the age floor; with --yes it warns on stderr; max 36500). Options are `--name value` or `--name=value`; the subcommand comes first; an unknown option/subcommand, a stray argument, a repeated option (register/unregister/status: allowed, the last value wins) or a missing value is a usage error (exit 1, nothing deleted).
 #         Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
 set -uo pipefail
-AB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+AB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"   # absolute (pwd), so A2A_BRIDGE_INVOKED_AS below is a runnable path even for `bash a2a-bridge.sh` without a slash
 # round 30: `prune-gone` is dispatched BEFORE sourcing team-coord.sh -> state-dir.sh (which runs `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
 # The helper is resolved here without sourcing anything: $TEAM_SPHERE_HELPER, then transport.helper_path of the agent config, then in-place candidates.
 if [ "${1:-}" = "prune-gone" ]; then
@@ -29,7 +29,7 @@ if [ "${1:-}" = "prune-gone" ]; then
   [ -n "$_pg_h" ] || { echo "ERROR(a2a-bridge): cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)" >&2; exit 3; }
   _pg_lib="$(cd "$(dirname "$_pg_h")" && pwd)"; _pg_node="$(command -v node)" || { echo "ERROR(a2a-bridge): node not found" >&2; exit 3; }
   shift
-  A2A_BRIDGE_INVOKED_AS="$0" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
+  A2A_BRIDGE_INVOKED_AS="$AB_DIR/$(basename -- "${BASH_SOURCE[0]:-$0}")" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
 . "$AB_DIR/team-coord.sh" 2>/dev/null || true
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
