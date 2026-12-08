@@ -65,7 +65,7 @@ schemas/                    a2a-attachments.schema.json (must agree with LIMITS 
 * **Operator entry points:** `a2a.sh`, `a2a-wake.sh`, `a2a-bridge.sh` (incl. `prune-gone` for delivery records of deleted projects), `a2a-identity.sh`, `a2a-thread.sh`, `a2a-share.sh`, `daemon-session.sh`, `a2a-queue-watch.sh`
   (`a2a-identity|bridge|thread|share.sh` resolve `lib/`, add `--project`/`--hooks` where needed, whitelist subcommands and `exec node` the CLI: `a2a-thread.sh` runs `lib/a2a-thread-cli.mjs`, the others `lib/<name>.mjs`).
 * Specs: agent-coordination.md (registry/authorization), team-coordination.md (teams), onboarding-ticket-design.md + TEAMMATE-ONBOARDING.md (tickets),
-  serena-memory-hardening.md, a2a-identity-model.md (profiles/bindings), a2a-sharing.md.
+  serena-memory-hardening.md, a2a-identity-model.md (profiles/bindings), a2a-sharing.md, a2a-thread-retention-design.md (local thread retention/archive/purge; design only).
 
 ## Where to start
 
