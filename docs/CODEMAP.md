@@ -23,6 +23,15 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`
 
+### `lib/a2a-adapters/codex-desktop.mjs`
+
+A2A adapter for an EXISTING Codex Desktop thread (design + evidence: docs/a2a-codex-desktop.md).
+
+* exports: `CAP_KEYS`, `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `connectDesktopRpc`, `controlSocketAnswers`, `cuidFor`, `defaultControlSocket`, `findInQueue`, `findTurn`, `listQueue`, `markerFor`, `parseRef`, `pointerText`, `receiptOf`, `threadState`, `turnRefOf`, `turnStatus`, `validateConfig`, `versionDecision`
+* imports: `a2a-codex-lib.mjs`, `a2a-ws.mjs`
+* imported by: (entry point or run directly)
+* imported by tests: `a2a-codex-desktop.test.mjs`
+
 ### `lib/a2a-adapters/codex-session.mjs`
 
 worker adapter for an INTERACTIVE Codex session attached through the shared Codex App Server daemon.
@@ -91,7 +100,7 @@ shared pieces of the interactive Codex wake (docs/a2a-codex-session.md): * Codex
 
 * exports: `ALLOWED_METHODS`, `CodexDeliveries`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `authorizeCall`, `checkSocket`, `codexDirs`, `codexEntry`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`, `threadState`, `uuidForCycle`, `versionGate`, `versionOf`, `withRpc`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-ws.mjs`
-* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
 ### `lib/a2a-doctor.mjs`
@@ -316,7 +325,7 @@ minimal RFC 6455 WebSocket client over a UNIX socket, node built-ins only (no `w
 
 * exports: `MAX_FRAGMENTS`, `MAX_MESSAGE`, `wsConnect`
 * imports: (none)
-* imported by: `a2a-codex-lib.mjs`
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-codex-lib.mjs`
 * imported by tests: `a2a-codex-session-live.mjs`, `a2a-codex-session.test.mjs`
 
 ### `lib/gen-codemap.mjs`
