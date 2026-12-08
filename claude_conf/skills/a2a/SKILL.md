@@ -103,7 +103,7 @@ spool, so authorize peers per profile. Design: `docs/a2a-identity-model.md`.
 SEND="node <clone>/lib/a2a-send.mjs --project $CLAUDE_PROJECT_DIR"
 bash .claude/hooks/a2a-thread.sh list --with <peer>      # first: extend an existing thread or start a new one?
 $SEND --new-thread --topic "short plain phrase" --to <peer> <<'MSG'
-message text on stdin (or --text '...' or --text-file <path>; a bare "-" is NOT a path)
+message text on stdin (or --text '...' or --text-file <path>; `--text-file -` reads stdin; use ./- for a file literally named -)
 MSG
 $SEND --thread <tid8> --reply-to <mid8> --to <peer> <<'MSG'
 continuing the conversation
