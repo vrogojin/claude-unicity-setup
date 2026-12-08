@@ -27,9 +27,16 @@ guard() { # <file_path>
 }
 BS="${R//\//\\}"                    # all slashes -> backslashes, Windows-style spelling
 chk "forward-slash path on main is blocked"     'guard "$R/sub/f.txt" | grep -q "\"block\""'
-chk "backslash path on main is blocked"         'guard "$BS\\sub\\f.txt" | grep -q "\"block\""'
+chk "backslash path on main is blocked (MINGW)"  'BRANCH_GUARD_UNAME=MINGW64_NT guard "$BS\\sub\\f.txt" | grep -q "\"block\""'
 mkdir -p "$TMP/plain"
 chk "backslash path outside any repo is allowed" '[ -z "$(guard "${TMP//\//\\}\\plain\\f.txt")" ]'
+
+# POSIX: backslash is a filename char. Exploit: a main-checkout path that, if '\'->'/' normalized, resolves into a feature worktree.
+FW="$TMP/feat"; git -C "$R" worktree add -q -b feat "$FW" 2>/dev/null
+EVIL="$R/sub\\..\\..\\feat\\evil.txt"
+chk "POSIX backslash path is not misresolved (still blocked)" 'BRANCH_GUARD_UNAME=Linux guard "$EVIL" | grep -q "\"block\""'
+chk "feature worktree backslash path allowed under simulated MINGW" '[ -z "$(BRANCH_GUARD_UNAME=MINGW64_NT-10.0 guard "${FW//\//\\}\\f.txt")" ]'
+chk "Windows drive-form path normalized even on POSIX uname" '[ -z "$(BRANCH_GUARD_UNAME=Linux guard "C:\\nonexistent\\x.txt")" ]'
 
 echo "── classify-inbound: unattributable sender ──"
 HOOKS="$TMP/hooks"; cp -r "$SRC_HOOKS" "$HOOKS"
@@ -48,6 +55,16 @@ chk "missing-from message stamped unattributable/denied" '[ "$(jq -r ".messages[
 chk "empty-from message stamped unattributable/denied"   '[ "$(jq -r ".messages[1].authz.role" "$MSGFILE")" = unattributable ]'
 chk "no pending registry entry is created"              '[ "$(bash "$HOOKS/agent-registry.sh" list pending 2>/dev/null | jq "length" 2>/dev/null || echo 0)" = 0 ]'
 chk "no unknown-agent gate surfaced to the owner"       '[ "$(jq -r ".count // 0" "$SD/agent-authz-pending.json" 2>/dev/null || echo 0)" = 0 ]'
+
+echo "── classify-inbound: authorized sender / priority without from ──"
+AUTHPK="$(printf 'ab%.0s' $(seq 1 32))"
+bash "$HOOKS/agent-registry.sh" authorize "$AUTHPK" "chat" >/dev/null 2>&1
+jq -nc --arg f "$AUTHPK" '{unread:true,unread_count:2,priority_count:1,messages:[
+  {type:"dm",from:$f,body:"hi from peer",timestamp:"2026-01-02T00:00:00Z",priority:false,read:false,authz:null},
+  {type:"dm",from:"",body:"urgent nobody",timestamp:"2026-01-02T00:00:01Z",priority:true,read:false,authz:null}]}' > "$MSGFILE"
+( cd "$HOOKS" && bash "$HOOKS/classify-inbound.sh" >/dev/null 2>&1 )
+chk "authorized sender stamped authorized, not unattributable" '[ "$(jq -r ".messages[0].authz.status" "$MSGFILE")" = authorized ] && [ "$(jq -r ".messages[0].authz.role" "$MSGFILE")" != unattributable ]'
+chk "priority:true with empty from denied as unattributable" '[ "$(jq -r "(.messages[1].authz.role) + \"/\" + (.messages[1].authz.status)" "$MSGFILE")" = unattributable/denied ]'
 
 echo
 [ "$FAIL" -eq 0 ] && { echo "ALL CHECKS PASSED"; exit 0; } || { echo "FAILURES"; exit 1; }
