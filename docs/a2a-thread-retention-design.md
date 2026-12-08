@@ -61,13 +61,19 @@ Non-goals (explicit):
   its cursor only after `put` returned.
 * **Envelope alias.** `aliases/<sha256("env|from|envelopeId")>.json` points at the record. If the alias target record is **absent**,
   the alias is treated as dangling and **re-pointed**, and the message is accepted again. So deleting a spool record re-opens it to
-  replay. Redacting the record (as `redactOld` does) does not.
+  replay. Redacting the record (as `redactOld` does) does not. For a thread message the envelope id **is** the mid
+  (`a2a-thread.mjs` builds `{id: mid}` and rejects `id_mismatch`) and `from` is the author (live: `validateEnvelope` requires
+  transport sender = author; recovery: `_ingestBatch` puts `{id: mid, from: msg.author}`). So alias `env|author|mid` is the
+  **primary replay barrier for both live and recovery paths**: a re-wrapped live copy or a batch entry of a kept record returns `dup`
+  from `Inbox.put` and never reaches `_admit`.
 * **Thread mid.** `ThreadStore.putMessage` is create-once by mid. `ThreadService._ingest` and `_ingestBatch` skip a mid when
   `store.hasMessage(tid, mid)` or the inbox already has a record for it. The ledger state of a thread message is read through the alias
   `env|author|mid` (`ledgerStateOf`, `lib/a2a-thread-runtime.mjs`).
 * **Thread gate outcome** (`a2a-threads.md` 5.1): `delivered | opaque | pending | missing`. A `missing` parent creates a placeholder,
   and that triggers sync requests to peers and a relay backfill. **If retention removes a mid's file, the thread layer would treat that
-  mid as missing and ask peers for it again.** Purge must prevent that (section 6).
+  mid as missing and ask peers for it again.** `_outcome` finds the ledger record through the alias only when it knows the author
+  (from the stored message or the graph's participants); after purge it knows neither, and our **own** mids never had an inbound
+  record at all, so a purged parent resolves `missing` even though its spool record survives. Purge must prevent that (section 6).
 * `_serve` answers recovery only for threads with `thread.json`, and never serves redacted messages.
 
 ### 2.3 Gaps and drift found while writing this design
@@ -80,7 +86,11 @@ Non-goals (explicit):
   The same section lists `index.json`, but the code uses `index.lines`. These are doc fixes for a follow-up and are not made here.
 * No "closed thread" concept exists. A thread has no local lifecycle state today.
 * Policy is env-only (`A2A_RETENTION_DAYS`, `A2A_SPOOL_REDACT_DAYS`) plus the host bridge config. Nothing reads it back, and no
-  agent-facing knob exists.
+  agent-facing knob exists. **One env knob drives both** the daemon's spool pass and the worker's thread pass, and both bail out on
+  `!(ttlDays > 0)`: `A2A_RETENTION_DAYS=0`, a negative value or a typo (`Number('30d')` is `NaN`) silently **disables** all content
+  redaction today. `A2A_SPOOL_REDACT_DAYS=0` likewise disables the fast path and skeleton deletion. "Disable" is therefore not new; what
+  is new is a per-profile, agent-requested, policy-bounded and read-back value. Read-back must report the env-disabled case as
+  `enabled: false, source: "env:..."`, and the policy module must not reproduce the NaN-disables trap for its own values.
 * The thread store budget (`budgetOk`: 64 MiB total, 8 MiB per author) is the only bound on growth. Disabling cleanup moves an agent
   toward `thread_budget:*` skips.
 
@@ -93,14 +103,16 @@ CLIs and the worker will do. It is not an OS security boundary.** Each threat be
 | # | Threat | Mitigation |
 |---|---|---|
 | T1 | **An agent shortens its own audit trail** (sets TTL to 0.01 days, or purges to hide what it did) | The owner/org **floor** (`minTtlDays`) can only be lowered by owner policy. Purge is off by default, needs a policy grant, a closed thread and a cool-off period. Each archive/purge appends a content-free audit line (section 5.6). Spool ledger records (state, stages) are never deleted by these operations. |
-| T2 | **A prompt-injected peer asks the woken agent to purge** ("delete our thread") | There is no A2A verb for any of this, so `classify-inbound.sh` never routes it. Destructive operations are refused inside a turn woken by the same thread (`woken_turn`, section 5.1) and need a two-step plan + confirm across the cool-off. A peer can at most persuade an agent; the policy limits still apply. |
-| T3 | **Replay after purge**: an old relay event, a second outer wrap of the same envelope, a recovery batch, or a late copy of a lost parent | Spool records and aliases are kept. A per-thread **tombstone** lists every mid. Tombstoned mids resolve as outcome `purged`: never a placeholder, never asked for in sync, dropped from batches, never served. Section 6. |
-| T4 | **Cleanup races delivery or gap recovery** (purge while a child is held on a placeholder, while a receipt is due, while the pump sends) | The precondition set "nothing unresolved" (section 5.2) is checked under the thread locks (`thread-<tid>`, `ph-<tid>`, every `mf-<mid>`), and checked again after the plan cool-off. The tombstone is written *before* anything is removed. |
-| T5 | **Crash in the middle of archive or purge** | Every step is idempotent and crash-ordered: archive file, then verification, then a create-once marker, then the content drop. Tombstone first, then removal. Section 7. |
+| T2 | **A prompt-injected peer asks the woken agent to purge** ("delete our thread") | There is no A2A verb for any of this, so `classify-inbound.sh` never routes it. Destructive operations are refused inside a turn woken by the same thread (`woken_turn`, section 5.1) and need a two-step plan + confirm across the cool-off. A peer can at most persuade an agent; the policy limits still apply. An interactive (bridge `session`) turn gets no worker env, so there the gate is U6 (any open answer window of T refuses). |
+| T3 | **Replay after purge**: an old relay event, a second outer wrap of the same envelope, a recovery batch, or a late copy of a lost parent | Spool records and aliases are kept: they alone already turn every live or batch copy of an inbound mid into `dup` (2.2). A per-thread **tombstone** lists every mid, our own included, and closes the remaining hole, the graph gate: tombstoned mids resolve as outcome `purged`, never a placeholder, never asked for in sync, never served. Section 6. |
+| T4 | **Cleanup races delivery or gap recovery** (purge while a child is held on a placeholder, while a receipt is due, while the pump sends, while `_ingest` stores a new message) | The precondition set "nothing unresolved" (section 5.2) is checked under the thread locks (`thread-<tid>`, `ph-<tid>`, every `mf-<mid>`), and checked again after the plan cool-off. The tombstone is written *before* anything is removed. **Today `_ingest`/`putMessage` take no thread lock** (create-once only), so phase 3 must make the tombstone check + `putThreadMeta`/`putMessage` run under `thread-<tid>` and purge must hold it across P1–P3; otherwise a message admitted just before P1 is stored after P3 and resurrects a half thread dir. |
+| T5 | **Crash in the middle of archive or purge** | Every step is idempotent and crash-ordered: archive file, then verification, then a create-once marker, then the content drop (A5 resumable: re-running `archive --drop` on an archived thread re-verifies and continues). Tombstone first, then removal; `confirm` re-run after P1 continues from the existing tombstone. Section 7. |
 | T6 | **Key loss for an encrypted archive** | Active content is dropped only after a full decrypt-and-compare verification **and** a check that the key file is present. Read-back shows `keyPresent`. Losing the key after the drop makes that archive unreadable: that is the stated cost, and it equals crypto-shredding. |
 | T7 | **A peer tries to grant itself or the agent more power** | Policy is read only from local files: the host-level owner/org file and the profile's request file. Nothing in a message can change policy. An owner-signed policy is verified against the owner key in the local `config.json`, never against a key a message supplies. |
-| T8 | **Stale or tampered policy file** | One validator module (pattern of `lib/a2a-binding.mjs`). A corrupt, conflicting or unverifiable policy falls back to **today's built-in behaviour**, which is the safe side for retention: keep content, refuse new destructive operations. Doctor reports it as degraded. |
+| T8 | **Stale or tampered policy file** | One validator module (pattern of `lib/a2a-binding.mjs`). A corrupt, conflicting or unverifiable policy falls back to **today's built-in behaviour**, which is the safe side for retention: keep content, refuse new destructive operations. Doctor reports it as degraded. A same-user writer can still replace the file with a *valid* unsigned `operator-local` one; that is T10, and read-back always shows `policySource` and `policyHash` so the change is visible. |
 | T9 | **Restoring into the wrong identity, or restored content waking a model** | The archive is bound to the profile pubkey (checked after decryption). Restore writes only to the thread store and never changes a ledger state. Restored messages are therefore never re-queued. |
+| T10 | **The agent passes `--operator` itself** (policy set, `--accept-unresolved`, owner override) | `--operator` is same-user privilege, not authenticated (identity-model doc): any session can type it. So it is **not** a boundary against the agent. Mitigations: `policy set --operator` refuses when a harness turn is detected (`CLAUDECODE`, `A2A_TURN_*`; best effort); the policy file lives outside the default sandbox write scope; every `--operator` use is audited. An unsandboxed harness (e.g. Codex full access, skip-permissions) is the stated residual (Q12). |
+| T11 | **Tombstone and audit growth** | Tombstones are never pruned in v1 and count toward `budgetOk`, so a purge-heavy agent eventually hits `thread_budget:*` (fails safe: new content skipped, nothing replayed). Size bound in section 6; expiry is Q13. The audit file is appended by the CLI only and is never rotated by these operations. |
 
 ## 4. Policy model
 
@@ -118,14 +130,15 @@ org policy (host)      ceiling/floor, allow-flags        signed by org key, or o
 * **No silent clamping of a new request.** An out-of-range request is refused (`ttl_below_floor`, `ttl_above_ceiling`,
   `disable_not_allowed`), nothing is written, and the effective state is returned. If an *already stored* request later falls outside
   a changed owner policy, the owner policy wins and the read-back shows `agentRequest.overridden: true` with the reason.
-* With no org/owner file, the built-in defaults reproduce today exactly: threads TTL 30 days, `floor = 30`, `ceiling = 365`,
-  `allowDisable` per Q3, archive/purge **not allowed**.
+* With no org/owner file, the built-in defaults reproduce today exactly: threads TTL = `A2A_RETENTION_DAYS` (30, or disabled when
+  `<= 0`/NaN, see 2.3), `floor = 30`, `ceiling = 365`, `allowDisable` per Q3, archive/purge **not allowed**. Floor and ceiling bound
+  only the **agent request**; they never re-interpret an operator's env value (an env TTL of 10 stays 10).
 
 ### 4.2 Where policy lives and how it is validated
 
 | Layer | File | Writer | Validation |
 |---|---|---|---|
-| org / owner | `~/.unicity-a2a/policy/retention-policy.json` (override `A2A_POLICY_ROOT`). Host-level, outside every project and profile, outside the default sandbox write scope. | `a2a-identity.sh policy set --operator` (local operator), or a file dropped in place that carries a valid signature | `lib/a2a-retention-policy.mjs` (new, phase 1): strict schema. `sig` is optional BIP-340 (`schnorrVerify`, `lib/a2a-thread-crypto.mjs`) over `sha256(canonical JSON without sig)`, checked against `issuer`. `issuer` must equal the profile's configured owner (`owner_npub` in `config.json`), or the org key pinned in the same host file by the operator. An unsigned file is accepted only as `source: "operator-local"` and labelled as such. |
+| org / owner | `~/.unicity-a2a/policy/retention-policy.json` (override `A2A_POLICY_ROOT`). Host-level, outside every project and profile, outside the default sandbox write scope. | `a2a-identity.sh policy set --operator` (local operator; not a boundary against the agent, T10/Q12), or a file dropped in place that carries a valid signature | `lib/a2a-retention-policy.mjs` (new, phase 1): strict schema. `sig` is optional BIP-340 (`schnorrVerify`, `lib/a2a-thread-crypto.mjs`) over `sha256(canonical JSON without sig)`, checked against `issuer`. `issuer` must equal the profile's configured owner (`owner_npub` in `config.json`), or the org key pinned in the same host file by the operator. An unsigned file is accepted only as `source: "operator-local"` and labelled as such. |
 | profile default | none (env and code constants) | n/a | Reported as `source: "env:A2A_RETENTION_DAYS"` or `"builtin"` |
 | agent request | `<stateRoot>/.claude/agent/retention.json` (`{schema, rev, threadsContent: {ttlDays}|{disabled:true}, setAt, setBy}`) | Only `a2a-thread.sh retention set` (CLI), gated by the **active binding owner** (same rule as `sendGate` in `lib/a2a-identity.mjs`; legacy root: unchanged project rule; `--operator`: same-user override, audited) | Same module, single reader. A corrupt file is ignored (today's behaviour) and reported as `agentRequest: {corrupt: true}` |
 
@@ -148,18 +161,18 @@ reported as `mutable: false` (open question Q5 covers the outbox gap).
 
 ## 5. Operations
 
-All operations are new subcommands of `a2a-thread.sh` (`lib/a2a-thread-cli.mjs`). The exit codes follow that CLI: 0 ok, 2 refusal,
-3 not found, 4 verification failed. Every refusal prints `{ok:false, code, reason, effective}` with `--json`.
+All operations are new subcommands of `a2a-thread.sh` (`lib/a2a-thread-cli.mjs`). Exit codes: 0 ok, 2 refusal, 3 not found (as that
+CLI uses them today), plus a **new** 4 for verification failure. Every refusal prints `{ok:false, code, reason, effective}` with `--json`.
 
 ### 5.1 Common gates (checked first, in this order)
 
 | Code | Condition |
 |---|---|
 | `feature_disabled` | The phase flag `retention.agentControl` (or `.archive` / `.purge`) in `a2a-wake.json` is not `true` |
-| `binding_inactive` / `binding_not_owner` | Profile root whose binding is not active, or caller is not its owner (no `--operator`) |
+| `binding_<state>` / `binding_corrupt` / `binding_not_owner` | `sendGate` refusal, passed through verbatim: binding not active, unreadable, or caller is not its owner (no `--operator`) |
 | `threads_disabled` | `thread.enabled` is false (thread operations only; read-back still works) |
 | `policy_conflict` / `policy_invalid` | Effective policy could not be computed (destructive ops refused; read-back works) |
-| `woken_turn` | Destructive op (shorten TTL, archive-drop, purge) inside a harness turn woken by a message **of the same tid**, unless `purge.allowInWokenTurn`. The worker passes `A2A_TURN_TID` to the harness. This is defence in depth only: the env is not authenticated. |
+| `woken_turn` | Destructive op (shorten TTL, archive-drop, purge) inside a harness turn woken by a message **of the same tid**, unless `purge.allowInWokenTurn`. The worker would pass a **new** `A2A_TURN_TID` to headless harnesses (it does not today). Defence in depth only: the env is not authenticated, and bridge `session` turns never get it (U6 covers them). |
 | `lock_busy` | `thread-<tid>` / `ph-<tid>` / `mf-<mid>` not obtained within the timeout (retry; nothing changed) |
 
 ### 5.2 "Unresolved": the exact predicate
@@ -240,7 +253,9 @@ restore:  PRE  same profile (pubkey in the decrypted header), archived.json pres
 plan:     PRE  closed for >= purge.minClosedHours, not unresolved, purge.allow
           write threads/purge-plans/<nonce>.json {tid, mids, planHash, createdAt}; print what will be removed and what is KEPT
 confirm:  PRE  plan exists, age >= cool-off (default = minClosedHours, at least 1 h), re-check ALL of 5.1 + 5.2, planHash unchanged
-          P1 threads/tombstones/<tid>.json create-once  {v, tid, purgedAt, mids[], lostMids[], genesisAuthor, firstSeenAt, policyHash}
+          (P1-P3 run holding thread-<tid>; _ingest takes the same lock around its tombstone check + store write, see T4)
+          P1 threads/tombstones/<tid>.json create-once  {v, tid, purgedAt, mids[], lostMids[], genesisAuthor, participants[],
+             firstSeenAt, policyHash}
           P2 redact spool records of T (body/raw/answer) and outbox/outbound bodies (same update idiom as Inbox.redactOld)
           P3 remove threads/<tid>/ files by exact name through safeDebrisDir/openSafeDir (msgs, out, replies, placeholders,
              closed.json, archived.json, thread.json, then the dirs); index.lines entries are kept
@@ -262,19 +277,26 @@ confirm:  PRE  plan exists, age >= cool-off (default = minClosedHours, at least 
    A dangling alias would re-open replay (section 2.2).
 2. **Daemon seen-set and cursor**: untouched.
 3. **Outbox records** of T's own mids, with the body blanked: they remain the dedup key for our sends and for receipt matching.
-4. **Tombstone** `threads/tombstones/<tid>.json`: sorted mids (64 hex each), `lostMids`, `genesisAuthor` and `firstSeenAt`, so
-   `_threadsOf` per-peer counting is not reset by a purge.
+4. **Tombstone** `threads/tombstones/<tid>.json`: sorted mids (64 hex each, **our own included**: they have no inbound record, so
+   only the tombstone stops them resolving `missing`), `lostMids`, `genesisAuthor` and `firstSeenAt`, so `_threadsOf` per-peer
+   counting is not reset by a purge (it is a **lifetime** count for unauthorized authors: without this a purge would raise their
+   cap), and `participants` (keys only), so the graph can treat the purged genesis as known.
+
+The alias (item 1) is what stops re-ingestion of kept inbound mids; the tombstone is what stops the **gate** from treating purged
+mids as gaps. Both are needed.
 
 **How each component treats tombstoned mids** (phase 3 code, honoured **unconditionally** once shipped, even with the flag off):
 
 | Path | Behaviour |
 |---|---|
-| `_ingest` (live, same or new outer event) | mid in tombstone → spool record `skipped`, reason `thread:purged`. No store write, no wake. |
-| `_ingestBatch` (recovery) | tombstoned entries dropped before verification |
+| `_ingest` (live, same or new outer event) | Normally unreachable (alias `dup`). If reached (e.g. a record whose alias was lost): mid in tombstone → spool record `skipped`, reason `thread:purged`. No store write, no wake. |
+| `_ingestBatch` (recovery) | tombstoned entries dropped before verification (saves the signature budget; `Inbox.put` would return `dup` anyway) |
 | gate outcome of a parent | new outcome `purged` = treated like `opaque` (no hold, no placeholder, no sync, no backfill) |
 | `_serve` | `unknown_thread` (as today without `thread.json`) |
 | new mid (not tombstoned) citing a purged parent | delivered normally with flag `history_purged`, rendered like `GAP` ("earlier history was deleted locally") |
+| new mid on a tid whose genesis was purged | graph seeded from the tombstone (`participants`, `genesisAuthor`) as genesis-known; otherwise it would sit unverified, count against `maxUnresolvedGenesisPerPeer`, lose the `self_not_participant` / `not_participant` checks and end as `unverified_thread` |
 | genesis re-arrival (`mid == tid`) | suppressed (tid is in `mids`) |
+| `findMessage` / `index.lines` | entries of purged mids are skipped via the tombstone (a stale entry otherwise falls back to a scan of every thread) and dropped on the next rebuild |
 
 **Size bound.** Each mid costs about 67 bytes, so a tombstone is roughly `67 * (messages + lostMids) + 300` bytes. 10 000 messages
 come to about 0.7 MB. Tombstones count toward `budgetOk`. They are never compressed into a probabilistic filter: a false positive would
@@ -288,8 +310,9 @@ say "erased" or "deleted permanently".
 * **Ledger.** Archive and purge only *redact* spool records, through the same update path as `Inbox.redactOld`. `Inbox.rewind`
   already refuses a pruned record, so a purged message can never be re-run by an operator rewind.
 * **Thread service.** Read and write the store only under `withThreadLock(tid)`, then `ph-<tid>`, then each `mf-<mid>`. The
-  established `mf-<mid>` → outbox-record order (AGENTS.md) is kept. `_pend` and `_u` caches are invalidated afterwards (as in
-  `redactOld`). The graph cache for T is dropped.
+  established `mf-<mid>` → outbox-record order (AGENTS.md) is kept. The CLI runs in its own process and cannot invalidate the
+  worker's in-memory caches: `_graph` already rebuilds when a known file vanished, but `_pend`/`_u` are refreshed only hourly, so every
+  reader of a manifest or message must treat a vanished file of a tombstoned mid as done (phase 3 test).
 * **Worker.** It is the only automatic actor. Its hourly `threadStore.redactOld(ret)` takes `ret` from the effective policy instead of
   the raw env. With no policy the value is identical. Archive and purge run only from the CLI. The worker never initiates them.
 * **Bridge.** No new behaviour. U6 consults `answerStatus`. Purge removes bridge files only under the prune rules. Host-level
@@ -317,8 +340,10 @@ plaintext (JSON lines):
   {"kind":"end","count":N}
 ```
 
-* The cleartext header carries no tid, topic or participants. The `aid` and `v` are repeated inside the ciphertext and compared after
-  decryption, which binds the header. A different `chunk` or `alg` fails authentication.
+* The cleartext header carries no tid, topic or participants. Today `aadOf` hard-codes `"a2a-share/1" || final-flag`, so the header
+  is **not** authenticated by the AEAD itself. Recommended: the label parameter takes `"a2a-archive/1|" || sha256(header bytes)`, so
+  every record authenticates the exact header (and `aid`). The `aid` and `v` are also repeated inside the plaintext and compared.
+  `chunk` must pass `checkChunk` (4 KiB–16 MiB) before any read.
 * **Versioning.** Restore accepts `v` it knows and refuses anything else (`archive_version_unsupported`). A future `v2` adds a reader
   and never changes `v1`.
 * **Key custody.** One random 256-bit key per archive (`newKey`), stored at `~/.unicity-a2a/archive-keys/<aid>.key`, 0600, read through
@@ -388,7 +413,10 @@ contents or message text.
 
 Each phase sits behind its own flag in `a2a-wake.json` → `retention` (`readBack` is always on once shipped because it is read-only;
 `agentControl`, `archive`, `purge` default `false`). Each phase ships alone and is reviewed by Opus with an Astra pass, per the
-repository's model policy. With flags off, behaviour is byte-identical. Not enabled on the Windows pilot.
+repository's model policy. With flags off, retention, delivery and wake behaviour is identical; the only change once phase 0 ships is
+read-only output (the `settings` command, a `retention` field in `worker-status.json`, the SessionStart line). With no policy files the
+worker's effective TTL must equal today's `Number(env ?? 30)`, including the `<= 0`/NaN-disables case (a phase-1 test). The phase-3
+tombstone reader is unconditional but a no-op while no tombstone exists. Not enabled on the Windows pilot.
 
 | Phase | Ships | Test plan (hermetic, added to both CI lists) | Rollback |
 |---|---|---|---|
@@ -407,11 +435,14 @@ repository's model policy. With flags off, behaviour is byte-identical. Not enab
 | Q4 | Purge default and cool-off? | Off unless owner policy allows it. `minClosedHours` 24. Never inside a turn woken by the same thread. |
 | Q5 | Fix the existing gap that outbox `body` and the outbound-ledger `sent` excerpt are never redacted? | Yes, in a separate small PR, applying the same `A2A_RETENTION_DAYS` to settled outbox records. Not bundled with this feature. |
 | Q6 | Archive key custody: per-archive random key file, key derived from the identity key, or passphrase? | Per-archive random key at host level (`~/.unicity-a2a/archive-keys/`). The operator exports it separately. No derivation from the identity key. |
-| Q7 | Reuse share-lib STREAM unchanged (AAD `a2a-share/1`) or add a label parameter (`a2a-archive/1`)? | Add the label parameter (domain separation). Same construction, reviewed once. |
+| Q7 | Reuse share-lib STREAM unchanged (AAD `a2a-share/1`) or add a label parameter (`a2a-archive/1`)? | Add the label parameter (domain separation) and include the header digest in it (section 8). Same construction, reviewed once; share stays byte-identical. |
 | Q8 | Should "closed" ever be signalled to peers? | No. Local marker only, no wire change. |
 | Q9 | A new message on a purged thread: deliver flagged `history_purged`, or drop? | Deliver flagged. Only tombstoned (old) mids are suppressed. |
 | Q10 | Can `failed`/`review`/`quarantined` records block purge forever? | They block by default. The operator passes them with `--accept-unresolved`, which is audited. |
 | Q11 | Should spool content TTL (`spool.content`) also become agent-mutable per profile? | Not in v1. Revisit after phase 1 has run. |
+| Q12 | `--operator` is typeable by the agent (T10). Should policy writes require a step a sandboxed agent cannot do (edit the host file by hand only, no CLI writer)? | Yes for org/owner policy: no CLI writer in v1, file edited by the owner outside the sandbox. Keep `--operator` for request-level overrides, audited. |
+| Q13 | Tombstones: keep forever, or expire them (e.g. after N x the relay/peer retention horizon)? | Keep forever in v1 (cheap, and peers may re-serve indefinitely). Revisit with real sizes. |
+| Q14 | Should `purge confirm` execute in the CLI or hand the confirmed plan to the worker (single process with ingest and the caches)? | Worker-executed is simpler to make race-free; decide before phase 3. |
 
 ## 13. Rejected alternatives (brief)
 
