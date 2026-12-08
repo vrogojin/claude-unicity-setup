@@ -290,4 +290,14 @@ await t('R18-F4 missing required guard is an outage (unavailable:true), not a co
   const ob = new Inbox(inboxRootFor(d)).outboxList(); assert.equal(ob[0].lastError, 'guard_unavailable');
 });
 
+// ---- round 35: `--text-file -` reads stdin (like a2a-session.mjs) ----
+await t('R35-1 a2a-send --text-file - reads the body from stdin; a missing file is a clean error', () => {
+  const d = mkProject('pass'); const hl = join(d, 'helper.log');
+  const env = { ...process.env, TEAM_SPHERE_HELPER: join(REPO, 'test', 'lib', 'fake-helper.mjs'), FAKE_HELPER_LOG: hl };
+  const r = spawnSync('node', [join(REPO, 'lib', 'a2a-send.mjs'), '--project', d, '--to', PEER, '--text-file', '-'], { encoding: 'utf-8', input: BODY, env });
+  assert.equal(r.status, 0, r.stderr); assert.ok(readFileSync(hl, 'utf-8').includes(BODY));
+  const m = spawnSync('node', [join(REPO, 'lib', 'a2a-send.mjs'), '--project', d, '--to', PEER, '--text-file', join(d, 'nope')], { encoding: 'utf-8', env });
+  assert.notEqual(m.status, 0); assert.match(m.stderr, /cannot read text file: ENOENT/);
+});
+
 process.exit(fail);
