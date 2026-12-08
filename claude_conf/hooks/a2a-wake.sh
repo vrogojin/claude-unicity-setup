@@ -1,7 +1,11 @@
 #!/bin/bash
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
-#   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh enable  --harness claude|codex|acp:<profile>|command --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#                       [--harness-config '<json>']   acp: {"profile":..} extras or {"bin":..,"args":[..]} (profile generic);  command: {"argv":[..],"answer":..}
+#                       (see docs/a2a-harnesses.md)
+#   a2a-wake.sh enable  --harness opencode-session --server-url http://127.0.0.1:PORT --session-id ses_... [--password-file F]   wake the INTERACTIVE OpenCode session
+#                       (docs/a2a-harnesses.md; the bridge owns registration + supervision, like `a2a-bridge.sh register --harness opencode`)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -28,12 +32,14 @@ UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 MARK="$PROJECT/.claude/agent/a2a/managed-by-service"
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
 
-write_cfg() { # harness workspace session peers_csv enabled
-  local h="$1" ws="$2" sess="$3" peers="$4" en="$5" tmp
+write_cfg() { # harness workspace session peers_csv enabled [subkey subjson]
+  local h="$1" ws="$2" sess="$3" peers="$4" en="$5" sk="${6:-}" sj="${7:-}" tmp
+  [ -n "$sj" ] || sj='{}'
   mkdir -p "$(dirname "$CFG")"; tmp="$CFG.tmp.$$"
   local base='{}'; [ -f "$CFG" ] && base="$(cat "$CFG")"
-  printf '%s' "$base" | jq --arg h "$h" --arg ws "$ws" --arg s "$sess" --arg peers "$peers" --argjson en "$en" '
+  printf '%s' "$base" | jq --arg h "$h" --arg ws "$ws" --arg s "$sess" --arg peers "$peers" --argjson en "$en" --arg sk "$sk" --argjson sj "$sj" '
       . + {version:1, enabled:$en, harness:$h, workspace:$ws, session:$s}
+      | (if $sk != "" then .[$sk] = $sj else . end)
       | (if $peers != "" then .peers = ($peers | split(",") | map(select(length==64))) else . end)' > "$tmp" \
     && chmod 600 "$tmp" && mv "$tmp" "$CFG"
 }
@@ -84,14 +90,40 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; HC=""; OCURL=""; OCSID=""; OCPW=""; OCPWENV=""; OCUSER=""
     while [ $# -gt 0 ]; do case "$1" in
+      --server-url) OCURL="$2"; shift 2;; --session-id) OCSID="$2"; shift 2;; --password-file) OCPW="$2"; shift 2;;
+      --password-env) OCPWENV="$2"; shift 2;; --username) OCUSER="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
-      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+      --peers) PEERS="$2"; shift 2;; --harness-config) HC="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    if [ "$H" = opencode-session ]; then
+      # interactive OpenCode session: registration + supervision belong to the bridge (same code as `a2a-bridge.sh register --harness opencode`).
+      # The password travels as a FILE PATH (or an env var NAME), never as an argument value.
+      [ -n "$OCURL" ] && [ -n "$OCSID" ] || { err "--harness opencode-session needs --server-url http://127.0.0.1:PORT and --session-id ses_..."; exit 2; }
+      export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+      set -- register --harness opencode --project "$PROJECT" --server-url "$OCURL" --session-id "$OCSID"
+      [ -n "$OCPW" ] && set -- "$@" --password-file "$OCPW"
+      [ -n "$OCPWENV" ] && set -- "$@" --password-env "$OCPWENV"
+      [ -n "$OCUSER" ] && set -- "$@" --username "$OCUSER"
+      exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
+    # acp:<profile> -> harness "acp" + {profile}; command needs {argv:[..]}; acp:generic needs {bin,args}
+    SK=""; SJ=""; BIN="$H"; [ -n "$HC" ] || HC='{}'
+    case "$H" in
+      claude|codex) [ "$HC" = '{}' ] || { err "--harness-config applies only to acp:<profile> and command (claude/codex use their own a2a-wake.json blocks)"; exit 2; } ;;
+      acp|acp:*) _prof="${H#acp}"; _prof="${_prof#:}"; [ -n "$_prof" ] || _prof=generic
+        case "$_prof" in *[!A-Za-z0-9_-]*) err "bad acp profile name"; exit 2;; esac
+        H=acp; SK=acp; SJ="$(printf '%s' "$HC" | jq -c --arg p "$_prof" '. + {profile:$p}' 2>/dev/null)" || SJ=""
+        [ -n "$SJ" ] || { err "--harness-config is not valid JSON (an object)"; exit 2; }
+        BIN="$(printf '%s' "$SJ" | jq -r '.bin // empty')" ;;
+      command) SK=command; SJ="$(printf '%s' "$HC" | jq -c . 2>/dev/null)" || SJ=""
+        [ -n "$SJ" ] || { err "--harness-config is not valid JSON"; exit 2; }
+        BIN="$(printf '%s' "$SJ" | jq -r '.argv[0] // empty')" ;;
+      *) : ;; esac
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
     grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the harness check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
-    _hm="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --harness "$H" 2>&1 >/dev/null)" || { err "${_hm:---harness claude|codex required}"; exit 2; }
+    _hm="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --harness "$H" 2>&1 >/dev/null)" || { err "${_hm:---harness claude|codex|acp:<profile>|command required}"; exit 2; }
     case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
@@ -103,9 +135,22 @@ case "${1:-}" in
     _wsr="$("$NODE" "$LIB/a2a-worker.mjs" check-workspace --project "$PROJECT" --workspace "$WS" 2>&1 >/dev/null)"; _wrc=$?
     [ "$_wrc" -eq 64 ] && { err "$_upd"; exit 2; }
     [ "$_wrc" -eq 0 ] || { err "${_wsr:-workspace check failed}"; exit 2; }
-    command -v "$H" >/dev/null 2>&1 || { err "'$H' CLI not found on PATH"; exit 2; }
+    if [ -n "$SK" ]; then
+      # the harness's own config (approve-all flags, shell launchers, bad env names, unknown profile) is checked by the SAME code the worker runs
+      grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "$_upd"; exit 2; }
+      # --workspace adds the host-side preflight (executable resolves OUTSIDE the workspace, no launcher behind a symlink, no approve-all env)
+      _hr="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --project "$PROJECT" --harness "$H" --config "$SJ" --workspace "$WS" 2>&1 >/dev/null)"; _hrc=$?
+      [ "$_hrc" -eq 0 ] || { err "${_hr:-harness config refused}"; exit 2; }
+      # paths travel as argv, never spliced into the JS source (a quote in the clone path must not break or inject code)
+      if [ -z "$BIN" ]; then BIN="$("$NODE" --input-type=module -e "import('node:url').then(u=>import(u.pathToFileURL(process.argv[1]).href)).then(m=>process.stdout.write(m.resolveProfile(JSON.parse(process.argv[2])).bin||''))" "$LIB/a2a-adapters/acp.mjs" "$SJ" 2>/dev/null)"; fi
+    fi
+    [ -n "$BIN" ] || { err "cannot determine the harness executable (set bin / argv[0] in --harness-config)"; exit 2; }
+    case "$BIN" in
+      /*) [ -x "$BIN" ] || { err "'$BIN' is not executable"; exit 2; } ;;
+      *) command -v "$BIN" >/dev/null 2>&1 || { err "'$BIN' CLI not found on PATH"; exit 2; } ;;
+    esac
     [ -f "$PROJECT/.claude/agent/identity.json" ] || { err "no identity at $PROJECT/.claude/agent — pair this agent first (setup.sh); wake never creates identities"; exit 2; }
-    write_cfg "$H" "$WS" "$SESS" "$PEERS" true || { err "could not write $CFG"; exit 1; }
+    write_cfg "$H" "$WS" "$SESS" "$PEERS" true "$SK" "$SJ" || { err "could not write $CFG"; exit 1; }
     echo "wrote $CFG (harness=$H session=$SESS workspace=$WS) — existing identity/registry/grants untouched"
     if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually (docs/a2a-wake.md): node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &"; fi
     sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;

@@ -12,7 +12,16 @@ the vendor-neutral ADAPTER CONTRACT between the A2A delivery layer and a session
 * exports: `CAPABILITY_KEYS`, `CAPABILITY_VALUES`, `DEFAULT_CLAIM_LEASE_MS`, `MAX_REF`, `RECONCILE_RESULTS`, `SHIM_DEFAULT_TIMEOUT_MS`, `STATUSES`, `deliveryRefOf`, `durableObserve`, `durableRecordProblem`, `durableStateProblem`, `durableSubmit`, `fileState`, `isRef`, `legacyShim`, `refProblems`, `submitWithReconcile`, `validateAdapter`, `validateCapabilities`, `validateReconcileResult`, `validateStatusResult`, `validateSubmitArgs`, `validateSubmitResult`
 * imports: `a2a-inbox.mjs`
 * imported by: `a2a-harnesses.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
+* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-command.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
+
+### `lib/a2a-adapters/acp.mjs`
+
+generic Agent Client Protocol (ACP) adapter: one long-lived `<agent> acp` child per worker, JSON-RPC 2.0 over stdio (newline-delimited).
+
+* exports: `AcpAdapter`, `PROFILES`, `PROTOCOL_VERSION`, `TESTED_VERSION`, `preflight`, `resolveProfile`, `validateConfig`
+* imports: `a2a-adapters/proc.mjs`
+* imported by: `a2a-harnesses.mjs`
+* imported by tests: `a2a-acp.test.mjs`
 
 ### `lib/a2a-adapters/claude.mjs`
 
@@ -32,6 +41,32 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-harnesses.test.mjs`
 
+### `lib/a2a-adapters/command.mjs`
+
+generic stdin→stdout command adapter: one operator-configured process per message.
+
+* exports: `CommandAdapter`, `TESTED_VERSION`, `preflight`, `validateConfig`
+* imports: `a2a-adapters/proc.mjs`
+* imported by: `a2a-harnesses.mjs`
+* imported by tests: `a2a-command.test.mjs`
+
+### `lib/a2a-adapters/opencode-session.mjs`
+
+worker adapter for an INTERACTIVE OpenCode session served by `opencode serve` (the TUI is attached to the same server).
+
+* exports: `OpencodeSessionAdapter`, `TESTED_VERSION`, `pointerText`, `validateConfig`
+* imports: `a2a-bridge-lib.mjs`, `a2a-opencode-lib.mjs`
+* imported by: `a2a-harnesses.mjs`
+
+### `lib/a2a-adapters/proc.mjs`
+
+process helpers shared by the generic adapters (acp.mjs, command.mjs).
+
+* exports: `ENV_NAME`, `buildEnv`, `closeGroups`, `envApproveAll`, `exeViolation`, `groupAlive`, `killGroup`, `launcherViolation`, `progName`, `refusedArgs`, `resolveExe`, `sleepSync`, `validateEnvConfig`
+* imports: (none)
+* imported by: `a2a-adapters/acp.mjs`, `a2a-adapters/command.mjs`
+* imported by tests: `a2a-acp.test.mjs`, `a2a-command.test.mjs`
+
 ### `lib/a2a-adapters/prompt.mjs`
 
 how an authenticated-but-UNTRUSTED peer message is presented to a harness.
@@ -39,7 +74,7 @@ how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 * exports: `THREAD_RULES`, `buildPrompt`, `markerFor`, `rulesFor`, `safeLabelOf`, `textOf`, `uuidFor`
 * imports: (none)
 * imported by: `a2a-adapters/codex.mjs`, `a2a-harnesses.mjs`, `a2a-worker.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-thread-prompt.test.mjs`
+* imported by tests: `a2a-acp.test.mjs`, `a2a-adapter-contract.test.mjs`, `a2a-command.test.mjs`, `a2a-thread-prompt.test.mjs`
 
 ### `lib/a2a-adapters/session.mjs`
 
@@ -56,7 +91,7 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
 
 * exports: `CORRUPT`, `HEX64`, `NATIVE_REF`, `STATES`, `bindingCorruptHint`, `bindingDiagnosis`, `bindingFileOf`, `bindingOf`, `bindingProblem`, `hasBinding`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-opencode-lib.mjs`, `a2a-thread-runtime.mjs`
 
 ### `lib/a2a-bridge-lib.mjs`
 
@@ -64,15 +99,15 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 
 * exports: `BridgeStore`, `DEBRIS_ABS_MS`, `DEBRIS_FAIL_MAX`, `DEBRIS_LIST_MAX`, `DEBRIS_REFUSED_MAX`, `DEBRIS_TRACK_MAX`, `DEBRIS_TTL_FLOOR_MS`, `DebrisSweeper`, `HEX64`, `INBOX_CLOSED`, `LEGACY_BATCH`, `LEGACY_DELIVERY_TMP_RE`, `LEGACY_REGISTRY_TMP_RE`, `LEGACY_STALE_RE`, `LEGACY_TMP_RE`, `LegacyMigrator`, `MAX_REPLY`, `PRUNE_SCAN_MAX`, `PRUNE_UNAVAILABLE_WARN_MS`, `STAGING`, `_setDirSyncForTest`, `activeOwner`, `answerFileOf`, `answerKind`, `answerMovable`, `answerPublishable`, `answerRead`, `answerStampMatches`, `answerStatus`, `answerStatusRead`, `answerValidity`, `answerWindowClosed`, `bridgeRoot`, `cleanEnv`, `closeAnswerWindow`, `closedMarkerOf`, `consumedAnswerMatches`, `consumedEvidence`, `createOnceFile`, `createOnceFileEx`, `cycleStamp`, `debrisDirsOf`, `debrisTtlMs`, `deliveryOwnerEvidence`, `ensureInc`, `fenceOf`, `genOf`, `inboxOpen`, `iso`, `lastActivityMs`, `legacyPlanOf`, `linkStaged`, `liveSession`, `migrateLegacyDebris`, `newTok`, `openSafeDir`, `ownerMismatch`, `pidAlive`, `projectPresenceEx`, `promptFileOf`, `publishAnswerOnce`, `publishAnswerOnceEx`, `publishSessionAnswer`, `quarantineDirOf`, `quarantineStaleAnswer`, `readSessionFile`, `reopenAnswerWindow`, `restartCycle`, `safeDebrisDir`, `sameAttempt`, `sameCycle`, `sameGen`, `selfSession`, `sessionsDir`, `shellQuote`, `stageFile`, `stagingDirOf`, `staleOwnerAnswer`, `stampArrival`, `stampStale`, `windowNeedsHeal`, `windowVerdict`, `withAnswerLock`
 * imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-session.mjs`
+* imported by: `a2a-adapters/opencode-session.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-opencode-lib.mjs`, `a2a-session.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-bridge.mjs`
 
 one A2A bridge per host.
 
-* exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `waitWorkerGone`
-* imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
+* exports: `Bridge`, `bindingHold`, `bindingSig`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `waitWorkerGone`
+* imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-opencode-lib.mjs`, `a2a-safe-dir.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`
 
@@ -88,8 +123,8 @@ READ-ONLY health/status for the A2A wake pipeline.
 
 the ONE registry of wake harnesses: names, adapter classes, config validation, config key and contract capabilities.
 
-* exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `isHarness`, `validateHarnessConfig`
-* imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
+* exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `isHarness`, `preflightHarness`, `validateHarnessConfig`, `validateHarnessSub`
+* imports: `a2a-adapter-contract.mjs`, `a2a-adapters/acp.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/command.mjs`, `a2a-adapters/opencode-session.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
 * imported by: `a2a-worker.mjs`
 * imported by tests: `a2a-harnesses.test.mjs`
 
@@ -108,8 +143,16 @@ durable inbound A2A spool + lifecycle ledger.
 
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
 * imports: (none)
-* imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-opencode-lib.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by tests: `a2a-acp.test.mjs`, `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-command.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+
+### `lib/a2a-opencode-lib.mjs`
+
+shared pieces of the interactive OpenCode wake (docs/a2a-harnesses.md, "OpenCode class A"): * OcClient: a tiny loopback-only HTTP/SSE client for ONE `opencode serve` instance, with a HARD route allow-list * server URL...
+
+* exports: `HISTORY_PAGE`, `OcClient`, `OcDeliveries`, `SESSION_ID_RE`, `TESTED_VERSION`, `VERSION_RE`, `authorizeCall`, `checkPasswordFile`, `clientFor`, `eventMentions`, `loadCredentials`, `ocDirs`, `ocEntry`, `ocIdTimeMs`, `ocMessageId`, `parseServerUrl`, `probeSession`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
+* imported by: `a2a-adapters/opencode-session.mjs`, `a2a-bridge.mjs`
 
 ### `lib/a2a-outbound-guard.mjs`
 
@@ -281,7 +324,7 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 * exports: `Worker`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
 * imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-doctor.mjs`
-* imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by tests: `a2a-acp.test.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-command.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/gen-codemap.mjs`
 
