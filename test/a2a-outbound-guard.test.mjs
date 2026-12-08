@@ -297,7 +297,7 @@ await t('R35-1 a2a-send --text-file - reads the body from stdin; a missing file 
   const r = spawnSync('node', [join(REPO, 'lib', 'a2a-send.mjs'), '--project', d, '--to', PEER, '--text-file', '-'], { encoding: 'utf-8', input: BODY, env });
   assert.equal(r.status, 0, r.stderr); assert.ok(readFileSync(hl, 'utf-8').includes(BODY));
   const m = spawnSync('node', [join(REPO, 'lib', 'a2a-send.mjs'), '--project', d, '--to', PEER, '--text-file', join(d, 'nope')], { encoding: 'utf-8', env });
-  assert.notEqual(m.status, 0); assert.match(m.stderr, /cannot read text file: ENOENT/);
+  assert.equal(m.status, 1); assert.match(m.stderr, /cannot read text file: ENOENT/);
 });
 
 process.exit(fail);
