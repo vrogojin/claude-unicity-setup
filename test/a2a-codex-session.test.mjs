@@ -10,13 +10,13 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkd
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
-import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256, _setDirSyncForTest, authorizeCall, readMessage } from '../lib/a2a-codex-lib.mjs';
+import { CodexRpc, CodexDeliveries, versionGate, probeThread, checkSocket, sha256, _setDirSyncForTest, authorizeCall, readMessage, replyMessage } from '../lib/a2a-codex-lib.mjs';
 import { retractCodexQueued, clearCodexAddAttempted, Bridge } from '../lib/a2a-bridge.mjs';
 import { IdentityStore } from '../lib/a2a-identity.mjs';
 import { wsConnect } from '../lib/a2a-ws.mjs';
@@ -741,7 +741,7 @@ await t('round3 P1-2: a rebind drops a stale CODEX registration (threadId) and r
   new IdentityStore(join(TMP, 'idroot'))._dropStaleRegistration({ id: P.selfHex }, THREAD); assert.equal(new BridgeStore().entryFor(P.selfHex), null, 'codex registration dropped');
   // (b) Bridge.reconcile: a stale codex entry (binding now belongs to OTHER) is dropped and its children stopped; a re-registration for the new thread replaces the old children
   new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: THREAD, socket: sock, registeredAt: new Date().toISOString() }; });
-  const killed = []; const fake = (tag) => ({ proc: { kill: () => killed.push(tag) }, restarts: 0, next: 0 });
+  const killed = []; const fake = (tag) => { const o = { restarts: 0, next: 0 }; o.proc = { kill: () => { killed.push(tag); o.proc = null; } }; return o; };   // the fake exits at once
   const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); b.ensure = () => {};
   b.children.set(P.selfHex, { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') });
   bindProject(P, { native_ref: OTHER }); b.reconcile();
@@ -805,6 +805,59 @@ await t('round3 nit 4: prune takes its answer lock with create:false - a missing
   const id = hex(1108); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project }); P.cd.update(id, (r) => { r.state = 'closed'; r.updatedAt = old; return r; }); writeFileSync(join(root, 'session-answers', `${id}.json`), '{}');
   rmSync(P.ib.dirs.locks, { recursive: true, force: true });
   assert.equal(P.cd.prune(7, () => false), 0); assert.ok(!existsSync(P.ib.dirs.locks), 'no lock directory (state tree) created by prune'); assert.ok(P.cd.get(id), 'record kept'); assert.ok(existsSync(join(root, 'session-answers', `${id}.json`)));
+});
+
+console.log('\n── round 4 ──');
+await t('round4 P1-1: a cycle advance between the reply validation and publication is refused (a stale turn never publishes into the successor cycle)', async () => {
+  const P = mkProject({ register: true }); const store = new BridgeStore();
+  const id = hex(1200); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT'); P.ib.update(id, (r) => { r.state = 'dispatched'; return r; });
+  const auth = authorizeCall({ project: P.project, meta: { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'T1' } }, id: id.slice(0, 20), nonce: put.rec.nonce, store }); assert.ok(auth.ok);
+  assert.equal(readMessage(auth).ok, true);
+  const og = auth.cd.get.bind(auth.cd); const ou = auth.cd.update.bind(auth.cd); let n = 0; let busy = false;
+  auth.cd.get = (m) => { const r = og(m); if (!busy && ++n === 1) { busy = true; ou(m, (x) => { x.gen = (x.gen || 0) + 1; return x; }); busy = false; } return r; };   // the successor cycle starts right after the first read
+  const gen0 = og(id).gen; const r = replyMessage(auth, 'STALE ANSWER');
+  assert.equal(r.ok, false); assert.equal(r.code, 3); assert.ok(!existsSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`)), 'nothing published');
+  assert.equal(og(id).gen, gen0 + 1);
+});
+await t('round4 P1-2 + nit: codex-clear-add is refused while a live worker holds the lease, needs a `sending` record, and clears an inactive ambiguous one once', async () => {
+  const P = mkProject({ register: true }); const id = hex(1201); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  P.cd.update(id, (r) => { r.state = 'sending'; r.addAttempted = true; return r; });
+  P.ib.update(id, (r) => { r.state = 'queued'; return r; }); const claim = P.ib.claimOwned(id, {}); assert.ok(claim, 'claimed by this (live) process');
+  const r1 = await clearCodexAddAttempted(P.project, id); assert.equal(r1.ok, false); assert.match(r1.error, /live worker/); assert.equal(P.cd.get(id).addAttempted, true, 'in-flight add untouched');
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' }).stdout | 0;
+  P.ib.update(id, (r) => { r.claim.pid = dead; return r; });   // the worker died: the lease is no longer held
+  const r2 = await clearCodexAddAttempted(P.project, id); assert.equal(r2.ok, true, r2.error); assert.equal(P.cd.get(id).addAttempted, undefined);
+  assert.equal((await clearCodexAddAttempted(P.project, id)).ok, false, 'cleared once');
+  // mutation guard: a flag on a record that is not `sending` is never touched
+  const id2 = hex(1202); inboxPut(P, id2); P.cd.ensure({ msgId: id2, threadId: THREAD, project: P.project }); P.cd.update(id2, (r) => { r.state = 'queued'; r.addAttempted = true; return r; });
+  assert.equal((await clearCodexAddAttempted(P.project, id2)).ok, false); assert.equal(P.cd.get(id2).addAttempted, true);
+});
+await t('round4 nit 1: the guard is re-checked right before the retraction delete (owned() stays true, guard flips): zero queue/delete', async () => {
+  const sock = newSock(); const P = mkProject({ socket: sock }); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} }, autoStart: false });
+  try {
+    const id = hex(1203); inboxPut(P, id); let g = true; let after = Infinity; const a = mkAdapter(P, { deliveryTimeoutSec: 1 });
+    const orig = CodexRpc.prototype.request;
+    CodexRpc.prototype.request = function (m, ...x) { if (m === 'thread/queue/list' && Date.now() > after) g = false; return orig.call(this, m, ...x); };
+    try {
+      const pr = a.runTurn({ prompt: 'p', msgId: id, meta: {}, guard: () => g });
+      await waitFor(() => srv.threads.get(THREAD).queue.length === 1); P.cd.update(id, (r) => { r.submissionId = 'unknown'; return r; });
+      after = Date.parse(P.cd.get(id).queuedAt) + 1000; const r = await pr;
+      assert.equal(r.status, 'held'); assert.equal(srv.calls.filter((c) => c.method === 'thread/queue/delete').length, 0, 'no delete after the guard refused'); assert.equal(srv.threads.get(THREAD).queue.length, 1);
+    } finally { CodexRpc.prototype.request = orig; }
+  } finally { await srv.stop(); }
+});
+await t('round4 nit 3: reconcile replaces children only AFTER the old ones exited (no new process while the old one is dying); a stuck one is SIGKILLed after the bound', async () => {
+  const P = mkProject({ register: false }); const OTHER = '01a23da9-1878-7880-b4bf-bbbbbbbbbbbb'; const sock = newSock();
+  new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: OTHER, socket: sock, registeredAt: new Date().toISOString() }; });
+  const sigs = []; const fake = (tag) => { const o = { restarts: 0, next: 0 }; o.proc = { kill: (sg = 'SIGTERM') => sigs.push(`${tag}:${sg}`) }; return o; };   // does NOT exit by itself
+  const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); const started = []; b.ensure = (pk, c, kind) => { if (c.project === P.project) started.push(`${c.native}:${kind}`); };
+  const old = { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') }; b.children.set(P.selfHex, old);
+  b.reconcile(); assert.deepEqual(sigs.sort(), ['d:SIGTERM', 'w:SIGTERM']); assert.deepEqual(started, [], 'nothing started while the old children are alive'); assert.equal(b.children.get(P.selfHex), old);
+  b.reconcile(); assert.deepEqual(started, [], 'still waiting'); assert.equal(sigs.length, 2, 'not re-signalled inside the bound');
+  old.retiring = Date.now() - 11000; b.reconcile(); assert.ok(sigs.includes('d:SIGKILL') && sigs.includes('w:SIGKILL'), 'stuck children are killed after the bound'); assert.deepEqual(started, []);
+  old.daemon.proc = null; old.worker.proc = null; b.reconcile();
+  assert.equal(b.children.get(P.selfHex).native, OTHER); assert.deepEqual(started.sort(), [`${OTHER}:daemon`, `${OTHER}:worker`]);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
