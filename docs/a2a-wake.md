@@ -9,6 +9,9 @@ Transport (Sphere/Nostr NIP-17/59), identities and the authorization model are *
 `classify-inbound.sh` + `agent-registry.sh` + `sif-guard.sh` remain the only deciders. This feature adds
 a durable ledger, a worker and two harness adapters behind them.
 
+Other harnesses (OpenCode, Gemini CLI, Goose, Cline, Aider, scripts ...) go through the generic `acp` and `command` adapters:
+see [`a2a-harnesses.md`](a2a-harnesses.md).
+
 ## Quick start (already-paired agent, one step)
 
 ```bash

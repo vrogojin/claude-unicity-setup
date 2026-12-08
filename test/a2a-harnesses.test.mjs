@@ -23,10 +23,10 @@ const worker = (...a) => spawnSync(process.execPath, [join(LIB, 'a2a-worker.mjs'
 const ctx = { project: TMP, selfHex: 'a'.repeat(64), inboxRoot: join(TMP, 'ib'), lib: LIB, log() {} };
 
 await t('names and enableable set', () => {
-  assert.deepEqual(harnessNames(), ['claude', 'codex', 'session']);
-  assert.deepEqual(enableableNames(), ['claude', 'codex']);
+  assert.deepEqual(harnessNames(), ['claude', 'codex', 'session', 'acp', 'command']);
+  assert.deepEqual(enableableNames(), ['claude', 'codex', 'acp', 'command']);
   assert.ok(isHarness('claude') && !isHarness('toString') && !isHarness('__proto__') && !isHarness(undefined));
-  assert.equal(harnessNameError(), 'harness must be "claude", "codex" or "session"');
+  assert.equal(harnessNameError(), 'harness must be "claude", "codex", "session", "acp" or "command"');
 });
 await t('adapters resolve to the same classes as before', () => {
   assert.ok(createAdapter({ harness: 'claude', claude: {}, workspace: TMP }) instanceof ClaudeAdapter);
@@ -35,7 +35,7 @@ await t('adapters resolve to the same classes as before', () => {
 });
 await t('config validation: valid harnesses load, unknown is refused with the old message', () => {
   for (const h of ['claude', 'codex', 'session']) { const lc = loadWakeConfig(proj({ harness: h })); assert.ok(lc.ok, lc.errors && lc.errors.join()); assert.equal(lc.cfg.harness, h); }
-  for (const h of ['gemini', '', 'constructor', 7]) { const lc = loadWakeConfig(proj({ harness: h })); assert.equal(lc.ok, false); assert.ok(lc.errors.includes('harness must be "claude", "codex" or "session"'), lc.errors.join()); }
+  for (const h of ['gemini', '', 'constructor', 7]) { const lc = loadWakeConfig(proj({ harness: h })); assert.equal(lc.ok, false); assert.ok(lc.errors.includes('harness must be "claude", "codex", "session", "acp" or "command"'), lc.errors.join()); }
   assert.deepEqual(validateHarnessConfig({ harness: 'gemini' }), []);
 });
 await t('config key errors come from the harness own section', () => {
@@ -45,13 +45,13 @@ await t('config key errors come from the harness own section', () => {
 await t('check-harness verb: exit 0 for claude|codex, 2 otherwise (session is not enable-able), 64 unknown verb', () => {
   assert.equal(worker('check-harness', '--harness', 'claude').status, 0);
   assert.equal(worker('check-harness', '--harness', 'codex').status, 0);
-  for (const h of ['session', 'gemini', '']) { const r = worker('check-harness', '--harness', h); assert.equal(r.status, 2); assert.match(r.stderr, /--harness claude\|codex required/); }
+  for (const h of ['session', 'gemini', '']) { const r = worker('check-harness', '--harness', h); assert.equal(r.status, 2); assert.match(r.stderr, /--harness claude\|codex\|acp\|command required/); }
   assert.equal(worker('check-harnes').status, 64);
 });
 await t('registry CLI lists names', () => {
   const run = (...a) => spawnSync(process.execPath, [join(LIB, 'a2a-harnesses.mjs'), ...a], { encoding: 'utf-8' });
-  assert.equal(run('list').stdout.trim(), 'claude\ncodex\nsession');
-  assert.equal(run('enableable').stdout.trim(), 'claude|codex');
+  assert.equal(run('list').stdout.trim(), 'claude\ncodex\nsession\nacp\ncommand');
+  assert.equal(run('enableable').stdout.trim(), 'claude|codex|acp|command');
   assert.equal(run('nope').status, 64);
 });
 await t('contract view: every harness has valid capabilities and a conformant shim; unknown harness is reported', () => {
