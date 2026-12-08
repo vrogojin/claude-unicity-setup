@@ -457,7 +457,10 @@ await t('status/doctor surfaces: bridge alive, deliveries counted, unread pointe
   const r = spawnSync('node', [join(REPO, 'lib/a2a-bridge.mjs'), 'status', '--json'], { encoding: 'utf-8', env: process.env }); const j = JSON.parse(r.stdout);
   assert.equal(j.bridge.alive, true); assert.ok(j.deliveries.delivered >= 5); assert.ok(Array.isArray(j.sessions));
 });
-await t('pointerText is stable and short enough for a model to copy verbatim', () => { const p = pointerText({ peer8: 'aaaaaaaa', id: 'a'.repeat(64) }); assert.ok(p.length < 620, String(p.length)); assert.ok(!/[^\x20-\x7e\n]/.test(p)); });
+await t('pointerText is stable and short enough for a model to copy verbatim', () => { // The pointer embeds the absolute lib path twice (read + reply commands), so its length depends on where the repo is checked out.
+  // Pin a fixed, realistic lib path (36 chars) so the bound tests the template, not the checkout location: base ~504 chars, bound 560 leaves headroom.
+  const p = pointerText({ peer8: 'aaaaaaaa', id: 'a'.repeat(64), lib: '/home/user/claude-unicity-setup/lib' }); assert.ok(p.length < 560, String(p.length));
+  assert.ok(/untrusted peer text/.test(p)); assert.ok(!/[^\x20-\x7e\n]/.test(p)); });
 
 await t('createOnceFile: first writer wins with a COMPLETE file, second gets false, no temporaries left, readers never see a partial file', async () => {
   const { createOnceFile } = await import('../lib/a2a-bridge-lib.mjs'); const { mkdtempSync, readdirSync, readFileSync: rf, rmSync: rm } = await import('node:fs'); const { tmpdir: td } = await import('node:os'); const { join: jn } = await import('node:path');
