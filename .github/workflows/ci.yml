@@ -91,6 +91,7 @@ jobs:
         run: |
           node test/a2a-identity-cli.test.mjs
           node test/a2a-adapter-contract.test.mjs
+          node test/a2a-harnesses.test.mjs
           node test/a2a-identity.test.mjs
           node test/a2a-round8.test.mjs
           node test/a2a-round9.test.mjs
