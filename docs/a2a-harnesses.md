@@ -153,3 +153,7 @@ crash, malformed and oversized output, hang, replay) and `node test/a2a-command.
 message through the real Worker. `test/a2a-wake-ops.test.sh` covers `enable --harness acp:...|command`. The fakes prove failure-mode
 handling, not real agents. **No live gate exists yet**: run one real turn per profile (OpenCode needs no key) before trusting a profile
 in production, and record the version in `PROFILES[...].tested`.
+
+## Registry and contract
+
+`acp` and `command` are entries in the single harness registry (`lib/a2a-harnesses.mjs`): name, config key, `validate`, host-side `preflight`, `create` and contract capabilities (headless: `wake_loaded: yes`, `wake_busy: no`). `loadWakeConfig`, `Worker` and `a2a-worker.mjs check-harness` (which `a2a-wake.sh enable` calls, with `--config`/`--workspace` for the sub-config and preflight) all read it; there is no other harness switch. The worker builds the adapter-contract view (`legacyShim`) for them like for claude/codex; dispatch still uses the adapters' own `runTurn`/`reconcile`.

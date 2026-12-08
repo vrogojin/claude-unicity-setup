@@ -71,8 +71,9 @@ jobs:
             test/sif-guard-limits.test.sh test/sif-guard-transport.test.sh \
             test/setup-idempotency.test.sh \
             test/a2a-daemon-lifecycle.test.sh \
-            test/team-coordination.test.sh \
-            test/onboarding-ticket.test.sh; do
+            test/team-coordination.test.sh test/windows-hooks.test.sh test/rc-emit-hardening.test.sh \
+            test/onboarding-ticket.test.sh \
+            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
@@ -89,6 +90,39 @@ jobs:
           node test/a2a-bridge.test.mjs
           node test/a2a-bridge-races.test.mjs
 
+      - name: "A2A identities + adapter contract (hermetic - real keys, private mini-relay, fake harnesses)"
+        run: |
+          node test/a2a-identity-cli.test.mjs
+          node test/a2a-adapter-contract.test.mjs
+          node test/a2a-harnesses.test.mjs
+          node test/a2a-bugfixes.test.mjs
+          node test/codemap-fresh.test.mjs
+          node lib/size-lint.mjs
+          node test/a2a-identity.test.mjs
+          node test/a2a-round8.test.mjs
+          node test/a2a-round9.test.mjs
+          node test/a2a-round10.test.mjs
+          node test/a2a-round11.test.mjs
+          node test/a2a-round12.test.mjs
+          node test/a2a-round13.test.mjs
+          node test/a2a-round17.test.mjs
+          node test/a2a-round18.test.mjs
+          node test/a2a-round19.test.mjs
+          node test/a2a-round20.test.mjs
+          node test/a2a-round21.test.mjs
+          node test/a2a-round22.test.mjs
+          node test/a2a-round23.test.mjs
+          node test/a2a-round24.test.mjs
+          node test/a2a-round25.test.mjs
+          node test/a2a-round26.test.mjs
+          node test/a2a-round27.test.mjs
+          node test/a2a-round28.test.mjs
+          node test/a2a-round29.test.mjs
+          node test/a2a-round30.test.mjs
+          node test/a2a-round31.test.mjs
+          node test/a2a-round32.test.mjs
+          node test/a2a-round33.test.mjs
+
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |
           rc=0
@@ -96,7 +130,8 @@ jobs:
                    test/a2a-thread-service.test.mjs test/a2a-thread-cli.test.mjs test/a2a-thread-worker.test.mjs \
                    test/a2a-thread-prompt.test.mjs test/a2a-inbox-lock.test.mjs \
                    test/a2a-thread-races.test.mjs test/a2a-core-races.test.mjs test/a2a-daemon-races.test.mjs \
-                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs test/a2a-scale.test.mjs; do
+                   test/nostr-event-verify.test.mjs test/a2a-spool-retention.test.mjs test/a2a-sustained-rate.test.mjs test/a2a-thread-snapshot.test.mjs test/a2a-outbound-guard.test.mjs test/a2a-thread-guard.test.mjs test/a2a-worker-drain.test.mjs test/a2a-scale.test.mjs \
+                   test/a2a-share-crypto.test.mjs test/a2a-share-manifest.test.mjs test/a2a-share-ssrf.test.mjs test/a2a-share-backends.test.mjs test/a2a-share-fetch.test.mjs test/a2a-share-cli.test.mjs test/a2a-share-kubo-real.test.mjs test/a2a-relay-ack.test.mjs; do
             echo "== $t =="
             if [ ! -f "$t" ]; then echo "  MISSING $t"; rc=1; continue; fi
             if node "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
