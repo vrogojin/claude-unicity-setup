@@ -24,7 +24,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
   try { rmSync(socket, { force: true }); } catch {}
   const T = new Map(); for (const [id, o] of Object.entries(threads)) T.set(id, { id, status: o.status || 'idle', ephemeral: !!o.ephemeral, queue: [], turns: [], seen: new Set() });
   const calls = []; const forbidden = []; const clientAnswers = []; const conns = new Set(); let loaded = null;
-  const api = { calls, forbidden, clientAnswers, socket, threads: T, version, setLoaded: (l) => { loaded = l; }, listError: null };
+  const api = { calls, forbidden, clientAnswers, socket, threads: T, version, setLoaded: (l) => { loaded = l; }, listError: null, dropAddResponse: false, deleteMode: null };
   const loadedList = () => loaded || [...T.keys()];
   const startNext = (th) => {
     if (th.status !== 'idle' || !th.queue.length) return;
@@ -55,14 +55,15 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
     if (!c.experimental) return err(-32600, 'experimental API not enabled');
     if (m.method === 'thread/queue/add') {
       if (th.ephemeral) return err(-32600, 'ephemeral threads cannot queue');
-      if (addError) return err(-32000, addError);
+      if (addError) return err(-32000, addError);   // definite rejection
       if (rejectDuplicateCuid && th.seen.has(p.clientUserMessageId)) return err(-32600, 'duplicate clientUserMessageId');
       th.seen.add(p.clientUserMessageId);
       const q = { id: randomUUID(), input: p.input, clientUserMessageId: p.clientUserMessageId }; th.queue.push(q);
+      if (api.dropAddResponse) { c.sock.destroy(); return; }   // accepted, but the response is lost
       ok({ queuedSubmission: q }); if (autoStart) setTimeout(() => startNext(th), startDelayMs); return;
     }
     if (m.method === 'thread/queue/list') { if (api.listError) return err(-32000, api.listError); return ok({ data: th.queue, nextCursor: null }); }
-    if (m.method === 'thread/queue/delete') { const i = th.queue.findIndex((q) => q.id === p.queuedSubmissionId); if (i >= 0) th.queue.splice(i, 1); return ok({ deleted: i >= 0 }); }
+    if (m.method === 'thread/queue/delete') { if (api.deleteMode === 'error') return err(-32000, 'delete failed'); if (api.deleteMode === 'false') return ok({ deleted: false }); const i = th.queue.findIndex((q) => q.id === p.queuedSubmissionId); if (i >= 0) th.queue.splice(i, 1); return ok({ deleted: i >= 0 }); }
   }
 
   const server = net.createServer((sock) => {
