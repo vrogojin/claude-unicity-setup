@@ -9,3 +9,10 @@ node_modules/
 .claude/agent/
 
 /node_modules
+
+# Dot waker kit: state dirs hold whsec_ secrets and the MCP path token; runtime keys must never be committed.
+dot-waker-state/
+dot-kit-state/
+runtime-key
+*.runtime.key
+runtime.key

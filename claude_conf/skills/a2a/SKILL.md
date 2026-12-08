@@ -203,6 +203,8 @@ bash "$A2A" verify --peer <npub>     # full path (needs the peer's daemon / `a2a
 `verify` names the exact culprit on failure — identity, helper path, sdk/node_modules, relay
 reachability, or send vs. receive leg.
 
+**Optional managed Dot waker** (Secure MCP Tunnel + MCP Events; experimental, never required by the core): skill `/a2a-dot`, guide `docs/a2a-dot-waker.md`.
+
 ## Safety (unchanged — a2a.sh invents no new trust)
 
 - **Default-deny + capability-gated** everywhere: every inbound verb clears the registry
