@@ -71,7 +71,7 @@ jobs:
             test/sif-guard-limits.test.sh test/sif-guard-transport.test.sh \
             test/setup-idempotency.test.sh \
             test/a2a-daemon-lifecycle.test.sh \
-            test/team-coordination.test.sh \
+            test/team-coordination.test.sh test/windows-hooks.test.sh \
             test/onboarding-ticket.test.sh \
             test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
             echo "== $t =="

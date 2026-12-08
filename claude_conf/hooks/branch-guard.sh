@@ -12,6 +12,11 @@
 INPUT=$(cat)
 FILE=$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // .tool_input.path // empty' 2>/dev/null)
 
+# On Windows (Git Bash) the path arrives backslash-spelled. `dirname` then returns "." and
+# the worktree lookup below inspects the wrong repository, so the guard reads "allowed" for
+# every file. Normalize once here (bash 3.2-safe pattern substitution).
+FILE=${FILE//\\//}
+
 # Branch of the worktree containing $1 (walk up to an existing dir first, since
 # a Write target may not exist yet). Empty if the path is not inside a git repo.
 branch_of() {
