@@ -220,6 +220,43 @@ console.log('\n── crash between dispatch and completion: reconcile, never bl
   await t('a `leased` orphan (never reached the harness) is simply re-queued', () => assert.equal(state(D.P, 4), 'replied'));
 }
 
+console.log('\n── rebind between crash and recovery: reconcile against the ORIGINAL session ──');
+{
+  const OLD = '11111111-1111-4111-8111-111111111111';
+  const mkR = (n, { execSession = true } = {}) => { const P = mkProject(); P.ctl({});
+    const bf = join(P.project, '.claude/agent/binding.json');
+    writeFileSync(bf, JSON.stringify({ id: SELF, state: 'active', epoch: 1, native_ref: 'native-A', adapter: 'claude-headless' }));
+    const id = queue(P, n, env(`rb${n}`, 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+    if (execSession) P.ib.update(id, (r) => { r.execSession = { harness: 'claude', sessionId: OLD, created: true }; return r; });
+    mkdirSync(join(P.base, 'store'), { recursive: true }); writeFileSync(join(P.base, 'store', OLD), '1');
+    // the turn COMPLETED in the old session (history shows it), then: crash, rebind to another native session, harness session invalidated
+    const dir = join(P.projectsDir, P.ws.replace(/[^A-Za-z0-9]/g, '-')); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${OLD}.jsonl`), [{ type: 'user', message: { content: `[a2a-msg:${hex(n).slice(0, 16)}] hi` } }, { type: 'assistant', uuid: 't1', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'DONE-IN-OLD' }] } }].map((l) => JSON.stringify(l)).join('\n'));
+    writeFileSync(bf, JSON.stringify({ id: SELF, state: 'active', epoch: 2, native_ref: 'native-B', adapter: 'claude-headless' }));
+    P.ib.sessionPut('a2a-test', { invalidated: new Date().toISOString(), reason: 'binding_rebound' });
+    return { P, id }; };
+  const A = mkR(1); await run(A.P);
+  await t('turn completed in the OLD session, crash, rebind: recovery uses the old session — answer recovered, NOT requeued/replayed', () => {
+    assert.equal(A.P.invokes(), 0); assert.equal(state(A.P, 1), 'replied');
+    assert.equal(JSON.parse(A.P.sent().find((x) => JSON.parse(x.body).kind === 'a2a.reply').body).text, 'DONE-IN-OLD');
+  });
+  const B = mkR(2, { execSession: false }); await run(B.P);
+  await t('legacy record (no execSession) after a session replacement => ambiguous, never absent->requeue', () => { assert.equal(B.P.invokes(), 0); assert.equal(state(B.P, 2), 'ambiguous'); });
+  // review round 4: the replacement marker is durable until recover() has resolved EVERY affected record
+  const C = mkR(3, { execSession: false });
+  { const lc = loadWakeConfig(C.P.project); const w1 = new Worker({ project: C.P.project, cfg: lc.cfg, log: () => {} });
+    w1.recover = async () => { throw new Error('simulated crash between session replacement and recovery'); };
+    await assert.rejects(w1.start(), /simulated crash/); w1.stop(); }
+  await t('crash between session replacement and recovery: the replacement marker is still durable in the session record', () => {
+    const cur = C.P.ib.sessionGet('a2a-test'); assert.ok(cur.sessionId && !cur.invalidated, 'the new session was stored'); assert.ok(cur.replaced && cur.replaced.reason, 'replaced marker survives the crash');
+  });
+  await run(C.P);
+  await t('...restart: a record WITHOUT execSession stays ambiguous (never requeued against the new empty session); marker cleared after recovery', () => {
+    assert.equal(C.P.invokes(), 0); assert.equal(state(C.P, 3), 'ambiguous');
+    assert.ok(!C.P.ib.sessionGet('a2a-test').replaced, 'cleared only after recover() resolved every record');
+  });
+}
+
 console.log('\n── review findings: regression tests ──');
 {
   // absence of evidence is not proof of absence
@@ -543,6 +580,82 @@ await t('pump: a hold that came back unchanged (a live sender owns the record) s
   assert.ok(!stages.includes('review'), `no sticky review stamp (${stages.join(',')})`);
   const r = P.ib.outboxGet(oid); assert.equal(r.state, 'sending'); assert.equal(r.claimToken, live.claimToken);
 });
+
+console.log('\n-- review round 5: binding re-check after dispatch persistence, unowned sessions, malformed replaced marker --');
+{
+  const BID = 'c'.repeat(64);
+  const bindFile = (P) => join(P.project, '.claude/agent/binding.json');
+  const setBinding = (P, o) => writeFileSync(bindFile(P), JSON.stringify({ id: BID, state: 'active', epoch: 1, native_ref: 'native-A', adapter: 'claude-headless', ...o }));
+  await t('R5-A: a revoke that lands INSIDE the dispatch persistence (record-lock wait) never reaches the harness; the record returns to queued WITHOUT counting a dispatch attempt', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('ra1', 'hi'));
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start();
+    const orig = w.ib.update.bind(w.ib); let revoked = false;
+    w.ib.update = (rid, fn, o) => { const r = orig(rid, fn, o); if (!revoked && r && r.attempts && r.attempts.dispatch === 1 && r.execSession) { revoked = true; setBinding(P, { state: 'revoked', epoch: 2 }); } return r; };   // revoke inside the wait
+    await w.drain(); w.ib.update = orig;
+    assert.ok(revoked, 'the revoke was injected inside the dispatch update'); assert.equal(P.invokes(), 0, 'the harness never saw the message');
+    const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0, 'a refused dispatch is not an attempt'); assert.ok(!r.execSession && !r.claim && !r.stages.dispatched, 'rolled back to its prior pending state');
+    setBinding(P, { state: 'active', epoch: 3 }); P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; });
+    await w.drain(); await w.pump(); w.stop();
+    assert.equal(P.invokes(), 1, 'dispatched exactly once after the binding is active again'); assert.equal(P.ib.get(id).attempts.dispatch, 1);
+  });
+  await t('R6-a: a revoke that lands in the processing-receipt persistence (emit + status write) never reaches the harness; attempt not counted', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r6a', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    const orig = w.emit.bind(w); let revoked = false; w.emit = (...a) => { const r = orig(...a); if (a[1] === 'receipt' && a[2] === 'processing') { revoked = true; setBinding(P, { state: 'revoked', epoch: 2 }); } return r; };
+    await w.drain(); w.emit = orig; assert.ok(revoked, 'revoke injected after the receipt persisted'); assert.equal(P.invokes(), 0, 'the harness never saw the message');
+    const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0); w.stop();
+  });
+  for (const harness of ['claude', 'codex']) {
+    await t(`R6-1 (${harness}): a revoke landing INSIDE runTurn before the irreversible call is stopped by the adapter's own guard(): not sent, rolled back, attempt not counted`, async () => {
+      const P = mkProject({ harness }); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r61', 'hi'));
+      const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+      const real = w.adapter.runTurn.bind(w.adapter); let entered = false;
+      w.adapter.runTurn = (a) => { entered = true; setBinding(P, { state: 'revoked', epoch: 2 }); return real(a); };   // the worker's own pre-checks all passed; the revoke lands now
+      await w.drain(); w.adapter.runTurn = real;
+      assert.ok(entered, 'runTurn was entered (the worker pre-checks were already past)'); assert.equal(P.invokes(), 0, 'nothing reached the harness');
+      const r = P.ib.get(id); assert.equal(r.state, 'queued'); assert.equal(r.attempts.dispatch || 0, 0, 'no attempt counted'); assert.ok(r.events.some((e) => /binding_held_at_harness/.test(e.reason || '')), 'rolled back by the adapter-held path');
+      setBinding(P, { state: 'active', epoch: 3 }); P.ib.update(id, (x) => { delete x.nextAttemptAt; return x; }); await w.drain(); await w.pump(); w.stop();
+      assert.equal(P.invokes(), 1, 'runs exactly once after the binding is active again');
+    });
+  }
+  await t('R6-1: a holder whose claim was taken over while it was between its checks and the harness call sends nothing', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r61c', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    const real = w.adapter.runTurn.bind(w.adapter); w.adapter.runTurn = (a) => { P.ib.update(id, (x) => { x.claim = { ...(x.claim || {}), token: 'someone-else' }; return x; }); return real(a); };
+    await w.drain(); w.adapter.runTurn = real; assert.equal(P.invokes(), 0, 'the stale holder did not start the turn'); w.stop();
+  });
+  await t('R11-3: the worker treats `held` + ambiguous:true (delivery already published) as UNRESOLVED: no rollback, no budget restore, reconcile first (unverifiable => ambiguous; proven absent => requeue with the budget restored)', async () => {
+    const P = mkProject(); P.ctl({}); setBinding(P, {}); const id = queue(P, 1, env('r113', 'hi'));
+    const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); await w.start();
+    let reconciled = 0; w.adapter.runTurn = async () => ({ status: 'held', ambiguous: true, error: 'late' }); w.adapter.reconcile = async () => { reconciled++; return { found: false, verified: false }; };
+    await w.drain(); const r = P.ib.get(id); assert.ok(reconciled >= 1, 'reconcile ran first'); assert.equal(r.state, 'ambiguous', `state ${r.state}`); assert.equal(r.attempts.dispatch, 1, 'the dispatch attempt is NOT restored while the outcome is unproven'); w.stop();
+    const P2 = mkProject(); P2.ctl({}); setBinding(P2, {}); const id2 = queue(P2, 1, env('r113b', 'hi'));
+    const w2 = new Worker({ project: P2.project, cfg: loadWakeConfig(P2.project).cfg, log: () => {} }); await w2.start();
+    w2.adapter.runTurn = async () => ({ status: 'held', ambiguous: true, error: 'late' }); w2.adapter.reconcile = async () => ({ found: false, verified: true });
+    await w2.drain(); const r2 = P2.ib.get(id2); assert.equal(r2.state, 'queued'); assert.equal(r2.attempts.dispatch || 0, 0, 'proven absent: now the budget is restored'); w2.stop();
+  });
+  await t('R5-B: a harness-session record WITHOUT the `bound` stamp is never resumed by an owned binding (fresh session + durable replacement marker); a legacy root still resumes it', async () => {
+    const OLD = '33333333-3333-4333-8333-333333333333';
+    const P = mkProject(); P.ctl({}); setBinding(P, { native_ref: 'native-B', epoch: 2 }); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // A's conversation, never stamped
+    const id = queue(P, 1, env('rb1', 'hi')); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');   // an orphan with no execSession
+    const lc = loadWakeConfig(P.project); const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); let captured = null; w.recover = async function () { captured = this.replacedMark; return false; };
+    await w.start(); w.stop();
+    const cur = P.ib.sessionGet('a2a-test'); assert.notEqual(cur.sessionId, OLD, 'A\'s conversation is not resumed'); assert.equal(cur.bound.native_ref, 'native-B'); assert.equal(captured && captured.reason, 'harness_session_unbound_unknown'); assert.ok(cur.replaced, 'marker durable in the same write');
+    const L = mkProject(); L.ctl({}); L.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true });   // legacy root: no binding.json
+    const wl = new Worker({ project: L.project, cfg: loadWakeConfig(L.project).cfg, log: () => {} }); await wl.start(); wl.stop();
+    assert.equal(L.ib.sessionGet('a2a-test').sessionId, OLD, 'legacy root: resumed as before');
+    const M = mkProject(); M.ctl({}); setBinding(M, { native_ref: 'native-B', epoch: 2 }); M.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: OLD, created: true, bound: 'garbage' });
+    const wm = new Worker({ project: M.project, cfg: loadWakeConfig(M.project).cfg, log: () => {} }); await wm.start(); wm.stop(); assert.notEqual(M.ib.sessionGet('a2a-test').sessionId, OLD, 'a malformed bound stamp is not an ownership proof');
+  });
+  await t('R5-F: ANY `replaced` value (even malformed) is an outstanding marker: never stripped silently', async () => {
+    for (const bad of ['garbage', 7, [], null, { at: 5 }]) {
+      const P = mkProject(); P.ctl({}); setBinding(P, {}); P.ib.sessionPut('a2a-test', { harness: 'claude', sessionId: '44444444-4444-4444-8444-444444444444', created: true, bound: { id: BID, native_ref: 'native-A' }, replaced: bad });
+      const w = new Worker({ project: P.project, cfg: loadWakeConfig(P.project).cfg, log: () => {} }); let captured; w.recover = async function () { captured = this.replacedMark; return false; };
+      await w.start(); w.stop();
+      assert.ok(captured && typeof captured === 'object', `marker kept for ${JSON.stringify(bad)}`); assert.ok(P.ib.sessionGet('a2a-test').replaced, 'and re-stamped durably');
+    }
+  });
+}
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
