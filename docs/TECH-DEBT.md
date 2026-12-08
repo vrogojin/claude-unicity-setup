@@ -33,7 +33,7 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - Duplicated primitives: several atomic-write, create-once, fsync-dir and JSON-read helpers exist across modules. Consolidate them into one module.
 - Harness registry: harnesses (claude, codex, session) are wired by hand in the worker. A registry would let adapters declare themselves.
 - Adapter-contract wiring: `lib/a2a-adapter-contract.mjs` checks the contract in tests only. Wire it into adapter loading.
-- A generated CODEMAP plus a ratcheting size lint: generate `AGENTS.md`'s module map from the source, and fail CI when a file grows past its recorded size.
+- A generated CODEMAP plus a freshness (staleness) test and a ratcheting size lint: generate `AGENTS.md`'s module map from the source, fail CI when the generated map is stale, and fail CI when a file grows past its recorded size.
 - Round-test consolidation: `test/a2a-round*.test.mjs` are review-round snapshots. Fold them into subsystem test files (debris, prune, window, identity) without losing coverage.
 - Behaviour bugs found by the structure audit, each to be fixed in its own step and never folded into a refactor: (B1) thread-service `atomicWrite` has no fsync and a fixed temporary name; (B2) inbox `pidAlive(0)` returns true; (B3) inbox `npubToHex` lacks the padding check; (B4) `a2a-share.mjs` main detection is not realpath-based (it silently does nothing under a symlinked TMPDIR); (B5) `team_enqueue_event` has no create-once fallback (classify-inbound retries forever on filesystems without hard links); (B6) a personal home path is hard-coded in a deployed hook (`onboard-teammate.sh`).
 

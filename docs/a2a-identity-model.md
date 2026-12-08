@@ -171,7 +171,7 @@ handler does not stamp `peer_receipt` yet; both are one-line `ib.stage(id, name)
   `wss://nostr-relay.testnet.unicity.network`, N (default 2, max 5) messages A to B plus one B to A; checks exactly-once receipt and no cross-delivery; deletes everything.
 Not covered by the hermetic tests: a real interactive Claude session registered under a profile (`--register`) and the real courier path (use `test/a2a-bridge-live.mjs` with a profile state root).
 
-Review history: the sections below record, per review round, the invariants that round established. Per-round change lists are in `CHANGELOG.md` and git history; rounds 12-15 (the answer-request queue) were removed from this document together with the queue in round 16 (see CHANGELOG). The current rules are in "Usage", "Review round 16" through "Review round 28" and "Threat model and known residuals".
+Review history: the sections below record, per review round, the invariants that round established. Per-round change lists are in `CHANGELOG.md` and git history; rounds 12-15 (the answer-request queue) were removed from this document together with the queue in round 16 (see CHANGELOG). Rounds 3-11 and 16-28 are CURRENT (they hold rules still in force, e.g. the `guard()` contract and the fence/lock order); rounds 12-15 were removed. Two round-12 rules now live only in code: a resumed wait gets only the REMAINING answer-window budget (`lib/a2a-worker.mjs`, resume path), and a failed save during resume ends `ambiguous` after 6 tries. See also "Threat model and known residuals".
 
 ## Review round 3 (implemented)
 
