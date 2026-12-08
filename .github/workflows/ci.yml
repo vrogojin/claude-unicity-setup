@@ -71,7 +71,7 @@ jobs:
             test/sif-guard-limits.test.sh test/sif-guard-transport.test.sh \
             test/setup-idempotency.test.sh \
             test/a2a-daemon-lifecycle.test.sh \
-            test/team-coordination.test.sh \
+            test/team-coordination.test.sh test/windows-hooks.test.sh test/rc-emit-hardening.test.sh \
             test/onboarding-ticket.test.sh \
             test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
             echo "== $t =="
@@ -86,6 +86,39 @@ jobs:
         run: |
           node test/a2a-bridge.test.mjs
           node test/a2a-bridge-races.test.mjs
+
+      - name: "A2A identities + adapter contract (hermetic - real keys, private mini-relay, fake harnesses)"
+        run: |
+          node test/a2a-identity-cli.test.mjs
+          node test/a2a-adapter-contract.test.mjs
+          node test/a2a-harnesses.test.mjs
+          node test/a2a-bugfixes.test.mjs
+          node test/codemap-fresh.test.mjs
+          node lib/size-lint.mjs
+          node test/a2a-identity.test.mjs
+          node test/a2a-round8.test.mjs
+          node test/a2a-round9.test.mjs
+          node test/a2a-round10.test.mjs
+          node test/a2a-round11.test.mjs
+          node test/a2a-round12.test.mjs
+          node test/a2a-round13.test.mjs
+          node test/a2a-round17.test.mjs
+          node test/a2a-round18.test.mjs
+          node test/a2a-round19.test.mjs
+          node test/a2a-round20.test.mjs
+          node test/a2a-round21.test.mjs
+          node test/a2a-round22.test.mjs
+          node test/a2a-round23.test.mjs
+          node test/a2a-round24.test.mjs
+          node test/a2a-round25.test.mjs
+          node test/a2a-round26.test.mjs
+          node test/a2a-round27.test.mjs
+          node test/a2a-round28.test.mjs
+          node test/a2a-round29.test.mjs
+          node test/a2a-round30.test.mjs
+          node test/a2a-round31.test.mjs
+          node test/a2a-round32.test.mjs
+          node test/a2a-round33.test.mjs
 
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |

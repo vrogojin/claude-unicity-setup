@@ -408,6 +408,8 @@ a2a.sh — one turnkey entry point for every A2A operation. All resolution is ba
   a2a daemon {status|start|stop|restart}   session-managed message daemon
   a2a wake-allow <peer-name|64-hex> [--no-restart]   let one more authorized peer wake this agent (edits a2a-wake.json, restarts the worker)
 
+  a2a identity {create|attach|fork|show|list|release|revoke|root} [...]   per-session Unicity IDs (docs/a2a-identity-model.md)
+
   # one-time invite tickets (mutual auto-authorization)
   a2a issue [--caps c,c] [--ttl 15m] [--bind NPUB] [--name L] [--v1]
   a2a redeem <ut2_…|--file PATH> [--relay URL] [--yes] [--timeout N]
@@ -440,6 +442,7 @@ _a2a_cli() {
     verify)        a2a_verify "$@";;
     daemon)        a2a_daemon "$@";;
     wake-allow)    bash "$A2A_HOOK_DIR/a2a-wake.sh" allow-peer "$@";;   # let one more authorized peer wake this agent (+ worker restart)
+    identity)      bash "$A2A_HOOK_DIR/a2a-identity.sh" "$@";;   # per-session identity profiles: create|attach|fork|show|list|release|revoke|root
     issue)         a2a_issue "$@";;
     redeem)        a2a_redeem "$@";;
     revoke)        a2a_revoke "$@";;
