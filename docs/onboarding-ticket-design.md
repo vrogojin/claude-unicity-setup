@@ -523,7 +523,7 @@ Everything below either narrows that window or bounds the damage.
 - Single-use with **atomic flock-serialized consumption** (§4.1): a thief and the intended
   peer cannot both win; the loser's deny (`already-redeemed`, naming no one) plus the
   issuer's ledger (`redeemedBy` hex) make a hijack immediately visible.
-- Short default TTL (24h) and `ticket.sh revoke <tid>` for known leaks.
+- Short default TTL (15m) and `ticket.sh revoke <tid>` for known leaks.
 - `--bind <npub>` closes the bearer window entirely when the peer's npub is already known
   (checked against the transport-authenticated sender hex — unspoofable) — at the cost of
   one extra out-of-band datum; recommend it for high-value caps.
