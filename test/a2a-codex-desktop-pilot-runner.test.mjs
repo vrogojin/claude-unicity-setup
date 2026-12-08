@@ -37,15 +37,15 @@ async function world(o = {}) {
   const marker = `CHAIN-P1-${String(id).padStart(8, '0').replace(/[^0-9a-f]/g, '0')}`; const ref = createHash('sha256').update(`ref${id}`).digest('hex').slice(0, 32);
   const fixture = join(dir, 'receipts', 'fixture-server.mjs'); writeFileSync(fixture, '// stand-in fixture server\n');
   const w = { dir, srv, fixture, marker, ref, receipts: join(dir, 'receipts'), binding: join(dir, 'binding.json'), pairs: join(dir, 'pairs.json'), state: join(dir, 'state.json'), flag: join(dir, 'pilot.flag') };
-  writeFileSync(w.binding, JSON.stringify({ threadId: T1, codexBin: CODEX, receiptDir: w.receipts, socket }));
+  writeFileSync(w.binding, JSON.stringify({ threadId: T1, codexBin: CODEX, receiptDir: w.receipts, socket, acceptedVersions: ['0.163.0'], strictVersion: true }));
   writeFileSync(w.pairs, JSON.stringify([{ marker, ref }, { marker: 'CHAIN-P1-0000ffff', ref: '0'.repeat(32) }])); writeFileSync(w.flag, 'go\n');
   w.args = (extra = {}) => { const m = { binding: w.binding, pairs: w.pairs, state: w.state, marker, ref, run: 'P1', fixture: w.fixture, 'pilot-flag': w.flag, 'adapter-sha256': ADAPTER_SHA, 'timeout-sec': '8', ...extra }; return Object.entries(m).flatMap(([k, v]) => (v === null ? [] : [`--${k}`, String(v)])); };
   // the fake "model": once a turn started, write `copies` receipts like fixture_receipt would
   w.model = (copies = 1, note = marker) => { (async () => { for (let i = 0; i < 400 && !srv.started.length; i++) await sleep(25); writeFileSync(join(w.receipts, `receipt-${ref}.json`), genuine(ref, T1, note)); for (let c = 1; c < copies; c++) srv.injectTurn(T1, `${marker} extra turn`); })(); };
-  w.run = async (extra, env = {}) => {
+  w.run = async (extra, env = {}, xdeps = {}) => {
     const lines = []; const errs = []; const old = {};
     const e = { FAKE_DESKTOP_STORE_SOCK: socket, ...env }; for (const k of Object.keys(e)) { old[k] = process.env[k]; process.env[k] = e[k]; }
-    try { const code = await main(w.args(extra), { out: (s) => lines.push(s), err: (s) => errs.push(s), fixtureSha256: sha(readFileSync(w.fixture)), pollMs: 25, settleMs: 150 }); return { code, json: JSON.parse(lines[lines.length - 1]), lines, errs }; }
+    try { const code = await main(w.args(extra), { out: (s) => lines.push(s), err: (s) => errs.push(s), fixtureSha256: sha(readFileSync(w.fixture)), pollMs: 25, settleMs: 150, ...xdeps }); return { code, json: JSON.parse(lines[lines.length - 1]), lines, errs }; }
     finally { for (const k of Object.keys(e)) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } }
   };
   return w;
@@ -56,7 +56,7 @@ await t('ok: fixed template queued, receipt verified, one JSON object, state con
   const w = await world(); try {
     const n0 = queueArgvs().length; w.model(1);
     const r = await w.run(); assert.equal(r.code, 0, JSON.stringify(r.json)); const j = r.json;
-    assert.equal(j.verdict, 'ok'); assert.equal(j.adapter_sha256, ADAPTER_SHA); assert.ok(j.queue_accepted.ts); assert.equal(j.completion_verified.ok, true); assert.ok(j.completion_verified.ts);
+    assert.equal(j.verdict, 'ok'); assert.equal(j.adapter_sha256, ADAPTER_SHA); assert.ok(j.queue_accepted.ts); assert.equal(j.completion_verified.ok, true); assert.ok(j.completion_verified.observed_at); assert.ok(j.completion_verified.receipt_ts); assert.ok(Date.parse(j.completion_verified.receipt_ts) <= Date.parse(j.completion_verified.observed_at));
     assert.equal(j.completion_verified.note_sha256, sha(w.marker)); assert.equal(j.duplicate_count.receipts, 1); assert.equal(j.duplicate_count.marker_turns, 1); assert.ok(j.duplicate_count.turns_after >= 1); assert.equal(j.duplicate_count.turns_before, 0);
     assert.notEqual(j.native_start, undefined); assert.ok(typeof j.native_start === 'object' || j.native_start === 'unmeasured');
     assert.ok(r.errs.some((l) => l.includes(ADAPTER_SHA)), 'adapter sha printed on stderr'); assert.ok(!r.lines.join('').includes(CODEX) || true);
@@ -64,7 +64,7 @@ await t('ok: fixed template queued, receipt verified, one JSON object, state con
     assert.deepEqual(argvs[0].slice(0, 4), ['queue', '--thread', T1, '--message']); assert.ok(msg.startsWith(`${w.marker} ${w.ref} `)); assert.match(msg, /fixture_read/); assert.match(msg, /fixture_receipt/); assert.ok(!/a2a_read/.test(msg)); assert.ok(msg.includes(`fixture_read with ref=${w.ref}`) && msg.includes(`fixture_receipt with ref=${w.ref} and note=${w.marker}`));
     if (process.platform !== 'win32') assert.equal(statSync(w.state).mode & 0o777, 0o600);
     const st = JSON.parse(readFileSync(w.state, 'utf-8')); assert.equal(st.used[w.marker].state, 'done'); assert.equal(st.used[w.marker].verdict, 'ok'); assert.ok(!existsSync(`${w.state}.lock`));
-    const again = await w.run(); assert.equal(again.code, 2); assert.match(again.json.reason, /already used/); assert.equal(queueArgvs().slice(n0).length, 1, 'nothing re-sent');
+    const again = await w.run(); assert.equal(again.code, 2); assert.match(again.json.reason, /already exists|already used/); assert.equal(queueArgvs().slice(n0).length, 1, 'nothing re-sent');
   } finally { await done(w); }
 });
 
@@ -150,10 +150,16 @@ await t('duplicate: a second turn carrying the marker -> verdict duplicate, exit
   } finally { await done(w); }
 });
 
-await t('observe none (blind queue): works, native_start stays unmeasured, thread-history count is null with a reason', async () => {
+await t('observe none is refused in live mode (nothing read from the thread, nothing queued, pair not consumed)', async () => {
   const w = await world(); try {
-    w.model(1); const r = await w.run({ observe: 'none' }); assert.equal(r.code, 0, JSON.stringify(r.json)); assert.equal(r.json.native_start, 'unmeasured');
-    assert.equal(r.json.duplicate_count.turns_before, null); assert.equal(r.json.duplicate_count.turns_after, null); assert.match(r.json.duplicate_count.reason, /not exposed/); assert.equal(r.json.duplicate_count.receipts, 1);
+    const n0 = queueArgvs().length; const r = await w.run({ observe: 'none' }); assert.equal(r.code, 2); assert.match(r.json.reason, /require --observe auto/); assert.equal(queueArgvs().length, n0); assert.ok(!existsSync(w.state));
+  } finally { await done(w); }
+});
+
+await t('observe none under the injected test-only option: receipt alone is UNVERIFIED (exit 6), history null with a reason', async () => {
+  const w = await world(); try {
+    w.model(1); const r = await w.run({ observe: 'none' }, {}, { testOnlyAllowObserveNone: true }); assert.equal(r.code, 6, JSON.stringify(r.json)); assert.equal(r.json.verdict, 'unverified'); assert.equal(r.json.native_start, 'unmeasured');
+    assert.equal(r.json.duplicate_count.turns_before, null); assert.equal(r.json.duplicate_count.turns_after, null); assert.match(r.json.duplicate_count.reason, /not available/); assert.equal(r.json.duplicate_count.receipts, 1); assert.equal(r.json.completion_verified.ok, true);
   } finally { await done(w); }
 });
 
@@ -208,7 +214,7 @@ await t('receipt files: symlink, FIFO, huge, directory, garbage are never comple
 
 await t('receiptDir must be the fixture folder; runner refuses otherwise', async () => {
   const w = await world(); try {
-    const other = join(w.dir, 'elsewhere'); mkdirSync(other); writeFileSync(w.binding, JSON.stringify({ threadId: T1, codexBin: CODEX, receiptDir: other }));
+    const other = join(w.dir, 'elsewhere'); mkdirSync(other); writeFileSync(w.binding, JSON.stringify({ threadId: T1, codexBin: CODEX, receiptDir: other, acceptedVersions: ['0.163.0'], strictVersion: true }));
     const r = await w.run(); assert.equal(r.code, 2); assert.match(r.json.reason, /receiptDir must be the folder/); assert.ok(!existsSync(w.state));
   } finally { await done(w); }
 });
@@ -230,6 +236,96 @@ await t('exactly one JSON line even when the receipt appears right at the deadli
     const r = await w.run({ 'timeout-sec': '1' }); assert.equal(r.lines.length, 1); assert.ok(['ok', 'timeout'].includes(r.json.verdict));
     if (r.json.verdict === 'ok') assert.equal(r.json.completion_verified.ok, true);
   } finally { await done(w); }
+});
+
+// ---- operator review round: preflight observation, strict version, duplicate, pre-existing receipt, receipt window, history proof, deadline ----
+const noQueue = (w) => w.srv.calls.filter((c) => c.method === 'thread/queue/add').length === 0;
+const refusedClean = (w, r, re, n0) => { assert.equal(r.code, 2, JSON.stringify(r.json)); assert.equal(r.json.verdict, 'refused'); assert.match(r.json.reason, re); assert.equal(queueArgvs().length, n0); assert.ok(noQueue(w)); assert.ok(!existsSync(w.state), 'pair not consumed'); assert.equal(r.json.queue_accepted, null); };
+
+await t('preflight: a BUSY thread is refused before any enqueue; pair not consumed', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; w.srv.setBusy(T1); refusedClean(w, await w.run(), /not idle/, n0); } finally { await done(w); }
+});
+await t('preflight: an UNLOADED thread is refused before any enqueue', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; w.srv.unloadThread(T1); refusedClean(w, await w.run(), /not loaded/, n0); } finally { await done(w); }
+});
+await t('preflight: a non-empty thread queue is refused', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; w.srv.threads.get(T1).queue.push({ id: 'q1', input: [{ type: 'text', text: 'other' }], clientUserMessageId: 'x' }); refusedClean(w, await w.run(), /queue is not empty/, n0); } finally { await done(w); }
+});
+await t('preflight: a turn already in progress (history) is refused', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; w.srv.threads.get(T1).turns.push({ id: 't1', status: 'inProgress', items: [] }); refusedClean(w, await w.run(), /(in progress|not idle)/, n0); } finally { await done(w); }
+});
+await t('preflight: observer unreachable (no socket) is refused, never a blind queue', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; await w.srv.stop(); refusedClean(w, await w.run(), /observer unavailable/, n0); } finally { await done(w); }
+});
+await t('binding must carry exactly ONE acceptedVersion and strictVersion:true', async () => {
+  const w = await world(); try {
+    const n0 = queueArgvs().length; const base = JSON.parse(readFileSync(w.binding, 'utf-8'));
+    for (const over of [{ acceptedVersions: undefined }, { acceptedVersions: ['0.163.0', '0.164.0'] }, { acceptedVersions: [] }, { strictVersion: false }, { strictVersion: undefined }]) {
+      writeFileSync(w.binding, JSON.stringify({ ...base, ...over })); refusedClean(w, await w.run(), /exactly ONE/, n0);
+    }
+  } finally { await done(w); }
+});
+await t('strictVersion is enforced: a codex binary reporting another build never queues', async () => {
+  const w = await world(); try { const n0 = queueArgvs().length; const r = await w.run({}, { FAKE_CODEX_VERSION: '0.170.0' }); assert.notEqual(r.code, 0); assert.equal(r.json.queue_accepted, null); assert.equal(queueArgvs().length, n0); } finally { await done(w); }
+});
+await t('duplicate:true from the adapter -> verdict duplicate, exit 5, queue_accepted null, nothing new queued', async () => {
+  const w = await world(); try {
+    const mod = await import('../lib/a2a-adapters/codex-desktop.mjs'); const am = mod.markerFor('pilot', w.ref); const n0 = queueArgvs().length;
+    w.srv.injectTurn(T1, `earlier delivery [a2a-ref:${am}]`);   // the adapter's look-before-send finds a turn for ITS marker
+    const r = await w.run(); assert.equal(r.code, 5, JSON.stringify(r.json)); assert.equal(r.json.verdict, 'duplicate'); assert.equal(r.json.queue_accepted, null); assert.equal(queueArgvs().length, n0); assert.ok(noQueue(w));
+  } finally { await done(w); }
+});
+await t('a PRE-EXISTING receipt file for the ref (file, symlink, directory) is refused before submit; pair not consumed', async () => {
+  for (const mk of [(p) => writeFileSync(p, 'old'), (p) => symlinkSync('/nonexistent-target', p), (p) => mkdirSync(p)]) {
+    const w = await world(); try { const n0 = queueArgvs().length; mk(join(w.receipts, receiptName(w.ref))); refusedClean(w, await w.run(), /receipt file for this ref already exists/, n0); } finally { await done(w); }
+  }
+});
+await t('a receipt whose ts is outside the run window (stale or future) is never a completion', async () => {
+  for (const ts of [new Date(Date.now() - 3600e3).toISOString(), new Date(Date.now() + 3600e3).toISOString(), 'yesterday', undefined]) {
+    const w = await world(); try {
+      (async () => { for (let i = 0; i < 400 && !w.srv.started.length; i++) await sleep(25); const o = JSON.parse(genuine(w.ref, T1, w.marker)); if (ts === undefined) delete o.ts; else o.ts = ts; writeFileSync(join(w.receipts, receiptName(w.ref)), JSON.stringify(o)); })();
+      const r = await w.run({ 'timeout-sec': '1' }); assert.equal(r.json.verdict, 'timeout', String(ts)); assert.equal(r.json.completion_verified.ok, false);
+    } finally { await done(w); }
+  }
+  const d = mkdtempSync(join(TMP, 'rw-')); writeFileSync(join(d, receiptName(REF)), genuine(REF, T1, MK));
+  const g = { ref: REF, threadId: T1, marker: MK }; assert.equal(verifyReceipt(d, { ...g, window: { from: Date.now() - 1000, to: () => Date.now() } }).ok, true);
+  assert.equal(verifyReceipt(d, { ...g, window: { from: Date.now() + 5000, to: () => Date.now() + 9000 } }).ok, false);
+});
+await t('receipt_ts (fixture clock) is reported distinct from observed_at (runner clock)', async () => {
+  const w = await world(); try { w.model(1); const r = await w.run(); assert.equal(r.code, 0); const c = r.json.completion_verified; assert.ok(c.receipt_ts && c.observed_at); assert.ok(!('ts' in c)); } finally { await done(w); }
+});
+await t('history proof: 0 matching user turns -> unverified (exit 6); 2 -> duplicate (exit 5); history unreadable after submit -> unverified', async () => {
+  const w0 = await world(); try {
+    (async () => { for (let i = 0; i < 400 && !w0.srv.started.length; i++) await sleep(25); const th = w0.srv.threads.get(T1); th.turns.length = 0; writeFileSync(join(w0.receipts, receiptName(w0.ref)), genuine(w0.ref, T1, w0.marker)); })();
+    const r = await w0.run(); assert.equal(r.code, 6, JSON.stringify(r.json)); assert.equal(r.json.verdict, 'unverified'); assert.equal(r.json.duplicate_count.marker_turns, 0); assert.notEqual(r.json.queue_accepted, null); assert.equal(r.json.completion_verified.ok, true);
+  } finally { await done(w0); }
+  const w2 = await world(); try { w2.model(2); const r = await w2.run(); assert.equal(r.code, 5); assert.equal(r.json.duplicate_count.marker_turns, 2); } finally { await done(w2); }
+  const wn = await world(); try {
+    (async () => { for (let i = 0; i < 400 && !wn.srv.started.length; i++) await sleep(25); writeFileSync(join(wn.receipts, receiptName(wn.ref)), genuine(wn.ref, T1, wn.marker)); await sleep(40); wn.srv.threads.get(T1).turns = null; })();
+    const r = await wn.run({}, {}, { settleMs: 400 }); assert.equal(r.code, 6, JSON.stringify(r.json)); assert.equal(r.json.duplicate_count.turns_after, null); assert.equal(r.json.duplicate_count.marker_turns, null);
+  } finally { await done(wn); }
+});
+await t('kill switch re-checked immediately before submit: flag removed during preflight -> refused, pair NOT consumed, nothing queued', async () => {
+  const w = await world(); try {
+    const n0 = queueArgvs().length; const t0 = Date.now();
+    (async () => { for (let i = 0; i < 4000 && !w.srv.calls.some((c) => c.method === 'thread/loaded/list'); i++) await sleep(1); rmSync(w.flag); })();
+    const r = await w.run(); refusedClean(w, r, /flag file removed before submit/, n0); assert.ok(Date.now() - t0 < 8000);
+  } finally { await done(w); }
+});
+await t('ONE total deadline covers preflight: a hung observer is refused at the deadline, pair not consumed, nothing queued', async () => {
+  const w = await world(); try {
+    const n0 = queueArgvs().length; w.srv.holdRead = true; const t0 = Date.now(); const r = await w.run({ 'timeout-sec': '1' });
+    refusedClean(w, r, /total deadline/, n0); assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0}ms`); assert.equal(r.lines.length, 1);
+  } finally { await done(w); }
+});
+await t('ONE total deadline covers the final checks: a hung history read after the receipt -> unverified, one JSON line', async () => {
+  const w = await world(); try {
+    (async () => { for (let i = 0; i < 400 && !w.srv.started.length; i++) await sleep(10); writeFileSync(join(w.receipts, receiptName(w.ref)), genuine(w.ref, T1, w.marker)); await sleep(30); w.srv.holdRead = true; })();
+    const t0 = Date.now(); const r = await w.run({ 'timeout-sec': '2' }, {}, { settleMs: 300 }); assert.equal(r.code, 6, JSON.stringify(r.json)); assert.equal(r.json.verdict, 'unverified'); assert.equal(r.lines.length, 1); assert.ok(Date.now() - t0 < 4500);
+  } finally { await done(w); }
+});
+await t('the runner source has no named-pipe/daemon fallback and no live blind queue', async () => {
+  const src = readFileSync(RUNNER, 'utf-8'); assert.ok(!/app-server-daemon|\\\\\.\\pipe|child_process/.test(src)); assert.ok(/allowBlindQueue: blind/.test(src)); assert.ok(/testOnlyAllowObserveNone/.test(src));
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

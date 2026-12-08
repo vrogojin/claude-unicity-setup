@@ -1,5 +1,5 @@
-464beb2ed55451de47b6913ad1d9931cdd68b97cb979ecff56d2414fe424efed  docs/kits/codex-desktop-pilot/pilot-runner.mjs
-5ee0be3b6aecde36ec4fb82eae324da03407a6c808d51c7ed4aef1a18bd537f2  docs/kits/codex-desktop-pilot/README.md
+42829b6fdeefc0eb38e64a34d974942c03681296a9703cf39255bbaf40475b3c  docs/kits/codex-desktop-pilot/pilot-runner.mjs
+0e044032ae44264c6c113fca8906bf5dea66a7e53aa6a8c77e496bc389897a50  docs/kits/codex-desktop-pilot/README.md
 98ed75b90fde15ab8d417cf7f544503caec03413edc8a31d850cee73348e6356  lib/a2a-adapters/codex-desktop.mjs
 ad075acec1bbf5abc672f2d5b158a4a5000e7a8a71bb9a480e7482eb1ee26885  lib/a2a-ws.mjs
 dd74d5ad8985953926d6fb22ececda7641e53d3e5cc8036bf696cd7c54f4a080  lib/a2a-codex-lib.mjs

@@ -66,6 +66,7 @@ export async function startFakeAppServer({ socket, version = '0.163.0', threads 
     if (!ALLOWED.has(m.method)) { forbidden.push({ method: m.method, params: m.params }); return err(-32601, `method not allowed in this test: ${m.method}`); }
     const p = m.params || {};
     if (m.method === 'initialize') { c.experimental = !!p.capabilities?.experimentalApi; return ok({ userAgent: `fake/${version} (Linux; x86_64) fake (${p.clientInfo?.name}; ${p.clientInfo?.version})`, codexHome: '/fake', platformFamily: 'unix', platformOs: 'linux' }); }
+    if (api.holdRead && (m.method === 'thread/loaded/list' || m.method === 'thread/read')) return;   // hung observer (tests)
     if (m.method === 'thread/loaded/list') {
       const all = c.embedded ? [] : loadedList(); if (!loadedPageSize) return ok({ data: all, nextCursor: null });
       const from = Number(p.cursor || 0); const next = from + loadedPageSize < all.length ? String(from + loadedPageSize) : null; return ok({ data: all.slice(from, from + loadedPageSize), nextCursor: next });

@@ -1,6 +1,6 @@
 // pilot-runner.mjs - ONE gated, noninteractive Codex Desktop pilot run (P1, idle thread only). Docs: README.md next to this file.
 // Never reads stdin, never touches the network, never parses peer text. Uses lib/a2a-adapters/codex-desktop.mjs (bundled-cli) for every thread action.
-// Exit codes: 0 ok | 2 refused | 3 timeout | 4 ambiguous | 5 duplicate.
+// Exit codes: 0 ok | 2 refused | 3 timeout | 4 ambiguous | 5 duplicate | 6 unverified (no supported thread-history proof of exactly one turn).
 import { readFileSync, existsSync, statSync, lstatSync, fstatSync, readSync, realpathSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, constants as FS } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join, dirname, resolve, basename } from 'node:path';
@@ -13,7 +13,7 @@ const sha = (b) => createHash('sha256').update(b).digest('hex');
 const fileSha = (p) => sha(readFileSync(p));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toISOString();
-const CODES = { ok: 0, refused: 2, timeout: 3, ambiguous: 4, duplicate: 5 };
+const CODES = { ok: 0, refused: 2, timeout: 3, ambiguous: 4, duplicate: 5, unverified: 6 };
 
 function parseArgs(argv) {
   const o = {};
@@ -69,14 +69,21 @@ export function readSmallRegular(path) {
   } catch { return null; } finally { if (fd !== null) { try { closeSync(fd); } catch { /* closing only */ } } }
 }
 // -> {ok, file, noteSha, reason} ; ok only when every field of the genuine fixture receipt matches this run
-export function verifyReceipt(dir, { ref, threadId, marker }) {
+export function verifyReceipt(dir, { ref, threadId, marker, window }) {
   const file = receiptName(ref); const text = readSmallRegular(join(dir, file));
   if (text === null) return { ok: false, file, reason: 'absent' };
   let r; try { r = JSON.parse(text); } catch { return { ok: false, file, reason: 'not JSON' }; }
   if (!r || typeof r !== 'object' || Array.isArray(r)) return { ok: false, file, reason: 'bad shape' };
   const mh = sha(marker);
   const checks = [r.fixture === 'mcp-minimal-fixture', r.v === 1, r.ref === ref, r.thread_seen === threadId, typeof r.note_sha256 === 'string' && r.note_sha256.toLowerCase() === mh, r.note === marker];
-  return checks.every(Boolean) ? { ok: true, file, noteSha: mh } : { ok: false, file, reason: 'fields do not match this run' };
+  if (!checks.every(Boolean)) return { ok: false, file, reason: 'fields do not match this run' };
+  let receiptTs = null;
+  if (window) {   // the fixture's own timestamp must fall inside [run start, now]: a receipt left from an earlier run (or dated in the future) is no completion
+    const ms = typeof r.ts === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(r.ts) ? Date.parse(r.ts) : NaN;
+    if (!Number.isFinite(ms) || ms < window.from || ms > window.to()) return { ok: false, file, reason: 'receipt ts outside the run window' };
+    receiptTs = new Date(ms).toISOString();
+  }
+  return { ok: true, file, noteSha: mh, receiptTs };
 }
 const samePath = (x, y) => { try { const a = realpathSync(x), b = realpathSync(y); return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b; } catch { return false; } };
 
@@ -85,71 +92,111 @@ export async function main(argv, deps = {}) {
   const log = deps.err || ((s) => process.stderr.write(s + '\n'));
   let emitted = null;
   const finish = (verdict, reason) => { if (emitted !== null) return emitted; emitted = CODES[verdict]; out.verdict = verdict; out.reason = reason || null; (deps.out || ((s) => process.stdout.write(s + '\n')))(JSON.stringify(out)); log(`pilot ${out.pilot} ${verdict}${reason ? `: ${reason}` : ''}`); return emitted; };
-  let lock = null; let adapter = null; let consumed = false;
+  let lock = null; let adapter = null; let consumed = false; let guard = null;
+  const runStart = Date.now();   // the receipt window opens here
   try {
     const a = parseArgs(argv);
     out.marker = a.marker; out.ref = a.ref;
-    // 1. the fixture pointer: first check of all
-    if (!existsSync(a.fixture) || fileSha(a.fixture) !== (deps.fixtureSha256 || FIXTURE_SHA256)) return finish('refused', 'fixture file sha256 mismatch');
-    // 2. the adapter pin (printed, then compared)
-    const adapterPath = deps.adapterPath || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'lib', 'a2a-adapters', 'codex-desktop.mjs');
-    out.adapter_sha256 = fileSha(adapterPath); log(`adapter ${adapterPath} sha256 ${out.adapter_sha256}`);
-    if (out.adapter_sha256 !== a['adapter-sha256'].toLowerCase()) return finish('refused', 'adapter sha256 differs from --adapter-sha256');
-    // 3. kill switch, binding, pre-issued pair, state
-    if (!existsSync(a['pilot-flag'])) return finish('refused', 'kill switch: pilot flag file absent (verify only, nothing submitted)');
-    const b = readJson(a.binding, 'binding');
-    if (!UUID_RE.test(String(b.threadId)) || !isAbsolute(String(b.codexBin)) || !isAbsolute(String(b.receiptDir))) return finish('refused', 'binding needs threadId (uuid), absolute codexBin and receiptDir');
-    if (!existsSync(b.codexBin) || !existsSync(b.receiptDir)) return finish('refused', 'binding codexBin or receiptDir does not exist');
-    if (!samePath(b.receiptDir, dirname(a.fixture))) return finish('refused', 'receiptDir must be the folder holding the fixture server file (the fixture only writes inside its own folder)');
-    const pairs = readJson(a.pairs, 'pairs file');
-    if (!Array.isArray(pairs) || !pairs.some((p) => p && p.marker === a.marker && p.ref === a.ref)) return finish('refused', 'marker/ref pair is not in the pre-issued file');
-    takeLock(`${a.state}.lock`); lock = `${a.state}.lock`;   // only a lock WE created is ever removed
-    const st = loadState(a.state);
-    if (st.used[a.marker] || Object.values(st.used).some((u) => u.ref === a.ref)) return finish('refused', 'pair already used (state file); a used pair is never re-sent');
-    // 4. adapter (bundled-cli); the queued text is the FIXED template, swapped in for the adapter's own pointer text at the one `queue` spawn
-    const mod = await import(pathToFileURL(adapterPath).href);
-    const TEMPLATE = (m) => `${a.marker} ${a.ref} [a2a-ref:${m}]\nFixed pilot instruction: call the MCP tool fixture_read with ref=${a.ref}, then call the MCP tool fixture_receipt with ref=${a.ref} and note=${a.marker} exactly. Do nothing else.`;
-    class Pilot extends mod.CodexDesktopAdapter {
-      runCli(args, o) {
-        if (args[0] === 'queue') { const m = /\[a2a-ref:([0-9a-f]{24})\]/.exec(String(args[4])); if (!m || args.length !== 5) throw new Error('unexpected queue argv'); args = ['queue', '--thread', args[2], '--message', TEMPLATE(m[1])]; }
-        return super.runCli(args, o);
+    // ONE total deadline for everything below (preflight, submit, wait, settle, final checks). Nothing is consumed or sent once it has passed.
+    const deadline = runStart + a.timeoutSec * 1000; let submitting = false;
+    const guardP = new Promise((res) => { guard = setTimeout(() => res(
+      submitting ? finish('ambiguous', 'deadline during submit (no retry; pair stays consumed)')
+        : !consumed ? finish('refused', 'total deadline passed before submission (preflight); nothing sent, pair not consumed')
+          : out.completion_verified.ok ? finish('unverified', 'total deadline passed during the final checks (receipt seen, thread history not confirmed)')
+            : finish('timeout', 'overall deadline')), Math.max(1, deadline - Date.now())); guard.unref?.(); });
+    const work = async () => {
+      // 0. live runs observe the thread: `--observe none` exists only under an injected test-only option
+      if (a.observe !== 'auto' && deps.testOnlyAllowObserveNone !== true) return finish('refused', 'live runs require --observe auto (blind queueing is not allowed)');
+      // 1. the fixture pointer: first check of all
+      if (!existsSync(a.fixture) || fileSha(a.fixture) !== (deps.fixtureSha256 || FIXTURE_SHA256)) return finish('refused', 'fixture file sha256 mismatch');
+      // 2. the adapter pin (printed, then compared)
+      const adapterPath = deps.adapterPath || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'lib', 'a2a-adapters', 'codex-desktop.mjs');
+      out.adapter_sha256 = fileSha(adapterPath); log(`adapter ${adapterPath} sha256 ${out.adapter_sha256}`);
+      if (out.adapter_sha256 !== a['adapter-sha256'].toLowerCase()) return finish('refused', 'adapter sha256 differs from --adapter-sha256');
+      // 3. kill switch, binding, pre-issued pair, state
+      if (!existsSync(a['pilot-flag'])) return finish('refused', 'kill switch: pilot flag file absent (verify only, nothing submitted)');
+      const b = readJson(a.binding, 'binding');
+      if (!UUID_RE.test(String(b.threadId)) || !isAbsolute(String(b.codexBin)) || !isAbsolute(String(b.receiptDir))) return finish('refused', 'binding needs threadId (uuid), absolute codexBin and receiptDir');
+      if (!Array.isArray(b.acceptedVersions) || b.acceptedVersions.length !== 1 || typeof b.acceptedVersions[0] !== 'string' || b.strictVersion !== true) return finish('refused', 'binding needs acceptedVersions with exactly ONE verified build and strictVersion:true');
+      if (!existsSync(b.codexBin) || !existsSync(b.receiptDir)) return finish('refused', 'binding codexBin or receiptDir does not exist');
+      if (!samePath(b.receiptDir, dirname(a.fixture))) return finish('refused', 'receiptDir must be the folder holding the fixture server file (the fixture only writes inside its own folder)');
+      const receiptPath = join(b.receiptDir, receiptName(a.ref));
+      const preExisting = () => { try { lstatSync(receiptPath); return true; } catch (e) { return !(e && e.code === 'ENOENT'); } };   // anything at that name (file, symlink, dir) or an unreadable state refuses
+      if (preExisting()) return finish('refused', 'a receipt file for this ref already exists (nothing submitted, pair not consumed)');
+      const pairs = readJson(a.pairs, 'pairs file');
+      if (!Array.isArray(pairs) || !pairs.some((p) => p && p.marker === a.marker && p.ref === a.ref)) return finish('refused', 'marker/ref pair is not in the pre-issued file');
+      takeLock(`${a.state}.lock`); lock = `${a.state}.lock`;   // only a lock WE created is ever removed
+      const st = loadState(a.state);
+      if (st.used[a.marker] || Object.values(st.used).some((u) => u.ref === a.ref)) return finish('refused', 'pair already used (state file); a used pair is never re-sent');
+      // 4. adapter (bundled-cli); the queued text is the FIXED template, swapped in for the adapter's own pointer text at the one `queue` spawn
+      const mod = await import(pathToFileURL(adapterPath).href);
+      const TEMPLATE = (m) => `${a.marker} ${a.ref} [a2a-ref:${m}]\nFixed pilot instruction: call the MCP tool fixture_read with ref=${a.ref}, then call the MCP tool fixture_receipt with ref=${a.ref} and note=${a.marker} exactly. Do nothing else.`;
+      class Pilot extends mod.CodexDesktopAdapter {
+        runCli(args, o) {
+          if (args[0] === 'queue') { const m = /\[a2a-ref:([0-9a-f]{24})\]/.exec(String(args[4])); if (!m || args.length !== 5) throw new Error('unexpected queue argv'); args = ['queue', '--thread', args[2], '--message', TEMPLATE(m[1])]; }
+          return super.runCli(args, o);
+        }
       }
-    }
-    const cfg = { transport: 'bundled-cli', codexBin: b.codexBin, observe: a.observe, allowBlindQueue: a.observe === 'none', bindings: { pilot: b.threadId }, stateDir: `${a.state}.adapter`, maxQueued: 1, requestTimeoutMs: 8000, cliTimeoutMs: 30000, ...(b.acceptedVersions ? { acceptedVersions: b.acceptedVersions } : {}), ...(b.socket ? { socket: b.socket } : {}) };
-    adapter = new Pilot(cfg, deps.ctx || {});
-    const ce = adapter.configErrors(); if (ce.length) return finish('refused', `adapter config: ${ce[0].slice(0, 120)}`);
-    const turnsOf = async (marker) => { try { return await adapter.withRpc(async (rpc) => { const t = (await rpc.request('thread/read', { threadId: b.threadId, includeTurns: true }))?.thread?.turns || []; return { n: t.length, withMarker: t.filter((x) => JSON.stringify(x).includes(marker)).length }; }); } catch { return null; } };
-    const before = a.observe === 'auto' ? await turnsOf(a.marker) : null;
-    // 5. consume the pair BEFORE anything is sent: from here on it can never be sent again, whatever happens
-    writeAtomic(a.state, JSON.stringify({ used: { ...st.used, [a.marker]: { ref: a.ref, at: now(), state: 'consumed' } } })); consumed = true;
-    const deadline = Date.now() + a.timeoutSec * 1000; let submitting = true; let guard = null;
-    const body = (async () => {
+      const blind = a.observe === 'none';   // reachable only under the injected test-only option
+      const cfg = { transport: 'bundled-cli', codexBin: b.codexBin, observe: a.observe, allowBlindQueue: blind, bindings: { pilot: b.threadId }, stateDir: `${a.state}.adapter`, maxQueued: 1, requestTimeoutMs: 8000, cliTimeoutMs: 30000, acceptedVersions: b.acceptedVersions, strictVersion: true, ...(b.socket ? { socket: b.socket } : {}) };
+      adapter = new Pilot(cfg, deps.ctx || {});
+      const ce = adapter.configErrors(); if (ce.length) return finish('refused', `adapter config: ${ce[0].slice(0, 120)}`);
+      // 5. preflight: the exact scratch thread must be LOADED and IDLE with nothing queued and no turn in progress (adapter observer: thread/loaded/list, thread/read, thread/queue/list)
+      const tid = b.threadId.toLowerCase();
+      const userTurns = (turns, marker) => turns.filter((t) => (t.items || []).some((it) => it && it.type === 'userMessage' && JSON.stringify(it).includes(marker))).length;
+      const history = async () => { try { return await adapter.withRpc(async (rpc) => { const t = (await rpc.request('thread/read', { threadId: b.threadId, includeTurns: true }))?.thread?.turns; if (!Array.isArray(t)) return null; return { n: t.length, withMarker: userTurns(t, a.marker) }; }); } catch { return null; } };
+      let before = null;
+      if (!blind) {
+        let pre;
+        try { pre = await adapter.withRpc(async (rpc) => { const s = await mod.threadState(rpc, tid); const q = s.exists ? await mod.listQueue(rpc, tid) : []; const turns = s.exists ? (await rpc.request('thread/read', { threadId: b.threadId, includeTurns: true }))?.thread?.turns : null; return { s, q, turns }; }); }
+        catch (e) { return finish('refused', `preflight: observer unavailable (${String((e && e.message) || e).slice(0, 100)}); nothing sent, pair not consumed`); }
+        const { s, q, turns } = pre;
+        if (!s.exists) return finish('refused', 'preflight: thread not found');
+        if (!s.loaded) return finish('refused', 'preflight: thread is not loaded; nothing sent, pair not consumed');
+        if (s.status !== 'idle' || s.busy) return finish('refused', `preflight: thread is not idle (${String(s.status).slice(0, 30)}); nothing sent, pair not consumed`);
+        if (q.length) return finish('refused', 'preflight: the thread queue is not empty; nothing sent, pair not consumed');
+        if (!Array.isArray(turns)) return finish('refused', 'preflight: thread history not exposed by the observer; nothing sent, pair not consumed');
+        if (turns.some((t) => mod.turnStatus(t) === 'running')) return finish('refused', 'preflight: a turn is in progress; nothing sent, pair not consumed');
+        const wm = userTurns(turns, a.marker); if (wm) return finish('refused', 'preflight: a turn already carries this marker; nothing sent, pair not consumed');
+        before = { n: turns.length, withMarker: wm };
+      }
+      // 6. last gates immediately before submission: deadline, flag, receipt name; then consume the pair BEFORE anything is sent
+      if (emitted !== null) return emitted;
+      if (Date.now() >= deadline) return finish('refused', 'total deadline passed before submission; nothing sent, pair not consumed');
+      if (!existsSync(a['pilot-flag'])) return finish('refused', 'kill switch: pilot flag file removed before submit (nothing sent, pair not consumed)');
+      if (preExisting()) return finish('refused', 'a receipt file for this ref appeared before submit (nothing sent, pair not consumed)');
+      writeAtomic(a.state, JSON.stringify({ used: { ...st.used, [a.marker]: { ref: a.ref, at: now(), state: 'consumed' } } })); consumed = true; submitting = true;
       const r = await adapter.submit({ identity: 'pilot', delivery_ref: a.ref, prompt_ref: a.ref });
       submitting = false;
       if (!r.accepted) return r.ambiguous ? finish('ambiguous', `submit ambiguous: ${String(r.error).slice(0, 160)} (no retry; pair stays consumed)`) : finish('refused', `submit refused: ${String(r.error).slice(0, 160)}`);
+      if (r.duplicate === true) return finish('duplicate', 'the adapter adopted an existing queued item or turn for this marker; no new queue acceptance (pair stays consumed)');
       out.queue_accepted = { ts: now() };
-      const poll = deps.pollMs || 500; const want = { ref: a.ref, threadId: b.threadId, marker: a.marker }; let ok = null;
-      for (;;) {   // one deadline, checked after the last look: a receipt present at the deadline is a success
+      const poll = deps.pollMs || 500; const settle = deps.settleMs ?? 3000;
+      const want = { ref: a.ref, threadId: b.threadId, marker: a.marker, window: { from: runStart, to: () => Date.now() } }; let ok = null;
+      const pollEnd = Math.max(Date.now(), deadline - settle);   // the settle and the final checks are inside the same total deadline
+      for (;;) {   // one deadline, checked after the last look
         if (a.observe === 'auto' && out.native_start === 'unmeasured') { try { const s = await adapter.status({ queue_receipt: r.queue_receipt }); if (s && s.native_turn_ref) out.native_start = { observed_at: now(), source: 'adapter observer' }; } catch { /* observation is optional */ } }
         const v = verifyReceipt(b.receiptDir, want); if (v.ok) { ok = v; break; }
-        if (Date.now() >= deadline) break;
-        await sleep(Math.min(poll, Math.max(1, deadline - Date.now())));
+        if (Date.now() >= pollEnd) break;
+        await sleep(Math.min(poll, Math.max(1, pollEnd - Date.now())));
       }
       if (!ok) return finish('timeout', 'no verified completion receipt before the deadline');
-      clearTimeout(guard);   // verified: the bounded settle below is never raced by the deadline guard
-      out.completion_verified = { ok: true, ts: now(), receipt: ok.file, thread_match: true, ref_match: true, note_sha256: ok.noteSha };
-      await sleep(deps.settleMs ?? 3000);   // let a duplicate turn show itself
-      const rs = verifyReceipt(b.receiptDir, want).ok ? 1 : 0; const after = a.observe === 'auto' ? await turnsOf(a.marker) : null;
-      out.duplicate_count = { receipts: rs, turns_before: before ? before.n : null, turns_after: after ? after.n : null, marker_turns: after ? after.withMarker : null, reason: before && after ? null : 'thread history not exposed (no observer)' };
-      return (rs !== 1 || (after && after.withMarker > 1)) ? finish('duplicate', 'receipt changed or more than one turn for this marker') : finish('ok');
-    })();
-    const guardP = new Promise((res) => { guard = setTimeout(() => res(submitting ? finish('ambiguous', 'deadline during submit (no retry; pair stays consumed)') : finish('timeout', 'overall deadline')), a.timeoutSec * 1000 + 2000); guard.unref?.(); });
-    const code = await Promise.race([body, guardP]); clearTimeout(guard);
-    try { const s2 = loadState(a.state); s2.used[a.marker] = { ...s2.used[a.marker], state: 'done', verdict: out.verdict, finished: now() }; writeAtomic(a.state, JSON.stringify(s2)); } catch { /* the 'consumed' record already blocks re-use */ }
+      out.completion_verified = { ok: true, receipt: ok.file, receipt_ts: ok.receiptTs, observed_at: now(), thread_match: true, ref_match: true, note_sha256: ok.noteSha };   // receipt_ts = the fixture's own clock; observed_at = when this runner saw it
+      await sleep(Math.max(0, Math.min(settle, deadline - Date.now())));   // let a duplicate turn show itself
+      const rs = verifyReceipt(b.receiptDir, want).ok ? 1 : 0; const after = blind ? null : await history();
+      out.duplicate_count = { receipts: rs, turns_before: before ? before.n : null, turns_after: after ? after.n : null, marker_turns: after ? after.withMarker : null, reason: before && after ? null : 'thread history not available (no supported observer)' };
+      if (rs !== 1 || (after && after.withMarker > 1)) return finish('duplicate', 'receipt changed or more than one turn for this marker');
+      if (!before || !after) return finish('unverified', 'receipt verified but thread history is not available: exactly-one-turn is not proven');
+      if (after.withMarker !== 1) return finish('unverified', `receipt verified but ${after.withMarker} user-message turns carry the marker in thread history (need exactly 1)`);
+      return finish('ok');
+    };
+    const code = await Promise.race([work(), guardP]); clearTimeout(guard);
+    if (consumed) { try { const s2 = loadState(a.state); s2.used[a.marker] = { ...s2.used[a.marker], state: 'done', verdict: out.verdict, finished: now() }; writeAtomic(a.state, JSON.stringify(s2)); } catch { /* the 'consumed' record already blocks re-use */ } }
     return code;
   } catch (e) {
     return finish(consumed ? 'ambiguous' : 'refused', String((e && e.message) || e).slice(0, 200));
   } finally {
+    if (guard) clearTimeout(guard);
     try { adapter && adapter.close(); } catch { /* closing only */ }
     if (lock) { try { unlinkSync(lock); } catch { /* lock already gone */ } }
   }
