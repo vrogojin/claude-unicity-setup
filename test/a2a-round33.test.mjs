@@ -73,4 +73,13 @@ await t('R33-4: `bash a2a-bridge.sh prune-gone` run from its own directory print
     const m2 = /continue with: (.*)$/m.exec(nl.stdout); assert.ok(m2, nl.stdout); assert.ok(m2[1].startsWith("bash $'/tmp/a\\nb/a2a-bridge.sh' prune-gone "), m2[1]);
   } finally { restore(); } });
 
+await t('R33-5: wrapper rejects unknown subcommand / stray args after stop; CDPATH cannot corrupt the path; inherited property names are unknown subcommands', () => {
+  const hooks = join(REPO, 'claude_conf/hooks'); const { d } = fresh('5'); try {
+    const env = { ...process.env, A2A_BRIDGE_DIR: d, TEAM_SPHERE_HELPER: join(LIB, 'sphere-helper.mjs'), CDPATH: REPO };
+    const u = spawnSync('bash', ['a2a-bridge.sh', '--bogus'], { cwd: hooks, encoding: 'utf-8', env, timeout: 30000 }); assert.equal(u.status, 1, u.stdout + u.stderr);
+    const s = spawnSync('bash', ['a2a-bridge.sh', 'stop', 'my-session'], { cwd: hooks, encoding: 'utf-8', env, timeout: 30000 }); assert.equal(s.status, 1, s.stdout + s.stderr);
+    const w = spawnSync('bash', ['./a2a-bridge.sh', 'prune-gone', '--limit', '1'], { cwd: hooks, encoding: 'utf-8', env, timeout: 30000 }); assert.doesNotMatch(w.stdout + w.stderr, /\$'/, w.stdout + w.stderr);
+    for (const c of ['constructor', 'toString', '__proto__']) { const r = node(d, [c]); assert.equal(r.status, 1, c + r.stdout + r.stderr); }
+  } finally { restore(); } });
+
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

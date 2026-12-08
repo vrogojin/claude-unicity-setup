@@ -16,7 +16,7 @@
 #         (default 5000; skips never count); --budget-sec: scan time budget (default 30); --after KEY: continue a stopped scan. `--older-than 0` = ALL AGES (removes the age floor; with --yes it warns on stderr; max 36500). Options are `--name value` or `--name=value`; the subcommand comes first; an unknown option/subcommand, a stray argument, a repeated option (register/unregister/status: allowed, the last value wins) or a missing value is a usage error (exit 1, nothing deleted).
 #         Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
 set -uo pipefail
-AB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"   # absolute (pwd), so A2A_BRIDGE_INVOKED_AS below is a runnable path even for `bash a2a-bridge.sh` without a slash
+AB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"   # absolute (pwd), so A2A_BRIDGE_INVOKED_AS below is a runnable path even for `bash a2a-bridge.sh` without a slash
 # round 30: `prune-gone` is dispatched BEFORE sourcing team-coord.sh -> state-dir.sh (which runs `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
 # The helper is resolved here without sourcing anything: $TEAM_SPHERE_HELPER, then transport.helper_path of the agent config, then in-place candidates.
 if [ "${1:-}" = "prune-gone" ]; then
@@ -47,8 +47,8 @@ case "${1:-}" in
   register)   shift; exec "${BR[@]}" register --project "$PROJECT" "$@" ;;
   unregister) shift; exec "${BR[@]}" unregister --project "$PROJECT" "$@" ;;
   status)     shift; exec "${BR[@]}" status "$@" ;;
-  start)      exec "${BR[@]}" start ;;
-  stop)       exec "${BR[@]}" stop ;;
+  start)      shift; exec "${BR[@]}" start "$@" ;;
+  stop)       shift; exec "${BR[@]}" stop "$@" ;;
   prune-gone) shift; exec "${BR[@]}" prune-gone "$@" ;;
   install-unit)
     have_systemd || { err "systemd --user is not available. Use: a2a-bridge.sh start (detached) or run '${BR[*]} run' under your own supervisor."; exit 1; }
@@ -63,5 +63,6 @@ case "${1:-}" in
   uninstall-unit)
     have_systemd && systemctl --user disable --now unicity-a2a-bridge.service >/dev/null 2>&1; rm -f "$UNIT"; have_systemd && systemctl --user daemon-reload
     echo "unit removed (registrations and queue untouched)" ;;
-  *) sed -n 2,16p "$0" ;;
+  ""|help|-h|--help) sed -n 2,16p "$0" ;;
+  *) err "unknown subcommand: $1"; sed -n 2,16p "$0" >&2; exit 1 ;;
 esac
