@@ -21,7 +21,22 @@ const eagerBackend = (policies) => ({
     stream.on('data', (d) => { got += d.length; if (got >= meta.size) resolve({ url: 'http://127.0.0.1:1/x', auth: policies.includes('credentialed') ? { type: 'bearer' } : undefined }); });
   }),
 });
+// an HTTP client that aborts the request body right after the server answered: the stream is destroyed before the Tap's flush ever runs
+const abortingBackend = (policies) => ({
+  name: 'aborting', policies,
+  upload: (stream, meta) => new Promise((resolve, reject) => {
+    let got = 0; stream.on('error', () => {});
+    stream.on('data', (d) => { got += d.length; if (got >= meta.size) { stream.destroy(); resolve({ url: 'http://127.0.0.1:1/x' }); } });
+    stream.on('close', () => setTimeout(() => reject(new Error('closed before the size was reached')), 50).unref());
+  }),
+});
 let n = 0;
+for (const policy of ['public']) {
+  for (let i = 0; i < 20; i++) {
+    const r = await uploadFile({ file, backend: abortingBackend(['public']), policy, maxBytes: 1 << 30 });
+    assert.equal(r.manifest.files[0].sha256, sha, `aborted body #${i}: the digest of all bytes that passed is used`); n++;
+  }
+}
 for (const policy of ['public', 'encrypted']) {
   for (let i = 0; i < 20; i++) {
     const r = await uploadFile({ file, backend: eagerBackend(['public', 'encrypted']), policy, maxBytes: 1 << 30 });

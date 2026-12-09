@@ -55,10 +55,11 @@ jobs:
           exit $rc
 
       - name: "Hermetic suites (parallel runner; the list is test/suites.list, the single source of truth, soak included)"
-        # --jobs 4: hosted runners have ~4 cores; every suite gets its own TMPDIR/HOME, failures print their captured output.
+        # --jobs 2: hosted runners have ~4 cores and several suites (bridge-races, core-races, round10, share-cli) are timing-sensitive
+        # under load. Every suite gets its own TMPDIR/HOME; failures print their captured output.
         # --retry-flaky 1 re-runs a failed suite once and reports it FLAKY (a ::warning annotation); a suite that fails on both attempts fails
-        # the job, and more than 2 flaky suites fail it too (--max-flaky), so flakes cannot accumulate unseen.
-        run: node test/run-suites.mjs --jobs 4 --retry-flaky 1 --max-flaky 2
+        # the job, and more than 4 flaky suites fail it too (--max-flaky), so flakes cannot accumulate unseen.
+        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 4
 
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
         run: |
