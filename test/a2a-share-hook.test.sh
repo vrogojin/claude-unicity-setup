@@ -24,11 +24,11 @@ chk "schema prints the JSON Schema"           '[ "$($S schema | jq -r .title)" =
 $S upload "$TMP/payload.bin" --backend local --policy encrypted > "$TMP/msg.md" 2> "$TMP/up.err"; UPRC=$?
 chk "encrypted local upload succeeds and prints a manifest" '[ $UPRC -eq 0 ] && grep -q "^\`\`\`a2a-attachments" "$TMP/msg.md"'
 KEY="$(sed -n '/^```a2a-attachments/,/^```$/p' "$TMP/msg.md" | sed '1d;$d' | jq -r '.files[0].enc.key')"
-chk "the key is in the message but not on stderr" '[ -n "$KEY" ] && grep -q "$KEY" "$TMP/msg.md" && ! grep -q "$KEY" "$TMP/up.err"'
+chk "the key is in the message but not on stderr" '[ -n "$KEY" ] && grep -q -- "$KEY" "$TMP/msg.md" && ! grep -q -- "$KEY" "$TMP/up.err"'
 chk "the stored object is ciphertext (file in the 0700 share dir, mode 0600)" '[ "$(ls "$TMP/store" | wc -l | tr -d " ")" = 1 ] && [ "$(stat -c %a "$TMP/store" 2>/dev/null || stat -f %Lp "$TMP/store")" = 700 ] && ! cmp -s "$TMP/store/"* "$TMP/payload.bin"'
 chk "backends uses the project config (local backend is healthy)" '[ "$($S backends | jq -r ".backends[] | select(.name==\"local\") | .ok")" = true ]'
 $S extract --file "$TMP/msg.md" > "$TMP/ex.json" 2>&1
-chk "extract lists the manifest and redacts the key" 'jq -e ".manifests[0].ok" "$TMP/ex.json" >/dev/null && ! grep -q "$KEY" "$TMP/ex.json"'
+chk "extract lists the manifest and redacts the key" 'jq -e ".manifests[0].ok" "$TMP/ex.json" >/dev/null && ! grep -q -- "$KEY" "$TMP/ex.json"'
 $S fetch --manifest-file "$TMP/msg.md" --out "$TMP/quarantine" > "$TMP/fetch.json" 2> "$TMP/fetch.err"; FRC=$?
 chk "fetch (file:// inside the share dir) decrypts, verifies, is 0600" '[ $FRC -eq 0 ] && cmp -s "$TMP/quarantine/payload.bin" "$TMP/payload.bin" && [ "$(stat -c %a "$TMP/quarantine/payload.bin" 2>/dev/null || stat -f %Lp "$TMP/quarantine/payload.bin")" = 600 ]'
 chk "verify accepts the right hash and rejects a wrong one" '$S verify "$TMP/quarantine/payload.bin" --sha256 "$SHA" >/dev/null && ! $S verify "$TMP/quarantine/payload.bin" --sha256 "$(printf "0%.0s" $(seq 1 64))" >/dev/null 2>&1'

@@ -447,7 +447,7 @@ await t('kit: a pointer that never starts is NOT retracted automatically; the ma
   } finally { await srv.stop(); }
 });
 
-// ---- round 3: stall detector scoping/false alarms, incremental reads, connection loss, kit gate and retract commands ----
+// ---- stall detector scoping/false alarms, incremental reads, connection loss, kit gate and retract commands ----
 await t('stall detector: no earlier activity => "no dispatch observed (unknown build behaviour)", never "paused"; timers are per thread (another binding cannot wipe them)', async () => {
   const srv = await server({ autoStart: true, threads: { [T1]: { status: 'idle', paused: true }, [T2]: { status: 'idle' } } });
   try {
@@ -648,7 +648,7 @@ await t('kit bundled-cli blind (loaded, no observation server): outcome is unkno
   } finally { await srv.stop(); }
 });
 
-// ---- review round: ambiguous records, versions, kit honesty, --codex validation, kill escalation ----
+// ---- ambiguous records, versions, kit honesty, --codex validation, kill escalation ----
 // NOTE: the receipt `{queuedSubmission:{...}}` that the fake `codex queue` prints is INVENTED for these tests; the real binary's receipt format is unverified.
 await t('FINDING 1 blind: after a non-zero exit the record is `ambiguous` and stays unresolved FOREVER (even with absentGraceMs 0 and observe:none): a second submit spawns nothing; only an explicit operator clear lets it send again', async () => {
   const srv = await server({ autoStart: false });
@@ -912,15 +912,47 @@ await t('fence: a holder that stalls after writing intent (lock taken over) neve
     assert.equal(a.getRec(markerFor(ID_A, DREF(100))).state, 'intent', 'the successor resolves the intent (grace + two looks)');
   } finally { await srv.stop(); }
 });
-await t('fence: a stale holder cannot overwrite a successor\'s record, but a post-send outcome is still recorded', async () => {
+await t('fence: a stale holder cannot overwrite a successor\'s record with a fenced write', async () => {
   const a = adapter(null); const marker = markerFor(ID_A, DREF(101)); const lk = await fencedLock(a);
   rmSync(join(a.cfg.stateDir, `lock-${T1}`));   // taken over
   writeFileSync(recFile(a, 101), JSON.stringify({ state: 'accepted', threadId: T1, updatedAt: new Date().toISOString(), receipt: 'cdx:successor' }));
   assert.throws(() => a.putRec(marker, { state: 'rejected', threadId: T1 }, lk), /thread_lock_lost/);
   assert.equal(a.getRec(marker).state, 'accepted', 'the successor\'s record survives');
   assert.deepEqual(readdirSync(a.cfg.stateDir).filter((f) => f.includes('.tmp.')), []);
-  a.putRec(marker, { state: 'ambiguous', threadId: T1, why: 'outcome_unknown' }, lk, false);
-  assert.equal(a.getRec(marker).state, 'ambiguous');
+});
+await t('late outcome: never downgrades a successor\'s accepted; replaces only its own intent; stronger evidence still lands', async () => {
+  const a = adapter(null); const marker = markerFor(ID_A, DREF(105)); const ok = (rec) => ({ state: 'accepted', threadId: T1, updatedAt: new Date().toISOString(), ...rec });
+  // A sent, stalled; B took over, observed the pointer and persisted `accepted`; A resumes with a timeout
+  writeFileSync(recFile(a, 105), JSON.stringify(ok({ receipt: 'cdx:successor' })));
+  a.putOutcome(marker, { state: 'ambiguous', threadId: T1, why: 'outcome_unknown' }, 'attempt-A'); assert.equal(a.getRec(marker).state, 'accepted'); assert.equal(a.getRec(marker).receipt, 'cdx:successor');
+  a.putOutcome(marker, { state: 'rejected', threadId: T1 }, 'attempt-A'); assert.equal(a.getRec(marker).state, 'accepted');
+  // its own intent is replaced by its outcome
+  writeFileSync(recFile(a, 105), JSON.stringify({ state: 'intent', threadId: T1, updatedAt: new Date().toISOString(), attempt: 'attempt-A' }));
+  a.putOutcome(marker, { state: 'ambiguous', threadId: T1, why: 'outcome_unknown' }, 'attempt-A'); assert.equal(a.getRec(marker).state, 'ambiguous');
+  // a successor's own newer intent is not replaced by A's weaker `rejected`, but A's `accepted` (the send DID land) is recorded
+  writeFileSync(recFile(a, 105), JSON.stringify({ state: 'intent', threadId: T1, updatedAt: new Date().toISOString(), attempt: 'attempt-B' }));
+  a.putOutcome(marker, { state: 'rejected', threadId: T1 }, 'attempt-A'); assert.equal(a.getRec(marker).state, 'intent');
+  a.putOutcome(marker, { state: 'accepted', threadId: T1, receipt: 'cdx:A' }, 'attempt-A'); assert.equal(a.getRec(marker).state, 'accepted'); assert.equal(a.getRec(marker).receipt, 'cdx:A');
+});
+await t('second-look adoption is fenced: ownership lost during the second observation means no adoption and no record write', async () => {
+  const a = adapter(null); const marker = markerFor(ID_A, DREF(106)); const cuid = cuidFor(marker); seed(a, 106, { state: 'ambiguous' });
+  const lk = await fencedLock(a); const lockPath = join(a.cfg.stateDir, `lock-${T1}`); let reads = 0;
+  const rpc = { request: async (m) => { if (m === 'thread/queue/list') return { data: [] }; if (++reads === 1) rmSync(lockPath); return { thread: { turns: [{ id: 'turn-y', items: [{ type: 'userMessage', clientUserMessageId: cuid }] }] } }; } };   // the lock is taken over while the observation is in flight
+  await assert.rejects(() => a._resolvePrior(marker, T1, a.getRec(marker), rpc, lk), /thread_lock_lost/);
+  assert.equal(a.getRec(marker).state, 'ambiguous', 'the record was not rewritten by a holder that lost the lock');
+});
+await t('config: step durations are capped so the derived lock durations stay valid; lockStaleMs below its minimum is refused', async () => {
+  const base = { bindings: { [ID_A]: T1 }, stateDir: join(TMP, 'x'), socket: '/x/s' };
+  for (const k of ['requestTimeoutMs', 'cliTimeoutMs', 'absentConfirmMs']) assert.ok(validateConfig({ ...base, [k]: 12 * 3600e3 }, 'linux').some((e) => new RegExp(k).test(e)), k);
+  assert.deepEqual(validateConfig({ ...base, requestTimeoutMs: 1800000, cliTimeoutMs: 1800000, absentConfirmMs: 1800000 }, 'linux').filter((e) => /lock|Timeout|Confirm/.test(e)), []);
+  const big = new CodexDesktopAdapter({ ...base, requestTimeoutMs: 1800000, cliTimeoutMs: 1800000, absentConfirmMs: 1800000 }, { platform: 'linux' }); assert.ok(big.lockStaleMs <= 86400000 && big.lockWaitMs <= 86400000);
+  assert.ok(validateConfig({ ...base, lockStaleMs: 0 }, 'linux').some((e) => /lockStaleMs/.test(e)));
+});
+await t('clearAmbiguous refuses an intent younger than lockStaleMs (a submit may still be sending) and accepts an old one', async () => {
+  const a = adapter(null); writeFileSync(recFile(a, 107), JSON.stringify({ state: 'intent', threadId: T1, updatedAt: new Date().toISOString() }));
+  const r = a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(107) }); assert.equal(r.cleared, false); assert.match(r.error, /intent_may_be_in_flight/); assert.equal(a.getRec(markerFor(ID_A, DREF(107))).state, 'intent');
+  seed(a, 108, { state: 'intent' }); assert.equal(a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(108) }).cleared, true);
+  seed(a, 109, { state: 'ambiguous' }); writeFileSync(recFile(a, 109), JSON.stringify({ state: 'ambiguous', threadId: T1, updatedAt: new Date().toISOString() })); assert.equal(a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(109) }).cleared, true, 'an ambiguous record carries no in-flight risk');
 });
 await t('adopting an observed turn persists `accepted`: after a restart two empty observations never clear or resend it', async () => {
   const a = adapter(null); const marker = markerFor(ID_A, DREF(102)); const cuid = cuidFor(marker);

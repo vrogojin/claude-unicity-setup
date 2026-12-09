@@ -37,8 +37,8 @@ grades one run of the Codex Desktop verification kit (docs/kits/codex-desktop-ad
 
 the durable per-delivery record of the Codex Desktop adapter (cdx-<marker>.json in stateDir) and the ONE rule that decides whether a delivery with an earlier record may be sent again (docs/a2a-codex-desktop.md "State ...
 
-* exports: `HOLD_TEXT`, `REC_STATES`, `priorVerdict`, `readRec`, `resolvePrior`, `writeRec`
-* imports: `a2a-inbox.mjs`, `a2a-lock-core.mjs`
+* exports: `HOLD_TEXT`, `REC_STATES`, `lockSettings`, `outcomeMayReplace`, `priorVerdict`, `readRec`, `resolvePrior`, `writeRec`
+* imports: `a2a-file-lock.mjs`, `a2a-inbox.mjs`, `a2a-lock-core.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`
 
@@ -135,9 +135,9 @@ READ-ONLY health/status for the A2A wake pipeline.
 
 cross-process lock for a critical section that AWAITS (Inbox.withLock in a2a-inbox.mjs is synchronous and blocks the event loop).
 
-* exports: `MAX_LOCK_MS`, `acquireFileLock`, `lockMsOk`, `steal`
+* exports: `MAX_LOCK_MS`, `MIN_OWNERLESS_MS`, `MIN_STALE_MS`, `acquireFileLock`, `lockMsOk`, `staleMsOk`, `steal`
 * imports: `a2a-lock-core.mjs`
-* imported by: `a2a-adapters/codex-desktop.mjs`
+* imported by: `a2a-adapters/codex-desktop-state.mjs`, `a2a-adapters/codex-desktop.mjs`
 * imported by tests: `a2a-file-lock.test.mjs`
 
 ### `lib/a2a-harnesses.mjs`
@@ -165,16 +165,16 @@ durable inbound A2A spool + lifecycle ledger.
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockLeftoverReports`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
 * imports: `a2a-lock-core.mjs`
 * imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/codex-desktop-state.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-codex-session-live.mjs`, `a2a-codex-session.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-codex-session-live.mjs`, `a2a-codex-session.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-lock-core.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/a2a-lock-core.mjs`
 
-the lock primitives shared by Inbox.withLock (a2a-inbox.mjs) and the async file lock (a2a-file-lock.mjs): process identity (boot id, pid namespace, process start time, is-the-owner-gone), the lock-directory machinery ...
+the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks can share them: process identity (boot id, pid namespace, process start time, is-the-owner-gone), the lock-directory machinery (lstat gat...
 
-* exports: `LOCKWATCH_MAX`, `LOCK_GRAVE_MAX`, `_setGuardTimingForTest`, `_setLockUidForTest`, `acquireStealGuard`, `bootId`, `clearForeignLockReport`, `lockKind`, `lockWatch`, `lockWatchSize`, `otherBoot`, `parkAside`, `pidAlive`, `pidGone`, `pidNs`, `pruneLockGraves`, `releaseStealGuard`, `removeEmptyDir`, `removeLockDir`, `reportForeign`, `reportLockLeftover`, `sameLocal`, `selfStart`, `uidOf`, `unlinkNonDir`, `writeFileDurable`
+* exports: `LOCK_GRAVE_MAX`, `_setGuardTimingForTest`, `_setLockFaultsForTest`, `_setLockUidForTest`, `acquireStealGuard`, `bootId`, `clearForeignLockReport`, `forgetObservation`, `identityRecord`, `lockKind`, `lockWatchSize`, `observeUnchanged`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `pruneLockGraves`, `readOwnerFile`, `releaseStealGuard`, `removeEmptyDir`, `removeLockDir`, `removeStaleLock`, `reportForeign`, `reportLockLeftover`, `sameLocal`, `selfStart`, `takeAside`, `tokenOf`, `uidOf`, `unlinkNonDir`, `writeFileDurable`
 * imports: (none)
 * imported by: `a2a-adapters/codex-desktop-state.mjs`, `a2a-file-lock.mjs`, `a2a-inbox.mjs`
-* imported by tests: `a2a-file-lock.test.mjs`
+* imported by tests: `a2a-file-lock.test.mjs`, `a2a-lock-core.test.mjs`
 
 ### `lib/a2a-mcp.mjs`
 

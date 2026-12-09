@@ -17,10 +17,11 @@ if (mode === 'hold') {
 } else if (mode === 'cycle') {
   let done = 0; let violation = false;
   for (let i = 0; i < Number(b); i++) {
-    const l = await acquireFileLock(lock, { waitMs: 20000, staleMs: 400, ownerlessMs: 200 });
+    const l = await acquireFileLock(lock, { waitMs: 60000, staleMs: 2000, ownerlessMs: 200 });   // generous: a heavily loaded CI process must not lose a healthy lease
     if (!l.ok) { console.log(`FAILED ${l.error}`); process.exit(2); }
     try { closeSync(openSync(a, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL)); } catch { violation = true; }   // another holder is inside
     await sleep(8);
+    if (!l.held()) violation = true;   // lost the lock inside the critical section
     if (!violation) unlinkSync(a);
     l.release(); done++;
   }

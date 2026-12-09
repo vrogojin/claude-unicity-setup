@@ -90,6 +90,7 @@ Review against each category (✅ No issues, ⚠️ Minor, ❌ Blocker):
 - **Testing**: Coverage, edge cases
 - **Configuration**: Defaults, validation
 - **Future/Debt**: Stubs, TODOs
+- **Code health** (`.claude/docs/codebase-work-rules.md`): duplication, dead code, spaghetti, large files, formatting/structure standards; map/index synced with explanations for new symbols
 
 ### 5. Generate TODO Items
 

@@ -8,14 +8,14 @@ import { join, dirname } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { acquireFileLock, steal, lockMsOk, MAX_LOCK_MS } from '../lib/a2a-file-lock.mjs';
-import { bootId, pidNs, selfStart, acquireStealGuard, releaseStealGuard } from '../lib/a2a-lock-core.mjs';
+import { acquireFileLock, steal, lockMsOk, staleMsOk, MAX_LOCK_MS, MIN_STALE_MS } from '../lib/a2a-file-lock.mjs';
+import { bootId, pidNs, selfStart, _setLockFaultsForTest } from '../lib/a2a-lock-core.mjs';
 
 const CHILD = join(dirname(fileURLToPath(import.meta.url)), 'lib', 'file-lock-child.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'a2alk-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0; let passed = 0; let n = 0;
-async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 8).join('\n        ')}`); } }
+async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 8).join('\n        ')}`); } finally { _setLockFaultsForTest({}); } }
 const lockPath = () => join(TMP, `lock-${++n}`);
 const DEAD = 2 ** 22 + 99991;   // beyond pid_max
 const plant = (p, o) => writeFileSync(p, JSON.stringify({ host: hostname(), boot: bootId(), pidns: pidNs(), token: `t${Math.random()}`, at: Date.now(), ...o }));
@@ -119,10 +119,11 @@ await t('a lock path that is not a regular file is an error, not an endless busy
 });
 await t('durations must be finite: Infinity, NaN, strings, negatives and values above the cap are refused; omitted ones get finite defaults', async () => {
   for (const bad of [Infinity, NaN, 'Infinity', -1, MAX_LOCK_MS + 1]) {
-    assert.equal(lockMsOk(bad), false, String(bad));
-    for (const o of [{ waitMs: bad }, { staleMs: bad }]) { const r = await acquireFileLock(lockPath(), o); assert.equal(r.ok, false); assert.match(r.error, /invalid_duration/); }
+    assert.equal(lockMsOk(bad), false, String(bad)); assert.equal(staleMsOk(bad), false, String(bad));
+    for (const o of [{ waitMs: bad }, { staleMs: bad }, { ownerlessMs: bad }]) { const r = await acquireFileLock(lockPath(), o); assert.equal(r.ok, false); assert.match(r.error, /invalid_duration/); }
   }
-  assert.equal(lockMsOk(MAX_LOCK_MS), true);
+  assert.equal(lockMsOk(MAX_LOCK_MS), true); assert.equal(lockMsOk(0), true); assert.equal(staleMsOk(0), false, 'staleMs 0 would fence every holder at once'); assert.equal(staleMsOk(MIN_STALE_MS - 1), false); assert.equal(staleMsOk(MIN_STALE_MS), true);
+  for (const o of [{ staleMs: 0 }, { ownerlessMs: 0 }]) { const r = await acquireFileLock(lockPath(), o); assert.equal(r.ok, false); assert.match(r.error, /invalid_duration/); }
   const p = lockPath(); const r = await acquireFileLock(p); assert.equal(r.ok, true); r.release();
   plant(p, { pid: 1, host: 'another-host' }); const t0 = Date.now(); const q = await acquireFileLock(p, { staleMs: 60000, waitMs: 200 }); assert.equal(q.busy, true); assert.ok(Date.now() - t0 < 2000);
 });
@@ -135,14 +136,18 @@ await t('once lost, a lock stays lost (even if a file with the same token reappe
   try { const b = await acquireFileLock(lockPath(), { ...OPTS, staleMs: MAX_LOCK_MS }); b.release(); } finally { globalThis.setInterval = orig; }
   assert.ok(delays.length && delays.every((d) => d <= 60000), `heartbeat periods ${delays}`);
 });
-await t('steal guard: exclusive, per-acquirer token, a wrong token never releases it, a dead owner\'s guard is reclaimed at once, a live owner\'s never', async () => {
-  const g = `${lockPath()}.steal`; const tok = acquireStealGuard(g); assert.ok(tok);
-  assert.equal(acquireStealGuard(g), null, 'held'); releaseStealGuard(g, 'not-the-token'); assert.ok(existsSync(g), 'a foreign token does not release');
-  releaseStealGuard(g, tok); assert.ok(!existsSync(g)); const tok2 = acquireStealGuard(g); assert.ok(tok2 && tok2 !== tok); releaseStealGuard(g, tok2);
-  const dead = `${lockPath()}.steal`; mkdirSync(dead); writeFileSync(join(dead, 'owner'), JSON.stringify({ pid: DEAD, host: hostname(), boot: bootId(), pidns: pidNs(), st: 'lx:1', token: 'dead' }));
-  assert.equal(acquireStealGuard(dead), null, 'the attempt that finds an abandoned guard reclaims it'); const t3 = acquireStealGuard(dead); assert.ok(t3); releaseStealGuard(dead, t3);
-  const live = `${lockPath()}.steal`; mkdirSync(live); writeFileSync(join(live, 'owner'), JSON.stringify({ pid: process.pid, host: hostname(), boot: bootId(), pidns: pidNs(), st: selfStart(), token: 'live' }));
-  assert.equal(acquireStealGuard(live), null); assert.equal(acquireStealGuard(live), null); assert.ok(existsSync(live), 'a live owner\'s guard is never reclaimed');
+
+await t('takeover BETWEEN the stale verdict and the rename: a live successor\'s lock file survives, the contender stays busy', async () => {
+  const p = lockPath(); plant(p, { pid: DEAD, st: 'lx:1', token: 'stale-owner' });
+  let fired = false; _setLockFaultsForTest({ beforeRename: (path, kind) => { if (fired || kind !== 'stale') return; fired = true; renameSync(path, `${path}.gone`); plant(path, { pid: process.pid, st: selfStart(), token: 'live-successor' }); } });
+  const r = await acquireFileLock(p, { ...OPTS, staleMs: 60000, waitMs: 400 }); assert.equal(r.ok, false); assert.equal(r.busy, true);
+  assert.equal(JSON.parse(readFileSync(p, 'utf-8')).token, 'live-successor', 'the successor\'s lock was put back untouched');
+});
+await t('takeover DURING RELEASE: a suspended releaser never removes the successor\'s lock file', async () => {
+  const p = lockPath(); const a = await acquireFileLock(p, OPTS);
+  let fired = false; _setLockFaultsForTest({ beforeRename: (path, kind) => { if (fired || kind !== 'stale') return; fired = true; renameSync(path, `${path}.gone`); plant(path, { pid: process.pid, st: selfStart(), token: 'successor' }); } });
+  a.release(); assert.equal(JSON.parse(readFileSync(p, 'utf-8')).token, 'successor');
+  _setLockFaultsForTest({}); const b = await acquireFileLock(lockPath(), OPTS); b.release();
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

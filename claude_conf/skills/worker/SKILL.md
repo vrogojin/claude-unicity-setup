@@ -36,14 +36,19 @@ You are Worker [X]. Your task is documented in `[TASK_FILE]`.
 ## Before Starting
 1. Read the task file completely
 2. Read `.claude/CLAUDE.md` for project context
-3. Check existing packages/modules for patterns
-4. Run the build check for your project type
+3. Read the codebase map/index first (`AGENTS.md`, `docs/CODEMAP.md`); search and comprehend through it, and open raw source only for what it does not answer
+4. Check existing packages/modules for patterns (reuse before adding)
+5. Run the build check for your project type
 
 ## While Implementing
 1. One module at a time
 2. Build check after each module
 3. Tests alongside implementation
 4. Follow existing patterns
+
+## After the Round (rules: `.claude/docs/codebase-work-rules.md`)
+1. When the relevant tests pass: fix duplication, dead code, spaghetti and oversized files; apply the language's standard formatter/linter and file structure; re-run the tests
+2. Then sync the codebase map/index (every module and symbol explained, with dependencies, tests, spec)
 
 ## Code Standards (auto-detect from project type)
 
