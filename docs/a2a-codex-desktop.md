@@ -191,7 +191,7 @@ Read path (`lib/a2a-desktop-receipt.mjs`, files in `lib/a2a-desktop-state.mjs`, 
 * **Reply/ack.** `a2a_reply`/`a2a_ack` work for Desktop deliveries only from the turn that holds the claim, with the Desktop nonce. The delivery record they use carries the nonce hash with a
   `desktop:` prefix, so the legacy Codex authorizer can never accept a Desktop credential (before or after revocation); a record created by another harness is never reused. The MCP server
   routes to this path only for a nonce this adapter issued, so `A2A_DESKTOP_STATE_DIR` does not affect other pointers. The answer is the standard create-once, cycle-stamped file; the worker does
-  not consume it for Desktop deliveries yet.
+  the worker consumes it through the answer consumer (next section).
 * **Delivered = ledger entry.** The order is: bind the delivery record, link the receipt, set the read turn, write `cdx-mid-<mid>.json` LAST. A receipt without that entry is not a claim and not
   delivery; if anything fails in between, the SAME turn reading again resumes the unfinished claim, any other turn is refused. Receipt/ledger files are published through the canonical create-once
   primitive and a publication whose directory fsync failed is an error (no body returned).
@@ -203,6 +203,32 @@ Read path (`lib/a2a-desktop-receipt.mjs`, files in `lib/a2a-desktop-state.mjs`, 
   submit fail closed: an unreadable directory, a corrupt or invalid-shaped record of another delivery blocks; an unreadable record of the same delivery is ambiguous and reconcile says `unknown`.
 * **Release.** `clearAccepted` revokes the nonce first, then writes the `released` tombstone (never resent, reads refused); a repeat on a `released` record finishes an interrupted release.
   `clearAmbiguous` and ambiguous results keep the nonce hash so the next attempt revokes the previous credential.
+
+### Answer consumer (`lib/a2a-desktop-answer.mjs`, `test/a2a-desktop-answer.test.mjs`)
+
+`DesktopAnswerConsumer` is the worker's side of the answer file, in the worker's async-wait protocol (`async`, `awaitAnswer`, `reconcile`, `answerWindowMs`). The worker settles what it
+returns exactly like any other harness (`markConsumed` -> `afterFinished` -> relay-confirmed reply); the consumer itself relays nothing. Registering the Desktop adapter as a worker harness
+(and composing it with the consumer) still waits for PR #93's contract shim; the tests compose them by hand under a real Worker.
+
+* **An answer counts only if** the delivery record is bound to the thread that read the pointer (`desktopMarker`, `readTurnId`), a claim receipt for that marker has the same thread and turn
+  and is not a body-less duplicate, the answer carries a delivery-cycle stamp (`replyMessage` always writes one), `answerRead` (cycle, owner, identity binding) says `answer`, and `owner`
+  equals that thread. Anything else is not relayed and the reason is logged once (including a receipt that is missing or unreadable: check that the worker and the MCP server use the same
+  `A2A_DESKTOP_STATE_DIR`; `a2a-doctor` reports `desktop_state_dir_mismatch` when the worker's `codexDesktop.stateDir` and the `.mcp.json` env differ). Same-user processes that can copy
+  `inc`/`gen` out of `codex-deliveries` and forge the claim-receipt state can forge an answer: outside the threat model, as for every file-based harness.
+* **First valid reply wins** (create-once answer file); one read, one decision. A crash between the read and the relay re-reads the same immutable file in `reconcile`; the inbox
+  state machine (`finished` is idempotent, the reply is queued by record id) decides, so a reply is never relayed twice. A crash after `finished` with no recorded answer is recovered the
+  same way; when the execution session is unknown the record stays `ambiguous` and nothing is relayed.
+* **The window** is the shared lifecycle `lib/a2a-answer-window.mjs` (also used by `codex-session`; the bridge `session` adapter shares its `Waiters` but keeps its own two-lock closure).
+  The closure is a create-once tombstone under the delivery lock (`CodexDeliveries.closeWindow`), only for the cycle the wait started with: a delivery that moved under the wait is
+  `E_FENCE` (the worker reconciles the current cycle), never closed by the old waiter. A failing closure is retried (`closeRetries`, default 5, `closePauseMs`), then reported as `timeout`
+  with "outcome UNKNOWN" (the worker marks the message `ambiguous`; the delivery record is closed so late replies are refused). The worker never re-runs a timed-out message; an operator
+  requeue after a window close ends `ambiguous` again, because the Desktop adapter never starts a new cycle for a delivery it already sent.
+* **A window that closes with the pointer never read releases the delivery:** the consumer calls #104's `releaseAccepted` (nonce revoked first, then the `released` tombstone; needs the
+  adapter in the consumer's ctx), so later deliveries on that thread are not answered `busy` until an operator acts and the pointer is never resent. A pointer that was picked up is
+  untouched (its receipt already released the gate).
+* **Never resend on an unknown outcome:** the Desktop thread cannot be observed, so `reconcile` answers `pending` (keep waiting) without an answer, never "not started". A crash between
+  the worker's dispatch and the adapter's submit therefore ends as `ambiguous` after the window (operator), not as a second pointer.
+* Not in this change: the cross-process per-thread submit lock (`lib/a2a-file-lock.mjs`, PR #95); it lands once #95 and #104 are combined.
 
 ## Technical debt
 
