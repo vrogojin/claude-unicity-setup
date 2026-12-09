@@ -18,7 +18,8 @@ Options: `--jobs N` (default `$SUITES_JOBS` or 12; CI uses 4), `--timeout SEC` (
 | Mode | Wall time |
 |---|---|
 | Sequential (`--jobs 1`; what a hand-run loop does) | 2196 s (36.6 min) |
-| Parallel, `--jobs 12` | 291 s (4.9 min) |
+| Parallel, `--jobs 12`, first run (no recorded timings) | 291 s (4.9 min) |
+| Parallel, `--jobs 12`, longest-first (two runs, 83/83 pass each, 0 flaky) | 227 s and 232 s (3.8 min) |
 
 Sum of suite times is about 2200 s either way: parallelism did not slow the suites measurably. The parallel wall time is bounded by the longest single suite (`coord-races`, 205-232 s) plus scheduling order, not by CPU. Without recorded timings the first run schedules alphabetically; later runs are longest-first.
 
@@ -55,3 +56,7 @@ Everything else is under 55 s; 40 of 83 suites finish in under 10 s. No suite us
 ## Not in the list (run by hand)
 
 `a2a-transport`, `a2a-thread-transport` (real relay DMs), `daemon-liveness`, `serena-reaper`, `poller-nip59.{sh,mjs}`, live gates (`*-live.mjs`), benches. `test/suites-list.test.mjs` keeps this exclusion list explicit.
+
+## Follow-ups (not done)
+
+The wall time is now bounded by the longest suites (`coord-races`, `sustained-rate`, `onboarding-ticket`). Splitting them into parallel files (sustained-rate already has the `RATE_ONLY` name-prefix seam; the shell suites share fixtures across sections and need care) would bring the wall time toward sum/12 (~190 s). No suite assertion was changed to gain speed.
