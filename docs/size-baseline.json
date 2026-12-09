@@ -55,7 +55,7 @@
   "lib/a2a-share-backends/local.mjs": 40,
   "lib/a2a-share-lib.mjs": 314,
   "lib/a2a-share-net.mjs": 156,
-  "lib/a2a-share-xfer.mjs": 144,
+  "lib/a2a-share-xfer.mjs": 148,
   "lib/a2a-share.mjs": 139,
   "lib/a2a-thread-cli.mjs": 259,
   "lib/a2a-thread-crypto.mjs": 129,

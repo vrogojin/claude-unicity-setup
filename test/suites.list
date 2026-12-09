@@ -88,3 +88,4 @@ test/a2a-relay-ack.test.mjs
 test/a2a-conversation-soak.test.mjs --n 60 @ci-only
 test/suites-list.test.mjs
 test/run-suites.test.mjs
+test/a2a-share-upload-race.test.mjs
