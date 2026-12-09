@@ -154,7 +154,7 @@ await t('transport-only probe and version pin: the pinned prerelease passes exac
   for (const v of ['0.174.0-alpha.18', '0.174.0', '0.174.1-alpha.17', '0.163.0']) assert.equal(versionDecision(v, { acceptedVersions: [PROTO_PINNED_VERSION] }).ok, false, v);
   const argv = join(TMP, 'probe-argv.jsonl'); const q = join(TMP, 'probe-queue.jsonl');
   const r = spawnSync(process.execPath, [join(LIB, 'a2a-desktop-harness.mjs'), 'probe', '--codex-bin', FAKE_CODEX, '--reach'], { encoding: 'utf-8', env: { ...process.env, FAKE_DESKTOP_ARGV: argv, FAKE_DESKTOP_QUEUE: q, FAKE_DESKTOP_MODE: join(TMP, 'none') } });
-  assert.match(r.stdout, /^PASS codex --version: 0\.174\.0-alpha\.17/m); assert.match(r.stdout, /^PASS codex queue --help/m); assert.match(r.stdout, /^PASS reach: the CLI reached an app server/m, r.stdout.split("\n").slice(6).join(" // ")); assert.match(r.stdout, /^PROBE RESULT: /m);
+  assert.match(r.stdout, /^PASS codex --version: 0\.174\.0-alpha\.17/m); assert.match(r.stdout, /^PASS codex queue --help/m); assert.match(r.stdout, /^PASS reach: a server rejected the random id as an unknown thread/m, r.stdout.split("\n").slice(6).join(" // ")); assert.match(r.stdout, /^PROBE RESULT: /m);
   const q1 = lines(argv).filter((x) => x[0] === 'queue' && x[1] === '--thread'); assert.equal(q1.length, 1); assert.notEqual(q1[0][2], THREAD, 'never the bound thread'); assert.equal(lines(q).length, 0, 'nothing queued');
 });
 
