@@ -44,7 +44,7 @@
   "lib/a2a-harnesses.mjs": 68,
   "lib/a2a-identity.mjs": 438,
   "lib/a2a-inbox.mjs": 816,
-  "lib/a2a-lock-core.mjs": 341,
+  "lib/a2a-lock-core.mjs": 347,
   "lib/a2a-outbound-guard.mjs": 189,
   "lib/a2a-safe-dir.mjs": 161,
   "lib/a2a-send.mjs": 108,
