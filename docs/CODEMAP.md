@@ -56,7 +56,7 @@ how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 
 * exports: `THREAD_RULES`, `buildPrompt`, `markerFor`, `rulesFor`, `safeLabelOf`, `textOf`, `uuidFor`
 * imports: (none)
-* imported by: `a2a-adapters/codex.mjs`, `a2a-harnesses.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex.mjs`, `a2a-desktop-receipt.mjs`, `a2a-harnesses.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-thread-prompt.test.mjs`
 
 ### `lib/a2a-adapters/session.mjs`
@@ -100,15 +100,15 @@ shared pieces of the interactive Codex wake (docs/a2a-codex-session.md): * Codex
 
 * exports: `ALLOWED_METHODS`, `CodexDeliveries`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `authorizeCall`, `checkSocket`, `codexDirs`, `codexEntry`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `pubkeyOfProject`, `readMessage`, `replyMessage`, `sha256`, `stamp`, `threadState`, `uuidForCycle`, `versionGate`, `versionOf`, `withRpc`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-ws.mjs`
-* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-mcp.mjs`
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-desktop-receipt.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-session.test.mjs`
 
 ### `lib/a2a-desktop-receipt.mjs`
 
 EXPERIMENTAL no-proxy "claim receipt" backend for the Codex Desktop adapter (docs/a2a-codex-desktop.md, observe:'receipt').
 
-* exports: `claimReceipt`, `createOnce`, `desktopRead`, `issueNonce`, `receiptByTurn`, `turnIdentity`
-* imports: `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
+* exports: `_io`, `claimReceipt`, `createOnce`, `desktopAuthorize`, `desktopRead`, `heldReceipt`, `isDesktopNonce`, `issueNonce`, `receiptByTurn`, `revokeNonce`, `turnIdentity`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-codex-lib.mjs`, `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-desktop-receipt.test.mjs`
 

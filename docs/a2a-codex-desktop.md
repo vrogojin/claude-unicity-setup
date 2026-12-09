@@ -180,7 +180,16 @@ turn id ONLY from the harness-written `_meta["x-codex-turn-metadata"]` (never a 
 Before returning text `a2a_read` consults the durable ledger by signed inner MID (a repeated pointer returns `duplicate:true`, no body) and checks causal parents (absent parent:
 gap result + one bounded `a2a.thread.sync` request via the outbox, no body, item stays recoverable). Submit is per-thread serial in this mode and on the blind path:
 any record for the thread in `intent|accepted|ambiguous` without a claim receipt answers `busy:true` with no CLI call; an operator releases a never-claimed one with
-`clearAccepted` (or `clearAmbiguous` for intent/ambiguous) after checking Desktop. A crash at submission leaves `intent`, i.e. ambiguous: never resent. UNVERIFIED against a live Desktop.
+`clearAccepted` (or `clearAmbiguous` for intent/ambiguous) after checking Desktop. `clearAccepted` leaves a `released` tombstone (the same delivery is never queued again) and revokes the old nonce.
+A crash at submission leaves `intent`, i.e. ambiguous: never resent. UNVERIFIED against a live Desktop.
+
+Review hardening: a read is served only for a record the worker has already dispatched with a wake verdict (affirmative check); the returned text carries the same UNTRUSTED framing as every
+other harness; `a2a_reply`/`a2a_ack` work for Desktop deliveries, only from the turn that holds the claim receipt and only with the Desktop nonce (the MCP server routes to the receipt path only
+for a nonce this adapter issued, so `A2A_DESKTOP_STATE_DIR` does not affect other pointers); the answer is the standard create-once, cycle-stamped answer file. A duplicate read writes a body-less
+receipt, and a read held on a missing/unread parent writes a hold marker: both release the per-thread serial gate (so a waiting child never blocks its own parent) without burning the nonce. Parents
+are resolved through the envelope alias, skipped/denied parents are opaque (never block), and a parent dispatched to this adapter whose pointer nobody read is pending. Submits are serialized per thread
+in the process; the busy gate fails closed on an unreadable state dir or a corrupt record. Receipt/dedupe files fsync their directory and a failure is propagated (the body is not returned).
+The answer file is written where the session harness reads answers; consuming it for Desktop deliveries is not wired in the worker yet.
 
 ## Technical debt
 
