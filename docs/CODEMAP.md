@@ -60,7 +60,7 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 * exports:
   * `CodexAdapter`: Worker harness adapter: drives one Codex App Server turn per message over JSON-RPC stdio, never auto-approving requests, with resumable threads.
   * `TESTED_VERSION`: Codex CLI version whose app-server JSON-RPC schema this adapter was generated and verified against.
-  * `validateConfig`: Config check returning refusal strings: approval policies that disable prompts and sandboxes wider than workspace-write are refused so peer turns stay gated.
+  * `validateConfig`: Returns refusal strings for a codex config: only the allowlisted approval policies (untrusted, on-request) and sandboxes (read-only, workspace-write) pass, so anything else (including approvals disabled or a wider sandbox) is refused and peer turns stay gated.
 * imports: `a2a-adapters/prompt.mjs`
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-harnesses.test.mjs`
@@ -87,7 +87,7 @@ worker adapter for an INTERACTIVE Claude Code session reached through the per-ho
 
 * spec: a2a-wake.md, a2a-bridge.md
 * exports:
-  * `GUARD_RENEWAL_DUE`: round 27 (item 2): the refusal the worker's guard returns when it is called in-lock and its last lease renewal is older than TTL/3 (it never renews inside the locks)
+  * `GUARD_RENEWAL_DUE`: Refusal text the worker's publish guard returns when called inside the locks with a lease renewal older than TTL/3: nothing is published and the caller renews outside the locks and retries (the guard never renews inside them).
   * `SessionAdapter`: Worker adapter for an interactive Claude session: stores the prompt, creates one durable bridge delivery record, awaits pointer delivery, then the session answer file.
   * `TESTED_VERSION`: Version tag of the bridge/session pointer protocol this adapter speaks.
   * `sessionDirs`: Locations of the session harness spool: prompts served by `a2a-session read` and answers written by `a2a-session reply`, under the inbox root.
@@ -113,7 +113,7 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
   * `bindingProblem`: -> null when `b` is a complete binding, else a short reason it is not.
   * `hasBinding`: Is this a profile root (binding.json present in ANY form, readable or not)? The ONE existence check every caller uses (never existsSync on binding.json).
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-thread-runtime.mjs`
 
 ### `lib/a2a-bridge-lib.mjs`
 
@@ -122,25 +122,34 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 * spec: a2a-bridge.md
 * exports:
   * `BridgeStore`: File-backed state of the per-host bridge (registry, delivery records, locks, config) with fenced compare-and-set updates.
-  * `DEBRIS_ABS_MS`: Absolute wall-clock age bound for staged files that pre-date this process's first sweep.
-  * `DEBRIS_FAIL_MAX`: Debris sweep failure budget: consecutive failures before a directory is backed off for DEBRIS_BACKOFF_MS.
-  * `DEBRIS_LIST_MAX`: Debris sweep bounds: max entries listed per directory per pass.
+  * `DEBRIS_ABS_MS`: Wall-clock age (24 h) after which a staged file that already existed at this process's first sweep may be removed once a later sweep sees it unchanged, without waiting for the TTL.
+  * `DEBRIS_BACKOFF_MS`: How long (6 h) a debris entry whose removal keeps failing is skipped; other entries of the same directory keep progressing.
+  * `DEBRIS_DELETE_MAX`: Maximum entries removed from one debris directory per sweep (each directory has its own quota).
+  * `DEBRIS_FAIL_MAX`: Failed removals of one debris entry tolerated before that entry is skipped for DEBRIS_BACKOFF_MS and reported as stuck.
+  * `DEBRIS_LIST_MAX`: Maximum names read from one debris directory stream per sweep, so a huge directory is covered over several sweeps.
+  * `DEBRIS_RECENT_MAX`: How many of the latest refusal and stuck events the sweeper keeps for diagnostics (a2a-doctor flags only recent problems).
   * `DEBRIS_REFUSED_MAX`: Cap on the small bounded map of refused debris entries (sub-directories), kept apart from the observation map so they cannot saturate it.
   * `DEBRIS_TRACK_MAX`: Upper bound on the debris observation map across all directories.
-  * `DEBRIS_TTL_FLOOR_MS`: Ten-minute floor on debris retention: whatever the configured TTL, nothing is removed before that much observed monotonic time has passed.
-  * `DebrisSweeper`: Bounded, time-observing sweeper that removes provably dead staging and quarantine files, refusing unsafe directories and reporting diagnostics.
-  * `HEX64`: Regex matching a 64-char lowercase hex string (a public key).
+  * `DEBRIS_TTL_FLOOR_MS`: Ten-minute floor on how long the sweeper must observe a debris file unchanged before removal, whatever TTL is configured; the only shorter path is the 24 h bound for old staged files that pre-date the first sweep.
+  * `DEBRIS_UNTRACKED_EVERY_MS`: Minimum interval (1 h) between reports that refused sub-directories exceeded the tracking cap and are only counted.
+  * `DebrisSweeper`: Bounded sweeper that removes staging and quarantine files after observing them unchanged for the TTL (age plus unchanged observation, so a publisher stalled longer than that can lose its staged file), refuses unsafe directories and keeps diagnostics.
+  * `HEX64`: Re-export of the single 64-character lowercase hex pattern (public keys, ids) defined in a2a-binding.mjs, so there is one definition.
   * `INBOX_CLOSED`: Inbox states in which the worker will never consume an answer, so a reply is refused.
-  * `LEGACY_BATCH`: Legacy migration limits: directory entries read per step and entries moved per pass.
+  * `LEGACY_BATCH`: Maximum directory entry names the legacy migrator reads per step, bounding the work of one step.
   * `LEGACY_DELIVERY_TMP_RE`: Pattern of pre-staging delivery-record temp files (<key>.<hex>.json.tmp.*) that the legacy migration moves into staging.
+  * `LEGACY_MOVE_MAX`: Maximum entries the legacy migrator moves per step.
   * `LEGACY_REGISTRY_TMP_RE`: Pattern of pre-staging registry temp files (registry.json.tmp.*) that the legacy migration moves into staging.
   * `LEGACY_STALE_RE`: Patterns of pre-staging debris names (stale answers, delivery and registry temp files) that the legacy migration moves into .staging/.quarantine.
   * `LEGACY_TMP_RE`: Patterns of pre-staging temporary file names that the legacy migration moves into the staging or quarantine directories.
   * `LegacyMigrator`: Resumable, budgeted migration that moves old-layout temp and stale files into staging/quarantine, re-verifying directories each step.
   * `MAX_REPLY`: Maximum characters of a session's reply text kept by the reply CLI (longer is truncated with a marker).
-  * `PRUNE_SCAN_MAX`: Prune tuning constants: max rows scanned per pass, max attempts per record, and the give-up age for fsync failures.
+  * `PRUNE_FSYNC_GIVEUP_MS`: Time (24 h after the first failure) a record is kept while a directory fsync keeps failing; after that it is dropped and reported as abandoned.
+  * `PRUNE_GONE_DEFAULT_DAYS`: Default minimum age (30 days) for records the operator command prune-gone may remove when their project is gone.
+  * `PRUNE_MAX_ATTEMPTS`: Failed prune passes tolerated per record before its leftovers are moved into the quarantine directory instead of being retried forever.
+  * `PRUNE_SCAN_MAX`: Maximum delivery records examined per prune pass, so one pass stays bounded however many records exist.
   * `PRUNE_UNAVAILABLE_WARN_MS`: Age (7 days) after which a record whose project has been absent is reported as prune-unavailable, because prune never deletes records for a missing project.
-  * `STAGING`: Names of the per-directory staging and quarantine subdirectories (same filesystem as the target so link() never crosses one).
+  * `QUARANTINE`: Name of the per-directory quarantine subdirectory that receives leftovers the sweeper will not relay or keep in place.
+  * `STAGING`: Name of the per-directory staging subdirectory: temp files are written there, on the target's filesystem, so link() never crosses one.
   * `_setDirSyncForTest`: Test seam that swaps the directory-fsync primitive (to inject errors after a link/rename); returns the previous one.
   * `activeOwner`: The native_ref of the project's active identity binding, or null when absent, corrupt or not active.
   * `answerFileOf`: Path of the answer file a session writes for a message in a project.
@@ -148,10 +157,10 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
   * `answerMovable`: True only when an answer file is provably not live (a previous owner while binding is active, or another cycle), so a both-lock writer may move it aside.
   * `answerPublishable`: Single read-only rule deciding whether a session answer may be published, judged on one fresh delivery snapshot.
   * `answerRead`: Reads an answer file once and returns its kind plus the parsed object that decision was made on, so callers never re-read a path that could have changed.
-  * `answerStampMatches`: Checks that an answer carries its writer and that both writer and observed cycle owner still match the current delivery record, so a re-registration ends an old answer.
+  * `answerStampMatches`: False when the answer's cycle (inc, gen) differs from the current delivery record, or when the writer (a.owner) or the owner it observed (a.cycle.owner) is present but no longer the record's owner evidence; absent writer fields are not themselves rejected here.
   * `answerStatus`: Window status of an answer file (open, answered, tombstone, closed) as a plain string.
   * `answerStatusRead`: Decides the answer window status (closed, tombstone, answered, open) for the current cycle and returns the answer object the decision used.
-  * `answerValidity`: Classify an answer against the delivery record and binding: valid, foreign (previous owner) or stale (other cycle).
+  * `answerValidity`: Classifies an answer as valid, stale (other cycle), foreign (not the active owner's) or unverifiable (stamped answer without a record, or a released, revoked or corrupt binding): unverifiable answers are ignored by readers and must never be treated as removable.
   * `answerWindowClosed`: `rec` (optional): the current delivery record - a marker stamped with an older cycle is stale and does not close this record's window.
   * `bridgeRoot`: Resolves the operator-chosen bridge state directory, realpath-ing a symlinked root once so that realpath becomes the trusted anchor for all debris checks.
   * `cleanEnv`: Returns a copy of the environment without the registering session identity (messaging socket, token, session id) so the bridge and courier never act as children of that session.
@@ -172,11 +181,11 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
   * `iso`: Current time as an ISO-8601 string.
   * `lastActivityMs`: Latest of a delivery record's timestamps in epoch ms, used to judge idleness for pruning.
   * `legacyPlanOf`: the migration plan: [{ dir, root, rules: [[regex, subdir]] }]
-  * `linkStaged`: Link a staged temp file to its final name create-once and make it durable; EEXIST yields {created:false} for the caller to re-judge.
+  * `linkStaged`: Links a staged temp file to its final name create-once; EEXIST yields {created:false} for the caller to re-judge, and a failed directory fsync after the link returns {created:true, durable:false, warning} instead of throwing.
   * `liveSession`: Is the registered session still the same live session? (pid reuse is caught by the sessionId check.)
   * `migrateLegacyDebris`: one bounded migration pass of an answers/prompts pair (compat wrapper; the adapter steps a LegacyMigrator across timer ticks) -> number moved
   * `newTok`: Regenerates a record per-attempt claim token (monotonic sequence plus random id) at every transition into pending or sending, so older attempts cannot write.
-  * `openSafeDir`: Re-export of the verified, symlink-refusing directory opener from a2a-safe-dir.mjs.
+  * `openSafeDir`: Re-export of the throwing form of the same gate, for writers (staging, quarantine) that must stop when the directory is refused.
   * `ownerMismatch`: True if an answer was written by a previous owner of the delivery (binding active, owner differs).
   * `pidAlive`: True if a process with this pid exists (EPERM counts as alive).
   * `projectPresenceEx`: Classifies where a delivery project is (present, gone, a2a_missing, unavailable) with an error code, never creating anything, so transient volume issues are not mistaken for deletion.
@@ -189,7 +198,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
   * `readSessionFile`: Read and parse a Claude Code session metadata file by pid; null if missing or invalid.
   * `reopenAnswerWindow`: -> true if the window was reopened (TEST/OPERATOR SEAM: answer lock only, no production caller - ensureDelivery reopens under both locks)
   * `restartCycle`: Begin a new delivery cycle: bump the generation and clear everything the previous cycle observed (pointer session, owner), logging the stage.
-  * `safeDebrisDir`: Re-export of the verified, symlink-refusing directory opener from a2a-safe-dir.mjs.
+  * `safeDebrisDir`: Re-export of the debris-directory gate (root/parent/owner/mode checks, handle or refusal) so bridge callers need not import a2a-safe-dir.mjs.
   * `sameAttempt`: True if the cycle matches and the attempt token is unchanged: the strictest fence for courier/claim writers.
   * `sameCycle`: True if the generation matches and the delivery owner is unchanged since the fence was taken.
   * `sameGen`: True if the record is still the same incarnation and generation as the observed fence.
@@ -218,7 +227,7 @@ one A2A bridge per host.
   * `bindingHold`: Maps a non-active (or corrupt) identity binding to its hold label, so the delivery stays pending with nothing sent and corrupt bindings are never confused with a real revoke.
   * `courierSend`: Run one throw-away headless `claude -p` turn whose only tool is SendMessage to deliver a pointer, verifying the call; resolves with the outcome.
   * `ensureBridgeRunning`: Start a detached bridge (logging to bridge.log) unless one is already alive; returns {started, pid}.
-  * `parse`: round 33: the subcommand MUST be argv[0] (an option value can never be mistaken for it); a known subcommand always runs through its strict table, an unknown one is a usage error.
+  * `parse`: Parses the bridge CLI arguments: the subcommand must be argv[0] (an option value can never be mistaken for it), a known subcommand is parsed through its strict option table, and an unknown one is a usage error.
   * `pointerText`: Build the short pointer a courier sends to a registered session; carries only locally derived ids and read/reply commands, never peer text.
   * `waitWorkerGone`: Waits until a project worker is gone, judged from the bridge supervision table and live session leases, counting only visible live pids and never signalling processes it did not start.
 * imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
@@ -262,11 +271,11 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
   * `ADAPTERS`: The adapter kinds an identity binding may declare (claude/codex interactive or headless, session, other).
   * `IdentityError`: Error type for refused identity operations; carries a CLI exit code (default 2).
   * `IdentityStore`: The store of identity profiles and their bindings: create/attach/fork/list/release/revoke with epoch-fenced, durable binding.json writes.
-  * `STATES`: Re-exported binding validators and states so identity callers share the one binding.json reader in a2a-binding.mjs.
+  * `STATES`: Re-export of the only valid binding lifecycle states; any other value makes a binding invalid.
   * `_setDirSyncForTest`: Test seam: replace the directory-fsync function, returning the previous one so a test can restore it.
   * `bindingGate`: Decides whether a long-running component may still act for its state root, failing closed on released, revoked, corrupt or foreign-session bindings and re-pinning on same-session epoch bumps.
-  * `bindingOf`: Re-exported binding validators and states so identity callers share the one binding.json reader in a2a-binding.mjs.
-  * `bindingProblem`: Re-exported binding validators and states so identity callers share the one binding.json reader in a2a-binding.mjs.
+  * `bindingOf`: Re-export of the single binding.json reader/validator (invalid on disk reads as corrupt and fails closed) so identity callers share it.
+  * `bindingProblem`: Re-export of the binding validator: null for a complete binding, else a short reason it is not.
   * `identityRoot`: Directory holding all identity profiles: $A2A_IDENTITY_ROOT or ~/.unicity-a2a/identities.
   * `invalidateHarnessSession`: Drops the persisted harness session of a profile when its binding moves to another native session, so the new owner starts fresh instead of resuming the old conversation.
   * `legacyOf`: Legacy project default: READ-ONLY view (public key + paths only). Nothing here can mint, move or rewrite it.
@@ -283,7 +292,7 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
 
 durable inbound A2A spool + lifecycle ledger.
 
-* spec: stage
+* spec: a2a-wake.md, a2a-concurrency-audit.md
 * exports:
   * `FenceError`: Thrown by a fenced mutation whose claim token is no longer the one on the record (another worker owns it now).
   * `Inbox`: The durable spool, lifecycle ledger, outbox, leases and locks of one A2A state root; the single delivery truth shared by hooks, daemon, worker and bridge.
@@ -291,17 +300,18 @@ durable inbound A2A spool + lifecycle ledger.
   * `MILESTONES`: Delivery milestones stamped like stages but never moving the record state, so older code switching on state and existing ledgers are unaffected.
   * `SCHEMA_VERSION`: Version of the on-disk ledger record format.
   * `STAGES`: Ordered delivery lifecycle stages of an inbound message, from received to replied.
-  * `TERMINALS`: `context_only`: a thread message handed to the agent as CONTEXT only (not addressed to it / catch-up / merge) — it counts as delivered for the thread gate.
+  * `TERMINALS`: The states in which a ledger record is finished with no further processing: skipped, denied, review, quarantined, failed, ambiguous, needs_approval, loop_suppressed, and context_only (a thread message handed over as context only, which still counts as delivered for the thread gate).
   * `_setGuardTimingForTest`: Test seam: shorten the steal-guard minimum age and observation windows; returns the previous values.
   * `_setLockUidForTest`: Test seam: simulate another uid owning lock directories without needing root; returns the previous override.
   * `bootId`: Identity of the current OS boot, stamped on lock/lease/claim records so owners from another boot are not trusted by pid alone.
-  * `canonicalId`: Returns the canonical message identity (the relay event id, outer wrap id for NIP-59) so live, replayed and retried copies dedupe to one message while identical texts stay distinct.
+  * `canonicalId`: Returns the canonical message identity: the relay event id (outer wrap id for NIP-59) so live, replayed and retried copies dedupe to one message; a message without a usable 64-hex relay id gets a synthetic hash of type, sender, time and text, under which identical messages collapse.
   * `clearForeignLockReport`: the obstruction is gone (the path is free or a directory of ours): its foreign_owner report ends here
   * `compactRaw`: Returns the original daemon message minus body fields that duplicate the record body, so large messages are not stored twice; old full-raw records still replay unchanged.
   * `correlationOf`: Derives the logical conversation id from a peer envelope (sanitised to a short safe token, never an identity or path), falling back to the message own id to start a new conversation.
   * `envelopeIdOf`: Extracts the envelope id of an a2a message, the alias for the same logical message arriving under a new outer wrap id; plain-text DMs have none and dedupe on the outer id only.
-  * `fsyncDir`: fsync a directory so a new entry in it is durable; best effort where the platform refuses it.
+  * `fsyncDir`: Fsyncs a directory so a newly created or renamed entry in it survives a crash; only EINVAL, EPERM, ENOTSUP and EISDIR (platforms that refuse it) are tolerated, every other error is thrown.
   * `inboxRootFor`: The A2A state root of a project: <project>/.claude/agent/a2a.
+  * `lockLeftoverReports`: Lock obstructions that could not be cleared (foreign owner, immutable): [{ path, code, at }], newest last, for worker and bridge status.
   * `lockWatchSize`: Number of lock owners currently being watched (test hook for the bounded watch map).
   * `npubToHex`: bech32 npub (BIP-173, 32-byte payload, checksum verified, zero-dep) -> 64-hex, else null.
   * `otherBoot`: true when `rec` (a lock owner / lease / claim record) was written in a different boot than the current one
@@ -310,11 +320,11 @@ durable inbound A2A spool + lifecycle ledger.
   * `pidNs`: The PID namespace id of this process; pid numbers are only comparable between processes sharing it.
   * `redactExtra`: Never let free-form stage metadata smuggle message bodies or secrets into the event log.
   * `replayMessage`: Rebuild the original daemon message from a ledger record, restoring the body fields that compactRaw stripped.
-  * `sameLocal`: Tells whether this process can reason about a record pid (same host, pid namespace and boot id); otherwise liveness is judged by the cross-host wall-clock rules.
+  * `sameLocal`: Tells whether this process can reason about a record's pid: same host, same boot (a missing boot id is not treated as a different boot) and same pid namespace, where an old-format record without a namespace is accepted on host alone; otherwise liveness is judged by the cross-host wall-clock rules.
   * `scheduleRetention`: Retention + per-sender quota resync, hourly (first run after 60s), in EVERY daemon mode. Injectable timers for tests. Returns the tick.
   * `selfStart`: This process's start time (Linux /proc starttime), recorded in owner records to detect pid reuse.
-  * `writeFileDurable`: Create a NEW file exclusively (O_EXCL) and fsync its data before returning, so a published record survives a crash.
-* imports: (none)
+  * `writeFileDurable`: Creates a NEW file exclusively (O_EXCL) and fsyncs its data; it does not fsync the directory entry, so the caller must call fsyncDir before treating the record as published.
+* imports: `a2a-binding.mjs`
 * imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
@@ -353,14 +363,14 @@ THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread 
   * `_resetUnsafeReportsForTest`: Test seam: clear the dedupe set and the refusal counters.
   * `canonicalDirRefusal`: lstat-only gate that the trusted root and a canonical directory are real directories before an exact-name unlink, returning null when ok or absent and otherwise the refusal reason.
   * `myUid`: The current uid, or null where the platform has none.
-  * `openSafeDir`: throwing form for writers (stage/quarantine): -> handle, or throws code E_UNSAFE_DIR
+  * `openSafeDir`: Throwing form of safeDebrisDir for writers (staging, quarantine): returns the verified handle or throws an error with code E_UNSAFE_DIR, so a refused directory is never written to.
   * `reportUnsafeDir`: Record a refused directory and report it once per (path, reason) with an actionable hint; returns true when newly reported.
   * `resolveOperatorRoot`: Resolve a symlink at an operator-configured root once (cached) to its realpath, to serve as the trusted root; symlinks below it are still refused.
-  * `safeDebrisDir`: Opens a directory for debris operations only after validating anchor, ownership and mode (optionally creating it 0700), returning a handle or a refusal reason so symlink swaps cannot redirect writes.
+  * `safeDebrisDir`: Verifies the trusted root, every parent and the directory (real directory, our uid, not group/world-writable; optionally created 0700) and returns an open handle or a refusal reason; on Linux handle operations go through /proc/self/fd, elsewhere through the path re-checked by same(), and the model is static symlink planting, not a same-user session racing the checks.
   * `setOperatorRootLogger`: Replace the info logger used when an operator-chosen root symlink is resolved; returns the previous one.
   * `setUnsafeDirReporter`: Replace the sink that reports refused directories; returns the previous one.
   * `unsafeDirEvents`: Snapshot of refused-directory events (total count plus recent entries), surfaced in worker status and the doctor.
-  * `unsafeDirHint`: an actionable hint for a refusal reason (round 25, item 3)
+  * `unsafeDirHint`: Returns an operator-actionable hint (what to check or fix) for a directory refusal reason code.
 * imports: (none)
 * imported by: `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
 
@@ -480,15 +490,15 @@ HTTP(S) client for A2A file sharing: `request` (streaming, pinned address) and t
 * spec: a2a-sharing.md section 6
 * exports:
   * `MAX_REDIRECTS`: Maximum redirect hops guardedGet follows, each re-vetted against the SSRF rules.
-  * `checkUrl`: Validates one URL against scheme, userinfo and literal-IP rules (after WHATWG normalisation) and returns the URL object, throwing for anything unsafe to fetch.
-  * `classifyAddress`: -> a reason string when the address must not be reached, else null.
-  * `guardedGet`: -> { status, headers, stream, finalUrl }  (any non-redirect status is returned; the caller decides)
+  * `checkUrl`: Syntactic URL check only (http/https, no embedded credentials, plain http only for allowlisted hosts, literal-IP hosts classified): it performs no DNS lookup, so a hostname that resolves to a private address still needs resolveVetted or guardedGet.
+  * `classifyAddress`: Classifies an IP literal against the blocked ranges (private, loopback, link-local and cloud metadata, multicast, reserved and mapped forms) and returns the reason it must not be reached, or null when it is public.
+  * `guardedGet`: Fetches a peer-supplied URL under the SSRF rules: resolves and vets the host at every hop and pins the socket to the vetted address (no second DNS lookup), follows at most 3 redirects manually without https-to-http downgrade, and sends credentials only to the original origin; returns { status, headers, stream, finalUrl } for any non-redirect status.
   * `hostAllowed`: True when a host (brackets and case ignored) is on the operator allowlist that waives the private-address block.
   * `jsonRequest`: Issue a request, require a 2xx status and return the parsed JSON body with headers and raw text; used by backends for their API calls.
   * `nextHop`: Vets a redirect target against the same URL rules and the no-downgrade rule, returning the next URL; exported so the downgrade rule is testable without TLS.
   * `readBody`: Read a response stream fully into a Buffer, destroying the stream and throwing too_large past the byte cap.
-  * `request`: Issues one HTTP(S) request pinned to a resolved address with a streamed body of exact declared length and a timeout, returning the response unconsumed.
-  * `resolveVetted`: Resolve and vet. Every returned address must be public unless the host is allowlisted. -> { address, family }
+  * `request`: Issues one HTTP(S) request with a streamed body of exact declared length and a timeout, returning the response unconsumed; it pins the connection to `address` only when one is passed (backends call it without, so it is NOT SSRF-vetted and peer URLs must go through guardedGet).
+  * `resolveVetted`: Resolves a host and rejects it when ANY resolved address is non-public (unless the host is allowlisted), returning the first address and family to pin the connection to.
 * imports: `a2a-share-lib.mjs`
 * imported by: `a2a-share-backends/gdrive.mjs`, `a2a-share-backends/http.mjs`, `a2a-share-backends/kubo.mjs`, `a2a-share-xfer.mjs`
 * imported by tests: `a2a-share-kubo-real.test.mjs`, `a2a-share-ssrf.test.mjs`
@@ -529,12 +539,12 @@ operator view of A2A threads (docs/a2a-threads.md).
 
 ### `lib/a2a-thread-crypto.mjs`
 
-zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids.
+zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids, NOT constant-time (do not use where timing side channels matter).
 
 * spec: a2a-threads.md
 * exports:
   * `pubkeyXOnly`: The BIP-340 x-only public key (64 hex) for a private key; throws on an invalid key.
-  * `schnorrSign`: BIP-340 Schnorr signature (128 hex) over a 32-byte message hash; throws on malformed input.
+  * `schnorrSign`: BIP-340 Schnorr signature (128 hex) over a 32-byte message hash; throws on malformed input; NOT constant-time (BigInt arithmetic), so only for signing message ids with a key already in a local file.
   * `schnorrVerify`: Verify a BIP-340 signature; returns false (never throws) for anything malformed or not matching.
   * `sha256hex`: SHA-256 of a string or bytes as lowercase hex.
 * imports: (none)
@@ -559,7 +569,7 @@ wires the thread service to a real project: identity, signing key, registry adap
   * `clearClaim`: Strip every claim field from an outbox record (in place) and return it.
   * `defaultHelper`: Path of the sphere-helper used for signing: env override or the one beside this module.
   * `finalizeOutbox`: Applies a final mutation to a claimed outbox record only if our claim token is still on it, so a sender whose claim was taken over never overwrites the new owner outcome.
-  * `holdOutbox`: Compare-and-set hold of an outbox record (with its thread manifest under mf-mid then record lock) for a re-armable reason, never overriding a permanent content-guard quarantine.
+  * `holdOutbox`: Compare-and-set hold of an outbox record for a hold reason (a permanent content-guard quarantine, a guard outage, or an unauthorized recipient or unreadable registry); the thread manifest is marked held under mf-mid only for a threaded message and not during a guard outage, where it stays pending so resend finds the pair.
   * `isThreadOutbox`: True for outbox records that carry thread traffic and so need send-time authorization.
   * `lastAttemptExtra`: ledger extras for a failed send: the last attempt's exact outer event id (NOT relayEventId, which means accepted), relay and time
   * `ledgerStateOf`: Ledger state of a thread message: the delivery truth (design §5) is the inbox record reached via alias `env\|author\|mid`.
@@ -578,7 +588,7 @@ wires the thread service to a real project: identity, signing key, registry adap
   * `rearmAfterHoldTimeout`: Put a record back to pending with a short retry delay when its hold could not be applied, fenced on our claim token; true when re-armed.
   * `recordInFlight`: Durably records an announced but unanswered publish attempt on a record we still hold before the relay can have the event, so a crashed owner successor re-checks that id instead of republishing.
   * `relaySend`: Publishes a message across relays with pre-publish ACK, recorded attempts and a binding gate checked before every relay, returning a delivered/rejected/unknown outcome without blind re-sends.
-  * `relaysFor`: The relay URLs configured for the project (config.json group relays, else the testnet default).
+  * `relaysFor`: The relay URLs configured for the project (config.json group relays, else the testnet default); an unreadable or corrupt config.json throws rather than silently falling back (fail closed).
   * `releaseForBinding`: Return a claimed outbox record to pending when the binding gate stopped the send, without counting an attempt.
   * `resolvePeer`: hex \| npub \| registry name -> x-only hex (or null). Same registry lookup a2a-send uses for names.
   * `runThreadSend`: Implements a2a-send --new-thread/--thread: builds, signs, persists and sends a thread message, returning the CLI exit code and stdout JSON object.
@@ -596,7 +606,7 @@ the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 * spec: a2a-threads.md sections 4-7
 * exports:
   * `ThreadService`: The thread engine: admission gate, causal delivery, gap recovery, sync serving, receipts and outbox creation; deterministic, all time injected.
-  * `atomicWrite`: Durably replaces a file via an O_EXCL unguessably named temp file, fsync, rename and directory fsync, never following planted files or symlinks.
+  * `atomicWrite`: Durably replaces a file via an O_EXCL, unguessably named temp file, fsync, rename and directory fsync; the exclusive create protects the temp name only, parent directories are not validated here.
   * `default`: Default export alias of ThreadService for callers that import the module's default.
 * imports: `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
 * imported by: (entry point or run directly)
@@ -608,7 +618,7 @@ durable filesystem persistence for A2A threads (design: docs/a2a-threads-design.
 
 * spec: a2a-threads.md
 * exports:
-  * `ThreadStore`: Create-once filesystem store for threads: messages, index, peers and staging, atomic and rebuildable from the message files.
+  * `ThreadStore`: Create-once filesystem store for threads (messages, index, peers, manifests, reply pins, staging) with atomic writes; only the index can be rebuilt from the message files, the other records are not reconstructible from them.
 * imports: `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
 * imported by: `a2a-thread-runtime.mjs`
 * imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-store.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
@@ -621,7 +631,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 * exports:
   * `LIMITS`: Size and count ceilings of the thread protocol, derived from the measured NIP-17 wire limit.
   * `ThreadGraph`: In-memory causal graph of one thread: parents, heads, gaps and topological order, pure and clock-free.
-  * `buildMessage`: Build and sign a thread message envelope: derives author, parents and id, signs the id with the private key.
+  * `buildMessage`: Builds and signs a thread message envelope: derives the author from the key, normalises the parents it is given (choosing them is the caller's job, see planParents), computes the content-addressed id and signs it.
   * `commitOf`: The canonical signed commitment text of a message's fields.
   * `midOf`: The message id: SHA-256 of the commitment, so it binds author, parents, text and everything else.
   * `outboxIdFor`: Deterministic outbox record id for (message id, recipient), so a re-send never creates a second record.
@@ -652,20 +662,30 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 
 export and explanation extraction for lib/gen-codemap.mjs (split out to keep the generator small).
 
-* spec: this file
+* spec: AGENTS.md
 * exports:
-  * `explanationAbove`: The explanation held by the comment on line i-1, or null.
-  * `exportDecls`: Every exported name of a module with its explanation: [{ name, explanation }] sorted by name; explanation is null when missing.
-  * `specsFromAgents`: AGENTS.md "lib/ modules" table -> Map<lib-relative file, spec cell>; `{a,b,c}` braces in the file cell are expanded.
-* imports: (none)
+  * `exportDecls`: Lists every exported name of a module with its one-line explanation (null when missing) and a marker for names of multi-name statements; throws on an export it cannot classify, so nothing is silently omitted.
+  * `specsFromAgents`: Reads the AGENTS.md lib/ table into a map from lib-relative file to its governing spec cell, throwing on a malformed row so a stray pipe cannot shift the column.
+* imports: `codemap-lex.mjs`
 * imported by: `gen-codemap.mjs`
+* imported by tests: `codemap-fresh.test.mjs`
+
+### `lib/codemap-lex.mjs`
+
+a small dependency-free JavaScript lexer for the code map: masks strings, template literals, regex literals and comments so declarations are located only in real code, and records the comments (with their line) so exp...
+
+* spec: AGENTS.md
+* exports:
+  * `lex`: Masks strings, template text, regex literals and comments of JavaScript source (same length and lines) and returns the comments with their positions, so declarations and explanations are read only from real code and real comments.
+* imports: (none)
+* imported by: `codemap-exports.mjs`
 * imported by tests: `codemap-fresh.test.mjs`
 
 ### `lib/gen-codemap.mjs`
 
 generates docs/CODEMAP.md from the source: for every lib module its summary line, exports, local imports and importers; for every hook script its summary line and the scripts it sources.
 
-* spec: this file
+* spec: AGENTS.md
 * exports:
   * `generate`: The full docs/CODEMAP.md text, deterministic (sorted, no timestamps); the freshness test compares it to the checked-in file.
   * `importsOf`: Repo-relative local modules a file imports or re-exports (single and multi-line forms, side-effect imports); prose and package imports are ignored.
@@ -678,7 +698,7 @@ generates docs/CODEMAP.md from the source: for every lib module its summary line
 
 ratcheting file-size lint: docs/size-baseline.json records the line count of every lib module, hook script and setup.sh.
 
-* spec: this file
+* spec: AGENTS.md
 * exports:
   * `baselineProblem`: A baseline must be a plain object whose values are finite non-negative integers; anything else is returned as a problem string (fail closed).
   * `compare`: Diffs a recorded baseline against current sizes into grew/added (both fail the lint) and shrank/removed (informational).
@@ -703,10 +723,10 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
   * `backfillBackoffMs`: Retry delay for a failing backfill job: 30 s doubling per failure, capped at 1 h.
   * `boundedCursor`: Advances the poll cursor to now minus lookback after max consecutive incomplete polls with durable messages, bounding the window at the cost of skipping a dead relay older backlog.
   * `consumeBackfillRequest`: Take a pending backfill marker (rate-limited, never overwriting a pending job) and return { since } to poll from, or null.
-  * `createExclusive`: Create-once durable write of a complete file; returns false if it already exists rather than overwriting.
+  * `createExclusive`: Create-once durable write via a temp file and hard link (complete content or no file), returning false if the path exists; on filesystems without hard links it falls back to an exclusive create-and-write that is briefly visible while partial, so readers must use freshPartial.
   * `drainHooks`: Wait for in-flight hooks up to a grace period, then SIGKILL their process groups and wait again; resolves true when all are done.
   * `driveLetterNormalize`: Lower-cases the Windows drive letter so equivalent paths map to one state dir, a strict no-op on POSIX so existing state keys are unchanged.
-  * `freshPartial`: true when `text` (just read from `path`) is an empty/unparsable file young enough to be a no-link create still in flight.
+  * `freshPartial`: True when `text` just read from `path` does not parse and the file is under 2 s old, i.e. a no-hard-link create may still be in flight and the reader should retry instead of treating it as corrupt.
   * `heartbeatStale`: Pure check that a heartbeat is stale when missing, unparseable or older than three times its own poll interval (60s default).
   * `hookLockState`: Classifies a hook lock owner as busy, orphan (outlived its daemon or any timeout, to be killed and re-run) or stale (nothing running).
   * `inflightHookCount`: Number of hook child processes still running, used to decide when shutdown can complete.

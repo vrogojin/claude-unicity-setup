@@ -26,7 +26,7 @@ The map must let an agent understand the whole project, and any piece of it, WIT
 * the tests that cover it and the spec/doc that governs it,
 * the invariants and "never do" rules that apply to it.
 
-A change is not done while the map is stale or a new symbol has no explanation. (In this repo `docs/CODEMAP.md` is generated with a per-export explanation read from the one-line `// what and why` comment directly above each export in `lib/`; `node lib/gen-codemap.mjs --missing` lists exports without one and the freshness test fails on them.)
+A change is not done while the map is stale or a new symbol has no explanation. (In this repo `docs/CODEMAP.md` is generated with a per-export explanation read from the one-line comment directly above each export in `lib/` (one export per statement; convention in `lib/codemap-exports.mjs` and `AGENTS.md`); `node lib/gen-codemap.mjs --missing` lists exports without one and the freshness test fails on them. The spec column of the `AGENTS.md` lib table feeds the map too, so editing it requires regenerating `docs/CODEMAP.md`.)
 
 ## 3. Map first, source second
 
