@@ -67,12 +67,21 @@ cmd_uninstall_units() {
   echo "units removed (queue untouched)"
 }
 # Git Bash / MSYS / Cygwin: `kill -0` and `ps` see MSYS pids, not the native Windows pid a node.exe worker records, so a failed `kill -0` proves nothing there.
+# codex-desktop guard: a CLAUDE_PROJECT_DIR inherited from another session must never redirect enable/disable to a project these hooks do not belong to.
+_aw_hooks_project() { (cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd -P); }
+_aw_is_desktop_cfg() { jq -e '.harness == "codex-desktop"' "$1/.claude/agent/a2a-wake.json" >/dev/null 2>&1; }
+_aw_project_guard() {   # $1 = action; returns 1 (refuse) when CLAUDE_PROJECT_DIR is set and is not the project of these hooks
+  [ -n "${CLAUDE_PROJECT_DIR:-}" ] || return 0
+  local a b; a="$(cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P)"; b="$(_aw_hooks_project)"
+  [ -n "$a" ] && [ "$a" = "$b" ] && return 0
+  err "CLAUDE_PROJECT_DIR ($CLAUDE_PROJECT_DIR) is not the project these hooks belong to (${b:-unknown}): refusing '$1' for codex-desktop; re-run as CLAUDE_PROJECT_DIR=\"${b}\" bash ${b}/.claude/hooks/a2a-wake.sh $1 ..."; return 1
+}
 _aw_msys() { case "${A2A_WAKE_UNAME:-$(uname -s 2>/dev/null)}" in MINGW*|MSYS*|CYGWIN*) return 0;; esac; return 1; }
 stop_worker() {
   if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
   # by PID, never pkill -f; and only a pid whose command line really is the A2A worker (a stale status file can carry a reused pid)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && ! _aw_msys && kill -0 "$pid" 2>/dev/null; then   # on MSYS a colliding MSYS pid would be misjudged here: the tasklist branch below decides
     local _cmd; _cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
     case "$_cmd" in
       "") kill -0 "$pid" 2>/dev/null || return 0   # exited between the liveness check and ps: nothing left to stop
@@ -93,7 +102,7 @@ stop_worker() {
     elif ! command -v tasklist >/dev/null 2>&1; then
       echo "a2a-wake: cannot verify whether worker pid $pid has exited (no tasklist on PATH) — NOT rolling back; stop the worker window, check it is gone, then retry (or confirm with A2A_WAKE_CONFIRM_STOPPED_PID=$pid)" >&2; return 1
     else
-      _tl="$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $pid" /FO CSV /NH 2>/dev/null)"; _trc=$?
+      _tl="$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $pid" /FO CSV /NH 2>&1)"; _trc=$?   # 2>&1: whichever stream the "No tasks" line goes to
       if [ "$_trc" -ne 0 ]; then
         echo "a2a-wake: tasklist failed (exit $_trc) — cannot verify whether worker pid $pid has exited; NOT rolling back (confirm with A2A_WAKE_CONFIRM_STOPPED_PID=$pid after checking)" >&2; return 1
       elif printf '%s\n' "$_tl" | tr -d '\r' | grep -q "^\"[^\"]*\",\"$pid\","; then
@@ -125,6 +134,7 @@ case "${1:-}" in
     if [ "$H" = codex-desktop ]; then
       # PROTOTYPE Codex Desktop thread: the node CLI validates and writes a2a-wake.json (identity/registry/grants untouched); then the usual services + doctor step
       [ -f "$LIB/a2a-desktop-harness.mjs" ] || { err "this lib has no codex-desktop harness: update the claude-unicity-setup clone ($LIB)"; exit 2; }
+      _aw_project_guard enable || exit 2
       [ -z "$PEERS" ] || { err "--peers is not supported with --harness codex-desktop (the grant between the two disposable ends is the allowlist; use a2a-wake.sh allow-peer later)"; exit 2; }
       [ -z "$WS" ] || { err "--workspace is not used by --harness codex-desktop (the Desktop thread is not spawned in a workspace)"; exit 2; }
       set -- enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER"
@@ -155,6 +165,7 @@ case "${1:-}" in
     if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually (docs/a2a-wake.md): node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &"; fi
     sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;
   disable)
+    if _aw_is_desktop_cfg "$PROJECT" || { _hp="$(_aw_hooks_project)"; [ -n "$_hp" ] && _aw_is_desktop_cfg "$_hp"; }; then _aw_project_guard disable || exit 2; fi
     [ -f "$CFG" ] && { tmp="$CFG.tmp.$$"; jq '.enabled=false' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG"; }
     if ! stop_worker; then
       # the rollback did not happen: leave a CONSISTENT state (still enabled) so the retry message below is true

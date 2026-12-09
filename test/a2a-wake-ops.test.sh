@@ -142,5 +142,15 @@ chk "allow-peer warns when the peer lacks chat"             'printf "%s" "$WARN_
 printf '{"version":1,"enabled":true,"harness":"session","workspace":"%s","session":"a2a-main","peers":[],"bridge":{}}' "$WS" > "$P/.claude/agent/a2a-wake.json"
 chk "allow-peer never turns an open (empty) list into a restriction" '$W allow-peer "$OTHER" --no-restart >/dev/null 2>&1 && [ "$(jq ".peers|length" "$P/.claude/agent/a2a-wake.json")" = 0 ]'
 
+echo "── codex-desktop: an inherited CLAUDE_PROJECT_DIR never redirects enable/disable to another project ──"
+OTHERP="$TMP/other-project"; mkdir -p "$OTHERP/.claude/agent"; printf '{"version":1,"enabled":true,"harness":"claude","workspace":"%s"}' "$WS" > "$OTHERP/.claude/agent/a2a-wake.json"
+printf '{"version":1,"enabled":true,"harness":"codex-desktop","session":"a2a-main","codexDesktop":{}}' > "$P/.claude/agent/a2a-wake.json"
+OSUM="$(cksum "$OTHERP/.claude/agent/a2a-wake.json")"
+chk "disable via P's hooks with CLAUDE_PROJECT_DIR=<other> is refused; neither config changes" '! CLAUDE_PROJECT_DIR="$OTHERP" bash "$P/.claude/hooks/a2a-wake.sh" disable >/dev/null 2>&1 && [ "$OSUM" = "$(cksum "$OTHERP/.claude/agent/a2a-wake.json")" ] && [ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ]'
+chk "enable --harness codex-desktop via P's hooks with CLAUDE_PROJECT_DIR=<other> is refused before anything is written" '! CLAUDE_PROJECT_DIR="$OTHERP" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-desktop --thread-id 019b0000-0000-7000-8000-000000000001 --codex-bin /bin/true --state-dir "$TMP/ds" --no-services >/dev/null 2>&1 && [ "$OSUM" = "$(cksum "$OTHERP/.claude/agent/a2a-wake.json")" ] && [ ! -e "$TMP/ds" ]'
+OUT2="$(CLAUDE_PROJECT_DIR="$OTHERP" bash "$P/.claude/hooks/a2a-wake.sh" disable 2>&1)"
+chk "the refusal names the right project"                       'printf "%s" "$OUT2" | grep -q "is not the project these hooks belong to"'
+chk "with the matching CLAUDE_PROJECT_DIR disable proceeds"      'CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-wake.sh" disable >/dev/null 2>&1 && [ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = false ]'
+
 echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi
 exit "$FAIL"
