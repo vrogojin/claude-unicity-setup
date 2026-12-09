@@ -2,6 +2,7 @@
 // "Threat model and known residuals" and docs/TECH-DEBT.md). One regression test per fixed item; every behavioural test fails on a95155a. Hermetic.
 // node test/a2a-round25.test.mjs
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, cpSync, statSync, lstatSync, symlinkSync, utimesSync, realpathSync } from 'node:fs';
+import { parseList } from './run-suites.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -222,7 +223,7 @@ await t('R25-10: the overclaims are corrected and the symlinked bridge root is d
   assert.match(br, /50 removals per directory per sweep/); assert.match(br, /Symlinked bridge directory/); assert.match(br, /abandoned/);
   const d8 = im.slice(im.indexOf('* D8.'), im.indexOf('\n', im.indexOf('* D8.'))); assert.match(d8, /not an unconditional guarantee/);
   assert.doesNotMatch(im, /so a leftover never blocks the lock\./); assert.match(im, /## Review round 24/);
-  assert.match(readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf-8'), /a2a-round25\.test\.mjs/); assert.match(readFileSync(join(REPO, 'test/ci-macos-emulation/run-ci.sh'), 'utf-8'), /a2a-round25\.test\.mjs/);
+  assert.ok(parseList(readFileSync(join(REPO, 'test/suites.list'), 'utf-8')).some((x) => x.path === 'test/a2a-round25.test.mjs'), 'test/suites.list lists this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

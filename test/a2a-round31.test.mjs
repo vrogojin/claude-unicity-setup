@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, cpSync, realpathSync, renameSync, chmodSync, symlinkSync, readdirSync } from 'node:fs';
+import { parseList } from './run-suites.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -187,10 +188,10 @@ await t('R31-5: thread-runtime imports a2a-binding once; no misnamed pathPosix',
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   assert.equal((rd('lib/a2a-thread-runtime.mjs').match(/from '\.\/a2a-binding\.mjs'/g) || []).length, 1); assert.doesNotMatch(rd('lib/a2a-bridge-lib.mjs'), /pathPosix/);
 });
-await t('R31-6: CHANGELOG / bridge doc / AGENTS describe round 31; both CI lists run this file', () => {
+await t('R31-6: CHANGELOG / bridge doc / AGENTS describe round 31; the CI suite list run this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   assert.match(rd('CHANGELOG.md'), /review round 31/); assert.match(rd('docs/a2a-bridge.md'), /continueArgs/); assert.match(rd('docs/a2a-bridge.md'), /bridge_lock_dir_missing/); assert.match(rd('AGENTS.md'), /round 31/);
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round31\.test\.mjs/, `${f} does not run this test`);
+  assert.ok(parseList(rd('test/suites.list')).some((x) => x.path === 'test/a2a-round31.test.mjs'), 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

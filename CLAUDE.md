@@ -18,7 +18,7 @@ Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus
 
 ## Rules for any work on this codebase
 
-Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md). (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough.
+Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md). Round order: regenerate the index, tests, code-health pass, map prose sync, tests again. (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough. A task that does not converge in 10 build-review-fix rounds follows [`claude_conf/docs/convergence-rule.md`](claude_conf/docs/convergence-rule.md).
 
 ## Commands
 
@@ -28,10 +28,11 @@ There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sp
 npm install                                   # deps for lib/*.mjs
 bash -n path/to/script.sh                     # syntax-check one shell script
 node --check lib/sphere-daemon.mjs            # syntax-check one JS module
+node test/run-suites.mjs                      # ALL hermetic suites, in PARALLEL (a full run is minutes: use a 600 s tool timeout or the background) (12 jobs, longest-first, isolated TMPDIR/HOME per suite); the list is test/suites.list
+node test/run-suites.mjs --changed            # only suites related to your diff vs origin/main;  --only <substr|/re/>, --jobs N, --retry-flaky 1, --list
 bash test/team-coordination.test.sh           # run a single test (each test/*.test.sh is standalone, no relay/identity needed)
 node test/poller-nip59.test.mjs               # the one JS test (also wrapped by poller-nip59.test.sh)
 bash claude_conf/hooks/test/a2a-session-arm.test.sh   # hook-level test
-for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done   # all tests (CI only runs a hermetic subset)
 node test/a2a-worker.test.mjs                 # A2A worker + Claude/Codex adapters (hermetic, fake harnesses)
 node test/a2a-bridge.test.mjs                 # per-host bridge: courier pointer delivery, session adapter, class learning (hermetic)
 node test/a2a-bridge-live.mjs --count 20      # LIVE bridge gate: real relay + real courier + a disposable idle Claude session; exits 3 if claude is unavailable
@@ -43,7 +44,7 @@ node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 
 node test/a2a-identity.test.mjs               # identity profiles: two-profile isolation (hermetic); CLI: test/a2a-identity-cli.test.mjs
 node test/a2a-adapter-contract.test.mjs       # vendor-neutral adapter contract conformance (fake harness)
 bash .claude/hooks/a2a-identity.sh show       # this session's identity profile; create|attach|fork|list|release|revoke|root
-bash test/ci-macos-emulation/run-ci.sh        # the CI steps under bash 3.2 / BSD userland (its test list must match ci.yml)
+bash test/ci-macos-emulation/run-ci.sh        # the CI steps under bash 3.2 / BSD userland (same test/suites.list via the runner, --profile emu)
 ./setup.sh /abs/path/to/project --dry-run --yes   # preview an install; target must be a git repo; makes no changes
 ./setup.sh --serena-only <repo>               # re-apply only the Serena MCP config
 ```

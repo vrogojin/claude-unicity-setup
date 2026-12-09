@@ -8,6 +8,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -30,11 +31,12 @@ async function t(name, fn) { try { await fn(); console.log(`  PASS ${name}`); } 
 const idOf = () => JSON.parse(execFileSync('node', [HELPER, 'create-identity'], { encoding: 'utf-8', env: env0 }));
 const S = idOf(); const R = idOf();
 const idFile = join(ROOT, 'identity.json'); writeFileSync(idFile, JSON.stringify(S), { mode: 0o600 });
-const portN0 = 20100 + Math.floor(Math.random() * 600); let portN = portN0;
+// an OS-assigned free port per relay: concurrent runners (parallel suites, several agents on one host) cannot collide
+const freePort = () => new Promise((res, rej) => { const s = createServer(); s.on('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
 const modeFile = join(ROOT, 'mode.json'); const setMode = (m) => writeFileSync(modeFile, JSON.stringify(m));
 setMode({ ack: 'ok' });
 async function relay() {
-  const port = portN++; const log = join(ROOT, `relay-${port}.log`);
+  const port = await freePort(); const log = join(ROOT, `relay-${port}.log`);
   const p = spawn('node', [join(HERE, 'lib/mini-relay.mjs'), '--port', String(port), '--log', log, '--mode-file', modeFile], { stdio: 'ignore' }); procs.add(p); await sleep(500);
   return { url: `ws://127.0.0.1:${port}`, log, events: () => (existsSync(log) ? readFileSync(log, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []), stop: () => { p.kill('SIGKILL'); procs.delete(p); } };
 }

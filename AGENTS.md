@@ -15,6 +15,7 @@ claude_conf/                SOURCE TREE of the deployed .claude/ (hooks, skills,
 claude_conf/hooks/*.sh      bash 3.2 hooks and CLIs (no hooks/lib directory; shared helpers are the sourced files named below)
 claude_conf/hooks/test/     hook-level test (a2a-session-arm)
 test/*.test.sh|mjs          hermetic suites, one standalone file each; test/lib/ = fake harnesses/relay/helper; test/fixtures/
+test/suites.list            THE list of CI suites (single source of truth); test/run-suites.mjs = the parallel runner (docs/test-runtime.md)
 test/*-live.mjs, a2a-live.mjs   LIVE gates (real relay + real claude/codex); not in CI
 test/ci-macos-emulation/    run-ci.sh: bash 3.2 + BSD-userland emulation of CI
 docs/                       specs and operator guides (see the "Spec" column)
@@ -97,7 +98,9 @@ bash -n claude_conf/hooks/<script>.sh        # shell syntax
 node --check lib/<module>.mjs                # JS syntax
 bash test/<name>.test.sh                     # one shell suite
 node test/<name>.test.mjs                    # one Node suite
-for t in test/*.test.sh; do bash "$t" || echo "FAIL $t"; done
+node test/run-suites.mjs                     # ALL hermetic suites in parallel (12 jobs, longest-first); the way to run tests
+node test/run-suites.mjs --changed           # only the suites related to what you changed vs origin/main
+node test/run-suites.mjs --only a2a-thread   # substring or /regex/; --jobs N, --retry-flaky 1, --list, --profile emu
 bash test/ci-macos-emulation/run-ci.sh       # CI steps under bash 3.2 / BSD userland
 node lib/a2a-doctor.mjs --project .          # read-only A2A health
 ```
@@ -106,9 +109,10 @@ Live gates (real relay, real claude/codex; exit 3 when a harness is missing): `t
 suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-transport.test.mjs`. Also in neither CI list (run by hand):
 `test/daemon-liveness.test.sh`, `test/serena-reaper.test.sh`, `test/poller-nip59.test.{sh,mjs}`, `claude_conf/hooks/test/a2a-session-arm.test.sh`.
 
-**CI list sync rule:** a new or renamed suite must be added to BOTH `.github/workflows/ci.yml` AND `test/ci-macos-emulation/run-ci.sh`; the two lists
-must match except for the documented difference: `ci.yml` also runs `test/a2a-conversation-soak.test.mjs --n 60` (the soak step), which `run-ci.sh` does not
-(the emulation is how a macOS-only break is caught without a Mac).
+**CI list rule:** a new or renamed suite is added to `test/suites.list` ONLY. `ci.yml` and `run-ci.sh` both invoke `test/run-suites.mjs` (the emulation with `--profile emu`),
+so they cannot diverge; `test/suites-list.test.mjs` fails on a second copy, a missing file, or a `test/*.test.*` file that is neither listed nor deliberately excluded.
+The one documented difference is the `@ci-only` tag (`lib/size-lint.mjs` and the soak `test/a2a-conversation-soak.test.mjs --n 60`), skipped by `--profile emu`
+(the emulation is how a macOS-only break is caught without a Mac). Run the suite set with the runner (parallel), not in a sequential `for` loop; a single suite is fine through `node test/run-suites.mjs --only <name>` or directly while iterating.
 
 ## What NOT to do
 
