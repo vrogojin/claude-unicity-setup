@@ -31,6 +31,8 @@ Abort if:
 
 Warn (but continue) if there are uncommitted changes.
 
+Before opening the PR confirm (`docs/codebase-work-rules.md`): tests pass, the code-health pass is done (no duplication, dead code, spaghetti or large files; standard formatting and structure), and the codebase map/index is regenerated and committed. If not, say so in the PR body.
+
 ### 2. Analyze Changes
 
 Read the full diff and all commit messages:
