@@ -248,5 +248,35 @@ await t('the owner file\'s temporary copy is a SIBLING of the lock directory, ne
   assert.equal(targets.length, 1); assert.ok(targets[0].startsWith(`${dir}.stale.`) && !targets[0].startsWith(`${dir}/`), `grave ${targets[0]} is next to the directory`); assert.ok(!existsSync(dir), 'the directory could be removed');
 });
 
+const SAME_INODE = { identity: () => ({ dev: 0, ino: 0 }) };   // every entry looks like the same inode: inode reuse
+await t('inode reuse: a successor\'s COMPLETE owner file on the inode our failed file freed is never moved or deleted (Inbox.withLock init failure and the steal guard)', async () => {
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-i.lock'); let renames = 0;
+  _setLockFaultsForTest({ ...SAME_INODE, beforeRename: () => { renames++; }, write: () => { swapDir(dir, 'successor'); throw err('EIO'); } });   // our write fails; the successor already holds the lock on our freed inode
+  assert.throws(() => ib.withLock('rec-i', () => {}), /EIO/); assert.equal(ownerOf(dir), 'successor', 'successor\'s owner file survives'); assert.equal(renames, 0, 'not even moved');
+  const g = path('guard'); renames = 0;
+  _setLockFaultsForTest({ ...SAME_INODE, beforeRename: () => { renames++; }, write: () => { swapDir(g, 'successor'); throw err('EIO'); } });
+  assert.equal(acquireStealGuard(g), null); assert.equal(ownerOf(g), 'successor'); assert.equal(renames, 0);
+});
+await t('inode reuse between the check and the move: the moved copy is a complete record with another token: put back, not deleted', async () => {
+  const dir = path('lockdir'); mkdirSync(dir); writeFileSync(join(dir, 'owner'), ''); const created = lstatSync(join(dir, 'owner'));   // our failed (empty) owner file
+  _setLockFaultsForTest({ ...SAME_INODE, beforeRename: once((p) => { writeFileSync(p, JSON.stringify({ ...identityRecord(), token: 'successor' })); }) });   // a successor's record lands on the path before the move
+  core.dropOwnerFile(dir, created, 'ours'); assert.equal(ownerOf(dir), 'successor', 'put back after the verification on the moved copy');
+});
+await t('inode reuse: an observed OWNERLESS guard is not reclaimed when the moved copy already holds a token', async () => {
+  const old = _setGuardTimingForTest({ minAgeMs: 0, observeMs: 0 });
+  try {
+    const g = path('guard'); mkdirSync(g); assert.equal(acquireStealGuard(g), null);   // ownerless: first sight starts the observation
+    _setLockFaultsForTest({ ...SAME_INODE, beforeRename: once((p) => { writeFileSync(join(p, 'owner'), JSON.stringify({ ...identityRecord(), token: 'new-holder' })); }) });   // a fresh guard on the reused inode already holds a token
+    await new Promise((r) => setTimeout(r, 5)); assert.equal(acquireStealGuard(g), null); assert.equal(ownerOf(g), 'new-holder', 'the new holder\'s guard survived the reclaim');
+  } finally { _setGuardTimingForTest({ minAgeMs: old.minAgeMs, observeMs: old.observeMs }); }
+});
+await t('the prune marker is never followed through a symlink, and a future mtime counts as stale', async () => {
+  const ib = new Inbox(path('inbox')); const marker = join(ib.dirs.locks, '.graves-pruned'); const target = path('victim'); writeFileSync(target, 'keep');
+  fs.symlinkSync(target, marker); ib.withLock('rec-m', () => {}); assert.equal(readFileSync(target, 'utf-8'), 'keep'); assert.ok(lstatSync(marker).isSymbolicLink(), 'the symlink was neither followed nor replaced');
+  rmSync(marker); writeFileSync(marker, ''); const future = new Date(Date.now() + 3600e3); utimesSync(marker, future, future);
+  for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `z${i}.lock.stale.${7000 + i}.abcdef12`));
+  ib.withLock('rec-m', () => {}); assert.ok(readdirSync(ib.dirs.locks).filter((x) => /\.stale\.\d+\./.test(x)).length <= LOCK_GRAVE_MAX, 'a future stamp does not disable pruning');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
