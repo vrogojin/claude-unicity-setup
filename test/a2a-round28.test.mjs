@@ -298,7 +298,7 @@ await t('R28-4c: a real worker whose lease renewals always time out: drain retur
 });
 
 console.log('== (5) docs + CI ==');
-await t('R28-5: docs describe prune-gone and no automatic dropping; the round-27 test header no longer overclaims; the CI suite list run this file', () => {
+await t('R28-5: docs describe prune-gone and no automatic dropping; the round-27 test header no longer overclaims; the CI suite list runs this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   for (const f of ['docs/a2a-bridge.md', 'docs/TECH-DEBT.md', 'docs/a2a-identity-model.md', 'CHANGELOG.md', 'AGENTS.md', 'claude_conf/hooks/a2a-bridge.sh']) assert.match(rd(f), /prune-gone/, `${f} does not mention prune-gone`);
   assert.doesNotMatch(rd('docs/TECH-DEBT.md'), /dropped_a2a_root_missing|30-day grace/, 'TECH-DEBT still describes the automatic retirement');

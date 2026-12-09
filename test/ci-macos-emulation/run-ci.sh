@@ -11,7 +11,7 @@ rc=0
 echo "== syntax sweep (shell) =="; while IFS= read -r f; do /bin/bash -n "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.sh' -not -path './.git/*')
 echo "== syntax check (JS) =="; while IFS= read -r f; do node --check "$f" || { echo "  FAIL $f"; rc=1; }; done < <(find . -name '*.mjs' -not -path './.git/*' -not -path './node_modules/*')
 echo "== hermetic suites (parallel runner; list = test/suites.list, minus @ci-only) =="
-node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 </dev/null || rc=1
+node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 --max-flaky 2 </dev/null || rc=1
 echo "== setup.sh --dry-run smoke =="; target="$(mktemp -d)"; git init -q "$target"
 if bash setup.sh "$target" --dry-run --yes </dev/null > /tmp/out.$$ 2>&1; then echo "  PASS setup dry-run"; else echo "  FAIL setup dry-run"; tail -8 /tmp/out.$$ | sed 's/^/      /'; rc=1; fi
 echo; [ $rc -eq 0 ] && echo "EMULATED-CI: ALL PASSED" || echo "EMULATED-CI: FAILURES PRESENT"

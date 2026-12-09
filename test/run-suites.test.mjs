@@ -74,10 +74,10 @@ const run = (fx, args = [], env = {}) => spawnSync('node', [RUNNER, '--no-timing
 {
   const fx = fixture({ slow: 'setInterval(() => {}, 1000);' });
   const r = run(fx, ['--timeout', '1']); assert.equal(r.status, 1); assert.match(r.stdout, /TIMEOUT/);
-  const fe = fixture({ env: `if (process.env.A2A_X || process.env.CLAUDE_X || !process.env.CODEX_Y) process.exit(7);` });
-  const r2 = run(fe, ['--pass-env', 'CODEX_Y'], { A2A_X: '1', CLAUDE_X: '1', CODEX_Y: '1' }); assert.equal(r2.status, 0, r2.stdout);
-  const r3 = run(fe, [], { A2A_X: '1', CLAUDE_X: '1', CODEX_Y: '1' }); assert.equal(r3.status, 1, 'CODEX_Y is scrubbed without --pass-env');
-  ok('timeouts fail; A2A_*/SIF_*/CLAUDE_*/CODEX_* are scrubbed unless passed explicitly');
+  const fe = fixture({ env: `if (process.env.A2A_X || process.env.CLAUDE_X || process.env.CLAUDECODE || process.env.SPHERE_HELPER_X || !process.env.CODEX_Y) process.exit(7);` });
+  const r2 = run(fe, ['--pass-env', 'CODEX_Y'], { A2A_X: '1', CLAUDE_X: '1', CLAUDECODE: '1', SPHERE_HELPER_X: '1', CODEX_Y: '1' }); assert.equal(r2.status, 0, r2.stdout);
+  const r3 = run(fe, [], { A2A_X: '1', CLAUDE_X: '1', CLAUDECODE: '1', SPHERE_HELPER_X: '1', CODEX_Y: '1' }); assert.equal(r3.status, 1, 'CODEX_Y is scrubbed without --pass-env');
+  ok('timeouts fail; A2A_*/SIF_*/CLAUDE_*/CLAUDECODE/CODEX_*/SPHERE_HELPER* are scrubbed unless passed explicitly');
 }
 
 // 5. flaky vs failed, --max-flaky, --only with no match

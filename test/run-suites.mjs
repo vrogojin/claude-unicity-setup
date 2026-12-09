@@ -25,15 +25,17 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LIST = process.env.RUN_SUITES_LIST || join(ROOT, 'test', 'suites.list'); // the override is for the runner's own test
 const TIMINGS = join(ROOT, 'test', '.suite-timings.json');
 const MAX_OUT = 4 * 1024 * 1024;
-const SCRUB = /^(A2A_|SIF_|CLAUDE_|CODEX_)/;
+const SCRUB = /^(A2A_|SIF_|CLAUDE_|CLAUDECODE$|CODEX_|SPHERE_HELPER)/;
 
 export function parseList(text) {
   const out = [];
   for (const raw of text.split('\n')) {
     const line = raw.replace(/#.*$/, '').trim(); if (!line) continue;
     const toks = line.split(/\s+/); const ciOnly = toks[toks.length - 1] === '@ci-only'; if (ciOnly) toks.pop();
+    const env = {}; // leading NAME=value tokens: one file listed several times with different env = one suite split into parallel shards
+    while (toks.length > 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0])) { const t = toks.shift(); const i = t.indexOf('='); env[t.slice(0, i)] = t.slice(i + 1); }
     const [path, ...args] = toks;
-    out.push({ path, args, ciOnly, key: path, cmd: path.endsWith('.sh') ? 'bash' : 'node' });
+    out.push({ path, args, env, ciOnly, key: toks.join(' ') + (Object.keys(env).length ? ' ' + JSON.stringify(env) : ''), cmd: path.endsWith('.sh') ? 'bash' : 'node' });
   }
   return out;
 }
@@ -82,38 +84,53 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
     m = /^\* imported by tests: (.*)$/.exec(l); if (m) testsOf.set(cur, [...m[1].matchAll(/`([^`]+)`/g)].map((x) => x[1]));
   }
   const srcs = new Map(); const src = (p) => { if (!srcs.has(p)) { try { srcs.set(p, readSrc(p)); } catch { srcs.set(p, ''); } } return srcs.get(p); };
-  const byTestName = new Map(suites.map((s) => [basename(s.path), s]));
+  const byTestName = new Map(); for (const s of suites) { const k = basename(s.path); byTestName.set(k, [...(byTestName.get(k) || []), s]); } // all shards of a file
   const picked = new Set();
   for (const f of changed) {
     if (RUN_ALL.some((re) => re.test(f))) return null;
-    const own = suites.find((s) => s.path === f); const before = picked.size; let hit = !!own; if (own) picked.add(own);
+    const own = suites.filter((s) => s.path === f); const before = picked.size; let hit = own.length > 0; for (const s of own) picked.add(s);
     const names = new Set([basename(f)]); const libs = new Set();
     if (f.startsWith('lib/')) {
-      const visit = (lib) => { if (libs.has(lib)) return; libs.add(lib); names.add(basename(lib)); for (const t of testsOf.get(lib) || []) if (byTestName.has(t)) { picked.add(byTestName.get(t));
-        hit = true; } for (const i of importersOf.get(lib) || []) visit(i); };
+      const visit = (lib) => {
+        if (libs.has(lib)) return; libs.add(lib); names.add(basename(lib));
+        for (const t of testsOf.get(lib) || []) if (byTestName.has(t)) { for (const x of byTestName.get(t)) picked.add(x); hit = true; }
+        for (const i of importersOf.get(lib) || []) visit(i);
+      };
       visit(f);
     }
     for (let grew = true; grew;) { // hooks that mention any known name, and then the hooks that mention those
       grew = false;
       for (const [hn, hs] of hooks) if (!names.has(hn) && [...names].some((n) => hs.includes(n))) { names.add(hn); grew = true; }
     }
-    if (!own) for (const s of suites) { const t = src(s.path); if ([...names].some((n) => t.includes(n))) { picked.add(s); hit = true; } }
+    if (!own.length) for (const s of suites) { const t = src(s.path); if ([...names].some((n) => t.includes(n))) { picked.add(s); hit = true; } }
     if (!hit && picked.size === before) return null;
   }
   return suites.filter((s) => picked.has(s));
 }
+
+// untracked files count unless they are tooling state (a stray untracked .claude/ or node_modules/ must not force a full run)
+const IRRELEVANT_UNTRACKED = /^(node_modules\/|test\/\.suite-timings\.json|\.claude\/|\.serena\/)/; // anything else untracked can change what a suite sees
 
 function changedFiles() { // null on any git error: the caller then runs everything
   const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     let base = 'origin/main'; try { git('rev-parse', '--verify', '-q', base); } catch { base = 'main'; git('rev-parse', '--verify', '-q', base); }
     return [...new Set([...git('diff', '--name-only', `${base}...HEAD`).split('\n'), ...git('diff', '--name-only', 'HEAD').split('\n'), ...git('ls-files', '--others',
-      '--exclude-standard').split('\n')].filter(Boolean))];
+      '--exclude-standard').split('\n').filter((f) => !IRRELEVANT_UNTRACKED.test(f))].filter(Boolean))];
   } catch { return null; }
 }
 
 const readHooks = () => { const d = join(ROOT, 'claude_conf', 'hooks'); const m = new Map(); try { for (const n of readdirSync(d)) if (n.endsWith('.sh')) m.set(n, readFileSync(join(d, n),
   'utf-8')); } catch { /* none */ } return m; };
+
+// exit only after stdout and stderr have drained: a piped stream is async and process.exit() would drop captured output
+// 5 s cap: a stalled reader must not hang the exit
+const exitAfterFlush = (c) => {
+  setTimeout(() => process.exit(c), 5000).unref();
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(c)));
+};
+
+const labelOf = (s) => s.path + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join('') + (s.args.length ? ' ' + s.args.join(' ') : ''); // path + shard env/args
 
 const live = new Set(); // child processes currently running, killed by GROUP on a signal
 const killGroup = (pid, sig) => { try { process.kill(-pid, sig); } catch { /* already gone */ } };
@@ -134,19 +151,23 @@ export function suiteEnv(base, tmp, home, passEnv = []) {
 }
 
 function runOne(suite, o, root, attempt, trailingSlash) {
-  const dir = join(root, `${suite.path.replace(/[^A-Za-z0-9]+/g, '_')}.${attempt}`);
+  const dir = join(root, `${suite.key.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 80)}.${attempt}`);
   const home = join(dir, 'home'); const tmp = join(dir, 'tmp'); mkdirSync(home, { recursive: true }); mkdirSync(tmp, { recursive: true });
   // like macOS ($TMPDIR is a symlinked path ending in "/"): the per-suite TMPDIR keeps the parent's unresolved form and trailing slash
-  const env = suiteEnv(process.env, trailingSlash ? tmp + '/' : tmp, home, o.passEnv);
+  const env = { ...suiteEnv(process.env, trailingSlash ? tmp + '/' : tmp, home, o.passEnv), ...suite.env };
   return new Promise((done) => {
     const t0 = Date.now(); const out = new Tail(MAX_OUT); let timedOut = false; let finished = false; let exit = null;
     // detached: its own process group so a timeout/signal can kill the suite's tree by group id (never by name)
     const child = spawn(suite.cmd, [suite.path, ...suite.args], { cwd: ROOT, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     live.add(child);
     child.stdout.on('data', (b) => out.push(b)); child.stderr.on('data', (b) => out.push(b));
-    const timer = setTimeout(() => { timedOut = true; killGroup(child.pid, 'SIGTERM'); setTimeout(() => killGroup(child.pid, 'SIGKILL'), 3000).unref(); }, o.timeout * 1000);
+    let killTimer = null; // the SIGKILL escalation: cancelled when the suite ends first (the pgid could be reused), and re-checked when it fires
+    const timer = setTimeout(() => {
+      timedOut = true; killGroup(child.pid, 'SIGTERM');
+      killTimer = setTimeout(() => { if (!finished && live.has(child)) killGroup(child.pid, 'SIGKILL'); }, 3000); killTimer.unref();
+    }, o.timeout * 1000);
     const finish = (code, signal) => {
-      if (finished) return; finished = true; clearTimeout(timer); live.delete(child); killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group
+      if (finished) return; finished = true; clearTimeout(timer); clearTimeout(killTimer); live.delete(child); killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group
       try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* closed */ } // a grandchild that left the group may hold the pipes open
       done({ code: timedOut ? 'timeout' : code, signal, secs: (Date.now() - t0) / 1000, out: out.text(), dir });
     };
@@ -186,7 +207,7 @@ async function main() {
   const order = [...suites].sort((a, b) => (timings[b.key] ?? Infinity) - (timings[a.key] ?? Infinity) || a.path.localeCompare(b.path)); // unknown first: assume slow
   if (o.list) {
     for (const s of order) {
-      const args = s.args.length ? ' ' + s.args.join(' ') : ''; const t = timings[s.key] ? `  (${timings[s.key].toFixed(1)}s)` : '';
+      const args = (s.args.length ? ' ' + s.args.join(' ') : '') + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join(''); const t = timings[s.key] ? `  (${timings[s.key].toFixed(1)}s)` : '';
       console.log(`${s.path}${args}${s.ciOnly ? ' @ci-only' : ''}${t}`);
     }
     return 0;
@@ -200,7 +221,11 @@ async function main() {
   const stop = (sig, code) => { // kill every live suite group, then remove the temp root
     if (stopping) return; stopping = true; console.error(`\nrun-suites: ${sig}, stopping ${live.size} running suite(s)`);
     for (const c of live) killGroup(c.pid, 'SIGTERM');
-    setTimeout(() => { for (const c of live) killGroup(c.pid, 'SIGKILL'); try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } process.exit(code); }, 1500);
+    setTimeout(() => {
+      for (const c of live) killGroup(c.pid, 'SIGKILL');
+      try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
+      exitAfterFlush(code); // a piped stdout/stderr may still hold the last FAIL lines
+    }, 1500);
   };
   for (const [sig, n] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(sig, () => stop(sig, n));
 
@@ -211,7 +236,7 @@ async function main() {
       do { r = await runOne(s, o, root, attempt, trailingSlash); tries.push(r); attempt++; } while (r.code !== 0 && attempt <= o.retry && !stopping);
       const ok = r.code === 0; const flaky = ok && tries.length > 1;
       results.push({ s, ok, flaky, r, tries });
-      console.log(`${ok ? (flaky ? 'FLAKY' : 'PASS ') : 'FAIL '} ${r.secs.toFixed(1).padStart(6)}s  ${s.path}${r.code === 'timeout' ? '  (TIMEOUT)' : ''}  [${results.length}/${order.length}]`);
+      console.log(`${ok ? (flaky ? 'FLAKY' : 'PASS ') : 'FAIL '} ${r.secs.toFixed(1).padStart(6)}s  ${labelOf(s)}${r.code === 'timeout' ? '  (TIMEOUT)' : ''}  [${results.length}/${order.length}]`);
       if (!ok || flaky) for (const [i, t] of tries.entries()) if (t.code !== 0) { cleanup = false;
         console.log(`--- ${s.path} attempt ${i + 1}: exit ${t.code}${t.signal ? ' ' + t.signal : ''} ---\n${t.out.replace(/\n*$/, '\n')}--- end ${s.path} ---`); }
       for (const t of tries) t.out = ''; // passing output is never needed again; do not hold it
@@ -224,10 +249,10 @@ async function main() {
   const failed = results.filter((x) => !x.ok); const flaky = results.filter((x) => x.flaky);
   const sum = results.reduce((a, x) => a + x.r.secs, 0).toFixed(0);
   console.log(`\n== ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, ${flaky.length} flaky; wall ${wall.toFixed(1)}s, jobs ${o.jobs}, suite sum ${sum}s ==`);
-  console.log('slowest 10:'); for (const x of [...results].sort((a, b) => b.r.secs - a.r.secs).slice(0, 10)) console.log(`  ${x.r.secs.toFixed(1).padStart(7)}s  ${x.s.path}`);
-  for (const x of flaky) { console.log(`FLAKY (failed then passed on retry): ${x.s.path}`);
+  console.log('slowest 10:'); for (const x of [...results].sort((a, b) => b.r.secs - a.r.secs).slice(0, 10)) console.log(`  ${x.r.secs.toFixed(1).padStart(7)}s  ${labelOf(x.s)}`);
+  for (const x of flaky) { console.log(`FLAKY (failed then passed on retry): ${labelOf(x.s)}`);
     if (process.env.GITHUB_ACTIONS) console.log(`::warning title=FLAKY::${x.s.path} failed and then passed on retry`); }
-  for (const x of failed) console.log(`FAILED: ${x.s.path}`);
+  for (const x of failed) console.log(`FAILED: ${labelOf(x.s)}`);
   const tooFlaky = flaky.length > o.maxFlaky; if (tooFlaky) console.log(`FAILED: ${flaky.length} flaky suites exceed --max-flaky ${o.maxFlaky}`);
   if (o.timings) { // record pass durations only (a failing/timeout run would skew the schedule); merge into the previous record
     for (const x of results) if (x.ok) timings[x.s.key] = x.tries[x.tries.length - 1].secs;
@@ -238,6 +263,4 @@ async function main() {
 }
 
 const isMain = (() => { try { return realpathSync(process.argv[1] || '') === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
-// exit only after stdout has drained: a piped stdout is async and process.exit() would drop a failing suite's captured output
-const exitAfterFlush = (c) => process.stdout.write('', () => process.exit(c));
 if (isMain) main().then(exitAfterFlush, (e) => { console.error(e); exitAfterFlush(2); });

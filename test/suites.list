@@ -3,6 +3,8 @@
 # Format: <path> [args...] [@ci-only]   (.sh runs under bash, .mjs under node; '#' starts a comment)
 # @ci-only: runs in the real CI job but not in the macOS-emulation container (size-lint is a repo-layout check; the soak is CPU
 #           heavy, run at a reduced size (--n 60) in CI).
+# A leading NAME=value runs the same file as parallel shards (a file listed several times with different env; a test checks the
+# shards together cover every test of the file).
 # Add a new suite HERE and nowhere else. Live gates (*-live.mjs) and benches never belong in this list.
 test/portable-lock.test.sh
 test/ticket-secret-gen.test.sh
@@ -73,7 +75,10 @@ test/a2a-core-races.test.mjs
 test/a2a-daemon-races.test.mjs
 test/nostr-event-verify.test.mjs
 test/a2a-spool-retention.test.mjs
-test/a2a-sustained-rate.test.mjs
+RATE_ONLY=1. test/a2a-sustained-rate.test.mjs
+RATE_ONLY=3. test/a2a-sustained-rate.test.mjs
+RATE_ONLY=5. test/a2a-sustained-rate.test.mjs
+RATE_ONLY=2.,4.,6.,7.,8.,9. test/a2a-sustained-rate.test.mjs
 test/a2a-thread-snapshot.test.mjs
 test/a2a-outbound-guard.test.mjs
 test/a2a-thread-guard.test.mjs

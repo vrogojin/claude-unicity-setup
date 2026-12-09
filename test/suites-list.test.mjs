@@ -13,11 +13,19 @@ let n = 0; const ok = (m) => { n++; console.log(`  ok ${n} ${m}`); };
 
 // 1. list integrity: every entry exists, no duplicates, only known tags
 assert.ok(suites.length > 50, 'suite list is suspiciously short');
-assert.equal(new Set(suites.map((s) => s.path)).size, suites.length, 'duplicate suite in test/suites.list');
+assert.equal(new Set(suites.map((s) => s.key)).size, suites.length, 'duplicate suite in test/suites.list');
 for (const s of suites) assert.ok(existsSync(join(ROOT, s.path)), `suites.list names a missing file: ${s.path}`);
 assert.ok(!suites.some((s) => /-live\.mjs$|-bench\.mjs$/.test(s.path)), 'live gates and benches must not be in the hermetic list');
 assert.deepEqual(suites.filter((s) => s.ciOnly).map((s) => s.path).sort(), ['lib/size-lint.mjs', 'test/a2a-conversation-soak.test.mjs'],
   'the documented @ci-only difference changed: update the docs with it');
+// a file listed as RATE_ONLY shards must be covered completely by them
+{
+  const src = read('test/a2a-sustained-rate.test.mjs'); const names = [...src.matchAll(/^t\('(\d+\.)/gm)].map((m) => m[1]);
+  const prefixes = suites.filter((s) => s.path === 'test/a2a-sustained-rate.test.mjs').flatMap((s) => (s.env.RATE_ONLY || '').split(',').filter(Boolean));
+  assert.ok(names.length >= 9 && prefixes.length, 'sustained-rate shards not found');
+  for (const nm of names) assert.equal(prefixes.filter((p) => p === nm).length, 1, `test ${nm} must be in exactly one RATE_ONLY shard`);
+  for (const p of prefixes) assert.ok(names.includes(p), `shard prefix ${p} matches no test`);
+}
 ok('suites.list is well-formed');
 
 // 2. every test/*.test.* file is listed, or is deliberately excluded here (with the reason); a new suite must be added to the list
@@ -37,8 +45,8 @@ for (const f of Object.keys(EXCLUDED)) assert.ok(existsSync(join(ROOT, f)) && !l
 ok('every test file is listed or deliberately excluded');
 
 // 3. ci.yml and run-ci.sh run the WHOLE list through the runner with an exact invocation and carry no second copy or narrowing flag
-const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 4';
-const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 </dev/null || rc=1';
+const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 2';
+const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 --max-flaky 2 </dev/null || rc=1';
 for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', CI_RUN, /--only|--changed|--list|--profile|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', EMU_RUN,
   /--only|--changed|--list|\|\|\s*true/]]) {
   const lines = read(file).split('\n').filter((l) => !/^\s*#/.test(l)); const src = lines.join('\n'); // comments may name the divergence test
@@ -69,5 +77,8 @@ assert.equal(pick(['lib/y.mjs', 'something/unknown.txt']), null, 'one unclassifi
 for (const f of ['docs/CODEMAP.md', 'docs/a2a-wake.md', 'CHANGELOG.md', 'AGENTS.md', 'package-lock.json', 'claude_conf/settings.json', '.github/workflows/ci.yml']) assert.equal(pick([f]), null,
   `${f} runs ALL`);
 assert.deepEqual(pick([]), [], 'no changed files selects nothing (the caller refuses to pass silently in CI)');
+const sh = parseList('RATE_ONLY=1. test/a.test.mjs\nRATE_ONLY=2. test/a.test.mjs\ntest/c.test.mjs\n');
+assert.deepEqual(relatedSuites(sh, ['lib/x.mjs'], cm, () => '').filter((x) => x.path === 'test/a.test.mjs').map((x) => x.env.RATE_ONLY), ['1.', '2.'], 'every shard of a changed file is selected');
+assert.deepEqual(relatedSuites(sh, ['test/a.test.mjs'], cm, () => '').length, 2);
 ok('parseList and relatedSuites behave');
 console.log(`PASS ${n}/${n}`);
