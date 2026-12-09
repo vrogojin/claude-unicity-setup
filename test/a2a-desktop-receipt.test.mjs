@@ -7,10 +7,15 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 import { CodexDesktopAdapter, validateConfig, markerFor } from '../lib/a2a-adapters/codex-desktop.mjs';
-import { desktopRead, claimReceipt, isDesktopNonce, _io } from '../lib/a2a-desktop-receipt.mjs';
+import { desktopRead } from '../lib/a2a-desktop-receipt.mjs';
+import { claimReceipt, pickupReceipt, receiptByTurn, isDesktopNonce, scanRecords } from '../lib/a2a-desktop-state.mjs';
+import { unreadPointer } from '../lib/a2a-desktop-ledger.mjs';
+import { CodexDeliveries, authorizeCall } from '../lib/a2a-codex-lib.mjs';
+import { ThreadStore } from '../lib/a2a-thread-store.mjs';
+import { _setDirSyncForTest } from '../lib/a2a-bridge-lib.mjs';
 import { handle } from '../lib/a2a-mcp.mjs';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
-import { buildMessage } from '../lib/a2a-thread.mjs';
+import { buildMessage, validateEnvelope } from '../lib/a2a-thread.mjs';
 import { sha256hex, pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 
 const TMP = mkdtempSync(join(tmpdir(), 'a2adr-'));
@@ -213,7 +218,6 @@ await t('CLI failure (non-zero exit) in receipt mode is ambiguous and blocks the
   for (const q of queues()) assert.ok(!q.join(' ').includes(CANARY));
 });
 
-// ---- review-fix tests (PR #104 round 2) ----
 const callMcp = (w, name, args, m) => handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args, ...(m ? { _meta: m } : {}) } }, w.project, undefined, w.stateDir).result;
 
 await t('eligibility is AFFIRMATIVE: received/classified/terminal/unknown states, and dispatched without a wake verdict, are refused with no body and no receipt', async () => {
@@ -272,7 +276,7 @@ await t('duplicate read records pickup (body-less receipt) so the thread is rele
   await w.a.submit({ identity: ID_A, delivery_ref: rid, prompt_ref: 'p' }); const pa = pointerOf(); await w.a.submit({ identity: ID_B, delivery_ref: rid, prompt_ref: 'p' }); const pb = pointerOf();
   assert.equal(read(w, rid, pa.args, meta(T1)).ok, true);
   const dup = read(w, rid, pb.args, meta(T2, 'turn-9')); assert.equal(dup.duplicate, true); assert.ok(!dup.text.includes('genesis'));
-  const rc = claimReceipt(w.stateDir, markerFor(ID_B, rid), T2); assert.ok(rc && rc.duplicate === true && rc.turnId === 'turn-9', 'a duplicate read leaves a receipt');
+  const rc = pickupReceipt(w.stateDir, markerFor(ID_B, rid), T2); assert.ok(rc && rc.duplicate === true && rc.turnId === 'turn-9', 'a duplicate read leaves a receipt');
   assert.equal((await sub(w.a, 7, ID_B)).accepted, true, 'the thread is no longer blocked');
   assert.equal(read(w, rid, pb.args, meta(T2, 'turn-9')).duplicate, true);
   assert.equal(read(w, rid, pb.args, meta(T2, 'turn-10')).ok, false, 'another turn cannot reuse it');
@@ -316,19 +320,142 @@ await t('clearAccepted leaves a NO-RESEND tombstone and revokes the old nonce', 
   assert.equal((await sub(w.a, 2)).accepted, true, 'the thread itself is released');
 });
 
-await t('directory-fsync failure is NOT swallowed: the body is not returned, the receipt stays (ambiguous pickup), nothing is re-served', async () => {
-  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf(); const real = _io.syncDir;
-  _io.syncDir = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
-  try { const r = read(w, id, p.args, meta(T1)); assert.equal(r.ok, false); noBody(r); } finally { _io.syncDir = real; }
-  assert.ok(claimReceipt(w.stateDir, markerFor(ID_A, DREF(1))), 'receipt exists: pickup is ambiguous, never re-served');
-  const r2 = read(w, id, p.args, meta(T1, 'turn-2')); assert.equal(r2.ok, false); noBody(r2);
-});
-
 await t('_threadBusy fails CLOSED: a corrupt record or an unreadable state dir blocks submit with zero CLI calls', async () => {
   const w = world(); writeFileSync(join(w.stateDir, `cdx-${'a'.repeat(24)}.json`), '{not json'); const calls = () => (existsSync(ARGV) ? readFileSync(ARGV, 'utf-8').trim().split('\n').length : 0); const c0 = calls();
   const r = await sub(w.a, 1); assert.equal(r.accepted, false); assert.equal(r.busy, true); assert.equal(calls(), c0);
   const w2 = world(); rmSync(w2.stateDir, { recursive: true, force: true }); writeFileSync(w2.stateDir, 'x'); const c1 = calls();
   const r2 = await sub(w2.a, 1); assert.equal(r2.accepted, false); assert.equal(calls(), c1, 'no CLI call');
+  const w3 = world({ observe: 'none', allowBlindQueue: true }); rmSync(w3.stateDir, { recursive: true, force: true }); writeFileSync(w3.stateDir, 'x'); const q2 = queues().length;
+  const r3 = await sub(w3.a, 1); assert.equal(r3.busy, true, 'blind path: unreadable state dir blocks'); assert.match(r3.error, /cannot be read completely/); assert.equal(queues().length, q2, 'nothing queued');
+});
+
+await t('directory-fsync failure is NOT swallowed: no body, no delivered entry; the SAME turn resumes the unfinished claim, another turn cannot', async () => {
+  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf(); const marker = markerFor(ID_A, DREF(1));
+  const real = _setDirSyncForTest(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); });
+  try { const r = read(w, id, p.args, meta(T1, 'turn-1')); assert.equal(r.ok, false); noBody(r); } finally { _setDirSyncForTest(real); }
+  assert.ok(pickupReceipt(w.stateDir, marker), 'the receipt was linked'); assert.equal(claimReceipt(w.stateDir, marker), null, 'but without its delivered entry it is not a claim');
+  const st = await w.a.status({ queue_receipt: (await w.a.reconcile({ identity: ID_A, delivery_ref: DREF(1) })).queue_receipt }); assert.notEqual(st.status, 'started');
+  assert.equal(read(w, id, p.args, meta(T1, 'turn-2')).ok, false, 'another turn cannot take over');
+  const ok = read(w, id, p.args, meta(T1, 'turn-1')); assert.equal(ok.ok, true); assert.ok(ok.text.includes(CANARY));
+  assert.ok(claimReceipt(w.stateDir, marker)); assert.equal(read(w, id, p.args, meta(T1, 'turn-1')).ok, false, 'delivered exactly once');
+});
+
+await t('a delivery record created by another harness is never reused or overwritten: the read is refused before any claim', async () => {
+  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf();
+  const cd = new CodexDeliveries(inboxRootFor(w.project)); const foreign = cd.ensure({ msgId: id, threadId: T1, project: w.project }); const before = JSON.stringify(cd.get(id));
+  const r = read(w, id, p.args, meta(T1)); assert.equal(r.ok, false); noBody(r);
+  assert.equal(JSON.stringify(cd.get(id)), before, 'the foreign record is untouched'); assert.equal(pickupReceipt(w.stateDir, markerFor(ID_A, DREF(1))), null, 'nothing was claimed');
+  assert.ok(foreign.created);
+});
+
+await t('legacy codex authorizer never accepts a Desktop credential (the delivery record carries the desktop-prefixed hash), before or after revocation', async () => {
+  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf();
+  mkdirSync(join(w.project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(w.project, '.claude', 'agent', 'identity.json'), JSON.stringify({ public_key: '02' + 'ab'.repeat(32) }));
+  const store = { entryFor: () => ({ harness: 'codex', project: w.project, threadId: T1 }) };
+  assert.equal(read(w, id, p.args, meta(T1, 'turn-A')).ok, true);
+  const legacy = () => authorizeCall({ project: w.project, meta: meta(T1, 'turn-A'), id: id.slice(0, 20), nonce: p.args.nonce, store });
+  assert.equal(legacy().ok, false, 'not before revocation');
+  assert.deepEqual(w.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) }), { cleared: true });
+  assert.equal(legacy().ok, false, 'not after revocation'); assert.equal(callMcp(w, 'a2a_reply', { id: id.slice(0, 20), nonce: p.args.nonce, text: 'x' }, meta(T1, 'turn-A')).isError, true);
+});
+
+await t('P/C/G chain with the real ledger: a HELD child is not a delivered parent, so its own child is held too and nothing is served out of order', async () => {
+  const w = world(); const M2 = buildMessage({ privHex: sk('alice'), kind: 'a2a.reply', tid: G.tid, parents: [M1.mid], re: M1.mid, to: [BO], ts: TS + 2000, text: 'grandchild-' + CANARY, receipts: false });
+  const rc = sha256hex('wrap-pcg-c'); const rg = sha256hex('wrap-pcg-g'); putEnv(w, M1, rc); putEnv(w, M2, rg);
+  await w.a.submit({ identity: ID_A, delivery_ref: rc, prompt_ref: 'p' }); const pc = pointerOf();
+  assert.equal(read(w, rc, pc.args, meta(T1, 'turn-c')).gap, true, 'C: its parent P (genesis) is missing');
+  assert.equal((await w.a.submit({ identity: ID_A, delivery_ref: rg, prompt_ref: 'p' })).accepted, true, 'the hold released the gate'); const pg = pointerOf();
+  const g = read(w, rg, pg.args, meta(T1, 'turn-g')); assert.equal(g.ok, false); assert.equal(g.pending_parent, true); noBody(g); assert.ok(!JSON.stringify(g).includes('grandchild'));
+});
+
+await t('a parent we authored ourselves (thread store, no inbound ledger record) is delivered', async () => {
+  const w = world(); mkdirSync(join(w.project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(w.project, '.claude', 'agent', 'identity.json'), JSON.stringify({ public_key: '02' + BO }));
+  const own = buildMessage({ privHex: sk('bob'), kind: 'a2a.message', tid: null, topic: 't', participants: [AL, BO], to: [AL], ts: TS, text: 'my own' });
+  const child = buildMessage({ privHex: sk('alice'), kind: 'a2a.reply', tid: own.tid, parents: [own.mid], re: own.mid, to: [BO], ts: TS + 1000, text: CANARY, receipts: false });
+  const ts = new ThreadStore(inboxRootFor(w.project)); ts.putMessage(validateEnvelope(own.json, { transportSender: BO }).msg, own.json, {});
+  const rid = sha256hex('wrap-local-parent'); putEnv(w, child, rid); await w.a.submit({ identity: ID_A, delivery_ref: rid, prompt_ref: 'p' });
+  const r = read(w, rid, pointerOf().args, meta(T1)); assert.equal(r.ok, true, JSON.stringify(r)); assert.ok(r.text.includes(CANARY));
+});
+
+await t('parent state fails closed: a corrupt record in the state dir, a released (possibly unread) parent pointer and an unreadable dir all keep a dispatched parent pending', async () => {
+  const w = world(); const rc = sha256hex('wrap-fc-c'); putEnv(w, M1, rc); await w.a.submit({ identity: ID_A, delivery_ref: rc, prompt_ref: 'p' }); const pc = pointerOf(); putEnv(w, G, G.mid, AL, 'dispatched');
+  writeFileSync(join(w.stateDir, `cdx-${'c'.repeat(24)}.json`), '{torn');
+  const r = read(w, rc, pc.args, meta(T1)); assert.equal(r.pending_parent, true); noBody(r);
+  assert.equal(unreadPointer(join(TMP, 'does-not-exist'), 'x'), true, 'unreadable directory');
+  const w3 = world(); const rc3 = sha256hex('wrap-fc-c3'); const rg3 = sha256hex('wrap-fc-g3'); putEnv(w3, M1, rc3); putEnv(w3, G, rg3, AL, 'received');
+  await w3.a.submit({ identity: ID_A, delivery_ref: rc3, prompt_ref: 'p' }); const pc3 = pointerOf();
+  assert.equal(read(w3, rc3, pc3.args, meta(T1, 'turn-h2')).pending_parent, true, 'the parent is received but not dispatched: the child is held');
+  dispatched(w3, rg3); assert.equal((await w3.a.submit({ identity: ID_A, delivery_ref: rg3, prompt_ref: 'p' })).accepted, true); w3.a.clearAccepted({ identity: ID_A, delivery_ref: rg3 });
+  const rel = read(w3, rc3, pc3.args, meta(T1, 'turn-h3')); assert.equal(rel.pending_parent, true, 'a released (possibly unread) parent pointer is still pending'); noBody(rel);
+});
+
+await t('a held child is re-issued by the next submit under a NEW nonce (old one revoked, old hold not inherited); rate-limited and capped', async () => {
+  const w = world({ holdRetryMs: 0, maxReissues: 1 }); const rc = sha256hex('wrap-held-c'); putEnv(w, M1, rc);
+  await w.a.submit({ identity: ID_A, delivery_ref: rc, prompt_ref: 'p' }); const p1 = pointerOf(); const q0 = queues().length;
+  assert.equal(read(w, rc, p1.args, meta(T1, 'turn-1')).gap, true);
+  const slow = w.mk({ holdRetryMs: 3600000 }); const held = await slow.submit({ identity: ID_A, delivery_ref: rc, prompt_ref: 'p' }); assert.equal(held.accepted, true); assert.equal(held.held, true); assert.equal(queues().length, q0, 'rate limit: nothing re-queued yet');
+  w.ib.put({ id: G.mid, type: 'dm', from: AL, to: BO, content: G.json, wrap_created_at: 1 }, { route: 'live' }); dispatched(w, G.mid, 'replied');   // the parent arrives
+  const re = await w.a.submit({ identity: ID_A, delivery_ref: rc, prompt_ref: 'p' }); assert.equal(re.accepted, true); assert.equal(queues().length, q0 + 1, 'one new pointer'); const p2 = pointerOf();
+  assert.notEqual(p2.args.nonce, p1.args.nonce); assert.equal(isDesktopNonce(w.stateDir, p1.args.nonce), false, 'old nonce revoked');
+  assert.equal(read(w, rc, p1.args, meta(T1, 'turn-2')).ok, false);
+  assert.equal((await sub(w.a, 9)).busy, true, 'the new attempt is unclaimed and not held: the thread is busy again');
+  const ok = read(w, rc, p2.args, meta(T1, 'turn-3')); assert.equal(ok.ok, true); assert.ok(ok.text.includes(CANARY));
+  const w2 = world({ holdRetryMs: 0, maxReissues: 1 }); const r2 = sha256hex('wrap-held-c2'); putEnv(w2, M1, r2);
+  await w2.a.submit({ identity: ID_A, delivery_ref: r2, prompt_ref: 'p' }); read(w2, r2, pointerOf().args, meta(T1, 'turn-1'));
+  assert.equal((await w2.a.submit({ identity: ID_A, delivery_ref: r2, prompt_ref: 'p' })).accepted, true); read(w2, r2, pointerOf().args, meta(T1, 'turn-2'));
+  const capped = await w2.a.submit({ identity: ID_A, delivery_ref: r2, prompt_ref: 'p' }); assert.equal(capped.ambiguous, true); assert.match(capped.error, /held_reissue_limit/);
+});
+
+await t('release is recoverable and idempotent: the nonce is revoked BEFORE the tombstone, a retry finishes an interrupted release, and a released record refuses reads', async () => {
+  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf(); const marker = markerFor(ID_A, DREF(1));
+  const realPut = w.a.putRec.bind(w.a); w.a.putRec = () => { throw new Error('disk full'); };
+  assert.throws(() => w.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) })); w.a.putRec = realPut;
+  assert.equal(isDesktopNonce(w.stateDir, p.args.nonce), false, 'revoked before the tombstone was attempted'); assert.equal(w.a.getRec(marker).state, 'accepted');
+  assert.deepEqual(w.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) }), { cleared: true }); assert.equal(w.a.getRec(marker).state, 'released');
+  assert.deepEqual(w.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) }), { cleared: true }, 'idempotent');
+  // a tombstone with a still-present nonce (an interrupted release by older code) refuses reads and is finished by a retry
+  const w2 = world(); const id2 = putPlain(w2, 1); await sub(w2.a, 1); const p2 = pointerOf(); const m2 = markerFor(ID_A, DREF(1)); const rec = w2.a.getRec(m2);
+  w2.a.putRec(m2, { state: 'released', threadId: T1, nonceHash: rec.nonceHash, dref: rec.dref });
+  const r = read(w2, id2, p2.args, meta(T1)); assert.equal(r.ok, false); noBody(r);
+  assert.deepEqual(w2.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) }), { cleared: true }); assert.equal(isDesktopNonce(w2.stateDir, p2.args.nonce), false);
+});
+
+await t('a release that lands while a claim is being published wins: nothing is served and no delivered entry is written', async () => {
+  const w = world(); const id = putPlain(w, 1); await sub(w.a, 1); const p = pointerOf();
+  const r = read(w, id, p.args, meta(T1), { now: () => { w.a.clearAccepted({ identity: ID_A, delivery_ref: DREF(1) }); return new Date().toISOString(); } });
+  assert.equal(r.ok, false); noBody(r); assert.equal(claimReceipt(w.stateDir, markerFor(ID_A, DREF(1))), null);
+});
+
+await t('a duplicate receipt is pickup only: status is not "started", it carries no turn ref and receiptByTurn ignores it', async () => {
+  const w = world(); const rid = sha256hex('wrap-dupstatus'); putEnv(w, G, rid);
+  await w.a.submit({ identity: ID_A, delivery_ref: rid, prompt_ref: 'p' }); const pa = pointerOf(); await w.a.submit({ identity: ID_B, delivery_ref: rid, prompt_ref: 'p' }); const pb = pointerOf();
+  assert.equal(read(w, rid, pa.args, meta(T1)).ok, true); assert.equal(read(w, rid, pb.args, meta(T2, 'turn-d')).duplicate, true);
+  const rc = await w.a.reconcile({ identity: ID_B, delivery_ref: rid }); assert.equal(rc.result, 'unknown'); assert.ok(!rc.native_turn_ref);
+  const st = await w.a.status({ queue_receipt: w.a.getRec(markerFor(ID_B, rid)).receipt }); assert.equal(st.status, 'queued');
+  assert.equal(receiptByTurn(w.stateDir, T2, 'turn-d'), null);
+});
+
+await t('corrupt or invalid-shaped state never allows a blind resend: the delivery\'s own record, and another delivery\'s `{}`, keep it ambiguous/busy with zero CLI calls', async () => {
+  const calls = () => (existsSync(ARGV) ? readFileSync(ARGV, 'utf-8').trim().split('\n').length : 0);
+  const w = world(); await sub(w.a, 1); const recFile = join(w.stateDir, `cdx-${markerFor(ID_A, DREF(1))}.json`); const good = readFileSync(recFile, 'utf-8');
+  for (const bad of ['{torn', '{}', '[]', JSON.stringify({ state: 'bogus' })]) {
+    writeFileSync(recFile, bad); const c0 = calls();
+    const r = await sub(w.mk(), 1); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true, bad); assert.equal(calls(), c0, 'nothing sent');
+    assert.equal((await w.a.reconcile({ identity: ID_A, delivery_ref: DREF(1) })).result, 'unknown', bad);
+  }
+  writeFileSync(recFile, good);
+  const w2 = world(); writeFileSync(join(w2.stateDir, `cdx-${'d'.repeat(24)}.json`), '{}'); const c1 = calls();
+  const b = await sub(w2.a, 1); assert.equal(b.busy, true); assert.equal(calls(), c1); assert.match(b.error, /cannot be read completely/, 'the message says what is wrong');
+  assert.equal(scanRecords(w2.stateDir).entries.find((e) => e.marker === 'd'.repeat(24)).rec, null);
+});
+
+await t('nonce identity survives an ambiguous result and clearAmbiguous: the next attempt revokes the previous nonce', async () => {
+  const w = world(); process.env.FAKE_MODE = 'fail';
+  try { assert.equal((await sub(w.a, 1)).ambiguous, true); } finally { delete process.env.FAKE_MODE; }
+  const old = pointerOf(); const marker = markerFor(ID_A, DREF(1)); assert.equal(w.a.getRec(marker).nonceHash.length, 64); assert.equal(isDesktopNonce(w.stateDir, old.args.nonce), true);
+  assert.deepEqual(w.a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(1) }), { cleared: true }); assert.equal(w.a.getRec(marker).nonceHash.length, 64);
+  assert.equal((await sub(w.a, 1)).accepted, true); const fresh = pointerOf();
+  assert.notEqual(fresh.args.nonce, old.args.nonce); assert.equal(isDesktopNonce(w.stateDir, old.args.nonce), false, 'the previous credential is gone'); assert.equal(isDesktopNonce(w.stateDir, fresh.args.nonce), true);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

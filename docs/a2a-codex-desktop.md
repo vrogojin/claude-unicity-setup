@@ -183,13 +183,26 @@ any record for the thread in `intent|accepted|ambiguous` without a claim receipt
 `clearAccepted` (or `clearAmbiguous` for intent/ambiguous) after checking Desktop. `clearAccepted` leaves a `released` tombstone (the same delivery is never queued again) and revokes the old nonce.
 A crash at submission leaves `intent`, i.e. ambiguous: never resent. UNVERIFIED against a live Desktop.
 
-Review hardening: a read is served only for a record the worker has already dispatched with a wake verdict (affirmative check); the returned text carries the same UNTRUSTED framing as every
-other harness; `a2a_reply`/`a2a_ack` work for Desktop deliveries, only from the turn that holds the claim receipt and only with the Desktop nonce (the MCP server routes to the receipt path only
-for a nonce this adapter issued, so `A2A_DESKTOP_STATE_DIR` does not affect other pointers); the answer is the standard create-once, cycle-stamped answer file. A duplicate read writes a body-less
-receipt, and a read held on a missing/unread parent writes a hold marker: both release the per-thread serial gate (so a waiting child never blocks its own parent) without burning the nonce. Parents
-are resolved through the envelope alias, skipped/denied parents are opaque (never block), and a parent dispatched to this adapter whose pointer nobody read is pending. Submits are serialized per thread
-in the process; the busy gate fails closed on an unreadable state dir or a corrupt record. Receipt/dedupe files fsync their directory and a failure is propagated (the body is not returned).
-The answer file is written where the session harness reads answers; consuming it for Desktop deliveries is not wired in the worker yet.
+Read path (`lib/a2a-desktop-receipt.mjs`, files in `lib/a2a-desktop-state.mjs`, ledger view in `lib/a2a-desktop-ledger.mjs`, adapter rules in `lib/a2a-adapters/codex-desktop-receipt.mjs`):
+
+* **Eligibility is affirmative.** A read is served only for a ledger record the worker already dispatched with a wake verdict (`queued|leased|dispatched|started`); anything else is refused.
+* **Framing.** The text is the worker's own prompt (`session-prompts/<id>.txt`, staged before the pointer is queued, with registry label/capabilities and thread context); until the worker is wired
+  to this adapter a degraded minimal `buildPrompt` framing is used. Peer text is always UNTRUSTED and fenced.
+* **Reply/ack.** `a2a_reply`/`a2a_ack` work for Desktop deliveries only from the turn that holds the claim, with the Desktop nonce. The delivery record they use carries the nonce hash with a
+  `desktop:` prefix, so the legacy Codex authorizer can never accept a Desktop credential (before or after revocation); a record created by another harness is never reused. The MCP server
+  routes to this path only for a nonce this adapter issued, so `A2A_DESKTOP_STATE_DIR` does not affect other pointers. The answer is the standard create-once, cycle-stamped file; the worker does
+  not consume it for Desktop deliveries yet.
+* **Delivered = ledger entry.** The order is: bind the delivery record, link the receipt, set the read turn, write `cdx-mid-<mid>.json` LAST. A receipt without that entry is not a claim and not
+  delivery; if anything fails in between, the SAME turn reading again resumes the unfinished claim, any other turn is refused. Receipt/ledger files are published through the canonical create-once
+  primitive and a publication whose directory fsync failed is an error (no body returned).
+* **Parents.** Resolved with the thread service's own lookup (`ledgerRecordFor`/`stateOutcome`): envelope alias, a parent we authored is delivered, skipped/denied parents never block. A parent
+  dispatched to this adapter whose pointer was not delivered by a claim (queued, held, released, unreadable state) is pending. A held read is NOT delivery, so a held child never satisfies its own child.
+* **Held reads.** A read answered "not ready" writes a hold bound to that attempt's nonce hash. It releases the per-thread gate (a child waiting on its parent cannot block the parent) but keeps the
+  nonce valid. The next `submit` of the same delivery after `holdRetryMs` (default 60 s) re-issues the pointer under a NEW nonce that revokes the old one, at most `maxReissues` (default 5) times.
+* **Gate and corruption.** Submits are serialized per thread inside one adapter process (two adapter processes sharing one state dir are not coordinated: run exactly one). The gate, the parent check and
+  submit fail closed: an unreadable directory, a corrupt or invalid-shaped record of another delivery blocks; an unreadable record of the same delivery is ambiguous and reconcile says `unknown`.
+* **Release.** `clearAccepted` revokes the nonce first, then writes the `released` tombstone (never resent, reads refused); a repeat on a `released` record finishes an interrupted release.
+  `clearAmbiguous` and ambiguous results keep the nonce hash so the next attempt revokes the previous credential.
 
 ## Technical debt
 
