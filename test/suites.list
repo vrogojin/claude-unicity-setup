@@ -1,0 +1,91 @@
+# Single source of truth for the hermetic suite list. Read by test/run-suites.mjs (the parallel runner),
+# by .github/workflows/ci.yml and test/ci-macos-emulation/run-ci.sh (both invoke the runner), and checked by test/suites-list.test.mjs.
+# Format: <path> [args...] [@ci-only]   (.sh runs under bash, .mjs under node; '#' starts a comment)
+# @ci-only: runs in the real CI job but not in the macOS-emulation container (size-lint is a repo-layout check; the soak is CPU
+#           heavy, run at a reduced size (--n 60) in CI).
+# Add a new suite HERE and nowhere else. Live gates (*-live.mjs) and benches never belong in this list.
+test/portable-lock.test.sh
+test/ticket-secret-gen.test.sh
+test/gitignore-append.test.sh
+test/remote-sync-fetch-failure.test.sh
+test/a2a-intake-durability.test.sh
+test/a2a-wake-ops.test.sh
+test/a2a-thread-classifier.test.sh
+test/a2a-dm-body-file.test.sh
+test/shell-registry-races.test.sh
+test/coord-races.test.sh
+test/intake-limits.test.sh
+test/sif-guard-limits.test.sh
+test/sif-guard-transport.test.sh
+test/setup-idempotency.test.sh
+test/a2a-daemon-lifecycle.test.sh
+test/team-coordination.test.sh
+test/windows-hooks.test.sh
+test/rc-emit-hardening.test.sh
+test/onboarding-ticket.test.sh
+test/a2a-share-hook.test.sh
+test/a2a-dm-exit-codes.test.sh
+test/a2a-worker.test.mjs
+test/a2a-bridge.test.mjs
+test/a2a-bridge-races.test.mjs
+test/a2a-identity-cli.test.mjs
+test/a2a-adapter-contract.test.mjs
+test/a2a-harnesses.test.mjs
+test/a2a-bugfixes.test.mjs
+test/codemap-fresh.test.mjs
+lib/size-lint.mjs @ci-only
+test/a2a-identity.test.mjs
+test/a2a-round8.test.mjs
+test/a2a-round9.test.mjs
+test/a2a-round10.test.mjs
+test/a2a-round11.test.mjs
+test/a2a-round12.test.mjs
+test/a2a-round13.test.mjs
+test/a2a-round17.test.mjs
+test/a2a-round18.test.mjs
+test/a2a-round19.test.mjs
+test/a2a-round20.test.mjs
+test/a2a-round21.test.mjs
+test/a2a-round22.test.mjs
+test/a2a-round23.test.mjs
+test/a2a-round24.test.mjs
+test/a2a-round25.test.mjs
+test/a2a-round26.test.mjs
+test/a2a-round27.test.mjs
+test/a2a-round28.test.mjs
+test/a2a-round29.test.mjs
+test/a2a-round30.test.mjs
+test/a2a-round31.test.mjs
+test/a2a-round32.test.mjs
+test/a2a-round33.test.mjs
+test/a2a-thread-crypto.test.mjs
+test/a2a-thread-core.test.mjs
+test/a2a-thread-store.test.mjs
+test/a2a-thread-service.test.mjs
+test/a2a-thread-cli.test.mjs
+test/a2a-thread-worker.test.mjs
+test/a2a-thread-prompt.test.mjs
+test/a2a-inbox-lock.test.mjs
+test/a2a-thread-races.test.mjs
+test/a2a-core-races.test.mjs
+test/a2a-daemon-races.test.mjs
+test/nostr-event-verify.test.mjs
+test/a2a-spool-retention.test.mjs
+test/a2a-sustained-rate.test.mjs
+test/a2a-thread-snapshot.test.mjs
+test/a2a-outbound-guard.test.mjs
+test/a2a-thread-guard.test.mjs
+test/a2a-worker-drain.test.mjs
+test/a2a-scale.test.mjs
+test/a2a-share-crypto.test.mjs
+test/a2a-share-manifest.test.mjs
+test/a2a-share-ssrf.test.mjs
+test/a2a-share-backends.test.mjs
+test/a2a-share-fetch.test.mjs
+test/a2a-share-cli.test.mjs
+test/a2a-share-kubo-real.test.mjs
+test/a2a-relay-ack.test.mjs
+test/a2a-conversation-soak.test.mjs --n 60 @ci-only
+test/suites-list.test.mjs
+test/run-suites.test.mjs
+test/a2a-share-upload-race.test.mjs
