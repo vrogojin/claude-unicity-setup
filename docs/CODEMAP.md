@@ -113,7 +113,7 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
   * `bindingProblem`: -> null when `b` is a complete binding, else a short reason it is not.
   * `hasBinding`: Is this a profile root (binding.json present in ANY form, readable or not)? The ONE existence check every caller uses (never existsSync on binding.json).
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
 
 ### `lib/a2a-bridge-lib.mjs`
 
@@ -324,7 +324,7 @@ durable inbound A2A spool + lifecycle ledger.
   * `scheduleRetention`: Retention + per-sender quota resync, hourly (first run after 60s), in EVERY daemon mode. Injectable timers for tests. Returns the tick.
   * `selfStart`: This process's start time (Linux /proc starttime), recorded in owner records to detect pid reuse.
   * `writeFileDurable`: Creates a NEW file exclusively (O_EXCL) and fsyncs its data; it does not fsync the directory entry, so the caller must call fsyncDir before treating the record as published.
-* imports: `a2a-binding.mjs`
+* imports: (none)
 * imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 

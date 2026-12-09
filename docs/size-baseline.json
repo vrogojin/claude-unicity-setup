@@ -43,7 +43,7 @@
   "lib/a2a-doctor.mjs": 307,
   "lib/a2a-harnesses.mjs": 76,
   "lib/a2a-identity.mjs": 453,
-  "lib/a2a-inbox.mjs": 1044,
+  "lib/a2a-inbox.mjs": 1045,
   "lib/a2a-outbound-guard.mjs": 199,
   "lib/a2a-safe-dir.mjs": 171,
   "lib/a2a-send.mjs": 108,
