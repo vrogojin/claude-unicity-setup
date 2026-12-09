@@ -189,7 +189,21 @@ for a nonce this adapter issued, so `A2A_DESKTOP_STATE_DIR` does not affect othe
 receipt, and a read held on a missing/unread parent writes a hold marker: both release the per-thread serial gate (so a waiting child never blocks its own parent) without burning the nonce. Parents
 are resolved through the envelope alias, skipped/denied parents are opaque (never block), and a parent dispatched to this adapter whose pointer nobody read is pending. Submits are serialized per thread
 in the process; the busy gate fails closed on an unreadable state dir or a corrupt record. Receipt/dedupe files fsync their directory and a failure is propagated (the body is not returned).
-The answer file is written where the session harness reads answers; consuming it for Desktop deliveries is not wired in the worker yet.
+
+### Answer consumer (`lib/a2a-desktop-answer.mjs`, `test/a2a-desktop-answer.test.mjs`)
+
+`DesktopAnswerConsumer` is the worker's side of the answer file, in the worker's async-wait protocol (`async`, `awaitAnswer`, `reconcile`, `answerWindowMs`). The worker settles what it
+returns exactly like any other harness (`markConsumed` -> `afterFinished` -> relay-confirmed reply); the consumer itself relays nothing. Registering the Desktop adapter as a worker harness
+(and composing it with the consumer) still waits for PR #93's contract shim; the tests compose them by hand under a real Worker.
+
+* **An answer counts only if** the delivery record is bound to the thread that read the pointer (`desktopMarker`, `readTurnId`), a claim receipt for that marker has the same thread and turn
+  and is not a body-less duplicate, `answerRead` (cycle stamp, owner, identity binding) says `answer`, and `owner` equals that thread. Anything else is ignored: never relayed.
+* **First valid reply wins** (create-once answer file); one read, one decision. A crash between the read and the relay re-reads the same immutable file in `reconcile`; the inbox
+  state machine (`finished` is idempotent, the reply is queued by record id) decides, so a reply is never relayed twice.
+* **No answer in the window:** a create-once tombstone closes it (a reply that links first wins), the worker marks the message `ambiguous` and never re-runs it; a late `a2a_reply` is refused.
+* **Never resend on an unknown outcome:** the Desktop thread cannot be observed, so `reconcile` answers `pending` (keep waiting) without an answer, never "not started". A crash between
+  the worker's dispatch and the adapter's submit therefore ends as `ambiguous` after the window (operator), not as a second pointer.
+* Not in this change: the cross-process per-thread submit lock (`lib/a2a-file-lock.mjs`, PR #95); it lands once #95 and #104 are combined.
 
 ## Technical debt
 

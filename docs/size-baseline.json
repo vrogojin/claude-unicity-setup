@@ -43,6 +43,7 @@
   "lib/a2a-bridge-lib.mjs": 1192,
   "lib/a2a-bridge.mjs": 599,
   "lib/a2a-codex-lib.mjs": 275,
+  "lib/a2a-desktop-answer.mjs": 82,
   "lib/a2a-desktop-receipt.mjs": 201,
   "lib/a2a-doctor.mjs": 319,
   "lib/a2a-harnesses.mjs": 75,
