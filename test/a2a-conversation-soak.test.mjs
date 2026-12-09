@@ -46,7 +46,7 @@ function mkProject(tag) {
   const hk = join(project, '.claude/hooks');
   // classify-inbound.sh finds the ledger CLI NEXT TO the transport helper: lay out base/lib/{sphere-helper.mjs (fake), a2a-inbox.mjs}.
   const lib = join(base, 'lib'); mkdirSync(lib, { recursive: true });
-  cpSync(join(REPO, 'lib', 'a2a-inbox.mjs'), join(lib, 'a2a-inbox.mjs'));
+  for (const m of ['a2a-inbox.mjs', 'a2a-lock-core.mjs']) cpSync(join(REPO, 'lib', m), join(lib, m));
   cpSync(join(HERE, 'lib', 'fake-helper.mjs'), join(lib, 'sphere-helper.mjs'));
   const sd = execFileSync('bash', ['-c', `. "${hk}/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR"`], { encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: project, HOME: home } });
   rmSync(sd, { recursive: true, force: true }); mkdirSync(sd, { recursive: true }); STATE_DIRS.push(sd);
