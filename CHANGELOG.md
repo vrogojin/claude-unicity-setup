@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* **Desktop answer consumer (hermetic only).** `lib/a2a-desktop-answer.mjs`: the worker relays a Desktop `a2a_reply` as the normal relay-confirmed reply, exactly once, with the session adapter's answer-file fencing plus the claim receipt (thread and turn). Not yet registered as a harness.
 * **Codex interactive session wake rebased onto the harness registry, the adapter contract and stamped answers.** `codex-session` is registered in `lib/a2a-harnesses.mjs`; the adapter honours the worker `guard()`; `a2a_reply`/`a2a_ack` publish owner/epoch/cycle-stamped answers that every reader validates with bridge-lib `answerRead` (a binding-less or previous-cycle answer is never relayed). See `docs/a2a-codex-session.md`.
 * **Codex Desktop adapter, hermetic tests only, NOT verified against a real Codex Desktop.** New `lib/a2a-adapters/codex-desktop.mjs` implements the
   adapter contract of PR #93 (`submit`/`status`/`reconcile`/`capabilities`, by interface; that module is not required) for an existing Desktop thread bound by
