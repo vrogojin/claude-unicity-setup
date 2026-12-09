@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import * as core from '../lib/a2a-lock-core.mjs';
 import { Inbox } from '../lib/a2a-inbox.mjs';
 
-const { acquireStealGuard, releaseStealGuard, _setGraveCadenceForTest, takeAside, removeStaleLock, identityOf, identityRecord, tokenOf, readOwnerFile, observeUnchanged, forgetObservation, pruneLockGraves, _setLockFaultsForTest, _setGuardTimingForTest, LOCK_GRAVE_MAX } = core;
+const { acquireStealGuard, releaseStealGuard, takeAside, removeStaleLock, identityOf, identityRecord, tokenOf, readOwnerFile, observeUnchanged, forgetObservation, pruneLockGraves, _setLockFaultsForTest, _setGuardTimingForTest, LOCK_GRAVE_MAX } = core;
 const TMP = mkdtempSync(join(tmpdir(), 'a2alc-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0; let passed = 0; let n = 0;
 async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 8).join('\n        ')}`); } finally { _setLockFaultsForTest({}); } }
@@ -56,7 +56,7 @@ await t('grave names are random and checked absent: a colliding name is skipped,
 await t('steal guard: exclusive, per-acquirer tokens, a foreign handle never releases it, a guard that is not ours is not even moved', async () => {
   const g = path('guard'); const h1 = acquireStealGuard(g); assert.ok(h1 && h1.token); assert.equal(ownerOf(g), h1.token); assert.equal(acquireStealGuard(g), null);
   let renames = 0; _setLockFaultsForTest({ beforeRename: () => { renames++; } });
-  releaseStealGuard(g, { token: 'not-it', owner: { dev: -1, ino: -1, birth: null } }); assert.equal(ownerOf(g), h1.token, 'a foreign handle does not release'); assert.equal(renames, 0, 'no rename: the successor is not disturbed');
+  releaseStealGuard(g, { token: 'not-it', owner: { dev: -1, ino: -1 } }); assert.equal(ownerOf(g), h1.token, 'a foreign handle does not release'); assert.equal(renames, 0, 'no rename: the successor is not disturbed');
   _setLockFaultsForTest({}); releaseStealGuard(g, h1); assert.ok(!existsSync(g)); const h2 = acquireStealGuard(g); assert.ok(h2.token !== h1.token); releaseStealGuard(g, h2);
 });
 await t('takeover DURING RELEASE (after the token check): a suspended releaser never deletes the replacement guard\'s owner', async () => {
@@ -175,13 +175,13 @@ await t('graves are pruned and bounded: file and directory graves; old non-empty
   assert.ok(left.includes('c.lock.stale.3002.abcdef12'), 'a grave with stray content is kept for the operator');
   assert.ok(left.includes('lock-019a0000-0000-7000-8000-000000000001') && left.includes('cdx-keep.json'));
 });
-await t('removeStaleLock: removes only the very owner judged stale; the ownerless case compares the incarnation (identity incl. birth time), not an mtime string', async () => {
+await t('removeStaleLock: removes only the very owner judged stale; the ownerless case compares the incarnation (dev+ino), not an mtime string and not a birth time', async () => {
   const dir = path('lockdir'); plantDir(dir, { token: 'T1' }); assert.equal(removeStaleLock(dir, { token: 'T2' }), false); assert.equal(ownerOf(dir), 'T1');
   assert.equal(removeStaleLock(dir, { token: 'T1' }), true); assert.ok(!existsSync(dir));
   const own = path('lockdir'); mkdirSync(own); assert.equal(removeStaleLock(own, { id: identityOf(lstatSync(own)) }), true);
   const other = path('lockdir'); mkdirSync(other); const id = identityOf(lstatSync(other)); assert.equal(removeStaleLock(other, { id: { ...id, ino: id.ino + 1 } }), false); assert.ok(existsSync(other));
-  if (id.birth != null) { assert.equal(removeStaleLock(other, { id: { ...id, birth: id.birth + 1000 } }), false, 'same dev+ino but another birth time = a replacement (inode reuse)'); assert.ok(existsSync(other)); }
-  assert.equal(removeStaleLock(other, { id }), true);
+  assert.deepEqual(Object.keys(id).sort(), ['dev', 'ino'], 'no birth time in the identity (without statx Node reports ctime as the birth time)');
+  assert.equal(removeStaleLock(other, { id: { ...id, birthtimeMs: 1 } }), true, 'a changing ctime/birth time never rejects an incarnation');
 });
 
 await t('a holder stalled between its owner create and its write (empty owner file read as ownerless, removed by a stealer) notices and retries instead of running unlocked (Inbox.withLock)', async () => {
@@ -201,17 +201,16 @@ await t('Inbox.withLock release when our own owner file cannot be read (EMFILE..
   ib.withLock('rec-u', () => { chmodSync(join(dir, 'owner'), 0o000); });
   assert.ok(!existsSync(dir), 'the lock was released, not left for the 300 s live-holder rule');
 });
-await t('graves left by releases of directories with stray files are pruned on release, at most once per cadence (no listing per release)', async () => {
-  const ib = new Inbox(path('inbox')); const old = _setGraveCadenceForTest(0);
-  try {
-    for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `x${i}.lock.stale.${5000 + i}.abcdef12`));
-    ib.withLock('rec-v', () => {});
-    assert.ok(readdirSync(ib.dirs.locks).filter((x) => /\.stale\.\d+\./.test(x)).length <= LOCK_GRAVE_MAX, 'bounded after a release');
-  } finally { _setGraveCadenceForTest(old); }
-  for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `y${i}.lock.stale.${6000 + i}.abcdef12`));
-  let listed = 0; _setLockFaultsForTest({}); const realReaddir = fs.readdirSync; fs.readdirSync = function (...a) { listed++; return realReaddir.apply(fs, a); }; syncBuiltinESMExports();
+await t('graves left by releases of directories with stray files are pruned on release when the persisted stamp (marker mtime) is older than the cadence: one lstat per release, no listing; a missing marker is created without pruning', async () => {
+  const ib = new Inbox(path('inbox')); const marker = join(ib.dirs.locks, '.graves-pruned'); const countGraves = () => readdirSync(ib.dirs.locks).filter((x) => /\.stale\.\d+\./.test(x)).length;
+  for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `x${i}.lock.stale.${5000 + i}.abcdef12`));
+  ib.withLock('rec-v', () => {}); assert.ok(existsSync(marker), 'the marker is created'); assert.ok(countGraves() > LOCK_GRAVE_MAX, 'first release only stamps (no listing)');
+  let listed = 0; const realReaddir = fs.readdirSync; fs.readdirSync = function (...a) { listed++; return realReaddir.apply(fs, a); }; syncBuiltinESMExports();
   try { ib.withLock('rec-v', () => {}); } finally { fs.readdirSync = realReaddir; syncBuiltinESMExports(); }
   assert.equal(listed, 0, 'a release inside the cadence does not list the locks directory');
+  const old = new Date(Date.now() - 3600e3); utimesSync(marker, old, old);   // a short-lived process, an hour after the last prune: the stamp is shared
+  ib.withLock('rec-v', () => {}); assert.ok(countGraves() <= LOCK_GRAVE_MAX, 'pruned on release once the stamp is old');
+  assert.ok(Date.now() - lstatSync(marker).mtimeMs < 60000, 'the stamp was renewed');
 });
 
 await t('failed initialization cleanup is rename-then-verify: a contender that reclaimed and initialized the lock AFTER our identity check but before the unlink keeps its owner file (Inbox.withLock and the guard)', async () => {
@@ -224,6 +223,29 @@ await t('failed initialization cleanup is rename-then-verify: a contender that r
   const g = path('guard');
   _setLockFaultsForTest({ write: () => { throw err('EIO'); }, beforeRename: once((p, kind) => { if (kind === 'stale' && p === join(g, 'owner')) swapDir(g, 'contender'); }) });
   assert.equal(acquireStealGuard(g), null); assert.equal(ownerOf(g), 'contender');
+});
+
+await t('a directory that already holds OUR token is ours: a remover that moved it aside while we looked and put it back never makes us wait on our own lock', async () => {
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-s.lock'); const aside = `${dir}.moved`; let ran = false; let armed = false;
+  _setLockFaultsForTest({ write: (fd, data) => { fs.writeSync(fd, data); renameSync(dir, aside); armed = true; } });   // our post-write check lands while the remover has the directory aside
+  const realMkdir = fs.mkdirSync;
+  fs.mkdirSync = function (p, ...a) { if (armed && p === dir) { armed = false; renameSync(aside, dir); } return realMkdir.call(fs, p, ...a); };   // put back just before our retry
+  syncBuiltinESMExports();
+  try { ib.withLock('rec-s', () => { ran = true; }, { timeoutMs: 1500 }); } finally { fs.mkdirSync = realMkdir; syncBuiltinESMExports(); }
+  assert.equal(ran, true, 'no 300 s wait on our own token');
+});
+await t('init-failure cleanup and release never MOVE a successor\'s owner file: the check comes first (a file that is briefly aside would read as an ownerless lock)', async () => {
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-t.lock'); let renames = 0;
+  _setLockFaultsForTest({ write: () => { swapDir(dir, 'successor'); throw err('EIO'); }, beforeRename: () => { renames++; } });
+  assert.throws(() => ib.withLock('rec-t', () => {}), /EIO/); assert.equal(renames, 0, 'cleanup: nothing moved'); assert.equal(ownerOf(dir), 'successor');
+  const dir2 = join(ib.dirs.locks, 'rec-t2.lock'); _setLockFaultsForTest({ beforeRename: () => { renames++; } });
+  ib.withLock('rec-t2', () => { swapDir(dir2, 'successor2'); renames = 0; }); assert.equal(renames, 0, 'release: nothing moved'); assert.equal(ownerOf(dir2), 'successor2');
+});
+await t('the owner file\'s temporary copy is a SIBLING of the lock directory, never inside it (a crash must not make the directory unremovable)', async () => {
+  const dir = path('lockdir'); mkdirSync(dir); writeFileSync(join(dir, 'owner'), 'x'); const st = lstatSync(join(dir, 'owner')); const targets = [];
+  const realRename = fs.renameSync; fs.renameSync = function (a, b) { targets.push(b); return realRename.call(fs, a, b); }; syncBuiltinESMExports();
+  try { core.dropOwnerFile(dir, st); } finally { fs.renameSync = realRename; syncBuiltinESMExports(); }
+  assert.equal(targets.length, 1); assert.ok(targets[0].startsWith(`${dir}.stale.`) && !targets[0].startsWith(`${dir}/`), `grave ${targets[0]} is next to the directory`); assert.ok(!existsSync(dir), 'the directory could be removed');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
