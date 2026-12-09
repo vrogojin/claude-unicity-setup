@@ -18,7 +18,7 @@ Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus
 
 ## Rules for any work on this codebase
 
-Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md). (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough.
+Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md). Round order: regenerate the index, tests, code-health pass, map prose sync, tests again. (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough. A task that does not converge in 10 build-review-fix rounds follows [`claude_conf/docs/convergence-rule.md`](claude_conf/docs/convergence-rule.md).
 
 ## Commands
 

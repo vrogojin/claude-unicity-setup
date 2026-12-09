@@ -63,7 +63,7 @@ Before spawning a sub-agent, classify the task and pick the model deliberately:
 
 ## CRITICAL: Rules For Any Work On The Codebase
 
-Canonical text: `.claude/docs/codebase-work-rules.md`. These bind every agent, sub-agent and harness (including those run by Praxis):
+Canonical text: `.claude/docs/codebase-work-rules.md`. These bind every agent, sub-agent and harness (including those run by Praxis). Round order: regenerate the index, tests, code-health pass, map prose sync, tests again. A task that does not converge in 10 build-review-fix rounds follows `.claude/docs/convergence-rule.md`.
 
 1. **Code health after every modification round**, once the relevant tests pass: no functional or syntactic duplication, no dead code, no spaghetti, no large files; formatting follows the language's industry standard and the project's formatter/linter; the file structure follows the project's conventions. Correct, then re-run the tests.
 2. **Sync the codebase map and index** after step 1. The map must hold, per module/file/symbol, a short explanation (not only names), dependencies and dependents, tests, governing spec and invariants, so an agent can understand the project and any piece of it before opening source.
