@@ -61,9 +61,17 @@ Before spawning a sub-agent, classify the task and pick the model deliberately:
 
 *Rationale drawn from 2026 multi-model routing practice: route the bulk of volume to the cheaper/faster model and reserve stronger compute for validation and the fraction that genuinely needs frontier reasoning; per-step routing (cheap implementation + strong review) yields large cost reductions at equal-or-better quality. See [Choosing the right Claude model](https://claude.com/resources/tutorials/choosing-the-right-claude-model).*
 
+## CRITICAL: Rules For Any Work On The Codebase
+
+Canonical text: `.claude/docs/codebase-work-rules.md`. These bind every agent, sub-agent and harness (including those run by Praxis):
+
+1. **Code health after every modification round**, once the relevant tests pass: no functional or syntactic duplication, no dead code, no spaghetti, no large files; formatting follows the language's industry standard and the project's formatter/linter; the file structure follows the project's conventions. Correct, then re-run the tests.
+2. **Sync the codebase map and index** after step 1. The map must hold, per module/file/symbol, a short explanation (not only names), dependencies and dependents, tests, governing spec and invariants, so an agent can understand the project and any piece of it before opening source.
+3. **Map first, source second.** Search, comprehend and modify by reading the map/index files (and semantic tools) first; read raw source only for what the map does not answer, and fix the map when it fell short.
+
 ## CRITICAL: Explore Before Building
 
-1. **Read `docs/ecosystem-map.md`** — full inventory of every repo, module, and integration point
+1. **Read the codebase map/index first** (`AGENTS.md`, `docs/CODEMAP.md` where present), then `docs/ecosystem-map.md` — full inventory of every repo, module, and integration point
 2. **Search existing packages/modules** before creating anything — use **Serena** (see below), not blind grep
 3. **Reuse and extend** existing types rather than creating parallel ones
 4. **Check `reference/<repo>.md`** for API surface and patterns of the repo you're working in

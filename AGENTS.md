@@ -4,6 +4,8 @@ Read `CLAUDE.md` first (what this repo is, commands). This file is a map: where 
 and what never to do. [`docs/CODEMAP.md`](docs/CODEMAP.md) is GENERATED from the source (`node lib/gen-codemap.mjs`; exports, imports, importers, tests; a test fails when it is stale).
 This index is the hand-written layer on top (responsibility, specs, invariants): when you add, remove or rename a file below, update it in the same change.
 
+**Rules for any work here:** [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md): map first, source second; code-health pass after tests; sync the map in the same change.
+
 ## Layout
 
 ```
