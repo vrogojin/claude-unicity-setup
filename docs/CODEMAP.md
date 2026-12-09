@@ -106,7 +106,7 @@ the delivery state machine of the interactive Codex wake (docs/a2a-codex-session
 
 transport to the user's shared Codex App Server (docs/a2a-codex-session.md): JSON-RPC over WebSocket on the control socket, a HARD method allow-list, the version gate for the experimental `thread/queue/*` API, and exp...
 
-* exports: `ALLOWED_METHODS`, `CodexRpc`, `OUTCOMES`, `TESTED_VERSION`, `VERSION_RE`, `checkSocket`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `queueAdd`, `queueDelete`, `threadState`, `versionGate`, `versionOf`
+* exports: `ALLOWED_METHODS`, `CodexRpc`, `TESTED_VERSION`, `VERSION_RE`, `checkSocket`, `defaultSocket`, `findQueued`, `findStarted`, `probeThread`, `queueAdd`, `queueDelete`, `threadState`, `versionGate`, `versionOf`
 * imports: `a2a-ws.mjs`
 * imported by: `a2a-adapters/codex-session.mjs`, `a2a-codex-admin.mjs`, `a2a-codex-delivery.mjs`
 
@@ -133,7 +133,7 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
 
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
-* imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by: `a2a-bridge.mjs`, `a2a-mcp.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-inbox.mjs`
@@ -150,7 +150,7 @@ durable inbound A2A spool + lifecycle ledger.
 stdio MCP server through which a registered INTERACTIVE Codex session reads and answers A2A messages (docs/a2a-codex-session.md).
 
 * exports: `TEXT`, `TOOLS`, `authorizeCall`, `callTool`, `handle`, `readMessage`, `replyMessage`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-identity.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-outbound-guard.mjs`
