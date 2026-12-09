@@ -46,9 +46,13 @@ Owner decision (2026-12-09, recorded as C8 in the Praxis owner decisions): for c
 
 To search, comprehend or modify anything: start from the mapping and indexing files (`AGENTS.md`, `docs/CODEMAP.md`, and where available the semantic tools, e.g. Serena). Do not begin by grepping or reading raw source files. Open raw source only for what the map does not answer, and then read only the relevant range. If the map was not enough, fix the map as part of the change (rule 2).
 
+## 4. Run tests in parallel with the runner
+
+Run the full test suite set with the project's parallel runner if it has one, never in a sequential `for` loop: a full sequential pass takes far longer than the work it checks. If the project has none, add one rather than looping. Example (the claude-unicity-setup repo, not a requirement for yours): `node test/run-suites.mjs` (12 jobs by default, isolated TMPDIR/HOME per suite; `--changed` for the suites related to your diff, `--only <pattern>`, `--retry-flaky 1`; new suites go into `test/suites.list`; see its `docs/test-runtime.md`). A suite that fails once and passes on retry is reported FLAKY: investigate it, do not ignore it.
+
 ## Applying the rules
 
-* Briefs and prompts for agents and sub-agents must state rules 1-3.
+* Briefs and prompts for agents and sub-agents must state rules 1-4.
 * Reviewers check them: duplication, dead code, size, formatting, structure, and map freshness are review findings like any other.
 * Harnesses run by Praxis must enforce them as a gate: regenerate index, tests, code-health pass, map prose sync, tests again.
 * A task that does not converge in 10 build-review-fix rounds follows [`convergence-rule.md`](convergence-rule.md).

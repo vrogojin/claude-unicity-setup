@@ -514,7 +514,7 @@ the two data paths: `uploadFile` (file -> [encrypt] -> backend -> manifest) and 
   * `uploadFile`: Uploads a local file through the chosen backend under the sharing policy and returns the attachments manifest, Markdown link and any warnings.
 * imports: `a2a-share-lib.mjs`, `a2a-share-net.mjs`
 * imported by: `a2a-share.mjs`
-* imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`
+* imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`, `a2a-share-upload-race.test.mjs`
 
 ### `lib/a2a-share.mjs`
 

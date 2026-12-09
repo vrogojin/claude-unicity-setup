@@ -5,6 +5,7 @@
 // Regression check: A2A_LIB_DIR=<extract of e8b895f's lib/> node test/a2a-round29.test.mjs - see docs/a2a-identity-model.md "Review round 28" for which
 // tests fail there (the static/docs checks R29-6 / R29-7 read the repository, and the R29-*-ok controls pass on both).
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, cpSync, realpathSync, renameSync, chmodSync, symlinkSync, readdirSync } from 'node:fs';
+import { parseList } from './run-suites.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -245,7 +246,7 @@ await t('R29-6: the round-27/28 tests no longer drive the deleted monotonic prun
   for (const f of ['test/a2a-round27.test.mjs', 'test/a2a-round28.test.mjs']) { const s = readFileSync(join(REPO, f), 'utf-8'); assert.doesNotMatch(s, /_setPruneMonoForTest|passMs|\bMONO\b/, `${f} still has seam leftovers`); }
   assert.equal(readdirSync(join(REPO, 'lib')).some((f) => /\.mjs$/.test(f) && /_setPruneMonoForTest/.test(readFileSync(join(REPO, 'lib', f), 'utf-8'))), false, 'lib still exports the seam');
 });
-await t('R29-7: docs state the strict gone rule, the unmounted-volume residual, prune-gone creation/JSON/limit semantics; CHANGELOG marks the removed retirement; both CI lists run this file', () => {
+await t('R29-7: docs state the strict gone rule, the unmounted-volume residual, prune-gone creation/JSON/limit semantics; CHANGELOG marks the removed retirement; the CI suite list run this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   const br = rd('docs/a2a-bridge.md'); for (const re of [/skip:bad_path/, /mount-point DIRECTORY still exists/, /--limit/, /fsyncWarnings/, /state\/locks/]) assert.match(br, re, `a2a-bridge.md lacks ${re}`);
   assert.doesNotMatch(br, /nothing is created anywhere/, 'a2a-bridge.md still claims nothing is created anywhere');
@@ -253,7 +254,7 @@ await t('R29-7: docs state the strict gone rule, the unmounted-volume residual, 
   assert.match(rd('CHANGELOG.md'), /REMOVED in review round 27/, 'CHANGELOG still describes the retirement as current');
   assert.match(rd('docs/a2a-identity-model.md'), /## Review round 28/);
   assert.match(rd('claude_conf/hooks/a2a-bridge.sh'), /--limit N/);
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round29\.test\.mjs/, `${f} does not run this test`);
+  assert.ok(parseList(rd('test/suites.list')).some((x) => x.path === 'test/a2a-round29.test.mjs'), 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

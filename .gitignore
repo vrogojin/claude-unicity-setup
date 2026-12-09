@@ -9,3 +9,6 @@ node_modules/
 .claude/agent/
 
 /node_modules
+
+# parallel runner timing record (longest-first scheduling)
+test/.suite-timings.json
