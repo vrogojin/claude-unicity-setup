@@ -46,7 +46,11 @@ for (const policy of ['public', 'encrypted']) {
     n++;
   }
 }
-// a backend that never consumes the body must still fail cleanly (not hang): the size/digest check reports it
-const lazy = { name: 'lazy', policies: ['public'], upload: async () => ({ url: 'http://127.0.0.1:1/x' }) };
-await assert.rejects(uploadFile({ file, backend: lazy, policy: 'public', maxBytes: 1 << 30, bodyDrainMs: 300 }), /changed|sha256|manifest/);
-console.log(`a2a-share-upload-race: ${n} uploads ok`);
+// a backend that answers without reading the body must never get a manifest, for small files (the taps buffer them whole) and encrypted ones
+const lazy = { name: 'lazy', policies: ['public', 'encrypted'], upload: async () => ({ url: 'http://127.0.0.1:1/x' }) };
+const small = join(dir, 'small.bin'); writeFileSync(small, randomBytes(40 * 1024));
+const tiny = join(dir, 'tiny.bin'); writeFileSync(tiny, randomBytes(100));
+for (const [f, policy] of [[file, 'public'], [small, 'public'], [tiny, 'public'], [file, 'encrypted'], [small, 'encrypted'], [tiny, 'encrypted']]) {
+  await assert.rejects(uploadFile({ file: f, backend: lazy, policy, maxBytes: 1 << 30 }), /store answered before receiving the body/, `${f} ${policy}`);
+}
+console.log(`a2a-share-upload-race: ${n} uploads ok, 6 unread-body uploads refused`);
