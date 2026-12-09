@@ -46,6 +46,21 @@ echo "── resolution ──"
 chk "no real jq on PATH: exit 127 with the install hint"    'out="$(PATH="$SHIM:$E" "$SHIM/jq" -n 1 2>&1)"; rc=$?; [ $rc -eq 127 ] && printf "%s" "$out" | grep -q "jq shim: no real jq on PATH" && printf "%s" "$out" | grep -q "winget install --id jqlang.jq"'
 chk "the shim never resolves to itself (shim dir listed twice)" 'out="$(PATH="$SHIM:$SHIM:$E" "$SHIM/jq" -n 1 2>&1)"; [ $? -eq 127 ] && printf "%s" "$out" | grep -q "jq shim: no real jq"'
 chk "the first real jq after the shim wins"                  ': > "$TMP/calls.B"; PATH="$SHIM:$B:$O:/usr/bin:/bin" jq -n 1 >/dev/null; grep -q "^-b -n 1$" "$TMP/calls.B"'
+echo "── candidate checks, symlinks, spaces, recursion ──"
+NX="$TMP/not-exec"; DJ="$TMP/dir-jq"; XE="$TMP/exe-only"; SP="$TMP/with space"; L="$TMP/linked"; S2="$TMP/second-shim"; mkdir -p "$NX" "$DJ/jq" "$XE" "$SP" "$L" "$S2"
+printf '#!/bin/sh\necho WRONG\n' > "$NX/jq"                                   # [ -x ] must skip it
+cp "$B/jq" "$XE/jq.exe"; chmod +x "$XE/jq.exe"; cp "$B/jq" "$SP/jq"; chmod +x "$SP/jq"
+ln -s "$SHIM/jq" "$L/jq"; cp "$SHIM/jq" "$S2/jq"; chmod +x "$S2/jq"
+chk "a non-executable jq file is skipped ([ -x ])"           '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$NX:$B:/usr/bin:/bin" jq -r .a)" = x ]'
+chk "a DIRECTORY named jq is skipped ([ -f ])"               '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$DJ:$B:/usr/bin:/bin" jq -r .a)" = x ]'
+chk "jq.exe is a candidate (native Windows name)"           'r="$(PATH="$SHIM:$XE:$E" A2A_JQ_SHIM_WHICH=1 "$SHIM/jq")"; [ "$r" = "real=$XE/jq.exe mode=auto" ]'
+chk "a PATH entry with spaces works"                        'r="$(PATH="$SHIM:$SP:$E" A2A_JQ_SHIM_WHICH=1 "$SHIM/jq")"; [ "$r" = "real=$SP/jq mode=auto" ] && [ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$SP:/usr/bin:/bin" jq -r .a | hexout)" = "x \\n" ]'
+chk "a symlink to the shim never resolves to the shim itself" 'r="$(PATH="$L:$SHIM:$B:$E" A2A_JQ_SHIM_WHICH=1 jq)"; [ "$r" = "real=$B/jq mode=auto" ]'
+chk "the diagnostics show the cached mode"                  'r="$(PATH="$SHIM:$B:$E" A2A_JQ_SHIM_MODE=binary A2A_JQ_SHIM_WHICH=1 "$SHIM/jq")"; [ "$r" = "real=$B/jq mode=binary" ]'
+T0=$(date +%s)
+chk "TWO copies of the shim on PATH: exit 126 with a clear message, no recursion" 'out="$(printf "{}" | PATH="$SHIM:$S2:$B:/usr/bin:/bin" jq -c . 2>&1)"; rc=$?; [ $rc -eq 126 ] && printf "%s" "$out" | grep -q "two copies of proto-shim are on PATH"'
+chk "... and it returns at once (no runaway nesting)"        '[ $(( $(date +%s) - T0 )) -lt 10 ]'
+chk "the guard does not leak into the caller (a second call still works)" '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$B:/usr/bin:/bin" jq -r .a)" = x ]'
 chk "the shim file has LF line endings and is executable"    '! grep -q "$(printf "\r")" "$SHIM/jq" && [ -x "$SHIM/jq" ]'
 
 echo; if [ "$FAIL" -eq 0 ]; then echo "ALL PASSED"; else echo "FAILURES PRESENT"; fi

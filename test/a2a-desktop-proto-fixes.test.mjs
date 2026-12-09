@@ -2,7 +2,8 @@
 // (docs/proto-desktop-passthrough.md "Corners cut and findings"), the harness auto-release, the platform-aware workspace check and the operator helpers.
 //   node test/a2a-desktop-proto-fixes.test.mjs
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, chmodSync, realpathSync, readdirSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -18,7 +19,7 @@ import { DesktopHarness, desktopStatus, tomlStr, resolveDeliveryId, classifyReac
 import { callTool } from '../lib/a2a-mcp.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-dpf-')));
-const REPO_DIR = join(new URL('.', import.meta.url).pathname, '..');
+const REPO_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0; let passed = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n   ${String(e && e.stack || e).split('\n').slice(0, 6).join('\n   ')}`); } }

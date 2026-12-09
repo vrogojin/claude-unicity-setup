@@ -2,8 +2,15 @@
 # proto-shim/jq — PROTOTYPE-only PATH shim for Windows Git Bash (docs/proto-desktop-passthrough.md, "jq on Windows").
 # A native jq.exe writes CRLF under MSYS2/Git Bash unless it runs with --binary/-b (added in jq 1.7); the hooks compare jq output byte for byte, so this
 # shim runs the REAL jq (the next jq / jq.exe on PATH, never itself) with -b. A jq that rejects -b gets its stdout piped through `tr -d '\r'` instead.
-# stdin, stdout, stderr and the exit status are passed through (pipefail in the fallback). A2A_JQ_SHIM_MODE=binary|strip skips the per-call -b probe.
+# stdin, stdout, stderr and the exit status are passed through (pipefail in the fallback).
+# A2A_JQ_SHIM_MODE=binary|strip skips the per-call -b check (env.sh sets binary once the probe passed: one jq process per call instead of two).
+# A2A_JQ_SHIM_ACTIVE guards against recursion: a second COPY of the shim on PATH (another clone, an old window) would otherwise run this one forever.
 # bash 3.2 compatible: no arrays besides "$@", no subshell per PATH entry (forks are slow on Windows).
+if [ -n "${A2A_JQ_SHIM_ACTIVE:-}" ]; then
+  echo "jq shim: another jq shim is already running ($A2A_JQ_SHIM_ACTIVE -> $0): two copies of proto-shim are on PATH; keep exactly one (re-open the window and source env.sh once)" >&2
+  exit 126
+fi
+A2A_JQ_SHIM_ACTIVE="$0"; export A2A_JQ_SHIM_ACTIVE
 real=""
 oldifs="$IFS"; IFS=:; set -f
 for d in $PATH; do
@@ -16,6 +23,9 @@ set +f; IFS="$oldifs"
 if [ -z "$real" ]; then
   echo "jq shim: no real jq on PATH (install jq >= 1.7 for Windows: winget install --id jqlang.jq -e, then open a NEW Git Bash)" >&2
   exit 127
+fi
+if [ "${A2A_JQ_SHIM_WHICH:-}" = 1 ]; then
+  echo "real=$real mode=${A2A_JQ_SHIM_MODE:-auto}"; exit 0   # diagnostics for the probe: which jq and which mode this shim would use
 fi
 mode="${A2A_JQ_SHIM_MODE:-}"
 if [ "$mode" != binary ] && [ "$mode" != strip ]; then

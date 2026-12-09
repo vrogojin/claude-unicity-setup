@@ -47,7 +47,7 @@ What was missing between the combined #104 + #112 branch and a Desktop session t
 | G19 | Native Windows paths (`C:\...`) | **fixed** | the worker's workspace check required a leading `/`, so the generated config could not start the worker on Windows; now `isAbsPath` is platform-aware (win32: drive or UNC; POSIX unchanged), with tests using an injected platform |
 | G20 | CRLF checkouts on Windows (`core.autocrlf=true`) | **fixed** | `.gitattributes` forces LF for `*.sh *.mjs *.js *.json *.toml *.service setup.sh`; runbook clones with `-c core.autocrlf=false`; `probe` fails on CRLF in `claude_conf/hooks/*.sh` or `setup.sh` |
 | G21 | Rollback on Git Bash | **fixed** | `stop_worker` no longer treats a failed MSYS `kill -0` as "stopped": on MINGW/MSYS/Cygwin only a SUCCESSFUL `tasklist /FO CSV` enumeration (path conversion off) that prints the `No tasks` line counts as gone; a pid line, a failed or garbled enumeration refuse (`cannot verify`); `A2A_WAKE_CONFIRM_STOPPED_PID=<pid>` is the explicit operator override; tested |
-| G24 | jq on Windows (UNIBRO-WIN has none; a native jq.exe writes CRLF under Git Bash unless `-b`) | **built** | prerequisite: official jq >= 1.7 (`winget install --id jqlang.jq -e`; `-b` exists since 1.7). The hooks are not patched: `proto-shim/jq` (bash 3.2, resolves the next real jq on PATH, never itself; `exec jq -b "$@"`, or `| tr -d '\r'` with pipefail for a jq without `-b`) is put first on PATH by `env.sh`. The probe reports raw jq (present, version, CRLF with/without `-b`) and the shim path separately; tested with fake jq builds (`test/proto-jq-shim.test.sh`, `a2a-desktop-proto-fixes`) |
+| G24 | jq on Windows (a native jq.exe writes CRLF under Git Bash unless `-b`; UNIBRO-WIN now runs the official portable jq 1.8.2) | **built** | prerequisite: official jq >= 1.7 (`winget install --id jqlang.jq -e`; `-b` exists since 1.7). The hooks are not patched: `proto-shim/jq` (bash 3.2, resolves the next real jq on PATH, never itself; `exec jq -b "$@"`, or `| tr -d '\r'` with pipefail for a jq without `-b`) is put first on PATH by `env.sh`; a recursion guard (`A2A_JQ_SHIM_ACTIVE`) stops a second copy of the shim on PATH with exit 126; `A2A_JQ_SHIM_MODE=binary` (cached by step 1a) makes each call ONE jq process. The probe reports raw jq (present, version, CRLF with/without `-b`) and the shim path separately; tested with fake jq builds (`test/proto-jq-shim.test.sh`, `a2a-desktop-proto-fixes`) |
 | G23 | Outstanding pointers after a stop / rollback | **fixed** | a graceful worker shutdown releases every outstanding UNCLAIMED delivery (nonce revoked, tombstone), so a stale queued pointer cannot read or answer; a claimed one survives; a released delivery reconciles to `ambiguous` at the next start; `codexDesktop.releaseOnShutdown:false` opts out; tested (e2e + unit) |
 
 ### If the adapter's transport cannot reach Desktop's app server on the VM
@@ -86,7 +86,9 @@ Nothing below has run on native Windows; CI runs Ubuntu and macOS (plus a bash 3
 * `spawn('codex.exe', ['queue', '--thread', uuid, '--message', <multi-line text with quotes>])` without a shell (Node quotes arguments for CreateProcess).
 * Desktop spawning `node.exe lib/a2a-mcp.mjs` from `config.toml`, passing `_meta["x-codex-turn-metadata"]` and honouring `default_tools_approval_mode`
   (that key was used by the codex-session pilot on CLI 0.163.0, spike S6; unverified on Desktop 0.174).
-* jq on Windows: the official jq.exe honouring `-b`, the shim found first on PATH inside the bash.exe that a native `node.exe` (daemon, worker) spawns
+* jq on Windows: MSYS still converts arguments that look like POSIX paths for a native jq.exe (for example `--arg p /tmp/x` arrives as `C:/.../tmp/x`); file
+  arguments need that conversion, so the shim leaves it on; a hook that compares such an `--arg` value inside jq could see the converted form.
+* jq on Windows: the official jq.exe honouring `-b` (UNIBRO-WIN, jq 1.8.2: CRLF without `-b`, none with `-b`, shim LF: reported by the operator), the shim found first on PATH inside the bash.exe that a native `node.exe` (daemon, worker) spawns
   (Windows PATH -> MSYS PATH conversion at bash start), and the shim's per-call overhead under MSYS forks.
 * `tasklist` PID checks from Git Bash (which stream the `No tasks` line uses: both are read); Ctrl-C in a mintty window reaching a native `node.exe` as SIGINT
   (if it does not, the shutdown release does not run: release by hand as in step 8); Node v26 on Windows.
@@ -168,12 +170,26 @@ export REVIEWED_SHA='PASTE-THE-40-HEX-SHA'  CODEX='C:\Path\To\codex.exe'      # 
   [ "$(git rev-parse HEAD)" = "$REVIEWED_SHA" ] || { echo "STOP: HEAD is not $REVIEWED_SHA"; exit 1; }
   npm install
   printf 'export CODEX=%q REVIEWED_SHA=%q CLONE=%q\n' "$CODEX" "$REVIEWED_SHA" "$HOME/a2a-proto/clone" > "$HOME/a2a-proto/env.sh"
-  printf 'export PATH="%s/proto-shim:$PATH"\n' "$HOME/a2a-proto/clone" >> "$HOME/a2a-proto/env.sh"     # the jq shim, first on PATH for every later block
+  printf 'export PATH="$CLONE/proto-shim:$PATH"\n' >> "$HOME/a2a-proto/env.sh"     # the jq shim, first on PATH for every later block (expanded when sourced)
   echo "step 1 setup OK"; git rev-parse HEAD )
 . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
 node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX"          # command 1: local checks only (runs even without jq; FAILs jq with the install text)
-node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX" --reach  # command 2: also queues to a fresh RANDOM thread id (needs jq fixed first)
+# OPTIONAL command 2 (not needed for the live phase): also queues to a fresh RANDOM thread id
+#   node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX" --reach
 ```
+Once command 1 says `PROBE RESULT: PASS`, cache the shim mode and time the shim (step 1a):
+```bash
+( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+  OUT1="$(node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX")" || { printf '%s\n' "$OUT1"; echo "STOP: probe command 1 did not pass"; exit 1; }
+  printf '%s\n' "$OUT1" | grep -q '^PASS jq shim mode: .*export A2A_JQ_SHIM_MODE=binary' || { echo "STOP: no 'jq shim mode' line (raw jq does not honour -b)"; exit 1; }
+  grep -q '^export A2A_JQ_SHIM_MODE=binary$' "$HOME/a2a-proto/env.sh" || echo 'export A2A_JQ_SHIM_MODE=binary' >> "$HOME/a2a-proto/env.sh"
+  . "$HOME/a2a-proto/env.sh"; T0=$(date +%s%N)
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do printf '{"a":1}' | jq -c .a >/dev/null; done
+  MS=$(( ($(date +%s%N) - T0) / 50000000 )); echo "jq via the shim: ${MS} ms per call; one intake runs roughly 120 jq calls (classify-inbound ~69, on-dm ~29, agent-registry ~26)"
+  [ "$MS" -le 400 ] || echo "WARNING: ${MS} ms per call: one intake may take $(( MS * 120 / 1000 )) s; keep A2A_HOOK_TIMEOUT_MS=240000 for the daemon (step 4) and report the number" )
+```
+Expected: well under 100 ms per call on a normal VM (about 12 s per intake at 100 ms). The daemon is started with `A2A_HOOK_TIMEOUT_MS=240000` for the
+canary in any case (step 4), so a slow intake is retried instead of being cut at the default 60 s.
 Paste back `git rev-parse HEAD` and the full output of both probes. Reading it (one `PASS|FAIL|INFO <check>` line each, then `PROBE RESULT: PASS|FAIL|INCONCLUSIVE`):
 * `node`, `checkout` (modules import, entry points syntax-check), `line endings` (no CRLF in hooks/`setup.sh`), `deps`, `bash`: the checkout can run here.
 * `jq`: `jq present: yes|no; version: ...; emits CRLF without -b: yes|no; with -b: yes|no|n/a`. FAIL (with the exact install text) when jq is missing, rejects
@@ -181,12 +197,12 @@ Paste back `git rev-parse HEAD` and the full output of both probes. Reading it (
   equal inside bash; FAIL otherwise. `bash+jq (no shim)`: INFO when raw jq does not compare equal (expected for a native jq.exe; the shim is what counts).
   Command 1 reports every other check even when jq is missing; send that output, install jq, and re-run it until `jq` and `jq shim` are PASS.
 * `codex --version`: PASS only for exactly `0.174.0-alpha.17`. `codex queue --help`: the `queue --thread --message` form exists (it also notes `--remote`, fallback R2).
-* `reach` (only with `--reach`, attempted only if the two checks above passed): connection, socket, pipe, "no such file", daemon and embedded-server
+* `reach` (OPTIONAL command 2 only; attempted only if the `codex --version` and `codex queue --help` checks passed, it is not gated on jq): connection, socket, pipe, "no such file", daemon and embedded-server
   messages are checked FIRST and are **FAIL**; **PASS** only when a server rejected the random id with a thread-lookup error naming that uuid. PASS shows
   that `codex queue` reaches *a* thread-aware app server; it does **not** prove it is Desktop's own server (only the step 6 claim does). An item ACCEPTED for
   the random id is FAIL (stop and report; it targets no real thread). Anything else is INFO (`INCONCLUSIVE`): paste it back.
 
-Continue only with `PROBE RESULT: PASS` from the `--reach` run.
+Continue with `PROBE RESULT: PASS` from command 1 and step 1a done. The live phase (step 6) does not require command 2.
 
 ### 1b. Orchestrator host: create the disposable Claude end and an invite ticket
 
@@ -271,7 +287,7 @@ digits; note the word). Desktop writes the thread's rollout file under its CODEX
   CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-desktop --thread-id "$TID" --codex-bin "$CODEX" --state-dir "$S_WIN" --answer-timeout-sec 900 --no-services || echo "(enable ended non-zero: expected exit 3 from the doctor while the daemon is down; the config below is what counts)"
   jq -e '.harness == "codex-desktop" and .enabled == true' "$P/.claude/agent/a2a-wake.json" >/dev/null || { echo "STOP: config not written"; exit 1; }
   jq '{harness, enabled, codexDesktop}' "$P/.claude/agent/a2a-wake.json"
-  node lib/a2a-desktop-harness.mjs probe --project "$P" --reach )   # the config line must be PASS
+  node lib/a2a-desktop-harness.mjs probe --project "$P" )   # the config line must be PASS (no --reach needed)
 ```
 `enable --no-services` ends by running the doctor, which exits **3 (down)** here because the daemon and worker are not running yet: that non-zero exit does
 NOT mean nothing changed. `acceptedVersions` defaults to the pin; `--answer-timeout-sec 900` sets the answer window (the default is the worker's 600 s).
@@ -288,7 +304,7 @@ Append the printed block to `config.toml` (never replace an existing block), sav
 ### 4. VM: start the daemon and the worker (two Git Bash windows, foreground)
 
 ```bash
-. "$HOME/a2a-proto/env.sh"; cd "$CLONE"; CLAUDE_PROJECT_DIR="$P" node lib/sphere-daemon.mjs start --project "$P" --live          # window 1
+. "$HOME/a2a-proto/env.sh"; cd "$CLONE"; A2A_HOOK_TIMEOUT_MS=240000 CLAUDE_PROJECT_DIR="$P" node lib/sphere-daemon.mjs start --project "$P" --live   # window 1 (hooks get 240 s, see step 1a)
 . "$HOME/a2a-proto/env.sh"; cd "$CLONE"; CLAUDE_PROJECT_DIR="$P" node lib/a2a-worker.mjs run --project "$P"                      # window 2: exactly ONE worker for this state dir
 . "$HOME/a2a-proto/env.sh"; cd "$CLONE"; node lib/a2a-doctor.mjs --project "$P"                          # window 3: adapter ready, harness codex-desktop, "desktop:" line, exit 0
 ```
@@ -302,39 +318,69 @@ Success: the tool runs **without an approval prompt** and returns `no such messa
 (STOP). An approval prompt = `default_tools_approval_mode` is not honoured by this Desktop build: note it in the report; if you approve the a2a server's tools
 permanently, that approval is a Desktop setting to remove at cleanup (effects table); otherwise STOP (each pointer would wait for a human).
 
-### 6. Pickup-only canary (one message)
+### 6. LIVE PHASE: ONE correlated synthetic round trip (the pickup canary)
+
+Exactly ONE message, bound to the disposable Desktop thread `TID` and the two disposable identities. Nothing else is sent until it has passed or failed.
+No `--reach` probe is involved. The correlation marker is generated once and recorded on both hosts.
 
 Orchestrator session:
 ```bash
 ( set -euo pipefail; . "$HOME/a2a-proto-orch/env.sh"
-  node "$ORCH_CLONE/lib/a2a-send.mjs" --project "$PROFILE" --to "$DESKTOP_HEX" --text 'CANARY-1: read this and reply with exactly PONG-1' )
+  [ -z "${RT1:-}" ] || { echo "STOP: RT1 already set ($RT1): the round trip was already sent; never send it again"; exit 1; }
+  RT1="A2A-PROTO-RT1-$(node -e 'process.stdout.write(require("crypto").randomBytes(4).toString("hex"))')"
+  OUT="$(node "$ORCH_CLONE/lib/a2a-send.mjs" --project "$PROFILE" --to "$DESKTOP_HEX" --text "$RT1: synthetic A2A round trip. Reply with exactly: PONG $RT1")"
+  printf '%s\n' "$OUT"
+  jq -e '.relayAccepted == true' <<<"$OUT" >/dev/null || { echo "STOP: the relay did not confirm the send (see above); do NOT resend: report"; exit 1; }
+  printf 'export RT1=%q RT1_ID=%q\n' "$RT1" "$(jq -r .id <<<"$OUT")" >> "$HOME/a2a-proto-orch/env.sh"
+  echo "sent $RT1 (outbound id $(jq -r .id <<<"$OUT")); give the marker to the VM operator" )
 ```
-VM (window 3):
+VM (window 3), after a minute; set the marker you were given:
 ```bash
-. "$HOME/a2a-proto/env.sh"; cd "$CLONE"
-node lib/a2a-desktop-harness.mjs status --project "$P"          # success: "claimed 1"; ids are printed in full
-ls "$S"; cat "$S"/cdx-receipt-*.json                            # THE pickup proof: threadId == TID, turnId set (no secrets in it)
-node lib/a2a-inbox.mjs list --project "$P"                      # the message: dispatched -> replied (or ambiguous after the window)
+. "$HOME/a2a-proto/env.sh"; cd "$CLONE"; RT1='PASTE-THE-MARKER'
+node lib/a2a-desktop-harness.mjs status --project "$P"          # claimed 1, unclaimed 0, ambiguous 0 (ids printed in full)
+cat "$S"/cdx-receipt-*.json                                     # exactly one receipt: threadId == $TID, turnId set (no secrets in it)
+node lib/a2a-inbox.mjs list --project "$P"                      # exactly one a2a.message record: state replied
 ```
-* **Pickup success**: a receipt whose `threadId` is `TID` and whose `turnId` is set. It proves the blind `codex queue` woke the loaded thread, the model
-  called `a2a_read`, and Desktop passed the trusted turn metadata.
-* **Queued, not picked up**: `unclaimed` (doctor `codex_desktop_pointer_unclaimed`): Desktop closed, thread not loaded, approval pending, tools missing. Look
-  at the thread. Nothing is resent; when the answer window ends the delivery is released automatically and the message is `ambiguous`.
-* **Queue call failed**: worker log retries / `FAILED` with `cli_spawn_failed` or `codex_version_..._not_accepted`.
-* **Unknown outcome**: ledger `ambiguous` at once (doctor `codex_desktop_ambiguous` lists the full id): `codex queue` exited non-zero. Check the thread; never
-  resent; `node lib/a2a-desktop-harness.mjs clear-ambiguous --project "$P" --id <id or prefix> --yes` only after checking.
-* **Read refused** ("no such message for this session"): `A2A_DESKTOP_STATE_DIR` in `config.toml` differs from `codexDesktop.stateDir` (it must be the exact
-  string `mcp-config` printed), or Desktop sends no `_meta` turn metadata (then the prototype cannot work on this build: STOP and report).
+Orchestrator, to finish:
+```bash
+( set -euo pipefail; . "$HOME/a2a-proto-orch/env.sh"; REC="$PROFILE/.claude/agent/a2a/outbound/$RT1_ID.json"
+  jq '{stages: (.stages | keys)}' "$REC"
+  jq -e '.stages.relay_accepted and .stages.reply_received' "$REC" >/dev/null || { echo "NOT YET: no reply_received (see the failure table; do NOT resend)"; exit 1; }
+  RM="$(jq -r '[.events[] | select(.stage == "reply_received")][0].replyMsg' "$REC")"
+  TEXT="$(node "$ORCH_CLONE/lib/a2a-inbox.mjs" get "$RM" --project "$PROFILE" | jq -r '.body | fromjson | .text')"
+  [ "$TEXT" = "PONG $RT1" ] && echo "ROUND TRIP OK: $TEXT" || { echo "STOP: the reply text is: $TEXT"; exit 1; } )
+```
 
-### 7. Full loop and short loop
+**Success = all of:**
+1. VM `status`: `claimed 1`, `unclaimed 0`, `submitting 0`, `ambiguous 0`.
+2. VM: exactly ONE `cdx-receipt-*.json`, with `threadId` equal to `TID` and a `turnId`.
+3. VM ledger: exactly one `a2a.message` record, state `replied`; the worker log shows one reply sent with a relay event id.
+4. Orchestrator outbound record for `RT1_ID`: stages include `relay_accepted` and `reply_received`; the reply text the orchestrator session was woken with is
+   exactly `PONG <RT1>`.
+5. The orchestrator session was woken by the bridge with that reply (no manual polling).
 
-* **Full loop**: after the pickup, the model's `a2a_reply` relays `PONG-1` to proto-claude and the bridge wakes the orchestrator session with it. Evidence:
-  VM `a2a-inbox.mjs list` shows `replied`; the orchestrator's `$PROFILE/.claude/agent/a2a/outbound/` record shows `reply_received`, and the session saw it.
-* **Short loop**: send `CANARY-2` .. `CANARY-7` one after another (same command as step 6), each after the previous reply arrived (6 sequential round
-  trips). Then type a long request into the thread (a human turn) and, while it runs, send `BUSY-1` and `BUSY-2`: only one pointer is queued until the first
-  is read; both are answered afterwards, in order. Keep that human turn well under the answer window (900 s as enabled above): if it outlasts the window,
-  BUSY-1 is released and ends `ambiguous` (never resent) and only BUSY-2 is answered.
-* Totals counting CANARY-1: **9 messages, 9 replies, each exactly once; `status` shows `claimed 9`**.
+**Failure table** (whatever happens: NEVER resend the round trip; a pointer that should not be read any more is RELEASED, not repeated)
+
+| Symptom | What to read | Do | Never |
+|---|---|---|---|
+| send printed no `relayAccepted:true` | the send output; orchestrator `a2a.sh` outbound record | report | resend (the relay may still deliver it) |
+| VM ledger has no record after 2 min | VM daemon window (relay connected? hook errors / timeouts); `a2a-inbox.mjs list` | report the daemon log lines | restart things in a loop; resend |
+| record `review` / `quarantined` / `skipped` | `a2a-inbox.mjs get <id>` reason; `a2a.sh peers` on the VM | report (authorization or content guard) | authorize anything else |
+| record `dispatched`, `status` shows `unclaimed 1` | the Desktop thread (did a turn start? approval prompt? tools visible?); doctor `codex_desktop_pointer_unclaimed` | look; if the thread never ran it, let the window end (the delivery is released automatically) or `release --id <id> --yes` | resend; type the pointer into Desktop by hand; `thread/queue/start` |
+| worker log `cli_spawn_failed` / version refused | worker window | fix the path/version, report | clear records by hand |
+| record `ambiguous` at once, `status` `ambiguous 1` | doctor `codex_desktop_ambiguous`; the Desktop thread queue | report; `clear-ambiguous --id <id> --yes` only after you checked Desktop | resend |
+| model says "no such message for this session" | `config.toml` `A2A_DESKTOP_STATE_DIR` vs `codexDesktop.stateDir`; whether Desktop sends `_meta` turn metadata | report: the prototype cannot work on this build without `_meta` | retry with tool arguments carrying ids |
+| claimed, but no `replied` within the window | the thread (did the model call `a2a_reply`? error text?) | report the model's tool output | answer on its behalf |
+| `replied` on the VM, nothing at the orchestrator | VM outbox record (`sent`, relay event id); orchestrator daemon/bridge status | report | resend the reply |
+
+### 7. Sequencing and busy checks (ONLY after step 6 passed)
+
+* Send `CANARY-2` .. `CANARY-7` one after another (the step 6 command with a new marker each time), each after the previous reply arrived: 6 sequential
+  round trips.
+* Then type a long request into the thread (a human turn) and, while it runs, send `BUSY-1` and `BUSY-2`: only one pointer is queued until the first is read;
+  both are answered afterwards, in order. Keep that human turn well under the answer window (900 s as enabled): if it outlasts the window, BUSY-1 is released
+  and ends `ambiguous` (never resent) and only BUSY-2 is answered.
+* Totals counting the step 6 round trip: **9 messages, 9 replies, each exactly once; `status` shows `claimed 9`**.
 
 ### 8. Rollback to manual and cleanup
 
@@ -382,6 +428,7 @@ Then:
 |---|---|---|
 | VM `$HOME/a2a-proto` | clone, new project, new identity (mnemonic in `setup.log`), state dir, env file | delete the directory after step 8 |
 | VM Desktop `config.toml` (shared by all threads) | one appended `[mcp_servers.a2a]` (or `a2a_proto`) block; Desktop restarted | restore `config.toml.before` (drops later Desktop edits; compare first); restart Desktop |
+| VM jq | the official jq installed by winget (user-level package; winget adds it to the user PATH / its Links directory) | `winget uninstall jqlang.jq` if it was installed only for this test |
 | VM Desktop test thread | the `a2a-proto` thread and its A2A turns stay in Desktop's history | archive/delete it in Desktop |
 | VM Desktop approvals | a permanent approval of the a2a tools, if granted at step 5 | revoke it in Desktop |
 | VM bridge root | the step 5 arm check falls through to the legacy authorizer, whose default `BridgeStore` creates the shared bridge root and its `deliveries/` directory if absent (`$XDG_STATE_HOME`/`~/.local/state/unicity-a2a-bridge`); no registry change, no bridge started | remove that directory if it did not exist before |
@@ -449,7 +496,8 @@ or accept an unauthenticated reply):
 
 ## Remaining steps for a live canary
 
-1. VM: transport-only probe at `REVIEWED_SHA` (step 1); continue only on `PROBE RESULT: PASS` from `--reach`.
+1. VM: probe command 1 at `REVIEWED_SHA` (step 1) passed on UNIBRO-WIN at `83ce10c` (operator report); re-run it at the new `REVIEWED_SHA`, then step 1a
+   (cache `A2A_JQ_SHIM_MODE=binary`, time the shim). `--reach` is optional and not part of the live phase.
 2. Orchestrator: create `proto-claude` + ticket (1b). VM: setup + redeem (2), thread id + enable + MCP block (3), daemon + worker (4).
-3. Arm check (5), pickup-only canary (6): report the receipt (thread, turn) and ledger states.
-4. Full loop + short loop (7), then rollback and cleanup (8).
+3. Arm check (5), then the LIVE PHASE: ONE correlated synthetic round trip (6) with its success criteria; report them.
+4. Only after step 6 passed: sequencing and busy checks (7), then rollback and cleanup (8).
