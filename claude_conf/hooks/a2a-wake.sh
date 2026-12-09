@@ -3,7 +3,7 @@
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
-#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--no-services]
+#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--answer-timeout-sec S] [--no-services]
 #                                  PROTOTYPE: wake one Codex Desktop thread (docs/proto-desktop-passthrough.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
@@ -84,13 +84,23 @@ stop_worker() {
       *) : ;;   # not the worker (stale pid): nothing to stop
     esac
   elif [ -n "$pid" ] && _aw_msys; then
-    # FAIL CLOSED on Windows: only `tasklist` can say whether the native pid still runs; without it the worker cannot be verified as stopped
-    if command -v tasklist >/dev/null 2>&1; then
-      if tasklist //NH //FI "PID eq $pid" 2>/dev/null | grep -qw "$pid"; then
-        echo "a2a-wake: worker pid $pid is a native Windows process this shell cannot stop or identify — NOT rolling back. Stop the worker window (Ctrl-C), check with: tasklist /FI \"PID eq $pid\", then retry 'a2a-wake.sh disable'" >&2; return 1
-      fi
+    # FAIL CLOSED on Windows: only a SUCCESSFUL `tasklist` enumeration can say the native pid is gone. Path conversion is switched off explicitly (MSYS_NO_PATHCONV /
+    # MSYS2_ARG_CONV_EXCL) so the plain /FI /FO /NH switches reach tasklist unchanged whatever the caller's environment. Accepted answers: a CSV line for the pid (alive ->
+    # refuse) or the "No tasks" line (gone). Anything else (non-zero exit, empty or garbled output, another locale) is "cannot verify" -> refuse; an operator who checked
+    # by other means confirms with A2A_WAKE_CONFIRM_STOPPED_PID=<pid>.
+    local _tl _trc
+    if [ -n "${A2A_WAKE_CONFIRM_STOPPED_PID:-}" ] && [ "$A2A_WAKE_CONFIRM_STOPPED_PID" = "$pid" ]; then :
+    elif ! command -v tasklist >/dev/null 2>&1; then
+      echo "a2a-wake: cannot verify whether worker pid $pid has exited (no tasklist on PATH) — NOT rolling back; stop the worker window, check it is gone, then retry (or confirm with A2A_WAKE_CONFIRM_STOPPED_PID=$pid)" >&2; return 1
     else
-      echo "a2a-wake: cannot verify whether worker pid $pid has exited (no tasklist on PATH) — NOT rolling back; stop the worker window, then retry" >&2; return 1
+      _tl="$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $pid" /FO CSV /NH 2>/dev/null)"; _trc=$?
+      if [ "$_trc" -ne 0 ]; then
+        echo "a2a-wake: tasklist failed (exit $_trc) — cannot verify whether worker pid $pid has exited; NOT rolling back (confirm with A2A_WAKE_CONFIRM_STOPPED_PID=$pid after checking)" >&2; return 1
+      elif printf '%s\n' "$_tl" | tr -d '\r' | grep -q "^\"[^\"]*\",\"$pid\","; then
+        echo "a2a-wake: worker pid $pid is a native Windows process this shell cannot stop or identify — NOT rolling back. Stop the worker window (Ctrl-C), check with: tasklist /FI \"PID eq $pid\", then retry 'a2a-wake.sh disable'" >&2; return 1
+      elif ! printf '%s\n' "$_tl" | tr -d '\r' | grep -q '^INFO: No tasks'; then
+        echo "a2a-wake: unrecognised tasklist output — cannot verify whether worker pid $pid has exited; NOT rolling back (confirm with A2A_WAKE_CONFIRM_STOPPED_PID=$pid after checking)" >&2; return 1
+      fi
     fi
   fi
   return 0
@@ -98,10 +108,10 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""; ATO=""
     while [ $# -gt 0 ]; do case "$1" in
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
-      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;;
+      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;; --answer-timeout-sec) ATO="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
     if [ "$H" = codex-session ]; then
@@ -117,7 +127,9 @@ case "${1:-}" in
       [ -f "$LIB/a2a-desktop-harness.mjs" ] || { err "this lib has no codex-desktop harness: update the claude-unicity-setup clone ($LIB)"; exit 2; }
       [ -z "$PEERS" ] || { err "--peers is not supported with --harness codex-desktop (the grant between the two disposable ends is the allowlist; use a2a-wake.sh allow-peer later)"; exit 2; }
       [ -z "$WS" ] || { err "--workspace is not used by --harness codex-desktop (the Desktop thread is not spawned in a workspace)"; exit 2; }
-      "$NODE" "$LIB/a2a-desktop-harness.mjs" enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER" || exit 2
+      set -- enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER"
+      [ -n "$ATO" ] && set -- "$@" --answer-timeout-sec "$ATO"
+      "$NODE" "$LIB/a2a-desktop-harness.mjs" "$@" || exit 2
       if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually: a2a-wake.sh supervise   (or: node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &)"; fi
       sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT"
     fi

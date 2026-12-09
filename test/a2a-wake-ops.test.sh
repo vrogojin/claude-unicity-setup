@@ -66,13 +66,24 @@ JS
 node "$TMP/seed5.mjs"
 WPID=4190001; while kill -0 "$WPID" 2>/dev/null; do WPID=$((WPID + 1)); done   # a pid this shell cannot see (stands in for a native node.exe pid)
 printf '{"pid":%s}' "$WPID" > "$P/.claude/agent/a2a/worker-status.json"
-TB1="$TMP/tb-alive"; TB2="$TMP/tb-gone"; mkdir -p "$TB1" "$TB2"
-printf '#!/bin/sh\necho "node.exe   %s Console   1   50,000 K"\n' "$WPID" > "$TB1/tasklist"; printf '#!/bin/sh\necho "INFO: No tasks are running which match the specified criteria."\n' > "$TB2/tasklist"; chmod +x "$TB1/tasklist" "$TB2/tasklist"
+TB1="$TMP/tb-alive"; TB2="$TMP/tb-gone"; TB3="$TMP/tb-fail"; TB4="$TMP/tb-garbled"; mkdir -p "$TB1" "$TB2" "$TB3" "$TB4"
+# CSV form, as `tasklist /FI "PID eq N" /FO CSV /NH` prints it; the args are logged to prove the switches arrive unconverted
+printf '#!/bin/sh\necho "$*" >> "%s"\nprintf "\\"node.exe\\",\\"%s\\",\\"Console\\",\\"1\\",\\"50,000 K\\"\\r\\n"\n' "$TMP/tl-args" "$WPID" > "$TB1/tasklist"
+printf '#!/bin/sh\necho "INFO: No tasks are running which match the specified criteria."\n' > "$TB2/tasklist"
+printf '#!/bin/sh\necho "ERROR: The RPC server is unavailable." >&2\nexit 1\n' > "$TB3/tasklist"
+printf '#!/bin/sh\necho "Zugriff verweigert / something unexpected"\n' > "$TB4/tasklist"
+chmod +x "$TB1/tasklist" "$TB2/tasklist" "$TB3/tasklist" "$TB4/tasklist"
 en() { jq '.enabled=true' "$P/.claude/agent/a2a-wake.json" > "$TMP/c.json" && mv "$TMP/c.json" "$P/.claude/agent/a2a-wake.json"; }
 en
 chk "MSYS, tasklist shows the pid alive: disable refuses (nonzero), record stays queued, config stays enabled" '! A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB1:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ] && [ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ]'
+chk "tasklist received plain /FI /FO CSV /NH switches (no MSYS path conversion)" 'grep -q "^/FI PID eq $WPID /FO CSV /NH$" "$TMP/tl-args"'
 chk "MSYS without tasklist: cannot verify, refuses"              '! A2A_WAKE_UNAME=MINGW64_NT-10.0 $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ]'
+chk "MSYS, tasklist itself FAILS: cannot verify, refuses (never read as gone)" '! A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB3:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ]'
+chk "MSYS, garbled tasklist output: cannot verify, refuses"     '! A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB4:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ]'
+chk "a confirmation for ANOTHER pid does not unlock it"          '! A2A_WAKE_UNAME=MINGW64_NT-10.0 A2A_WAKE_CONFIRM_STOPPED_PID=1 PATH="$TB4:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ]'
 chk "MSYS, tasklist says the pid is gone: disable proceeds"      'A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB2:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = review ]'
+en
+chk "an operator confirmation for exactly that pid unlocks an unverifiable tasklist" 'A2A_WAKE_UNAME=MINGW64_NT-10.0 A2A_WAKE_CONFIRM_STOPPED_PID="$WPID" PATH="$TB4:$PATH" $W disable >/dev/null 2>&1 && [ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = false ]'
 rm -f "$P/.claude/agent/a2a/worker-status.json"
 BEFORE="$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d ' ')"   # one more record now
 

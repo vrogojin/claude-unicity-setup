@@ -134,6 +134,19 @@ await t('harness: a window that ends with NO claim releases the delivery (nonce 
   h.close();
 });
 
+await t('harness shutdown releases every outstanding UNCLAIMED delivery (idempotent), leaves claimed ones, and can be switched off', async () => {
+  const project = join(TMP, 'sd'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const mkH = (extra = {}) => { const stateDir = join(TMP, `sd-state${++seq}`); mkdirSync(stateDir); writeFileSync(MODE, 'ok'); return { stateDir, h: new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], ...extra }, { project, selfHex: SELF }) }; };
+  const stateOf = (sd, id) => JSON.parse(readFileSync(join(sd, `cdx-${markerFor(SELF, id)}.json`), 'utf-8')).state;
+  { const { stateDir, h } = mkH(); const a = hex('sd1'); assert.equal((await h.runTurn({ msgId: a })).status, 'pending');
+    h.close(); assert.equal(stateOf(stateDir, a), 'released'); assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')));
+    assert.equal(h.releaseOutstanding(), 1, 'a second release on a released record still converges (idempotent)'); assert.equal(stateOf(stateDir, a), 'released'); }
+  { const { stateDir, h } = mkH(); const b = hex('sd2'); await h.runTurn({ msgId: b }); const m = markerFor(SELF, b);
+    writeFileSync(join(stateDir, `cdx-receipt-${m}.json`), JSON.stringify({ v: 1, marker: m, threadId: THREAD, turnId: 't', mid: b })); writeFileSync(join(stateDir, `cdx-mid-${b}.json`), JSON.stringify({ v: 1, mid: b, marker: m, at: new Date().toISOString() }));
+    h.close(); assert.equal(stateOf(stateDir, b), 'accepted', 'a claimed delivery is not released'); }
+  { const { stateDir, h } = mkH({ releaseOnShutdown: false }); const c = hex('sd3'); await h.runTurn({ msgId: c }); h.close(); assert.equal(stateOf(stateDir, c), 'accepted', 'opt-out keeps the pointer alive'); }
+});
+
 await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {
   for (const [p, pl, ok] of [['C:\\a2a-proto\\desktop-proj', 'win32', true], ['c:/x/y', 'win32', true], ['\\\\srv\\share\\p', 'win32', true], ['/tmp/x', 'win32', false], ['\\x', 'win32', false], ['C:x', 'win32', false], ['/tmp/x', 'linux', true], ['/tmp/x', 'darwin', true], ['C:\\x', 'linux', false], ['rel/x', 'linux', false], ['', 'win32', false]]) assert.equal(isAbsPath(p, pl), ok, `${pl} ${p}`);
   const project = join(TMP, 'ws'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
@@ -163,6 +176,8 @@ await t('probe reach classification: PASS only for a rejection naming the random
   assert.equal(classifyReach({ code: 0, out: '{"queuedSubmission":{"id":"x"}}' }, u)[0], 'FAIL');
   assert.equal(classifyReach({ code: 1, out: 'proxy: (os error 10050)' }, u)[0], 'FAIL');
   assert.equal(classifyReach({ code: null, err: 'ETIMEDOUT', out: '' }, u)[0], 'FAIL');
+  for (const out of [`failed to connect to app server for thread ${u}: control socket not found`, `thread ${u}: No such file or directory (os error 2)`, `started embedded server. error: thread ${u} not found`, `Error: thread not found: ${u} | stderr: connection refused`]) assert.equal(classifyReach({ code: 1, out }, u)[0], 'FAIL', out);
+  assert.match(classifyReach({ code: 1, out: `Error: thread not found: ${u}` }, u)[1], /does not prove it is DESKTOP/);
 });
 
 await sleep(10);

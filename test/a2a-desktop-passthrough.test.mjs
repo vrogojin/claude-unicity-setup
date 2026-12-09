@@ -196,22 +196,43 @@ await t('short loop: 2 messages sent while Desktop is busy (one pointer at a tim
   } finally { stopAll(S); }
 });
 
-await t('worker restart mid-flow (after the pointer, and again after the claim) never resends; the answer is relayed once', async () => {
+await t('worker CRASH mid-flow (no shutdown release; after the pointer, and again after the claim) never resends; the answer is relayed once', async () => {
   const S = mkLoop(); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+  const crash = () => { S.dw.adapter.releaseOutstanding = () => 0; S.dw.stop(); };   // a killed process runs no shutdown code
   try {
     S.desk.busy = true; const sent = claudeSend(S, 'CHALLENGE:restart');
     await until(S, () => pointers(S) === 1);
-    S.dw.stop(); S.dw = await startWorker(S.D); for (let i = 0; i < 5; i++) await step(S);
+    crash(); S.dw = await startWorker(S.D); for (let i = 0; i < 5; i++) await step(S);
     assert.equal(pointers(S), 1, 'restart before the claim: no second pointer');
     S.desk.autoReply = false; S.desk.busy = false; await until(S, () => S.desk.reads.length === 1);
     assert.equal(S.desk.reads[0].r.isError, false);
-    S.dw.stop(); S.dw = await startWorker(S.D); for (let i = 0; i < 5; i++) await step(S);
+    crash(); S.dw = await startWorker(S.D); for (let i = 0; i < 5; i++) await step(S);
     assert.equal(pointers(S), 1, 'restart after the claim: no second pointer');
     const { turn, p } = S.desk.reads[0];
     const rr = await S.mcp.tool('a2a_reply', { ...p, text: 'ANSWER-restart' }, S.desk.meta(turn)); assert.equal(rr.isError, false, rr.text);
     await until(S, () => roundTripDone(S, sent, 'restart'));
     for (let i = 0; i < 10; i++) await step(S);
     assert.equal(repliesTo(S, 'ANSWER-restart').length, 1); assert.equal(queueCalls(S), 1);
+  } finally { stopAll(S); }
+});
+
+await t('graceful worker SHUTDOWN releases an unread pointer: its read and reply are refused, the message ends ambiguous at the next start, nothing resent; a claimed one still answers', async () => {
+  const S = mkLoop(); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+  try {
+    S.desk.busy = true; claudeSend(S, 'CHALLENGE:stopped');
+    await until(S, () => pointers(S) === 1);
+    S.dw.stop();   // SIGINT/SIGTERM path: Worker.stop -> harness close -> release
+    const st = JSON.parse(readFileSync(join(S.stateDir, readdirSync(S.stateDir).find((n) => /^cdx-[0-9a-f]{24}\.json$/.test(n))), 'utf-8')); assert.equal(st.state, 'released');
+    assert.ok(!readdirSync(S.stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce revoked');
+    S.desk.busy = false; await until(S, () => S.desk.reads.length === 1); assert.equal(S.desk.reads[0].r.isError, true, 'the stale pointer gets no body');
+    const p = S.desk.reads[0].p; const rr = await S.mcp.tool('a2a_reply', { ...p, text: 'LATE' }, S.desk.meta('turn-x')); assert.equal(rr.isError, true);
+    S.dw = await startWorker(S.D); await until(S, () => dRec(S, (r) => r.verdict?.kind === 'a2a.message' && r.state === 'ambiguous').length === 1, 15000);
+    assert.equal(pointers(S), 1, 'never resent'); assert.equal(repliesTo(S).length, 0);
+    // a CLAIMED delivery survives a shutdown: its turn can still answer and the next worker relays it once
+    const sent2 = claudeSend(S, 'CHALLENGE:claimed'); S.desk.autoReply = false; await until(S, () => S.desk.reads.length === 2 && S.desk.reads[1].r.isError === false);
+    S.dw.stop(); S.dw = await startWorker(S.D);
+    const { turn, p: p2 } = S.desk.reads[1]; const r2 = await S.mcp.tool('a2a_reply', { ...p2, text: 'ANSWER-claimed' }, S.desk.meta(turn)); assert.equal(r2.isError, false, r2.text);
+    await until(S, () => roundTripDone(S, sent2, 'claimed')); assert.equal(repliesTo(S, 'ANSWER-claimed').length, 1);
   } finally { stopAll(S); }
 });
 
