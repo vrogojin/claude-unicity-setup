@@ -85,19 +85,28 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; PEERS_SET=0; SVC=1; TID=""; CSOCK=""
     while [ $# -gt 0 ]; do case "$1" in
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
-      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+      --peers) [ $# -ge 2 ] || { err "--peers needs a value"; exit 2; }; PEERS="$2"; PEERS_SET=1; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    # --peers FAIL CLOSED: supplied-but-empty and any malformed element are refused (never read as "omitted" or silently dropped, which would widen the allowlist)
+    if [ "$PEERS_SET" = 1 ]; then
+      [ -n "$PEERS" ] || { err "--peers was given an empty value (omit the option to keep the current allowlist)"; exit 2; }
+      PEERS="$(printf '%s' "$PEERS" | tr 'A-F' 'a-f')"; _pl="$PEERS"
+      while [ -n "$_pl" ]; do _pe="${_pl%%,*}"; case "$_pl" in *,*) _pl="${_pl#*,}";; *) _pl="";; esac
+        case "$_pe" in *[!0-9a-f]*|"") err "--peers element is not a 64-hex public key: '$_pe'"; exit 2;; esac
+        [ "${#_pe}" -eq 64 ] || { err "--peers element is not a 64-hex public key: '$_pe'"; exit 2; }
+      done
+    fi
     if [ "$H" = codex-session ]; then
       # interactive Codex session: the bridge owns registration + supervision (same semantics as `a2a-bridge.sh register`)
       export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
       set -- register --harness codex --project "$PROJECT"
       [ -n "$TID" ] && set -- "$@" --thread-id "$TID"
       [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
-      [ -n "$PEERS" ] && set -- "$@" --peers "$PEERS"      # restricts who may wake the session; the bridge refuses a value with no valid key (fail closed)
-      [ "$SVC" = 0 ] && set -- "$@" --no-start             # --no-services: register only, start no bridge/supervision
+      [ "$PEERS_SET" = 1 ] && set -- "$@" --peers "$PEERS"   # restricts who may wake the session (the bridge validates again, fail closed)
+      [ "$SVC" = 0 ] && set -- "$@" --no-start               # --no-services: this command does not START the bridge; an already running bridge still reconciles the registration (within ~5 s)
       exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
     fi
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks

@@ -293,7 +293,8 @@ await t('register --harness codex --peers writes exactly that allowlist; an inva
     freeThread(THREAD); const P = mkProject({ register: false, wake: { harness: 'codex-session' } }); const cfgFile = join(P.project, '.claude/agent/a2a-wake.json');
     const reg = (peers) => run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start', '--peers', peers]);
     const bad = await reg('junk,short'); assert.equal(bad.status, 2, bad.stderr); assert.match(bad.stderr, /64-hex/); assert.equal(new BridgeStore().entryFor(P.selfHex), null, 'nothing registered');
-    const r = await reg(`${PEER.toUpperCase()},junk`); assert.equal(r.status, 0, r.stderr);
+    const typo = await reg(`${PEER},${'c'.repeat(63)}`); assert.equal(typo.status, 2, 'one typo refuses the WHOLE call'); assert.match(typo.stderr, /c{63}/, 'the offending element is named'); assert.equal(existsSync(cfgFile) && JSON.parse(readFileSync(cfgFile, 'utf-8')).peers !== undefined, false, 'config unchanged');
+    const r = await reg(PEER.toUpperCase()); assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(readFileSync(cfgFile, 'utf-8')).peers, [PEER]);
   } finally { await srv.stop(); }
 });
@@ -966,13 +967,54 @@ await t('reply: a failure AFTER the create-once write is UNCERTAIN (the worker r
 await t('codex deliveries: a symlinked codex-deliveries directory is refused for construction and writes, and nothing is created outside the state root', async () => {
   const P = mkProject({ register: false }); const root = inboxRootFor(P.project); const out = join(P.base, 'outside'); mkdirSync(out);
   rmSync(join(root, 'codex-deliveries'), { recursive: true }); symlinkSync(out, join(root, 'codex-deliveries'));
-  assert.throws(() => new CodexDeliveries(root), (e) => e.code === 'E_UNSAFE_DIR', 'construction refuses');
-  assert.deepEqual(readdirSync(out), [], 'nothing created outside the root');
+  writeFileSync(join(out, `${hex(1429)}.json`), JSON.stringify({ msgId: hex(1429), planted: true }));
+  const refused = new CodexDeliveries(root); assert.ok(refused.refused, 'construction records the refusal instead of throwing or following the link');
+  assert.equal(refused.get(hex(1429)), null, 'a record behind the symlink is never read'); assert.deepEqual(refused.byPrefix(hex(1429).slice(0, 20)), []); assert.deepEqual(refused.list(), []);
+  assert.throws(() => refused.ensure({ msgId: hex(1428), threadId: THREAD, project: P.project }), (e) => e.code === 'E_UNSAFE_DIR', 'writes refuse');
+  assert.deepEqual(readdirSync(out), [`${hex(1429)}.json`], 'nothing created outside the root');
   // swapped AFTER construction: the write itself is refused too
-  rmSync(join(root, 'codex-deliveries')); mkdirSync(join(root, 'codex-deliveries')); const cd = new CodexDeliveries(root);
+  rmSync(join(root, 'codex-deliveries')); mkdirSync(join(root, 'codex-deliveries')); const cd = new CodexDeliveries(root); assert.equal(cd.refused, null);
   rmSync(join(root, 'codex-deliveries'), { recursive: true }); symlinkSync(out, join(root, 'codex-deliveries'));
   assert.throws(() => cd.ensure({ msgId: hex(1430), threadId: THREAD, project: P.project }), (e) => e.code === 'E_UNSAFE_DIR');
-  assert.deepEqual(readdirSync(out), [], 'nothing written through the symlink');
+  assert.deepEqual(readdirSync(out), [`${hex(1429)}.json`], 'nothing written through the symlink');
+});
+await t('a refused codex-deliveries directory is doctor-visible (ready() reason) and the MCP call gets the uniform "no such message", not an exception', async () => {
+  const P = mkProject({ register: true }); const root = inboxRootFor(P.project); const out = join(P.base, 'outside2'); mkdirSync(out);
+  rmSync(join(root, 'codex-deliveries'), { recursive: true }); symlinkSync(out, join(root, 'codex-deliveries'));
+  const a = new CodexSessionAdapter({ socket: newSock() }, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: root, lib: join(REPO, 'lib') });
+  const r = await a.ready(); assert.equal(r.ok, false); assert.match(r.reason, /unsafe_state_directory/);
+  const c = mcpCall(P.project, 'a2a_read', { id: hex(1).slice(0, 20), nonce: 'a'.repeat(24) }); assert.equal(c.isError, true); assert.match(c.text, /no such message/);
+});
+await t('reply: a failure of the final bookkeeping write (after the answer is visible) is UNCERTAIN with do-not-resend guidance, never a generic error', async () => {
+  const P = mkProject({ register: true }); const store = new BridgeStore();
+  const id = hex(1440); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT'); P.ib.update(id, (r) => { r.state = 'dispatched'; return r; });
+  const auth = authorizeCall({ project: P.project, meta: { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'T1' } }, id: id.slice(0, 20), nonce: put.rec.nonce, store }); assert.ok(auth.ok); assert.equal(readMessage(auth).ok, true);
+  auth.cd.update = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
+  const r = replyMessage(auth, 'ANSWER'); assert.equal(r.ok, false); assert.equal(r.code, 6, r.error); assert.match(r.error, /do NOT resend/);
+  assert.ok(existsSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`)), 'the visible answer is kept');
+});
+await t('reply: a failure before anything is written says BUSY (retry) for a transient cause and "retrying will not help" for a permanent one (ENOSPC, unsafe directory)', async () => {
+  for (const [code, retry] of [['EIO', true], ['ENOSPC', false], ['E_UNSAFE_DIR', false]]) {
+    const P = mkProject({ register: true }); const store = new BridgeStore();
+    const id = hex(1450 + code.length); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+    writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT'); P.ib.update(id, (r) => { r.state = 'dispatched'; return r; });
+    const auth = authorizeCall({ project: P.project, meta: { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'T1' } }, id: id.slice(0, 20), nonce: put.rec.nonce, store }); assert.ok(auth.ok); assert.equal(readMessage(auth).ok, true);
+    const og = auth.cd.get.bind(auth.cd); let n = 0; auth.cd.get = (m) => { if (++n >= 3) throw Object.assign(new Error(code), { code }); return og(m); };   // fails inside the locked step, before the create-once write
+    const r = replyMessage(auth, 'ANSWER'); assert.equal(r.ok, false); assert.equal(r.code, 5, r.error);
+    assert.equal(/retry the same call/.test(r.error), retry, `${code}: ${r.error}`);
+  }
+});
+await t('worker recheck reads the CURRENT peers allowlist: narrowing excludes already-queued work of a removed peer, widening admits an added one, an unreadable file never widens', async () => {
+  const P = mkProject({ register: true }); const cfgFile = join(P.project, '.claude/agent/a2a-wake.json'); const base = JSON.parse(readFileSync(cfgFile, 'utf-8'));
+  const OTHER = 'd'.repeat(64); const setPeers = (peers) => writeFileSync(cfgFile, JSON.stringify({ ...base, peers }));
+  setPeers([PEER, OTHER]); const w = await startWorker(P); const rec = P.ib.get(queue(P, 1, 'CHALLENGE:peers'));
+  try {
+    assert.equal((await w.recheck(rec)).ok, true, 'allowed while listed');
+    setPeers([OTHER]); const n = await w.recheck(rec); assert.equal(n.ok, false); assert.equal(n.reason, 'peer_not_in_wake_allowlist');
+    setPeers([PEER]); assert.equal((await w.recheck(rec)).ok, true, 'a widened list takes effect without a restart');
+    setPeers([OTHER]); writeFileSync(cfgFile, '{ not json'); assert.deepEqual(w.peersNow(), [PEER, OTHER], 'unreadable: the start-time list, never wider');
+  } finally { await w.stop?.(); }
 });
 await t('bridge: a child whose binding became inactive or was rebound is kept (not dropped) until BOTH processes exited, SIGKILLed after the deadline', async () => {
   const P = mkProject({ register: true }); bindProject(P); const OTHER = '01a23da9-1878-7880-b4bf-bbbbbbbbbbbb'; const sigs = [];

@@ -27,6 +27,12 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
    a thread is never auto-picked). It writes the registry entry (`harness: codex`, `threadId`, `socket`, no key material) and
    `a2a-wake.json` (`harness: codex-session`), starts the bridge (which supervises the project's daemon and worker as for Claude), and prints the MCP
    server block to add to the session's Codex config. **It never edits the Codex config.** Roll back with `a2a-bridge.sh unregister`.
+   Options (also accepted by `a2a-wake.sh enable --harness codex-session`): `--peers hex,hex` restricts which authorized peers may wake the session (it
+   replaces the `peers` list in `a2a-wake.json`; omitted = the configured list is kept, and an empty list means every authorized peer). The value is validated
+   as a whole: an empty value or ANY element that is not a 64-hex public key refuses the call (the offending element is named and nothing is changed). The
+   running worker re-reads the list on every recheck, so narrowing or widening it applies to already-queued work without a restart. `--no-services`
+   (`--no-start` on the bridge) only skips STARTING the bridge from this command: a bridge that is already running still reconciles the new registration
+   and starts its daemon and worker within about 5 seconds.
 3. **Wake**: for each authorized message the adapter stores the prompt (0600, read by the MCP server), creates a create-once delivery record, and
    sends `thread/queue/add` with exactly `threadId`, `clientUserMessageId` (derived from the message id and delivery cycle) and one text input: a
    **pointer** (8 hex of the sender's public key, message id, per-delivery nonce, fixed instructions). No peer text, name or intro ever enters it.

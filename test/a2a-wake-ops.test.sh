@@ -31,7 +31,11 @@ chk "enable writes a2a-wake.json (0600) with enabled:true"  '[ "$(jq -r .enabled
 chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
 chk "enable ends with the doctor report (shows ENABLED + degraded reasons with fixes)" 'echo "$OUT" | grep -q "ENABLED" && echo "$OUT" | grep -q "→"'
 chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
-chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
+chk "enable with --peers writes exactly that allowlist" '$W enable --harness claude --workspace "$WS" --peers "$PEER" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
+CFG_SUM="$(cksum "$P/.claude/agent/a2a-wake.json")"
+chk "enable refuses a malformed --peers element (the whole call; config unchanged, never a silently narrowed or empty list)" '! $W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1 && ! $W enable --harness claude --workspace "$WS" --peers "junk" --no-services >/dev/null 2>&1 && ! $W enable --harness claude --workspace "$WS" --peers "$(printf 'z%.0s' $(seq 1 64))" --no-services >/dev/null 2>&1 && [ "$CFG_SUM" = "$(cksum "$P/.claude/agent/a2a-wake.json")" ]'
+chk "enable refuses an explicitly EMPTY --peers (also from an unset variable), config unchanged" 'unset NOPEERS; ! $W enable --harness claude --workspace "$WS" --peers "" --no-services >/dev/null 2>&1 && ! $W enable --harness claude --workspace "$WS" --peers "${NOPEERS-}" --no-services >/dev/null 2>&1 && [ "$CFG_SUM" = "$(cksum "$P/.claude/agent/a2a-wake.json")" ]'
+chk "an omitted --peers keeps the configured allowlist" '$W enable --harness claude --workspace "$WS" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
 
 echo "── enable --harness codex-session: restrictions reach the bridge ──"
 FL="$TMP/fakelib"; mkdir -p "$FL"; : > "$FL/sphere-helper.mjs"; ARGS="$TMP/bridge-args"
@@ -39,6 +43,7 @@ printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.BRID
 cs_args() { rm -f "$ARGS"; BRIDGE_ARGS_OUT="$ARGS" TEAM_SPHERE_HELPER="$FL/sphere-helper.mjs" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-session "$@" >/dev/null 2>&1; cat "$ARGS" 2>/dev/null; }
 chk "codex-session enable forwards --peers to the registration" 'cs_args --peers "$PEER" | jq -e --arg p "$PEER" "index(\"--peers\") as \$i | \$i != null and .[\$i+1] == \$p" >/dev/null'
 chk "codex-session enable forwards --no-services as --no-start"  'cs_args --no-services | jq -e "index(\"--no-start\") != null" >/dev/null'
+chk "codex-session enable refuses an empty or malformed --peers before the registration runs" 'cs_args --peers "" >/dev/null; [ ! -f "$ARGS" ] && cs_args --peers "$PEER,junk" >/dev/null; [ ! -f "$ARGS" ]'
 chk "codex-session enable without them forwards neither (nothing widened, services start as before)" '[ "$(cs_args | jq -c "map(select(. == \"--peers\" or . == \"--no-start\")) | length")" = 0 ]'
 
 echo "── disable = rollback to manual, nothing deleted ──"
