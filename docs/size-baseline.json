@@ -45,7 +45,7 @@
   "lib/a2a-bridge.mjs": 599,
   "lib/a2a-codex-lib.mjs": 275,
   "lib/a2a-desktop-answer.mjs": 83,
-  "lib/a2a-desktop-harness.mjs": 276,
+  "lib/a2a-desktop-harness.mjs": 289,
   "lib/a2a-desktop-ledger.mjs": 46,
   "lib/a2a-desktop-receipt.mjs": 155,
   "lib/a2a-desktop-state.mjs": 96,

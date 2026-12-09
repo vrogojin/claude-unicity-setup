@@ -47,6 +47,7 @@ What was missing between the combined #104 + #112 branch and a Desktop session t
 | G19 | Native Windows paths (`C:\...`) | **fixed** | the worker's workspace check required a leading `/`, so the generated config could not start the worker on Windows; now `isAbsPath` is platform-aware (win32: drive or UNC; POSIX unchanged), with tests using an injected platform |
 | G20 | CRLF checkouts on Windows (`core.autocrlf=true`) | **fixed** | `.gitattributes` forces LF for `*.sh *.mjs *.js *.json *.toml *.service setup.sh`; runbook clones with `-c core.autocrlf=false`; `probe` fails on CRLF in `claude_conf/hooks/*.sh` or `setup.sh` |
 | G21 | Rollback on Git Bash | **fixed** | `stop_worker` no longer treats a failed MSYS `kill -0` as "stopped": on MINGW/MSYS/Cygwin only a SUCCESSFUL `tasklist /FO CSV` enumeration (path conversion off) that prints the `No tasks` line counts as gone; a pid line, a failed or garbled enumeration refuse (`cannot verify`); `A2A_WAKE_CONFIRM_STOPPED_PID=<pid>` is the explicit operator override; tested |
+| G24 | jq on Windows (UNIBRO-WIN has none; a native jq.exe writes CRLF under Git Bash unless `-b`) | **built** | prerequisite: official jq >= 1.7 (`winget install --id jqlang.jq -e`; `-b` exists since 1.7). The hooks are not patched: `proto-shim/jq` (bash 3.2, resolves the next real jq on PATH, never itself; `exec jq -b "$@"`, or `| tr -d '\r'` with pipefail for a jq without `-b`) is put first on PATH by `env.sh`. The probe reports raw jq (present, version, CRLF with/without `-b`) and the shim path separately; tested with fake jq builds (`test/proto-jq-shim.test.sh`, `a2a-desktop-proto-fixes`) |
 | G23 | Outstanding pointers after a stop / rollback | **fixed** | a graceful worker shutdown releases every outstanding UNCLAIMED delivery (nonce revoked, tombstone), so a stale queued pointer cannot read or answer; a claimed one survives; a released delivery reconciles to `ambiguous` at the next start; `codexDesktop.releaseOnShutdown:false` opts out; tested (e2e + unit) |
 
 ### If the adapter's transport cannot reach Desktop's app server on the VM
@@ -85,6 +86,8 @@ Nothing below has run on native Windows; CI runs Ubuntu and macOS (plus a bash 3
 * `spawn('codex.exe', ['queue', '--thread', uuid, '--message', <multi-line text with quotes>])` without a shell (Node quotes arguments for CreateProcess).
 * Desktop spawning `node.exe lib/a2a-mcp.mjs` from `config.toml`, passing `_meta["x-codex-turn-metadata"]` and honouring `default_tools_approval_mode`
   (that key was used by the codex-session pilot on CLI 0.163.0, spike S6; unverified on Desktop 0.174).
+* jq on Windows: the official jq.exe honouring `-b`, the shim found first on PATH inside the bash.exe that a native `node.exe` (daemon, worker) spawns
+  (Windows PATH -> MSYS PATH conversion at bash start), and the shim's per-call overhead under MSYS forks.
 * `tasklist` PID checks from Git Bash (which stream the `No tasks` line uses: both are read); Ctrl-C in a mintty window reaching a native `node.exe` as SIGINT
   (if it does not, the shutdown release does not run: release by hand as in step 8); Node v26 on Windows.
 
@@ -134,7 +137,22 @@ Conventions:
 ### 0. Prerequisites (VM)
 
 * Codex Desktop 26.1201.5006.0 signed in; the absolute path of its bundled `codex.exe` (the one whose `--version` printed `0.174.0-alpha.17`). It must be the
-  real `.exe`, not a `.cmd` shim. Git for Windows 2.56 (Git Bash), Node v26.13.0, `jq` on the Git Bash PATH (`winget install --id jqlang.jq -e`).
+  real `.exe`, not a `.cmd` shim. Git for Windows (Git Bash 5.3.15 reported), Node v26.13.0.
+* **jq 1.7 or newer, the official Windows build**: `winget install --id jqlang.jq -e` (PowerShell), then open a NEW Git Bash. jq 1.7 is the first release with
+  `--binary`/`-b` (jq 1.7 release notes: "Add --binary/-b on Windows for binary output. To get \n instead of \r\n line endings."; manual v1.7: "Windows
+  users using WSL, MSYS2, or Cygwin, should use this option when using a native jq.exe, otherwise jq will turn newlines (LFs) into carriage-return-then-newline
+  (CRLF)"; the 1.6 manual and release notes have no such option). Verify in Git Bash:
+  ```bash
+  jq --version                                   # jq-1.7 or later
+  printf '{"a":"x"}' | jq -b -r .a | od -c       # must show:  x  \n        (no \r)
+  printf '{"a":"x"}' | jq -r .a | od -c          # a native jq.exe typically shows  x  \r  \n : that is why the hooks run through the shim below
+  ```
+* **The jq PATH shim.** The hooks call `jq` in hundreds of places and compare its output byte for byte, so they are not patched: `proto-shim/jq` (in the clone)
+  runs the real jq with `-b` (or strips CR from a jq without `-b`), passing stdin, stdout, stderr and the exit status through. Every VM window that runs
+  `setup.sh`, a hook, the daemon or the worker must have `$CLONE/proto-shim` FIRST on PATH: step 1 writes `export PATH="<clone>/proto-shim:$PATH"` into
+  `env.sh`, and every later block sources `env.sh`. The daemon spawns the hooks with its own environment (`spawn('bash', [hook], { env: { ...process.env } })`),
+  and the worker runs `agent-registry.sh` the same way, so they inherit the shim from the window they were started in. The MCP server Desktop starts does not
+  run jq.
 
 ### 1. VM: TRANSPORT-ONLY probe (sends nothing to any real thread; no identity, no config, no daemon)
 
@@ -150,12 +168,18 @@ export REVIEWED_SHA='PASTE-THE-40-HEX-SHA'  CODEX='C:\Path\To\codex.exe'      # 
   [ "$(git rev-parse HEAD)" = "$REVIEWED_SHA" ] || { echo "STOP: HEAD is not $REVIEWED_SHA"; exit 1; }
   npm install
   printf 'export CODEX=%q REVIEWED_SHA=%q CLONE=%q\n' "$CODEX" "$REVIEWED_SHA" "$HOME/a2a-proto/clone" > "$HOME/a2a-proto/env.sh"
+  printf 'export PATH="%s/proto-shim:$PATH"\n' "$HOME/a2a-proto/clone" >> "$HOME/a2a-proto/env.sh"     # the jq shim, first on PATH for every later block
   echo "step 1 setup OK"; git rev-parse HEAD )
-cd "$HOME/a2a-proto/clone" && node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX"; node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX" --reach
+. "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX"          # command 1: local checks only (runs even without jq; FAILs jq with the install text)
+node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX" --reach  # command 2: also queues to a fresh RANDOM thread id (needs jq fixed first)
 ```
 Paste back `git rev-parse HEAD` and the full output of both probes. Reading it (one `PASS|FAIL|INFO <check>` line each, then `PROBE RESULT: PASS|FAIL|INCONCLUSIVE`):
-* `node`, `checkout` (modules import, entry points syntax-check), `line endings` (no CRLF in hooks/`setup.sh`), `deps`, `bash`, `jq` (LF output), `bash+jq`
-  (jq output compares equal inside bash, which the intake hooks rely on): the checkout can run here.
+* `node`, `checkout` (modules import, entry points syntax-check), `line endings` (no CRLF in hooks/`setup.sh`), `deps`, `bash`: the checkout can run here.
+* `jq`: `jq present: yes|no; version: ...; emits CRLF without -b: yes|no; with -b: yes|no|n/a`. FAIL (with the exact install text) when jq is missing, rejects
+  `-b` (older than 1.7) or still writes CR with `-b`. `jq shim`: the jq the hooks will actually run (the shim first on PATH) gives LF output that compares
+  equal inside bash; FAIL otherwise. `bash+jq (no shim)`: INFO when raw jq does not compare equal (expected for a native jq.exe; the shim is what counts).
+  Command 1 reports every other check even when jq is missing; send that output, install jq, and re-run it until `jq` and `jq shim` are PASS.
 * `codex --version`: PASS only for exactly `0.174.0-alpha.17`. `codex queue --help`: the `queue --thread --message` form exists (it also notes `--remote`, fallback R2).
 * `reach` (only with `--reach`, attempted only if the two checks above passed): connection, socket, pipe, "no such file", daemon and embedded-server
   messages are checked FIRST and are **FAIL**; **PASS** only when a server rejected the random id with a thread-lookup error naming that uuid. PASS shows

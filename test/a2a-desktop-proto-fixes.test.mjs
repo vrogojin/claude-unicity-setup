@@ -18,6 +18,7 @@ import { DesktopHarness, desktopStatus, tomlStr, resolveDeliveryId, classifyReac
 import { callTool } from '../lib/a2a-mcp.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-dpf-')));
+const REPO_DIR = join(new URL('.', import.meta.url).pathname, '..');
 process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0; let passed = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n   ${String(e && e.stack || e).split('\n').slice(0, 6).join('\n   ')}`); } }
@@ -146,6 +147,27 @@ await t('harness shutdown releases every outstanding UNCLAIMED delivery (idempot
     writeFileSync(join(stateDir, `cdx-receipt-${m}.json`), JSON.stringify({ v: 1, marker: m, threadId: THREAD, turnId: 't', mid: b })); writeFileSync(join(stateDir, `cdx-mid-${b}.json`), JSON.stringify({ v: 1, mid: b, marker: m, at: new Date().toISOString() }));
     h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, b), 'accepted', 'a claimed delivery is not released'); }
   { const { stateDir, h } = mkH({ releaseOnShutdown: false }); const c = hex('sd3'); await h.runTurn({ msgId: c }); h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, c), 'accepted', 'opt-out keeps the pointer alive'); }
+});
+
+await t('probe jq checks: absent jq -> FAIL with the install text while every other check still runs; CRLF-unless-b jq passes via -b and the shim; a jq without -b fails', async () => {
+  const { spawnSync, execFileSync } = await import('node:child_process');
+  const realJq = (() => { try { return execFileSync('bash', ['-c', 'command -v jq'], { encoding: 'utf-8' }).trim(); } catch { return ''; } })();
+  const probe = (PATH) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'probe', '--codex-bin', CODEX], { encoding: 'utf-8', env: { ...process.env, PATH } });
+  // no jq at all: only bash and the few tools the probe's bash lines use
+  const nojq = join(TMP, 'nojq'); mkdirSync(nojq);
+  for (const tool of ['bash', 'od', 'tr', 'printf', 'env', 'sed', 'cat']) { try { const w = execFileSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf-8' }).trim(); if (w.startsWith('/')) execFileSync('ln', ['-s', w, join(nojq, tool)]); } catch {} }
+  let r = probe(nojq);
+  assert.notEqual(r.status, 0); assert.match(r.stdout, /^FAIL jq: jq present: no .*winget install --id jqlang\.jq -e/m); assert.match(r.stdout, /^FAIL jq shim: /m);
+  for (const line of ['node', 'checkout', 'line endings', 'bash', 'codex --version']) assert.match(r.stdout, new RegExp(`^(PASS|FAIL|INFO) ${line}`, 'm'), `still reports ${line}`);
+  if (!realJq) return;
+  const crlf = join(TMP, 'jq-crlf'); const old = join(TMP, 'jq-old'); mkdirSync(crlf); mkdirSync(old);
+  writeFileSync(join(crlf, 'jq'), `#!/bin/bash\nif [ "\${1:-}" = -b ]; then shift; exec "${realJq}" "$@"; fi\n"${realJq}" "$@" | sed 's/$/\\r/'; exit \${PIPESTATUS[0]}\n`, { mode: 0o755 });
+  writeFileSync(join(old, 'jq'), `#!/bin/bash\nfor a in "$@"; do [ "$a" = -b ] && { echo "jq: Unknown option: -b" >&2; exit 2; }; done\n[ "\${1:-}" = --version ] && { echo jq-1.6; exit 0; }\n"${realJq}" "$@" | sed 's/$/\\r/'; exit \${PIPESTATUS[0]}\n`, { mode: 0o755 });
+  r = probe(`${crlf}:${process.env.PATH}`);
+  assert.match(r.stdout, /^PASS jq: jq present: yes; version: .*; emits CRLF without -b: yes; with -b: no$/m); assert.match(r.stdout, /^PASS jq shim: /m); assert.match(r.stdout, /^INFO bash\+jq \(no shim\): raw jq output does NOT compare equal/m);
+  r = probe(`${old}:${process.env.PATH}`);
+  assert.match(r.stdout, /^FAIL jq: jq present: yes; version: jq-1\.6; emits CRLF without -b: yes; with -b: n\/a \(-b rejected: jq older than 1\.7\)\. install the official jq 1\.7 or newer/m);
+  assert.match(r.stdout, /^PASS jq shim: /m, 'the shim still strips CR from an old jq');
 });
 
 await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {

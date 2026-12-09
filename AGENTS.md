@@ -16,6 +16,7 @@ test/*.test.sh|mjs          hermetic suites, one standalone file each; test/lib/
 test/*-live.mjs, a2a-live.mjs   LIVE gates (real relay + real claude/codex); not in CI
 test/ci-macos-emulation/    run-ci.sh: bash 3.2 + BSD-userland emulation of CI
 docs/                       specs and operator guides (see the "Spec" column)
+proto-shim/jq               PROTOTYPE (docs/proto-desktop-passthrough.md): jq PATH shim for Windows Git Bash (runs the real jq with -b)
 schemas/                    a2a-attachments.schema.json (must agree with LIMITS in lib/a2a-share-lib.mjs)
 .github/workflows/ci.yml    CI (ubuntu + macOS)
 ```

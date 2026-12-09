@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# proto-shim/jq — PROTOTYPE-only PATH shim for Windows Git Bash (docs/proto-desktop-passthrough.md, "jq on Windows").
+# A native jq.exe writes CRLF under MSYS2/Git Bash unless it runs with --binary/-b (added in jq 1.7); the hooks compare jq output byte for byte, so this
+# shim runs the REAL jq (the next jq / jq.exe on PATH, never itself) with -b. A jq that rejects -b gets its stdout piped through `tr -d '\r'` instead.
+# stdin, stdout, stderr and the exit status are passed through (pipefail in the fallback). A2A_JQ_SHIM_MODE=binary|strip skips the per-call -b probe.
+# bash 3.2 compatible: no arrays besides "$@", no subshell per PATH entry (forks are slow on Windows).
+real=""
+oldifs="$IFS"; IFS=:; set -f
+for d in $PATH; do
+  [ -n "$d" ] || continue
+  for c in "$d/jq" "$d/jq.exe"; do
+    if [ -f "$c" ] && [ -x "$c" ] && ! [ "$c" -ef "$0" ]; then real="$c"; break 2; fi
+  done
+done
+set +f; IFS="$oldifs"
+if [ -z "$real" ]; then
+  echo "jq shim: no real jq on PATH (install jq >= 1.7 for Windows: winget install --id jqlang.jq -e, then open a NEW Git Bash)" >&2
+  exit 127
+fi
+mode="${A2A_JQ_SHIM_MODE:-}"
+if [ "$mode" != binary ] && [ "$mode" != strip ]; then
+  if "$real" -b -n 1 >/dev/null 2>&1; then mode=binary; else mode=strip; fi
+fi
+if [ "$mode" = binary ]; then exec "$real" -b "$@"; fi
+set -o pipefail
+"$real" "$@" | tr -d '\r'
