@@ -295,7 +295,7 @@ t('6. effective limit table', () => {
 });
 
 const only = process.env.RATE_ONLY; for (const [name, fn] of tests) {
-  if (only && !name.startsWith(only)) continue;
+  if (only && !only.split(',').some((p) => name.startsWith(p))) continue; // comma-separated prefixes: test/suites.list shards this suite
   const t0 = Date.now();
   try { await fn(); console.log(`PASS ${name} (${Date.now() - t0} ms)`); } catch (e) { failed++; console.log(`FAIL ${name}\n  ${(e && e.stack) || e}`); }
 }

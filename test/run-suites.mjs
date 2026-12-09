@@ -32,8 +32,10 @@ export function parseList(text) {
   for (const raw of text.split('\n')) {
     const line = raw.replace(/#.*$/, '').trim(); if (!line) continue;
     const toks = line.split(/\s+/); const ciOnly = toks[toks.length - 1] === '@ci-only'; if (ciOnly) toks.pop();
+    const env = {}; // leading NAME=value tokens: one file listed several times with different env = one suite split into parallel shards
+    while (toks.length > 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0])) { const t = toks.shift(); const i = t.indexOf('='); env[t.slice(0, i)] = t.slice(i + 1); }
     const [path, ...args] = toks;
-    out.push({ path, args, ciOnly, key: path, cmd: path.endsWith('.sh') ? 'bash' : 'node' });
+    out.push({ path, args, env, ciOnly, key: toks.join(' ') + (Object.keys(env).length ? ' ' + JSON.stringify(env) : ''), cmd: path.endsWith('.sh') ? 'bash' : 'node' });
   }
   return out;
 }
@@ -86,7 +88,7 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
   const picked = new Set();
   for (const f of changed) {
     if (RUN_ALL.some((re) => re.test(f))) return null;
-    const own = suites.find((s) => s.path === f); const before = picked.size; let hit = !!own; if (own) picked.add(own);
+    const own = suites.filter((s) => s.path === f); const before = picked.size; let hit = own.length > 0; for (const s of own) picked.add(s);
     const names = new Set([basename(f)]); const libs = new Set();
     if (f.startsWith('lib/')) {
       const visit = (lib) => { if (libs.has(lib)) return; libs.add(lib); names.add(basename(lib)); for (const t of testsOf.get(lib) || []) if (byTestName.has(t)) { picked.add(byTestName.get(t));
@@ -97,7 +99,7 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
       grew = false;
       for (const [hn, hs] of hooks) if (!names.has(hn) && [...names].some((n) => hs.includes(n))) { names.add(hn); grew = true; }
     }
-    if (!own) for (const s of suites) { const t = src(s.path); if ([...names].some((n) => t.includes(n))) { picked.add(s); hit = true; } }
+    if (!own.length) for (const s of suites) { const t = src(s.path); if ([...names].some((n) => t.includes(n))) { picked.add(s); hit = true; } }
     if (!hit && picked.size === before) return null;
   }
   return suites.filter((s) => picked.has(s));
@@ -140,10 +142,10 @@ export function suiteEnv(base, tmp, home, passEnv = []) {
 }
 
 function runOne(suite, o, root, attempt, trailingSlash) {
-  const dir = join(root, `${suite.path.replace(/[^A-Za-z0-9]+/g, '_')}.${attempt}`);
+  const dir = join(root, `${suite.key.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 80)}.${attempt}`);
   const home = join(dir, 'home'); const tmp = join(dir, 'tmp'); mkdirSync(home, { recursive: true }); mkdirSync(tmp, { recursive: true });
   // like macOS ($TMPDIR is a symlinked path ending in "/"): the per-suite TMPDIR keeps the parent's unresolved form and trailing slash
-  const env = suiteEnv(process.env, trailingSlash ? tmp + '/' : tmp, home, o.passEnv);
+  const env = { ...suiteEnv(process.env, trailingSlash ? tmp + '/' : tmp, home, o.passEnv), ...suite.env };
   return new Promise((done) => {
     const t0 = Date.now(); const out = new Tail(MAX_OUT); let timedOut = false; let finished = false; let exit = null;
     // detached: its own process group so a timeout/signal can kill the suite's tree by group id (never by name)
@@ -196,7 +198,7 @@ async function main() {
   const order = [...suites].sort((a, b) => (timings[b.key] ?? Infinity) - (timings[a.key] ?? Infinity) || a.path.localeCompare(b.path)); // unknown first: assume slow
   if (o.list) {
     for (const s of order) {
-      const args = s.args.length ? ' ' + s.args.join(' ') : ''; const t = timings[s.key] ? `  (${timings[s.key].toFixed(1)}s)` : '';
+      const args = (s.args.length ? ' ' + s.args.join(' ') : '') + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join(''); const t = timings[s.key] ? `  (${timings[s.key].toFixed(1)}s)` : '';
       console.log(`${s.path}${args}${s.ciOnly ? ' @ci-only' : ''}${t}`);
     }
     return 0;

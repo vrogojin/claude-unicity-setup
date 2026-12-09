@@ -13,11 +13,19 @@ let n = 0; const ok = (m) => { n++; console.log(`  ok ${n} ${m}`); };
 
 // 1. list integrity: every entry exists, no duplicates, only known tags
 assert.ok(suites.length > 50, 'suite list is suspiciously short');
-assert.equal(new Set(suites.map((s) => s.path)).size, suites.length, 'duplicate suite in test/suites.list');
+assert.equal(new Set(suites.map((s) => s.key)).size, suites.length, 'duplicate suite in test/suites.list');
 for (const s of suites) assert.ok(existsSync(join(ROOT, s.path)), `suites.list names a missing file: ${s.path}`);
 assert.ok(!suites.some((s) => /-live\.mjs$|-bench\.mjs$/.test(s.path)), 'live gates and benches must not be in the hermetic list');
 assert.deepEqual(suites.filter((s) => s.ciOnly).map((s) => s.path).sort(), ['lib/size-lint.mjs', 'test/a2a-conversation-soak.test.mjs'],
   'the documented @ci-only difference changed: update the docs with it');
+// a file listed as RATE_ONLY shards must be covered completely by them
+{
+  const src = read('test/a2a-sustained-rate.test.mjs'); const names = [...src.matchAll(/^t\('(\d+\.)/gm)].map((m) => m[1]);
+  const prefixes = suites.filter((s) => s.path === 'test/a2a-sustained-rate.test.mjs').flatMap((s) => (s.env.RATE_ONLY || '').split(',').filter(Boolean));
+  assert.ok(names.length >= 9 && prefixes.length, 'sustained-rate shards not found');
+  for (const nm of names) assert.equal(prefixes.filter((p) => p === nm).length, 1, `test ${nm} must be in exactly one RATE_ONLY shard`);
+  for (const p of prefixes) assert.ok(names.includes(p), `shard prefix ${p} matches no test`);
+}
 ok('suites.list is well-formed');
 
 // 2. every test/*.test.* file is listed, or is deliberately excluded here (with the reason); a new suite must be added to the list
