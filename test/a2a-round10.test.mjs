@@ -30,7 +30,7 @@ const ME = process.pid; const PK = 'b'.repeat(64);
 const putSession = (sessionId) => writeFileSync(join(SESS, `${ME}.json`), JSON.stringify({ pid: ME, sessionId, name: 'fake-session', status: 'idle', cwd: '/x', kind: 'interactive' }));
 const pointers = () => (existsSync(FAKE_INBOX) ? readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').filter(Boolean).length : 0);
 const ctl = (o) => writeFileSync(FAKE_CTL, JSON.stringify(o));
-const reset = () => { for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
+const reset = () => { for (const b of bridges.splice(0)) b.stopped = true; for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
 let seq = 0;
 const setBinding = (proj, b) => writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: BID, state: 'active', epoch: 1, native_ref: 'sid-A', adapter: 'claude-headless', ...b }));
 // a project registered with the bridge: registered session = native owner of the binding (sid-A by default)
@@ -41,7 +41,11 @@ const mkProject = (sid = 'sid-A', binding = {}) => {
   return { proj, pk };
 };
 const reg = (pk, sid) => new BridgeStore().mutateRegistry((r) => { r.sessions[pk].sessionId = sid; });
-const mkBridge = () => new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false });
+// Every Bridge a test creates is remembered and STOPPED by the next reset(): a Bridge keeps background timers (a dropped claim schedules kick() 50 ms
+// later) and all of them share this file's bridge root, so a leftover Bridge of an earlier test would deliver a LATER test's pending record
+// concurrently with it (a second courier: pointers 2 !== 1 under load).
+const bridges = [];
+const mkBridge = () => { const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); bridges.push(b); return b; };
 
 console.log('== A. stale courier completion ==');
 await t('R10-A: courier A in flight, binding moves to B and the record restarts for B: A\'s completion is DROPPED (record stays pending for B, gen bumped), B still gets a pointer', async () => {
@@ -72,7 +76,12 @@ await t('R10-B: the bridge observed `closed`, a worker restarts the cycle (marke
   // the worker's requeue lands right before the bridge's FIRST write (old: updateDelivery after observing `closed`; new: the claim inside the lock)
   let did = false; const hook = (orig) => function (...a) { if (!did) { did = true; const r = st.ensureDelivery({ msgId, pubkey: pk, project: proj, ...D }); assert.equal(r.status, 'restarted'); } return orig.apply(this, a); };
   st.updateDelivery = hook(st.updateDelivery.bind(st)); st.casDelivery = hook(st.casDelivery.bind(st));
-  const b = new Bridge({ store: st, log: () => {}, supervise: false }); await b.deliver(snap);
+  const b = new Bridge({ store: st, log: () => {}, supervise: false }); bridges.push(b);
+  // This test drives every delivery by hand. A dropped claim schedules Bridge.kick() 50 ms later, which would deliver the requeued record in the
+  // background, concurrently with the explicit deliver() below (under load both send: pointers 2 !== 1). Production never has two drivers (kick
+  // serialises per destination through destBusy), so the test must not either.
+  b.kick = () => {};
+  await b.deliver(snap);
   const rec = st.getDelivery(key); assert.ok(did, 'the worker restart was injected');
   assert.equal(rec.state, 'pending', `a stale closed-window observation must not mark the restarted cycle delivered (state ${rec.state})`); assert.equal(pointers(), 0);
   await b.deliver(st.getDelivery(key)); assert.equal(pointers(), 1, 'the requeued message is pointed at'); assert.equal(st.getDelivery(key).state, 'delivered');
