@@ -2,7 +2,7 @@
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
-#   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
+#   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH] [--peers hex,hex] [--no-services]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -96,6 +96,8 @@ case "${1:-}" in
       set -- register --harness codex --project "$PROJECT"
       [ -n "$TID" ] && set -- "$@" --thread-id "$TID"
       [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
+      [ -n "$PEERS" ] && set -- "$@" --peers "$PEERS"      # restricts who may wake the session; the bridge refuses a value with no valid key (fail closed)
+      [ "$SVC" = 0 ] && set -- "$@" --no-start             # --no-services: register only, start no bridge/supervision
       exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
     fi
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks

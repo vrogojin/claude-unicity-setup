@@ -33,6 +33,14 @@ chk "enable ends with the doctor report (shows ENABLED + degraded reasons with f
 chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
 chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
 
+echo "── enable --harness codex-session: restrictions reach the bridge ──"
+FL="$TMP/fakelib"; mkdir -p "$FL"; : > "$FL/sphere-helper.mjs"; ARGS="$TMP/bridge-args"
+printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.BRIDGE_ARGS_OUT, JSON.stringify(process.argv.slice(2)));\n' > "$FL/a2a-bridge.mjs"
+cs_args() { rm -f "$ARGS"; BRIDGE_ARGS_OUT="$ARGS" TEAM_SPHERE_HELPER="$FL/sphere-helper.mjs" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-session "$@" >/dev/null 2>&1; cat "$ARGS" 2>/dev/null; }
+chk "codex-session enable forwards --peers to the registration" 'cs_args --peers "$PEER" | jq -e --arg p "$PEER" "index(\"--peers\") as \$i | \$i != null and .[\$i+1] == \$p" >/dev/null'
+chk "codex-session enable forwards --no-services as --no-start"  'cs_args --no-services | jq -e "index(\"--no-start\") != null" >/dev/null'
+chk "codex-session enable without them forwards neither (nothing widened, services start as before)" '[ "$(cs_args | jq -c "map(select(. == \"--peers\" or . == \"--no-start\")) | length")" = 0 ]'
+
 echo "── disable = rollback to manual, nothing deleted ──"
 cat > "$TMP/seed.mjs" <<JS
 import { Inbox } from '$REPO/lib/a2a-inbox.mjs';

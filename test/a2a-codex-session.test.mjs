@@ -287,6 +287,16 @@ await t('register --harness codex: verified against the daemon, writes codex-ses
     assert.equal(P.reg('status', PEER), before); assert.deepEqual(srv.forbidden, []);
   } finally { await srv.stop(); }
 });
+await t('register --harness codex --peers writes exactly that allowlist; an invalid --peers value is refused and never read as "no restriction"', async () => {
+  const sock = newSock(); const srv = await startFakeAppServer({ socket: sock, threads: { [THREAD]: {} } });
+  try {
+    freeThread(THREAD); const P = mkProject({ register: false, wake: { harness: 'codex-session' } }); const cfgFile = join(P.project, '.claude/agent/a2a-wake.json');
+    const reg = (peers) => run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--thread-id', THREAD, '--socket', sock, '--no-start', '--peers', peers]);
+    const bad = await reg('junk,short'); assert.equal(bad.status, 2, bad.stderr); assert.match(bad.stderr, /64-hex/); assert.equal(new BridgeStore().entryFor(P.selfHex), null, 'nothing registered');
+    const r = await reg(`${PEER.toUpperCase()},junk`); assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(cfgFile, 'utf-8')).peers, [PEER]);
+  } finally { await srv.stop(); }
+});
 await t('register --harness codex fails closed: daemon down, ephemeral/not-loaded thread, unpinned version, no thread id, running claude worker', async () => {
   const sock = newSock(); const P = mkProject({ register: false, wake: { harness: 'claude', claude: {} } }); const env0 = { ...process.env }; delete env0.CODEX_THREAD_ID;
   const reg = (extra, env = env0) => run([BRIDGE, 'register', '--harness', 'codex', '--project', P.project, '--socket', sock, '--no-start', ...extra], { env });
@@ -917,15 +927,19 @@ await t('codex-clear-add refuses a claim of another host; --force-foreign-claim 
 });
 
 console.log('\n── pid-namespace claims, reply rollback, unregister retirement ──');
-await t('codex-clear-add: a claim from the same hostname but another PID namespace / boot is foreign (its pid is meaningless here): refused without --force-foreign-claim', async () => {
+await t('codex-clear-add: a freshly written claim carries boot and pidns; one from another PID namespace / boot is foreign (refused without --force-foreign-claim), an old-format claim (neither) keeps the host-only fallback', async () => {
   const P = mkProject({ register: true });
+  const fresh = (n) => { const id = hex(n); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+    P.cd.update(id, (r) => { r.state = 'sending'; r.addAttempted = true; return r; }); P.ib.update(id, (r) => { r.state = 'queued'; return r; }); assert.ok(P.ib.claimOwned(id, {})); return id; };
+  { const cl = P.ib.get(fresh(1399)).claim; assert.ok('boot' in cl && 'pidns' in cl, 'the claim records boot and pidns'); if (process.platform === 'linux') assert.ok(cl.pidns && cl.boot, 'both are populated on Linux'); }
   for (const [n, patch] of [[1400, { pidns: 'pid:[1]' }], [1401, { boot: 'some-other-boot' }]]) {
-    const id = hex(n); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
-    P.cd.update(id, (r) => { r.state = 'sending'; r.addAttempted = true; return r; }); P.ib.update(id, (r) => { r.state = 'queued'; return r; }); assert.ok(P.ib.claimOwned(id, {}));
+    const id = fresh(n);
     P.ib.update(id, (r) => { r.claim.pid = 2 ** 22 + 12345; Object.assign(r.claim, patch); return r; });   // the pid is absent locally, yet the worker may be alive in the other namespace
     assert.equal((await clearCodexAddAttempted(P.project, id)).ok, false, `default refused for ${Object.keys(patch)}`); assert.equal(P.cd.get(id).addAttempted, true);
     assert.equal((await clearCodexAddAttempted(P.project, id, { forceForeignClaim: true })).ok, true, 'the operator override clears it'); assert.equal(P.cd.get(id).addAttempted, undefined);
   }
+  { const id = fresh(1402); P.ib.update(id, (r) => { r.claim.pid = 2 ** 22 + 12345; delete r.claim.boot; delete r.claim.pidns; return r; });   // old-format claim: same host, dead pid
+    assert.equal((await clearCodexAddAttempted(P.project, id)).ok, true, 'an old-format claim on this host is NOT foreign: a dead pid clears normally'); assert.equal(P.cd.get(id).addAttempted, undefined); }
 });
 await t('reply: a failed post-check removes OUR OWN published file (code 6), and only ours', async () => {
   const P = mkProject({ register: true }); const store = new BridgeStore();
@@ -936,17 +950,42 @@ await t('reply: a failed post-check removes OUR OWN published file (code 6), and
   auth.cd.get = (m) => { if (!done && existsSync(af)) { done = true; auth.cd.update(m, (x) => { x.gen = (x.gen || 0) + 1; return x; }); } return og(m); };   // the cycle moves right after our publication
   const r = replyMessage(auth, 'LATE'); assert.equal(r.ok, false); assert.equal(r.code, 6, r.error); assert.ok(!existsSync(af), 'our own invalid file is removed again');
 });
-await t('reply: a failure AFTER the create-once write rolls our file back and reports BUSY; if it cannot be rolled back the outcome is UNCERTAIN, never "nothing was recorded"', async () => {
-  for (const rollbackWorks of [true, false]) {
+await t('reply: a failure AFTER the create-once write is UNCERTAIN (the worker reads answers unlocked and may have relayed it) and never deletes anything outside the answer lock', async () => {
+  for (const successor of [false, true]) {
     const P = mkProject({ register: true }); const store = new BridgeStore();
-    const id = hex(rollbackWorks ? 1420 : 1421); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+    const id = hex(successor ? 1421 : 1420); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
     writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT'); P.ib.update(id, (r) => { r.state = 'dispatched'; return r; });
     const auth = authorizeCall({ project: P.project, meta: { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'T1' } }, id: id.slice(0, 20), nonce: put.rec.nonce, store }); assert.ok(auth.ok); assert.equal(readMessage(auth).ok, true);
     const af = join(inboxRootFor(P.project), 'session-answers', `${id}.json`); const og = auth.cd.get.bind(auth.cd);
-    auth.cd.get = (m) => { if (existsSync(af)) { if (!rollbackWorks) { try { rmSync(af); writeFileSync(af, '{"other":1}'); } catch {} } throw Object.assign(new Error('EIO'), { code: 'EIO' }); } return og(m); };   // the locked step fails right after the write
-    const r = replyMessage(auth, 'ANSWER'); assert.equal(r.ok, false);
-    if (rollbackWorks) { assert.equal(r.code, 5, r.error); assert.ok(!existsSync(af), 'BUSY is only reported when nothing remains on disk'); }
-    else { assert.equal(r.code, 6, r.error); assert.match(r.error, /UNCERTAIN/); }
+    // the locked step fails right after the write; when `successor`, a successor cycle has already published its own answer by the time the failure surfaces
+    auth.cd.get = (m) => { if (existsSync(af)) { if (successor) { try { rmSync(af); writeFileSync(af, '{"successor":1}'); } catch {} } throw Object.assign(new Error('EIO'), { code: 'EIO' }); } return og(m); };
+    const r = replyMessage(auth, 'ANSWER'); assert.equal(r.ok, false); assert.equal(r.code, 6, r.error); assert.match(r.error, /UNCERTAIN/);
+    assert.ok(existsSync(af), 'nothing is deleted after the write was visible'); if (successor) assert.equal(readFileSync(af, 'utf-8'), '{"successor":1}', 'the successor answer is untouched');
+  }
+});
+await t('codex deliveries: a symlinked codex-deliveries directory is refused for construction and writes, and nothing is created outside the state root', async () => {
+  const P = mkProject({ register: false }); const root = inboxRootFor(P.project); const out = join(P.base, 'outside'); mkdirSync(out);
+  rmSync(join(root, 'codex-deliveries'), { recursive: true }); symlinkSync(out, join(root, 'codex-deliveries'));
+  assert.throws(() => new CodexDeliveries(root), (e) => e.code === 'E_UNSAFE_DIR', 'construction refuses');
+  assert.deepEqual(readdirSync(out), [], 'nothing created outside the root');
+  // swapped AFTER construction: the write itself is refused too
+  rmSync(join(root, 'codex-deliveries')); mkdirSync(join(root, 'codex-deliveries')); const cd = new CodexDeliveries(root);
+  rmSync(join(root, 'codex-deliveries'), { recursive: true }); symlinkSync(out, join(root, 'codex-deliveries'));
+  assert.throws(() => cd.ensure({ msgId: hex(1430), threadId: THREAD, project: P.project }), (e) => e.code === 'E_UNSAFE_DIR');
+  assert.deepEqual(readdirSync(out), [], 'nothing written through the symlink');
+});
+await t('bridge: a child whose binding became inactive or was rebound is kept (not dropped) until BOTH processes exited, SIGKILLed after the deadline', async () => {
+  const P = mkProject({ register: true }); bindProject(P); const OTHER = '01a23da9-1878-7880-b4bf-bbbbbbbbbbbb'; const sigs = [];
+  const fake = (tag) => { const o = { restarts: 0, next: 0 }; o.proc = { kill: (sg = 'SIGTERM') => sigs.push(`${tag}:${sg}`) }; return o; };   // ignores SIGTERM
+  const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); b.ensure = () => {};
+  for (const mode of ['inactive', 'rebound']) {
+    sigs.length = 0; const c = { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') }; b.children.set(P.selfHex, c);
+    if (mode === 'inactive') bindProject(P, { state: 'revoked' }); else bindProject(P, { native_ref: OTHER });
+    b.reconcile(); assert.deepEqual(sigs.sort(), ['d:SIGTERM', 'w:SIGTERM'], mode); assert.equal(b.children.get(P.selfHex), c, `${mode}: kept while its processes are alive`);
+    b.reconcile(); assert.ok(!sigs.some((x) => x.endsWith('SIGKILL')), `${mode}: no kill before the deadline`);
+    c.retiring = Date.now() - 11000; b.reconcile(); assert.ok(sigs.includes('d:SIGKILL') && sigs.includes('w:SIGKILL'), `${mode}: SIGKILL after the deadline`);
+    c.daemon.proc = null; c.worker.proc = null; b.reconcile(); assert.notEqual(b.children.get(P.selfHex), c, `${mode}: dropped only after exit`);
+    b.children.delete(P.selfHex); new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: THREAD, socket: newSock(), registeredAt: new Date().toISOString() }; }); bindProject(P);
   }
 });
 await t('bridge: unregister then an immediate re-register with children that ignore SIGTERM never starts new processes beside the dying ones; SIGKILL after the deadline, then fresh children', async () => {
