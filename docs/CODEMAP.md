@@ -88,7 +88,7 @@ READ-ONLY health/status for the A2A wake pipeline.
 
 the ONE registry of wake harnesses: names, adapter classes, config validation, config key and contract capabilities.
 
-* exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `isHarness`, `validateHarnessConfig`
+* exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `headlessHarnessNote`, `isHarness`, `validateHarnessConfig`
 * imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-harnesses.test.mjs`
@@ -325,7 +325,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations.
 |---|---|---|
 | `a2a-bridge.sh` | operator/skill entry point for the per-host A2A bridge. | `team-coord.sh` |
 | `a2a-identity.sh` | per-session A2A identity profiles (docs/a2a-identity-model.md). | `team-coord.sh` |
-| `a2a-probe.sh` | peer probe for a2a.sh (`a2a.sh probe <peer>`), plus the echo wait that `a2a.sh verify` shares. |  |
+| `a2a-probe.sh` | `a2a.sh verify` and `a2a.sh probe <peer>` plus the helpers they share (timeout validation, guarded probe send, echo wait, npub decode). |  |
 | `a2a-queue-watch.sh` | EVENT-DRIVEN A2A queue watcher (armed via the Monitor tool, persistent). | `state-dir.sh` |
 | `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
 | `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `team-coord.sh` |
