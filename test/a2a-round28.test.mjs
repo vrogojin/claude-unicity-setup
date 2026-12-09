@@ -6,6 +6,7 @@
 // f24a697 today no longer reproduces that run exactly. Round 29 also made 'gone' require existing ancestors, so the gone-project scenarios here delete the
 // PROJECT directory (not its parent).
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, cpSync, lstatSync, realpathSync, renameSync, chmodSync, statSync, rmdirSync } from 'node:fs';
+import { parseList } from './run-suites.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -297,13 +298,13 @@ await t('R28-4c: a real worker whose lease renewals always time out: drain retur
 });
 
 console.log('== (5) docs + CI ==');
-await t('R28-5: docs describe prune-gone and no automatic dropping; the round-27 test header no longer overclaims; both CI lists run this file', () => {
+await t('R28-5: docs describe prune-gone and no automatic dropping; the round-27 test header no longer overclaims; the CI suite list run this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   for (const f of ['docs/a2a-bridge.md', 'docs/TECH-DEBT.md', 'docs/a2a-identity-model.md', 'CHANGELOG.md', 'AGENTS.md', 'claude_conf/hooks/a2a-bridge.sh']) assert.match(rd(f), /prune-gone/, `${f} does not mention prune-gone`);
   assert.doesNotMatch(rd('docs/TECH-DEBT.md'), /dropped_a2a_root_missing|30-day grace/, 'TECH-DEBT still describes the automatic retirement');
   assert.doesNotMatch(rd('test/a2a-round27.test.mjs'), /every behavioural test fails on 034a7b7/, 'round-27 header still overclaims');
   assert.match(rd('docs/a2a-identity-model.md'), /superseded in review round 27/, 'the round-24 item-4 superseded note is missing');
-  assert.match(rd('test/suites.list'), /a2a-round28\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
+  assert.ok(parseList(rd('test/suites.list')).some((x) => x.path === 'test/a2a-round28.test.mjs'), 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

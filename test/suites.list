@@ -2,7 +2,7 @@
 # by .github/workflows/ci.yml and test/ci-macos-emulation/run-ci.sh (both invoke the runner), and checked by test/suites-list.test.mjs.
 # Format: <path> [args...] [@ci-only]   (.sh runs under bash, .mjs under node; '#' starts a comment)
 # @ci-only: runs in the real CI job but not in the macOS-emulation container (size-lint is a repo-layout check; the soak is CPU
-#           heavy: a reduced size (--n 60) in CI, 120 locally).
+#           heavy, run at a reduced size (--n 60) in CI).
 # Add a new suite HERE and nowhere else. Live gates (*-live.mjs) and benches never belong in this list.
 test/portable-lock.test.sh
 test/ticket-secret-gen.test.sh
@@ -87,3 +87,4 @@ test/a2a-share-kubo-real.test.mjs
 test/a2a-relay-ack.test.mjs
 test/a2a-conversation-soak.test.mjs --n 60 @ci-only
 test/suites-list.test.mjs
+test/run-suites.test.mjs

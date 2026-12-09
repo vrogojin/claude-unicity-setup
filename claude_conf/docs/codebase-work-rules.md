@@ -34,7 +34,7 @@ To search, comprehend or modify anything: start from the mapping and indexing fi
 
 ## 4. Run tests in parallel with the runner
 
-Run the test suites with the project's parallel runner, never sequentially by hand or in a `for` loop: a full sequential pass takes far longer than the work it checks. This repo: `node test/run-suites.mjs` (12 jobs by default, isolated TMPDIR/HOME per suite; `--changed` for the suites related to your diff, `--only <pattern>`, `--retry-flaky 1`). New suites go into `test/suites.list` only. Details and timings: `docs/test-runtime.md`. A suite that fails once and passes on retry is reported FLAKY: investigate it, do not ignore it.
+Run the full test suite set with the project's parallel runner if it has one, never in a sequential `for` loop: a full sequential pass takes far longer than the work it checks. If the project has none, add one rather than looping. Example (the claude-unicity-setup repo, not a requirement for yours): `node test/run-suites.mjs` (12 jobs by default, isolated TMPDIR/HOME per suite; `--changed` for the suites related to your diff, `--only <pattern>`, `--retry-flaky 1`; new suites go into `test/suites.list`; see its `docs/test-runtime.md`). A suite that fails once and passes on retry is reported FLAKY: investigate it, do not ignore it.
 
 ## Applying the rules
 

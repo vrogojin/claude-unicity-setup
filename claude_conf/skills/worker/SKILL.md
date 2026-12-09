@@ -43,7 +43,7 @@ You are Worker [X]. Your task is documented in `[TASK_FILE]`.
 ## While Implementing
 1. One module at a time
 2. Build check after each module
-3. Tests alongside implementation; run them in PARALLEL with the project runner (this repo: `node test/run-suites.mjs`, `--changed` while iterating), never one by one or in a sequential loop
+3. Tests alongside implementation; run the full set in PARALLEL with the project's runner if it has one, not in a sequential loop (example from claude-unicity-setup: `node test/run-suites.mjs`, `--changed` while iterating)
 4. Follow existing patterns
 
 ## After the Round (rules: `.claude/docs/codebase-work-rules.md`)

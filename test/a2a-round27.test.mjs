@@ -5,6 +5,7 @@
 // and - before round 28 deleted them with the automatic gone-project dropping - R27-1a3 and R27-1b3 (the 24 h drop and the reset on reappearance already
 // existed in 034a7b7). Hermetic.   node test/a2a-round27.test.mjs
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, cpSync, lstatSync, utimesSync, realpathSync, renameSync, chmodSync, symlinkSync } from 'node:fs';
+import { parseList } from './run-suites.mjs';
 import fs from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
@@ -237,7 +238,7 @@ await t('R27-7: concurrency audit / identity model / bridge / TECH-DEBT / CHANGE
   for (const f of ['docs/a2a-bridge.md', 'docs/TECH-DEBT.md', 'docs/a2a-identity-model.md', 'CHANGELOG.md', 'AGENTS.md']) assert.doesNotMatch(rd(f), /survives at least 24 h|at least 24 h over 2 passes/, `${f}: unqualified "at least 24 h" claim`);
   assert.match(rd('docs/TECH-DEBT.md'), /prune-gone/, 'TECH-DEBT does not point at prune-gone (round 28: absent projects are never auto-deleted)');
   assert.match(rd('CHANGELOG.md'), /review round 26/, 'CHANGELOG lacks the round-26 entry');
-  assert.match(rd('test/suites.list'), /a2a-round27\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
+  assert.ok(parseList(rd('test/suites.list')).some((x) => x.path === 'test/a2a-round27.test.mjs'), 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

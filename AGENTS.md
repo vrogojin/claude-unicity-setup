@@ -111,7 +111,7 @@ suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-trans
 **CI list rule:** a new or renamed suite is added to `test/suites.list` ONLY. `ci.yml` and `run-ci.sh` both invoke `test/run-suites.mjs` (the emulation with `--profile emu`),
 so they cannot diverge; `test/suites-list.test.mjs` fails on a second copy, a missing file, or a `test/*.test.*` file that is neither listed nor deliberately excluded.
 The one documented difference is the `@ci-only` tag (`lib/size-lint.mjs` and the soak `test/a2a-conversation-soak.test.mjs --n 60`), skipped by `--profile emu`
-(the emulation is how a macOS-only break is caught without a Mac). Run tests with the runner (parallel), never one by one by hand or in a sequential loop.
+(the emulation is how a macOS-only break is caught without a Mac). Run the suite set with the runner (parallel), not in a sequential `for` loop; a single suite is fine through `node test/run-suites.mjs --only <name>` or directly while iterating.
 
 ## What NOT to do
 

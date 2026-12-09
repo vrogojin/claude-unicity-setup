@@ -28,7 +28,7 @@ There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sp
 npm install                                   # deps for lib/*.mjs
 bash -n path/to/script.sh                     # syntax-check one shell script
 node --check lib/sphere-daemon.mjs            # syntax-check one JS module
-node test/run-suites.mjs                      # ALL hermetic suites, in PARALLEL (12 jobs, longest-first, isolated TMPDIR/HOME per suite); the list is test/suites.list
+node test/run-suites.mjs                      # ALL hermetic suites, in PARALLEL (a full run is minutes: use a 600 s tool timeout or the background) (12 jobs, longest-first, isolated TMPDIR/HOME per suite); the list is test/suites.list
 node test/run-suites.mjs --changed            # only suites related to your diff vs origin/main;  --only <substr|/re/>, --jobs N, --retry-flaky 1, --list
 bash test/team-coordination.test.sh           # run a single test (each test/*.test.sh is standalone, no relay/identity needed)
 node test/poller-nip59.test.mjs               # the one JS test (also wrapped by poller-nip59.test.sh)

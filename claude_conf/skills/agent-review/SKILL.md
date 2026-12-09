@@ -44,7 +44,7 @@ Compare work against task file. Go through every `[ ]` checkbox and report:
 
 ### 3. Verification Commands
 
-Run the test suites with the project's parallel runner when it has one (this repo: `node test/run-suites.mjs`), never sequentially by hand.
+Run the full test set with the project's parallel runner when it has one (example from claude-unicity-setup: `node test/run-suites.mjs`), not in a sequential loop.
 
 Auto-detect project type and run appropriate checks:
 

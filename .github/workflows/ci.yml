@@ -19,6 +19,7 @@ jobs:
       matrix:
         os: [ ubuntu-latest, macos-latest ]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -55,8 +56,9 @@ jobs:
 
       - name: "Hermetic suites (parallel runner; the list is test/suites.list, the single source of truth, soak included)"
         # --jobs 4: hosted runners have ~4 cores; every suite gets its own TMPDIR/HOME, failures print their captured output.
-        # --retry-flaky 1 re-runs a failed suite once and reports it FLAKY; a suite that fails twice fails the job.
-        run: node test/run-suites.mjs --jobs 4 --retry-flaky 1
+        # --retry-flaky 1 re-runs a failed suite once and reports it FLAKY (a ::warning annotation); a suite that fails on both attempts fails
+        # the job, and more than 2 flaky suites fail it too (--max-flaky), so flakes cannot accumulate unseen.
+        run: node test/run-suites.mjs --jobs 4 --retry-flaky 1 --max-flaky 2
 
       - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
         run: |
