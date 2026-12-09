@@ -54,10 +54,6 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - **Foreign-owned lock directories need the operator.** A lock directory (or steal guard) owned by another uid is never read, renamed or removed, so a crashed holder of that uid blocks that lock permanently; prune counts such records (`foreignLocks`) and a2a-doctor shows `lock_foreign_owner` after 10 minutes, but only the operator (or that user) can remove it.
 - (Removed in review round 27: the absence-rule entries "absence rules need one long-lived bridge process" and "`a2a_missing` retirement drops evidence after 30 days" - the automatic dropping they described no longer exists; see the prune-gone entry above.)
 
-## Codebase map: per-symbol explanations
-
-`docs/CODEMAP.md` is generated and lists exports, imports, importers and tests, with one summary line per file taken from its header comment. `claude_conf/docs/codebase-work-rules.md` rule 2 requires a short explanation for every module and exported symbol, plus the governing spec and invariants. Gap: `lib/gen-codemap.mjs` has no source for per-symbol explanations. The plan is to read a one-line doc comment above each export, fail the freshness test when an export lacks one, and migrate existing exports in batches. Deferred as a separate change because it touches every lib file.
-
 ## Follow-ups recorded after PR #107 (owner-deferred)
 
 - **`size-lint --update` still overwrites an unparseable baseline.** `--force-malformed` guards only a baseline that parses as JSON but fails `baselineProblem` (not an object, non-integer or negative value). `read()` in `lib/size-lint.mjs` returns `null` for a missing file AND for invalid JSON (a truncated or merge-conflicted `docs/size-baseline.json`), and the malformed check is skipped for `null`, so `--update` then rewrites the file with no warning (verified: a baseline containing `{bad` is replaced and exits 0). A plain run without `--update` does fail closed. Fix: have `read()` distinguish ENOENT from a parse error and require `--force-malformed` for the latter. Deferred: it is a behaviour change to the lint, separate from this docs batch.
