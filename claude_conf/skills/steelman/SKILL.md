@@ -103,6 +103,10 @@ For each group, the agent prompt should include:
 - Does every error propagation preserve the original context?
 - Are there silent swallows (empty catch blocks, `.ok()`, `_ = ...`) that hide failures?
 
+### 3b. Code health and map (always ask)
+
+Does the change add duplication, dead code, spaghetti or an oversized file; does it break the language's formatting/structure standard; is the codebase map/index stale or missing explanations for new symbols (`.claude/docs/codebase-work-rules.md`)? Reviewers must start from the map, not raw source.
+
 ### 4. Collect and Triage
 
 After all sub-agents return, compile findings into a single report:

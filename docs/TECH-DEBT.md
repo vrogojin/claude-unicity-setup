@@ -53,3 +53,7 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 
 - **Foreign-owned lock directories need the operator.** A lock directory (or steal guard) owned by another uid is never read, renamed or removed, so a crashed holder of that uid blocks that lock permanently; prune counts such records (`foreignLocks`) and a2a-doctor shows `lock_foreign_owner` after 10 minutes, but only the operator (or that user) can remove it.
 - (Removed in review round 27: the absence-rule entries "absence rules need one long-lived bridge process" and "`a2a_missing` retirement drops evidence after 30 days" - the automatic dropping they described no longer exists; see the prune-gone entry above.)
+
+## Codebase map: per-symbol explanations
+
+`docs/CODEMAP.md` is generated and lists exports, imports, importers and tests, with one summary line per file taken from its header comment. `claude_conf/docs/codebase-work-rules.md` rule 2 requires a short explanation for every module and exported symbol, plus the governing spec and invariants. Gap: `lib/gen-codemap.mjs` has no source for per-symbol explanations. The plan is to read a one-line doc comment above each export, fail the freshness test when an export lacks one, and migrate existing exports in batches. Deferred as a separate change because it touches every lib file.
