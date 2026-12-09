@@ -106,10 +106,19 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
 
 durable inbound A2A spool + lifecycle ledger.
 
-* exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
-* imports: (none)
+* exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockLeftoverReports`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
+* imports: `a2a-lock-core.mjs`
 * imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-lock-core.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+
+### `lib/a2a-lock-core.mjs`
+
+the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks can share them: process identity (boot id, pid namespace, process start time, is-the-owner-gone), the lock-directory machinery (lstat gat...
+
+* exports: `LOCK_GRAVE_MAX`, `_setGraveCadenceForTest`, `_setGuardTimingForTest`, `_setLockFaultsForTest`, `_setLockUidForTest`, `acquireStealGuard`, `bootId`, `clearForeignLockReport`, `dropOwnerFile`, `forgetObservation`, `identityOf`, `identityRecord`, `lockKind`, `lockWatchSize`, `lockWriteIo`, `observeUnchanged`, `otherBoot`, `ownedByToken`, `pidAlive`, `pidGone`, `pidNs`, `pruneLockGraves`, `readOwnerFile`, `releaseLockDir`, `releaseStealGuard`, `removeStaleLock`, `reportForeign`, `sameLocal`, `selfStart`, `takeAside`, `tokenOf`, `uidOf`, `unlinkNonDir`, `writeFileDurable`
+* imports: (none)
+* imported by: `a2a-inbox.mjs`
+* imported by tests: `a2a-lock-core.test.mjs`
 
 ### `lib/a2a-outbound-guard.mjs`
 

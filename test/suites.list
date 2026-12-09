@@ -70,6 +70,7 @@ test/a2a-thread-cli.test.mjs
 test/a2a-thread-worker.test.mjs
 test/a2a-thread-prompt.test.mjs
 test/a2a-inbox-lock.test.mjs
+test/a2a-lock-core.test.mjs
 test/a2a-thread-races.test.mjs
 test/a2a-core-races.test.mjs
 test/a2a-daemon-races.test.mjs
