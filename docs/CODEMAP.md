@@ -325,6 +325,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations.
 |---|---|---|
 | `a2a-bridge.sh` | operator/skill entry point for the per-host A2A bridge. | `team-coord.sh` |
 | `a2a-identity.sh` | per-session A2A identity profiles (docs/a2a-identity-model.md). | `team-coord.sh` |
+| `a2a-probe.sh` | peer probe for a2a.sh (`a2a.sh probe <peer>`), plus the echo wait that `a2a.sh verify` shares. |  |
 | `a2a-queue-watch.sh` | EVENT-DRIVEN A2A queue watcher (armed via the Monitor tool, persistent). | `state-dir.sh` |
 | `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
 | `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `team-coord.sh` |
