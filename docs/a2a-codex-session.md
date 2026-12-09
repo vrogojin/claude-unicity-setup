@@ -28,9 +28,11 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
    `a2a-wake.json` (`harness: codex-session`), starts the bridge (which supervises the project's daemon and worker as for Claude), and prints the MCP
    server block to add to the session's Codex config. **It never edits the Codex config.** Roll back with `a2a-bridge.sh unregister`.
    Options (also accepted by `a2a-wake.sh enable --harness codex-session`): `--peers hex,hex` restricts which authorized peers may wake the session (it
-   replaces the `peers` list in `a2a-wake.json`; omitted = the configured list is kept, and an empty list means every authorized peer). The value is validated
-   as a whole: an empty value or ANY element that is not a 64-hex public key refuses the call (the offending element is named and nothing is changed). The
-   running worker re-reads the list on every recheck, so narrowing or widening it applies to already-queued work without a restart. `--no-services`
+   replaces the `peers` list in `a2a-wake.json`; omitted = the configured list is kept, and an empty list means every authorized peer). The value is parsed by
+   ONE function (`lib/a2a-peers.mjs`, used by the bridge and, through the worker verb `check-peers`, by the shell): an empty value, an empty element (leading, trailing
+   or doubled comma) or ANY element that is not a 64-hex public key refuses the whole call (the offending element is named and nothing is changed); spaces around
+   elements are trimmed and keys are lowercased. The worker reads the list at start, so changing it for an **active** registration is refused before any mutation:
+   stop the worker (`a2a-wake.sh disable`), then enable again with the new list (queued work of a removed peer needs that restart). `--no-services`
    (`--no-start` on the bridge) only skips STARTING the bridge from this command: a bridge that is already running still reconciles the new registration
    and starts its daemon and worker within about 5 seconds.
 3. **Wake**: for each authorized message the adapter stores the prompt (0600, read by the MCP server), creates a create-once delivery record, and
@@ -57,7 +59,7 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
 * **No duplicate pointer**: a delivery in an unknown state (crash around `queue/add`) is looked up in the thread queue first, then in the turns (that order
   sees an item that moves from the queue into a turn between the two reads). A failed lookup is never read as "absent" (nothing is sent; retry later).
   A pointer found nowhere is re-sent with the **same** nonce and `clientUserMessageId` (rotating the nonce would break the original pointer's reads if it
-  did land). A previously *accepted* item that left the queue without visible start evidence is never re-sent before its delivery window ends.
+  did land) **only if no add can have been sent** (no durable add intent, see the transition table). A previously *accepted* item that left the queue without visible start evidence is never re-sent before its delivery window ends.
 * **Restart**: only an observed start is resumed as "awaiting the answer". A queued pointer is re-dispatched: the adapter finds it in the queue (no second
   `queue/add`), keeps start detection, and retracts it if it never starts. The delivery window runs from queue acceptance, not from the restart.
 * **Ownership**: the worker passes an ownership check; a stopped or fenced-out worker never adds or deletes a queue item (it leaves a queued one for the
@@ -66,7 +68,7 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
 * **Transport**: the socket must be a unix socket owned by the current user. The WebSocket client fails the connection on masked server frames, RSV bits,
   unknown opcodes, fragmented or >125-byte control frames, more than 4096 fragments, or a message above 16 MiB. Started detection polls the cheap
   `thread/queue/list` and reads the thread history (which can be large) only once the item has left the queue, with backoff.
-* **Unproven queue add**: a `queue/add` whose outcome is unknown (response lost, crash, or ownership lost right after the write-ahead) is never re-sent and ends `ambiguous`. After checking the Codex session (the pointer did not run), the operator clears the flag with `a2a-bridge.sh codex-clear-add --msg <id> --operator` and re-arms the message with `a2a-worker.mjs requeue <id>`. A lease held by another host (or under a changed hostname, e.g. macOS or containers) is refused; once you verified that no worker anywhere still works on the message, add `--force-foreign-claim` (needs `--operator`, prints a warning).
+* **Unproven queue add**: a `queue/add` whose outcome is unknown (response lost, crash, or ownership lost right after the write-ahead) is never re-sent and ends `ambiguous`. There is deliberately no command that re-arms it (the daemon does not dedupe `clientUserMessageId`, so a re-arm can run the pointer twice): the record stays inspectable, and an operator who checked the Codex session by hand can create a fresh message. See "Delivery lifecycle contract".
 * **Unregister** retracts this agent's still-queued pointers (best effort). A stray pointer is harmless: its read is refused.
 
 ## Delivery lifecycle contract

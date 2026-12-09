@@ -38,7 +38,7 @@ chk "enable refuses an explicitly EMPTY --peers (also from an unset variable), c
 chk "an omitted --peers keeps the configured allowlist" '$W enable --harness claude --workspace "$WS" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
 
 echo "── enable --harness codex-session: restrictions reach the bridge ──"
-FL="$TMP/fakelib"; mkdir -p "$FL"; : > "$FL/sphere-helper.mjs"; ARGS="$TMP/bridge-args"
+FL="$TMP/fakelib"; mkdir -p "$FL"; for f in "$REPO"/lib/*; do ln -s "$f" "$FL/$(basename "$f")"; done; rm -f "$FL/sphere-helper.mjs" "$FL/a2a-bridge.mjs"; : > "$FL/sphere-helper.mjs"; ARGS="$TMP/bridge-args"
 printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.BRIDGE_ARGS_OUT, JSON.stringify(process.argv.slice(2)));\n' > "$FL/a2a-bridge.mjs"
 cs_args() { rm -f "$ARGS"; BRIDGE_ARGS_OUT="$ARGS" TEAM_SPHERE_HELPER="$FL/sphere-helper.mjs" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-session "$@" >/dev/null 2>&1; cat "$ARGS" 2>/dev/null; }
 chk "codex-session enable forwards --peers to the registration" 'cs_args --peers "$PEER" | jq -e --arg p "$PEER" "index(\"--peers\") as \$i | \$i != null and .[\$i+1] == \$p" >/dev/null'

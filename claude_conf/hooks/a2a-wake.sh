@@ -90,14 +90,11 @@ case "${1:-}" in
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) [ $# -ge 2 ] || { err "--peers needs a value"; exit 2; }; PEERS="$2"; PEERS_SET=1; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
-    # --peers FAIL CLOSED: supplied-but-empty and any malformed element are refused (never read as "omitted" or silently dropped, which would widen the allowlist)
+    # --peers is parsed by the ONE parser (lib/a2a-peers.mjs, the worker verb `check-peers`; the bridge uses the same function): an empty value, an empty element or a non-64-hex
+    # element refuses the whole call before anything is written. A lib older than these hooks lacks the verb (an old worker treats any command as "run"): never invoke it then.
     if [ "$PEERS_SET" = 1 ]; then
-      [ -n "$PEERS" ] || { err "--peers was given an empty value (omit the option to keep the current allowlist)"; exit 2; }
-      PEERS="$(printf '%s' "$PEERS" | tr 'A-F' 'a-f')"; _pl="$PEERS"
-      while [ -n "$_pl" ]; do _pe="${_pl%%,*}"; case "$_pl" in *,*) _pl="${_pl#*,}";; *) _pl="";; esac
-        case "$_pe" in *[!0-9a-f]*|"") err "--peers element is not a 64-hex public key: '$_pe'"; exit 2;; esac
-        [ "${#_pe}" -eq 64 ] || { err "--peers element is not a 64-hex public key: '$_pe'"; exit 2; }
-      done
+      grep -q "'check-peers'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the peers check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
+      PEERS="$("$NODE" "$LIB/a2a-worker.mjs" check-peers --peers "$PEERS" 2>&1)" || { err "$PEERS"; exit 2; }
     fi
     if [ "$H" = codex-session ]; then
       # interactive Codex session: the bridge owns registration + supervision (same semantics as `a2a-bridge.sh register`)
