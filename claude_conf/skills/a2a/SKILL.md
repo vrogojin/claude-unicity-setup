@@ -56,10 +56,10 @@ project's `/a2a` skill, its slash commands (`/check-messages`) and CLAUDE.md are
 
 A coordinator that must answer itself is situation B. A coordinator that only needs to *read* is situation A with `a2a.sh check`.
 
-**Switching C to B (live config: the owner decides, and says when).** `register --replace` rewrites `a2a-wake.json` to `harness: session` and does NOT touch the running claude/codex worker (its own message says so), so two things would answer. The sequence is:
-1. `bash $PROJ/.claude/hooks/a2a-wake.sh disable` (stops the headless worker; queued work is kept);
-2. inside the interactive session: `bash $PROJ/.claude/hooks/a2a-bridge.sh register --replace`;
-3. rollback, if wanted: `bash $PROJ/.claude/hooks/a2a-bridge.sh unregister` (sets `enabled: false` and turns queued items back into manual work items; it does NOT restore the claude/codex harness), then `bash $PROJ/.claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace <dir>`.
+**Switching C to B (live config: the owner decides, and says when).** `register --replace` rewrites `a2a-wake.json` to `harness: session` and does NOT touch the running claude/codex worker (its own message says so), so two things would answer. `a2a-wake.sh enable` also installs systemd user units by default, and `disable` only stops the WORKER unit: both units stay enabled (`WantedBy=default.target`) and the daemon unit keeps running, so after `register --replace` sets `enabled: true, harness: session` the unit worker would come back at the next login/boot as a second worker beside the bridge-supervised one (claims are fenced, so double processing is not expected, but this is untested and there is no single-instance guard in the worker). Remove the units. The sequence is:
+1. `bash $PROJ/.claude/hooks/a2a-wake.sh disable` (stops the headless worker; queued work is kept), then, if units were installed (`systemctl --user list-units | grep unicity-a2a` shows `unicity-a2a-daemon-*` / `unicity-a2a-worker-*`): `bash $PROJ/.claude/hooks/a2a-wake.sh uninstall-units` (stops and removes both; the bridge supervises its own daemon and worker for a registered session);
+2. inside the interactive session: `bash $PROJ/.claude/hooks/a2a-bridge.sh register --replace [--receiver-class bypass|prompting]`. To register a session from OUTSIDE it (an operator or orchestrator), add `--pid <claude pid>`: the pid is the session's Claude Code process; find it in `~/.claude/sessions/*.json` (each file is named `<pid>.json` and holds the session's `name`, `cwd`, `sessionId` and `pid`; pick the one whose `cwd`/`name` is the target). Caveats: the bridge TRUSTS the pid you give (it only checks that the session file exists and the process is alive, same user only), so a wrong pid wakes the wrong session; verify name/cwd first and check `a2a-bridge.sh status` afterwards. Then allow the peers that should wake it (`a2a-wake.sh allow-peer <peer>`, an owner decision, see the tree below);
+3. rollback, if wanted: `bash $PROJ/.claude/hooks/a2a-bridge.sh unregister` (sets `enabled: false` and turns queued items back into manual work items; it does NOT restore the claude/codex harness), then `bash $PROJ/.claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace <dir>` (this REINSTALLS the units).
 
 ### Why did it not wake? (decision tree: run these in order, stop at the first failure)
 
@@ -102,7 +102,7 @@ Each outbound stage is a different fact: `relay_accepted` is NOT "the recipient 
 ```
 read now        bash $A2A check ; node $CLONE/lib/a2a-inbox.mjs list --project $PROJ ; node $CLONE/lib/a2a-inbox.mjs get <id> --project $PROJ
 registered?     node $CLONE/lib/a2a-session.mjs read <id> ; ... reply <id> --text-file F      (situation B: the pointer carries the id)
-wake THIS one   owner decision, live config:  a2a-wake.sh disable ; (inside the session) a2a-bridge.sh register --replace ; undo: unregister + a2a-wake.sh enable --harness H --workspace W
+wake THIS one   owner decision, live config:  a2a-wake.sh disable [+ uninstall-units if systemd units exist] ; (inside the session, or from outside with --pid N) a2a-bridge.sh register --replace ; undo: unregister + a2a-wake.sh enable --harness H --workspace W
 send + confirm  node $CLONE/lib/a2a-send.mjs --project $PROJ --to PEER --text-file F       (threads on: --new-thread --topic T | --thread TID --reply-to MID)
 peer check      bash $A2A probe PEER               (a message the peer must answer; silence = inconclusive)
 authorized?     bash $A2A peers authorized         allowlist (owner decision): bash $A2A wake-allow PEER   (restarts the worker)

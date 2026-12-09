@@ -1,7 +1,7 @@
 {
   "claude_conf/hooks/a2a-bridge.sh": 68,
   "claude_conf/hooks/a2a-identity.sh": 29,
-  "claude_conf/hooks/a2a-probe.sh": 191,
+  "claude_conf/hooks/a2a-probe.sh": 208,
   "claude_conf/hooks/a2a-queue-watch.sh": 91,
   "claude_conf/hooks/a2a-session-arm.sh": 152,
   "claude_conf/hooks/a2a-share.sh": 26,

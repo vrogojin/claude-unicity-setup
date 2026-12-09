@@ -7,14 +7,15 @@
 # INCONCLUSIVE, never proof that the peer or its npub is wrong (and on a waking peer a probe costs one model turn). Proof of delivery is `a2a-send`.
 
 # Poll our own inbox until a message whose body contains <nonce> shows up, or <timeout> seconds pass (0 = seen, 1 = not seen).
-# Shared by `verify` and `probe`; A2A_PROBE_POLL (default 5) is the pause between polls.
-_a2a_wait_echo() {  # <nonce> <timeout-secs>
-  local nonce="$1" timeout="$2" id cfg deadline sinceTs msgs hit
+# With <from-hex> only a message FROM that key counts (the probed peer; a probe reply from anyone else is not an answer); without it any sender
+# counts (the self round-trip of plain `verify`). Shared by `verify` and `probe`; A2A_PROBE_POLL (default 5) is the pause between polls.
+_a2a_wait_echo() {  # <nonce> <timeout-secs> [<from-hex>]
+  local nonce="$1" timeout="$2" from="${3:-}" id cfg deadline sinceTs msgs hit
   id="$(_a2a_identity)"; cfg="$(_a2a_config)"
   deadline=$(( $(date +%s) + timeout )); sinceTs=$(( $(date +%s) - 120 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     msgs="$(_a2a_run_helper check-messages --identity "$id" --config "$cfg" --since "$sinceTs" 2>/dev/null || echo '{"messages":[]}')"
-    hit="$(printf '%s' "$msgs" | jq -r --arg n "$nonce" '[.messages[]? | select((.body // "")|contains($n))] | length')"
+    hit="$(printf '%s' "$msgs" | jq -r --arg n "$nonce" --arg f "$from" '[.messages[]? | select((.body // "")|contains($n)) | select($f == "" or ((.from // "") | ascii_downcase) == $f)] | length')"
     if [ "${hit:-0}" -gt 0 ] 2>/dev/null; then return 0; fi
     sleep "${A2A_PROBE_POLL:-5}"
   done
@@ -37,7 +38,9 @@ _a2a_send_probe_dm() {  # <target-npub-or-hex> <body>
   local target="$1" body="$2" rc=0 relay id
   id="$(_a2a_identity)"; relay="$(_a2a_relay)"; _A2A_PROBE_JSON=""
   type _tc_sif_outbound_allows >/dev/null 2>&1 || { echo "  [FAIL] send          outbound blocked: content guard unavailable (team-coord.sh not loaded) - NOT sent"; return 9; }
-  _tc_sif_outbound_allows "$A2A_SIF" "$target" "$body" "$(_a2a_sif_cfg)" || { echo "  [FAIL] send          outbound blocked by the content guard - NOT sent"; return 9; }
+  _tc_sif_outbound_allows "$A2A_SIF" "$target" "$body" "$(_a2a_sif_cfg)" || {   # same two wordings as `a2a dm`: flagged by the guard vs required but not installed
+    if [ -f "$A2A_SIF" ]; then echo "  [FAIL] send          outbound blocked by content-guard - NOT sent"; else echo "  [FAIL] send          outbound blocked: content guard required but not installed - NOT sent"; fi
+    return 9; }
   _A2A_PROBE_JSON="$(printf '%s' "$body" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" 2>/dev/null)" || rc=$?
   [ "$rc" -eq 0 ] && return 0
   echo "  [FAIL] send          could not publish DM to $target: $(_tc_dm_verdict "$rc" "$_A2A_PROBE_JSON")"
@@ -53,8 +56,9 @@ _a2a_send_probe_dm() {  # <target-npub-or-hex> <body>
 _a2a_npub_hex() {
   command -v node >/dev/null 2>&1 || return 0
   node -e '
-    const t = process.argv[1].toLowerCase();
+    const raw = process.argv[1]; const t = raw.toLowerCase();
     if (/^[0-9a-f]{64}$/.test(t)) { console.log(t); process.exit(0); }
+    if (raw !== t && raw !== raw.toUpperCase()) process.exit(0);   // bech32 forbids mixed case
     const C = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"; const m = /^npub1([qpzry9x8gf2tvdw0s3jn54khce6mua7l]+)$/.exec(t);
     if (!m || m[1].length < 58) process.exit(0);
     const v = [...m[1]].map((c) => C.indexOf(c));
@@ -64,6 +68,35 @@ _a2a_npub_hex() {
     let acc = 0, bits = 0; const out = [];
     for (const x of v.slice(0, -6)) { acc = (acc << 5) | x; bits += 5; if (bits >= 8) { bits -= 8; out.push((acc >> bits) & 255); acc &= (1 << bits) - 1; } }
     if (out.length === 32 && bits < 5 && acc === 0) console.log(Buffer.from(out).toString("hex"));' "$1" 2>/dev/null
+}
+
+# Check a peer argument (name, npub or 64-hex) the same way for `probe` and `verify --peer`: normalise an all-upper-case npub, refuse a malformed
+# npub (bad checksum, mixed case) BEFORE any lookup, resolve, decode, and print the registry entry looked up by the RESOLVED key (never the raw
+# argument: a name can also match a pending entry and come back ambiguous). Sets _A2A_P_NPUB (npub, or normalised lower-case hex), _A2A_P_HEX and
+# _A2A_P_WHY (the reason, on failure). Returns 0 ok / 1 not usable (detail lines already printed).
+_a2a_peer_identity() {  # <peer-name|npub|hex>
+  local to="${1#@}" npub hex reg rstatus rname rkey rnpub rrc=0
+  _A2A_P_NPUB=""; _A2A_P_HEX=""; _A2A_P_WHY=""
+  [ "$to" = "$(printf '%s' "$to" | tr 'a-z' 'A-Z')" ] && case "$to" in NPUB1*) to="$(printf '%s' "$to" | tr 'A-Z' 'a-z')";; esac   # an all-upper-case npub is valid bech32
+  case "$to" in
+    [Nn][Pp][Uu][Bb]1*) if [ -z "$(_a2a_npub_hex "$to")" ]; then echo "  resolved     $to"; echo "  hex pubkey   (not decodable: not a valid npub (bech32 checksum, no mixed case) or 64-hex pubkey)"; _A2A_P_WHY="invalid identity; a mistyped or truncated npub reaches nobody. Copy it again from the peer's 'a2a whoami'"; return 1; fi;;
+  esac
+  npub="$(rc_resolve_target "$to" 2>/dev/null)" || rrc=$?
+  if [ "$rrc" -eq 5 ]; then echo "  [ERROR] registry      the local registry could not be READ: nothing resolved or sent (retry)"; _A2A_P_WHY="local registry unreadable"; return 1; fi
+  if [ "$rrc" -ne 0 ]; then echo "  [FAIL] resolve      '$to' does not resolve to an identity (unknown name, or relay lookup failed)"; _A2A_P_WHY="unresolvable peer name; pass an npub or 64-hex"; return 1; fi
+  hex="$(_a2a_npub_hex "$npub")"
+  if [ -z "$hex" ]; then echo "  resolved     $npub"; echo "  hex pubkey   (not decodable: not a valid npub (bech32 checksum, no mixed case) or 64-hex pubkey)"; _A2A_P_WHY="invalid identity; a mistyped or truncated npub reaches nobody. Copy it again from the peer's 'a2a whoami'"; return 1; fi
+  case "$npub" in npub1*) ;; *) npub="$hex";; esac   # hex arguments are used in their normalised lower-case form
+  echo "  resolved     $npub"; echo "  hex pubkey   $hex"
+  reg="$(bash "$A2A_REGISTRY" get "$hex" 2>/dev/null || echo '{}')"
+  rstatus="$(printf '%s' "$reg" | jq -r '.status // ""' 2>/dev/null)"; rname="$(printf '%s' "$reg" | jq -r '.name // ""' 2>/dev/null)"
+  rkey="$(printf '%s' "$reg" | jq -r '.pubkey // ""' 2>/dev/null | tr 'A-F' 'a-f')"; rnpub="$(printf '%s' "$reg" | jq -r '.npub // ""' 2>/dev/null)"
+  if [ -z "$rstatus" ]; then echo "  registry     NOT in the local registry (this identity is not known locally: check the spelling against 'a2a peers')"
+  else
+    echo "  registry     ${rstatus}${rname:+ as '$rname'} npub ${rnpub:-?}"
+    if [ -n "$rkey" ] && [ "$rkey" != "$hex" ]; then echo "  [WARN] the registry key differs from the resolved one: you may be addressing a STALE or WRONG identity (compare with 'a2a peers')"; fi
+  fi
+  _A2A_P_NPUB="$npub"; _A2A_P_HEX="$hex"
 }
 
 # ══════════════════════════════════════════════════════════════════════════════════════
@@ -119,7 +152,11 @@ a2a_verify() {
   fi
 
   # Step 2 — live DM round-trip.
-  local target="${peer:-$npub}" nonce
+  local target="$npub" nonce from=""
+  if [ -n "$peer" ]; then
+    _a2a_peer_identity "$peer" || { echo "── RESULT: FAIL (peer: $_A2A_P_WHY) ────────────────────────"; return 1; }
+    target="$_A2A_P_NPUB"; from="$_A2A_P_HEX"
+  fi
   nonce="a2a-verify-$(date +%s)-$RANDOM"
   echo "  sending probe DM → ${peer:+peer }${peer:-self} ($target)…"
   _a2a_send_probe_dm "$target" "$nonce" || { echo "── RESULT: FAIL (send) ──────────────────────────────────────"; return 1; }
@@ -128,7 +165,7 @@ a2a_verify() {
   if [ -n "$peer" ]; then
     echo "  [note] --peer set: the return leg needs a person or a woken model at $peer to send the token back; nothing echoes it automatically, so silence is inconclusive (prove delivery with a2a-send receipts)."
   fi
-  if _a2a_wait_echo "$nonce" "$timeout"; then
+  if _a2a_wait_echo "$nonce" "$timeout" "$from"; then
     echo "  [ok] receive         probe returned - inbound path verified"
     echo "── RESULT: PASS (send + receive round-trip OK via $relay) ───"; return 0
   fi
@@ -148,42 +185,22 @@ a2a_verify() {
 # What it cannot: that the peer got it. Exit 0 replied / 1 not sent (invalid target, guard, relay refusal) / 2 sent, no reply within the window (inconclusive).
 # ══════════════════════════════════════════════════════════════════════════════════════
 a2a_probe() {
-  local to="" timeout=30
+  local to="" timeout=30 nonce
   while [ $# -gt 0 ]; do case "$1" in
     --timeout) [ $# -ge 2 ] || { _a2a_err "--timeout needs a value - nothing sent"; return 1; }; timeout="$(_a2a_timeout_arg "$2")" || return 1; shift 2;;
     *) [ -z "$to" ] && to="$1"; shift;; esac; done
   [ -n "$to" ] || { _a2a_err "usage: a2a probe <peer-name-or-npub-or-hex> [--timeout N]"; return 1; }
-  to="${to#@}"
-  [ "$to" = "$(printf '%s' "$to" | tr 'a-z' 'A-Z')" ] && case "$to" in NPUB1*) to="$(printf '%s' "$to" | tr 'A-Z' 'a-z')";; esac   # an all-upper-case npub is valid bech32
-  local npub hex reg rstatus rname rkey rnpub nonce rrc=0 dstat dd
   echo "-- A2A peer probe -------------------------------------------"
-  npub="$(rc_resolve_target "$to" 2>/dev/null)" || rrc=$?
-  if [ "$rrc" -eq 5 ]; then echo "  [ERROR] registry      the local registry could not be READ: nothing resolved or sent (retry)"; echo "-- VERDICT: not probed: local registry unreadable --"; return 1; fi
-  if [ "$rrc" -ne 0 ]; then echo "  [FAIL] resolve      '$to' does not resolve to an identity (unknown name, or relay lookup failed)"; echo "-- VERDICT: not probed: unresolvable peer name; pass an npub or 64-hex --"; return 1; fi
-  hex="$(_a2a_npub_hex "$npub")"
-  if [ -z "$hex" ]; then
-    echo "  resolved     $npub"; echo "  hex pubkey   (not decodable: not a valid npub (bech32 checksum) or 64-hex pubkey)"
-    echo "-- VERDICT: not probed: invalid identity; a mistyped or truncated npub reaches nobody. Copy it again from the peer's 'a2a whoami' --"; return 1
-  fi
-  case "$npub" in npub1*) ;; *) npub="$hex";; esac   # hex arguments are used in their normalised lower-case form
-  echo "  resolved     $npub"
-  echo "  hex pubkey   $hex"
-  reg="$(bash "$A2A_REGISTRY" get "$hex" 2>/dev/null || echo '{}')"   # the resolved KEY, never the raw argument (a name can also match a pending entry and come back ambiguous)
-  rstatus="$(printf '%s' "$reg" | jq -r '.status // ""' 2>/dev/null)"; rname="$(printf '%s' "$reg" | jq -r '.name // ""' 2>/dev/null)"
-  rkey="$(printf '%s' "$reg" | jq -r '.pubkey // ""' 2>/dev/null | tr 'A-F' 'a-f')"; rnpub="$(printf '%s' "$reg" | jq -r '.npub // ""' 2>/dev/null)"
-  if [ -z "$rstatus" ]; then echo "  registry     NOT in the local registry (this identity is not known locally: check the spelling against 'a2a peers')"
-  else
-    echo "  registry     ${rstatus}${rname:+ as '$rname'} npub ${rnpub:-?}"
-    if [ -n "$rkey" ] && [ "$rkey" != "$hex" ]; then echo "  [WARN] the registry key differs from the resolved one: you may be addressing a STALE or WRONG identity (compare with 'a2a peers')"; fi
-  fi
-  dd="$(_a2a_daemon)"; dstat=""; [ -n "$dd" ] && [ -f "$dd" ] && dstat="$(node "$dd" status --project "$(_a2a_project)" 2>/dev/null | head -1)"
+  _a2a_peer_identity "$to" || { echo "-- VERDICT: not probed: $_A2A_P_WHY --"; return 1; }
+  local dd dstat=""
+  dd="$(_a2a_daemon)"; [ -n "$dd" ] && [ -f "$dd" ] && dstat="$(node "$dd" status --project "$(_a2a_project)" 2>/dev/null | head -1)"
   echo "  local daemon ${dstat:-unknown (daemon script unresolved)}"
   nonce="a2a-probe-$(date +%s)-$RANDOM"
-  _a2a_send_probe_dm "$npub" "a2a probe $nonce from $(rc_self_name 2>/dev/null || echo agent): this is a connectivity check, no action is requested. If you are a person or an agent reading this, please reply with the token $nonce." \
+  _a2a_send_probe_dm "$_A2A_P_NPUB" "a2a probe $nonce from $(rc_self_name 2>/dev/null || echo agent): this is a connectivity check, no action is requested. If you are a person or an agent reading this, please reply with the token $nonce." \
     || { echo "-- VERDICT: probe not sent --"; return 1; }
   echo "  relay        $(_tc_dm_verdict 0 "$_A2A_PROBE_JSON") (the relay took it; that does NOT prove the peer did)"
-  echo "  waiting up to ${timeout}s for a reply carrying the token (a person or a woken model must choose to answer; nothing replies automatically)..."
-  if _a2a_wait_echo "$nonce" "$timeout"; then echo "-- VERDICT: peer reachable: it replied with the token --"; return 0; fi
+  echo "  waiting up to ${timeout}s for a reply FROM THAT PEER carrying the token (a person or a woken model must choose to answer; nothing replies automatically)..."
+  if _a2a_wait_echo "$nonce" "$timeout" "$_A2A_P_HEX"; then echo "-- VERDICT: peer reachable: it replied with the token --"; return 0; fi
   echo "-- VERDICT: no reply within ${timeout}s (inconclusive) --"
   echo "  A healthy peer normally does NOT answer a probe, so silence does not show the npub is wrong or the daemon is down. Verified here (lines above): the identity decodes, the registry result, the relay accepted the event."
   echo "  Real proof: send with a2a-send (relayEventId + receipt_received in the outbound ledger), see the skill's 'Receiving messages'."
