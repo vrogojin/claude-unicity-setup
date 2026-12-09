@@ -253,7 +253,7 @@ await t('R29-7: docs state the strict gone rule, the unmounted-volume residual, 
   assert.match(rd('CHANGELOG.md'), /REMOVED in review round 27/, 'CHANGELOG still describes the retirement as current');
   assert.match(rd('docs/a2a-identity-model.md'), /## Review round 28/);
   assert.match(rd('claude_conf/hooks/a2a-bridge.sh'), /--limit N/);
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round29\.test\.mjs/, `${f} does not run this test`);
+  assert.match(rd('test/suites.list'), /a2a-round29\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

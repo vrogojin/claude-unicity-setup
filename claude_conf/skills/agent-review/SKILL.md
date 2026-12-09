@@ -44,6 +44,8 @@ Compare work against task file. Go through every `[ ]` checkbox and report:
 
 ### 3. Verification Commands
 
+Run the test suites with the project's parallel runner when it has one (this repo: `node test/run-suites.mjs`), never sequentially by hand.
+
 Auto-detect project type and run appropriate checks:
 
 **TypeScript** (if `package.json` exists):

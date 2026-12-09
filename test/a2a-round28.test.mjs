@@ -303,7 +303,7 @@ await t('R28-5: docs describe prune-gone and no automatic dropping; the round-27
   assert.doesNotMatch(rd('docs/TECH-DEBT.md'), /dropped_a2a_root_missing|30-day grace/, 'TECH-DEBT still describes the automatic retirement');
   assert.doesNotMatch(rd('test/a2a-round27.test.mjs'), /every behavioural test fails on 034a7b7/, 'round-27 header still overclaims');
   assert.match(rd('docs/a2a-identity-model.md'), /superseded in review round 27/, 'the round-24 item-4 superseded note is missing');
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round28\.test\.mjs/, `${f} does not run this test`);
+  assert.match(rd('test/suites.list'), /a2a-round28\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

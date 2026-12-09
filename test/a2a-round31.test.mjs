@@ -190,7 +190,7 @@ await t('R31-5: thread-runtime imports a2a-binding once; no misnamed pathPosix',
 await t('R31-6: CHANGELOG / bridge doc / AGENTS describe round 31; both CI lists run this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8');
   assert.match(rd('CHANGELOG.md'), /review round 31/); assert.match(rd('docs/a2a-bridge.md'), /continueArgs/); assert.match(rd('docs/a2a-bridge.md'), /bridge_lock_dir_missing/); assert.match(rd('AGENTS.md'), /round 31/);
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round31\.test\.mjs/, `${f} does not run this test`);
+  assert.match(rd('test/suites.list'), /a2a-round31\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

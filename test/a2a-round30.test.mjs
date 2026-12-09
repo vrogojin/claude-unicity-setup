@@ -233,7 +233,7 @@ console.log('== (7) docs / CI ==');
 await t('R30-7: CHANGELOG words the dangling-symlink rule precisely; both CI lists run this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8'); const cl = rd('CHANGELOG.md');
   assert.doesNotMatch(cl, /a dangling symlink or an EACCES\/EIO\/ELOOP lookup is a corrupt binding/); assert.match(cl, /only a dangling FINAL path component/);
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round30\.test\.mjs/, `${f} does not run this test`);
+  assert.match(rd('test/suites.list'), /a2a-round30\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

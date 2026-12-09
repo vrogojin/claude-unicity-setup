@@ -237,7 +237,7 @@ await t('R27-7: concurrency audit / identity model / bridge / TECH-DEBT / CHANGE
   for (const f of ['docs/a2a-bridge.md', 'docs/TECH-DEBT.md', 'docs/a2a-identity-model.md', 'CHANGELOG.md', 'AGENTS.md']) assert.doesNotMatch(rd(f), /survives at least 24 h|at least 24 h over 2 passes/, `${f}: unqualified "at least 24 h" claim`);
   assert.match(rd('docs/TECH-DEBT.md'), /prune-gone/, 'TECH-DEBT does not point at prune-gone (round 28: absent projects are never auto-deleted)');
   assert.match(rd('CHANGELOG.md'), /review round 26/, 'CHANGELOG lacks the round-26 entry');
-  for (const f of ['.github/workflows/ci.yml', 'test/ci-macos-emulation/run-ci.sh']) assert.match(rd(f), /a2a-round27\.test\.mjs/, `${f} does not run this test`);
+  assert.match(rd('test/suites.list'), /a2a-round27\.test\.mjs/, 'test/suites.list (the CI and emulation list) does not run this test');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
