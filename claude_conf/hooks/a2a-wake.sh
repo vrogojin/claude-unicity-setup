@@ -2,6 +2,10 @@
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh enable  --harness codex-session [--peers hex,hex] [--no-services]
+#                                  (run inside the Codex session: hands off to a2a-bridge.sh register --harness codex)
+#                                  --peers: comma-separated 64-hex keys, validated as a WHOLE by `a2a-worker.mjs check-peers` (one parser for
+#                                  every entry point); an empty value or any bad element refuses the call and changes nothing; omitted = keep the list
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -84,10 +88,28 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; PEERS_SET=0; SVC=1
     while [ $# -gt 0 ]; do case "$1" in
+      --harness|--workspace|--session|--peers) [ $# -ge 2 ] || { err "$1 needs a value"; exit 2; } ;; esac
+      case "$1" in
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
-      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+      --peers) PEERS="$2"; PEERS_SET=1; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    # ONE peer-list parser (lib/a2a-worker.mjs parsePeersArg) for every harness: the whole value is validated before anything is written
+    if [ "$PEERS_SET" = 1 ]; then
+      grep -q "'check-peers'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the peer-list check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
+      if ! _pn="$("$NODE" "$LIB/a2a-worker.mjs" check-peers --peers "$PEERS" 2>/dev/null)"; then
+        _pe="$("$NODE" "$LIB/a2a-worker.mjs" check-peers --peers "$PEERS" 2>&1 >/dev/null)"; err "--peers refused: ${_pe:-invalid list} (nothing was changed)"; exit 2
+      fi
+      PEERS="$_pn"
+    fi
+    # the interactive Codex session is registered by the bridge (it probes the App Server and owns the registry entry)
+    if [ "$H" = "codex-session" ]; then
+      [ -z "$WS" ] || { err "--workspace is not used by --harness codex-session (the session is not bound to a worker workspace)"; exit 2; }
+      set -- register --project "$PROJECT" --harness codex
+      [ "$PEERS_SET" = 1 ] && set -- "$@" --peers "$PEERS"
+      [ "$SVC" = 0 ] && set -- "$@" --no-start
+      exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
     grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the harness check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }

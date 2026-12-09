@@ -10,7 +10,7 @@ what exists, the contract to build on, the work that remains, and how we will pr
 |---|---|---|
 | Durable intake, authorization, ledger, outbox, receipts | done | done (same Node stack; harness-independent) |
 | **Headless wake** (a dedicated worker runs a turn per authorized DM and sends the correlated reply) | done | done: `a2a-wake.sh enable --harness codex` (Codex App Server over stdio, **codex-cli 0.163.0 pinned**) |
-| **Interactive session wake** (the session you work in is woken, even idle) | done: per-host bridge + courier | **not done** |
+| **Interactive session wake** (the session you work in is woken, even idle) | done: per-host bridge + courier | **implemented (opt-in, hermetic tests; pinned App Server 0.163.0)**: `codex-session` adapter + A2A MCP server, [`a2a-codex-session.md`](a2a-codex-session.md); Desktop and cross-host not supported |
 | Codex Desktop, Dots agent | n/a | **not done** (feasibility unknown) |
 | **Threads** (ordered, signed, multi-party conversations) | done | **should work, untested with Codex**: the worker builds the thread prompt and sends the signed thread reply itself (harness-independent; covered by tests for Claude only). New threads are started with `a2a-send.mjs` run by the operator or a host shell; a Codex worker turn is sandboxed and its approvals are declined, so it cannot reach the relay itself. No Codex-specific instructions file yet |
 | Same-host Claude ↔ Codex through a private relay | live-gated (`test/a2a-live.mjs`) | live-gated |

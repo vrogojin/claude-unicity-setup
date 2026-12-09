@@ -31,7 +31,10 @@ chk "enable writes a2a-wake.json (0600) with enabled:true"  '[ "$(jq -r .enabled
 chk "existing identity + registry/grants are untouched (no re-pairing)" '[ "$ID_SUM" = "$(cksum "$P/.claude/agent/identity.json")" ] && [ "$REG_SUM" = "$(cksum "$AGENT_REGISTRY_FILE")" ]'
 chk "enable ends with the doctor report (shows ENABLED + degraded reasons with fixes)" 'echo "$OUT" | grep -q "ENABLED" && echo "$OUT" | grep -q "→"'
 chk "re-running enable is idempotent (config merge, same result)" '$W enable --harness claude --workspace "$WS" --session ops-test --no-services >/dev/null 2>&1; [ "$(jq -r .session "$P/.claude/agent/a2a-wake.json")" = ops-test ]'
-chk "enable with --peers keeps only valid 64-hex allowlist entries" '$W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
+BEFORE="$(cksum < "$P/.claude/agent/a2a-wake.json")"
+chk "enable with --peers refuses a list with ANY invalid element and changes nothing" '! $W enable --harness claude --workspace "$WS" --peers "$PEER,junk" --no-services >/dev/null 2>&1 && [ "$BEFORE" = "$(cksum < "$P/.claude/agent/a2a-wake.json")" ]'
+chk "enable with --peers refuses an empty value and a trailing comma"   '! $W enable --harness claude --workspace "$WS" --peers "" --no-services >/dev/null 2>&1 && ! $W enable --harness claude --workspace "$WS" --peers "$PEER," --no-services >/dev/null 2>&1 && [ "$BEFORE" = "$(cksum < "$P/.claude/agent/a2a-wake.json")" ]'
+chk "enable with valid --peers writes the normalized list"              '$W enable --harness claude --workspace "$WS" --peers "$PEER" --no-services >/dev/null 2>&1; [ "$(jq -c .peers "$P/.claude/agent/a2a-wake.json")" = "[\"$PEER\"]" ]'
 
 echo "── disable = rollback to manual, nothing deleted ──"
 cat > "$TMP/seed.mjs" <<JS
