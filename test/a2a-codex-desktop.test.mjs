@@ -12,7 +12,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { CodexDesktopAdapter, validateConfig, versionDecision, pointerText, markerFor, cuidFor, parseRef, connectDesktopRpc, CAP_KEYS } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { CodexDesktopAdapter, validateConfig, versionDecision, pointerText, markerFor, cuidFor, parseRef, connectDesktopRpc, CAP_KEYS, deriveKitTier } from '../lib/a2a-adapters/codex-desktop.mjs';
 import { startFakeAppServer } from './lib/fake-app-server.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -735,6 +735,96 @@ await t('FINDING 5 spawn options: every child is started with shell:false and an
     assert.ok(calls.length >= 2, 'version probe and queue'); for (const c of calls) { assert.equal(c.opts.shell, false); assert.ok(Array.isArray(c.args)); }
     assert.ok(calls.some((c) => c.args[0] === 'queue'));
   } finally { await srv.stop(); }
+});
+
+
+// ---- review fixes for PR #95 (Astra P1/P2 + Opus must-fix/nits) ----
+await t('REVIEW lock: adapters sharing a stateDir never queue the same delivery twice', async () => {
+  const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`);
+  try {
+    const mk = () => adapter(srv, { stateDir, lockWaitMs: 15000 });
+    const rs = await Promise.all([mk(), mk(), mk(), mk()].map((a) => sub(a, 70)));
+    assert.equal(adds(srv).length, 1, `exactly one queue/add, got ${adds(srv).length}`);
+    assert.ok(rs.every((r) => r.accepted === true), JSON.stringify(rs));
+  } finally { await srv.stop(); }
+});
+await t('REVIEW lock: different deliveries on one thread respect maxQueued across instances', async () => {
+  const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`);
+  try {
+    const mk = () => adapter(srv, { stateDir, lockWaitMs: 15000, maxQueued: 1 });
+    const rs = await Promise.all([71, 72, 73].map((n) => sub(mk(), n)));
+    assert.equal(adds(srv).length, 1, `maxQueued bypassed: ${adds(srv).length} adds`);
+    assert.equal(rs.filter((r) => r.accepted).length, 1); assert.ok(rs.filter((r) => !r.accepted).every((r) => r.busy === true));
+  } finally { await srv.stop(); }
+});
+await t('REVIEW lock: a dead owner is stolen, a live fresh owner blocks (busy, nothing sent)', async () => {
+  const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`); mkdirSync(stateDir, { recursive: true });
+  try {
+    const lock = join(stateDir, `lock-${T1}`);
+    writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, token: 'x', at: Date.now() }));   // pid beyond pid_max: dead
+    const r1 = await sub(adapter(srv, { stateDir, lockWaitMs: 500 }), 74); assert.equal(r1.accepted, true, JSON.stringify(r1));
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live', at: Date.now() }));   // alive (us), fresh
+    const n = adds(srv).length; const r2 = await sub(adapter(srv, { stateDir, lockWaitMs: 200 }), 75);
+    assert.equal(r2.accepted, false); assert.equal(r2.busy, true); assert.match(r2.error, /locked_by_another_submitter/); assert.equal(adds(srv).length, n);
+    assert.ok(existsSync(lock), 'a live lock is not stolen');
+  } finally { await srv.stop(); }
+});
+await t('REVIEW getRec: an unreadable or corrupt record holds the delivery (no second send)', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    for (const kind of ['dir', 'corrupt']) {
+      const a = adapter(srv); const n = kind === 'dir' ? 76 : 77; const marker = markerFor(ID_A, DREF(n)); const rp = a.recPath(marker);
+      if (kind === 'dir') mkdirSync(rp); else writeFileSync(rp, '{not json');
+      const before = adds(srv).length; const r = await sub(a, n);
+      assert.equal(r.accepted, false, kind); assert.equal(r.ambiguous, true, kind); assert.equal(adds(srv).length, before, `${kind}: no send`);
+      const rc = await a.reconcile({ identity: ID_A, delivery_ref: DREF(n) }); assert.equal(rc.result, 'unknown', kind);
+    }
+  } finally { await srv.stop(); }
+});
+await t('REVIEW getRec: a missing record is still "no record"', async () => {
+  const a = adapter(null); assert.equal(a.getRec('0'.repeat(24)), null);
+});
+await t('REVIEW version: a prerelease server version is kept, so an exact prerelease pin is accepted', async () => {
+  const srv = await server({ autoStart: false, version: '0.174.0-alpha.17' });
+  try {
+    const ok = await sub(adapter(srv, { acceptedVersions: ['0.174.0-alpha.17'] }), 78); assert.equal(ok.accepted, true, JSON.stringify(ok));
+    const bad = await sub(adapter(srv, { acceptedVersions: ['0.175.0'] }), 79); assert.equal(bad.accepted, false); assert.match(bad.error, /0\.174\.0-alpha\.17/);
+  } finally { await srv.stop(); }
+});
+await t('REVIEW cli env: the spawned codex gets CODEX_HOME from cfg.codexHome', async () => {
+  const srv = await server({ autoStart: true }); const seen = []; const home = join(TMP, 'chome'); mkdirSync(home, { recursive: true });
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, CODEX_HOME: join(TMP, 'other-home') }, async () => {
+      const a = adapter(srv, { transport: 'bundled-cli', codexBin: FAKE_CODEX2, acceptedVersions: ['0.163.0'], maxQueued: 10, codexHome: home }, { spawn: (cmd, args, opts) => { seen.push({ args, env: opts.env }); return spawn(cmd, args, opts); } });
+      await sub(a, 80);
+    });
+    assert.ok(seen.some((c) => c.args[0] === 'queue')); for (const c of seen) assert.equal(c.env.CODEX_HOME, home);
+  } finally { await srv.stop(); }
+});
+await t('REVIEW socket timeout: an unknown add outcome is recorded ambiguous, not intent; never resent before verified absent', async () => {
+  const srv = await server({ autoStart: false }); srv.holdAdd = true;
+  try {
+    const a = adapter(srv, { requestTimeoutMs: 300, absentGraceMs: 60000 }); const r = await sub(a, 81);
+    assert.equal(r.ambiguous, true); assert.equal(a.getRec(markerFor(ID_A, DREF(81))).state, 'ambiguous');
+    srv.holdAdd = false; const n = adds(srv).length; const r2 = await sub(a, 81);
+    assert.equal(r2.ambiguous, true); assert.equal(adds(srv).length, n, 'no resend inside the grace');
+  } finally { await srv.stop(); }
+});
+
+await t('REVIEW kit tier: derived from observed turns and continuity, not the requested state', async () => {
+  const ok = (n) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900 }));
+  const rejected = Array.from({ length: 3 }, () => ({ submit: { accepted: false, busy: true } }));
+  const stalled = Array.from({ length: 3 }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: null, miss: true }));
+  assert.equal(deriveKitTier({ state: 'loaded', samples: ok(20), visible: 'y' }), 'supported (loaded-and-idle wake)');
+  assert.match(deriveKitTier({ state: 'loaded', samples: rejected, visible: 'y' }), /^not supported: no submission was accepted/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: stalled, visible: 'y' }), /^not supported: no pointer started/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: ok(3), visible: 'n' }), /^unconfirmed.*not supported/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: ok(3), visible: 'reload' }), /^queued, not started in the live window/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: [...ok(2), ...stalled.slice(0, 2)], visible: 'y' }), /^not supported: only 2\/4/);
+  assert.equal(deriveKitTier({ state: 'loaded', blind: true, samples: ok(3), visible: 'y' }), 'unknown');
+  assert.match(deriveKitTier({ state: 'busy', samples: rejected, visible: 'y' }), /^not supported/);
+  assert.match(deriveKitTier({ state: 'unloaded', samples: rejected }), /^not supported: no submission/);
+  assert.match(deriveKitTier({ state: 'unloaded', samples: ok(1).map((x) => ({ ...x, receiptToTurnStartMs: null })) }), /^queued, not started/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

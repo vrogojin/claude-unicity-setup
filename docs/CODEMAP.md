@@ -27,7 +27,7 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 
 A2A adapter for an EXISTING Codex Desktop thread (design + evidence: docs/a2a-codex-desktop.md).
 
-* exports: `CAP_KEYS`, `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `connectDesktopRpc`, `controlSocketAnswers`, `cuidFor`, `defaultControlSocket`, `findInQueue`, `findTurn`, `listQueue`, `markerFor`, `parseRef`, `pointerText`, `receiptOf`, `threadState`, `turnRefOf`, `turnStatus`, `validateConfig`, `versionDecision`
+* exports: `CAP_KEYS`, `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `connectDesktopRpc`, `controlSocketAnswers`, `cuidFor`, `defaultControlSocket`, `deriveKitTier`, `findInQueue`, `findTurn`, `listQueue`, `markerFor`, `parseRef`, `pointerText`, `receiptOf`, `serverVersionOf`, `threadState`, `turnRefOf`, `turnStatus`, `validateConfig`, `versionDecision`
 * imports: `a2a-codex-lib.mjs`, `a2a-ws.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-codex-desktop.test.mjs`

@@ -34,7 +34,7 @@
   "claude_conf/hooks/ticket.sh": 774,
   "lib/a2a-adapter-contract.mjs": 529,
   "lib/a2a-adapters/claude.mjs": 189,
-  "lib/a2a-adapters/codex-desktop.mjs": 645,
+  "lib/a2a-adapters/codex-desktop.mjs": 721,
   "lib/a2a-adapters/codex-session.mjs": 246,
   "lib/a2a-adapters/codex.mjs": 244,
   "lib/a2a-adapters/prompt.mjs": 157,

@@ -1,7 +1,7 @@
 # A2A: waking a Codex Desktop thread (adapter design, evidence, limits)
 
 Status: **adapter implemented and hermetically tested (`test/a2a-codex-desktop.test.mjs`). It has NOT been verified against a real Codex Desktop on any
-platform.** It is not wired into the worker yet. That waits for PR #93's contract shim (`durableSubmit`/`durableObserve`). The adapter passes PR #93's
+platform.** It is NOT registered in the harness registry (`lib/a2a-harnesses.mjs`) and the worker does not drive it: `codex-desktop` exists only as an identity `--adapter` label, so nothing runs it on a host yet. That waits for PR #93's contract shim (`durableSubmit`/`durableObserve`). The adapter passes PR #93's
 `submitWithReconcile`, `durableSubmit` (across a simulated restart) and `durableObserve` when that module is placed beside it. That check was run by hand;
 it is not in CI, because the module is not on this branch. Independent verification on Windows (Rocinante) belongs to Unibro, using
 [`kits/codex-desktop-adapter/`](kits/codex-desktop-adapter/README.md).
