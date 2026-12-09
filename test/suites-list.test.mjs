@@ -38,7 +38,7 @@ ok('every test file is listed or deliberately excluded');
 
 // 3. ci.yml and run-ci.sh run the WHOLE list through the runner with an exact invocation and carry no second copy or narrowing flag
 const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 4';
-const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 </dev/null || rc=1';
+const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 --max-flaky 2 </dev/null || rc=1';
 for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', CI_RUN, /--only|--changed|--list|--profile|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', EMU_RUN,
   /--only|--changed|--list|\|\|\s*true/]]) {
   const lines = read(file).split('\n').filter((l) => !/^\s*#/.test(l)); const src = lines.join('\n'); // comments may name the divergence test

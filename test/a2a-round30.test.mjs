@@ -231,7 +231,7 @@ await t('R30-6b: a2a-doctor reports a binding_corrupt degraded line naming the f
 });
 
 console.log('== (7) docs / CI ==');
-await t('R30-7: CHANGELOG words the dangling-symlink rule precisely; the CI suite list run this file', () => {
+await t('R30-7: CHANGELOG words the dangling-symlink rule precisely; the CI suite list runs this file', () => {
   const rd = (p) => readFileSync(join(REPO, p), 'utf-8'); const cl = rd('CHANGELOG.md');
   assert.doesNotMatch(cl, /a dangling symlink or an EACCES\/EIO\/ELOOP lookup is a corrupt binding/); assert.match(cl, /only a dangling FINAL path component/);
   assert.ok(parseList(rd('test/suites.list')).some((x) => x.path === 'test/a2a-round30.test.mjs'), 'test/suites.list (the CI and emulation list) does not run this test');

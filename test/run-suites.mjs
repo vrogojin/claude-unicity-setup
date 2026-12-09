@@ -25,7 +25,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LIST = process.env.RUN_SUITES_LIST || join(ROOT, 'test', 'suites.list'); // the override is for the runner's own test
 const TIMINGS = join(ROOT, 'test', '.suite-timings.json');
 const MAX_OUT = 4 * 1024 * 1024;
-const SCRUB = /^(A2A_|SIF_|CLAUDE_|CODEX_)/;
+const SCRUB = /^(A2A_|SIF_|CLAUDE_|CLAUDECODE$|CODEX_|SPHERE_HELPER)/;
 
 export function parseList(text) {
   const out = [];
@@ -103,17 +103,23 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
   return suites.filter((s) => picked.has(s));
 }
 
+// untracked files only count under the trees the suites cover (a stray untracked .claude/ must not force a full run)
+const RELEVANT_UNTRACKED = /^(lib|test|claude_conf|docs)\//;
+
 function changedFiles() { // null on any git error: the caller then runs everything
   const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     let base = 'origin/main'; try { git('rev-parse', '--verify', '-q', base); } catch { base = 'main'; git('rev-parse', '--verify', '-q', base); }
     return [...new Set([...git('diff', '--name-only', `${base}...HEAD`).split('\n'), ...git('diff', '--name-only', 'HEAD').split('\n'), ...git('ls-files', '--others',
-      '--exclude-standard').split('\n')].filter(Boolean))];
+      '--exclude-standard').split('\n').filter((f) => RELEVANT_UNTRACKED.test(f))].filter(Boolean))];
   } catch { return null; }
 }
 
 const readHooks = () => { const d = join(ROOT, 'claude_conf', 'hooks'); const m = new Map(); try { for (const n of readdirSync(d)) if (n.endsWith('.sh')) m.set(n, readFileSync(join(d, n),
   'utf-8')); } catch { /* none */ } return m; };
+
+// exit only after stdout and stderr have drained: a piped stream is async and process.exit() would drop captured output
+const exitAfterFlush = (c) => process.stderr.write('', () => process.stdout.write('', () => process.exit(c)));
 
 const live = new Set(); // child processes currently running, killed by GROUP on a signal
 const killGroup = (pid, sig) => { try { process.kill(-pid, sig); } catch { /* already gone */ } };
@@ -144,9 +150,13 @@ function runOne(suite, o, root, attempt, trailingSlash) {
     const child = spawn(suite.cmd, [suite.path, ...suite.args], { cwd: ROOT, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     live.add(child);
     child.stdout.on('data', (b) => out.push(b)); child.stderr.on('data', (b) => out.push(b));
-    const timer = setTimeout(() => { timedOut = true; killGroup(child.pid, 'SIGTERM'); setTimeout(() => killGroup(child.pid, 'SIGKILL'), 3000).unref(); }, o.timeout * 1000);
+    let killTimer = null; // the SIGKILL escalation: cancelled when the suite ends first (the pgid could be reused), and re-checked when it fires
+    const timer = setTimeout(() => {
+      timedOut = true; killGroup(child.pid, 'SIGTERM');
+      killTimer = setTimeout(() => { if (!finished && live.has(child)) killGroup(child.pid, 'SIGKILL'); }, 3000); killTimer.unref();
+    }, o.timeout * 1000);
     const finish = (code, signal) => {
-      if (finished) return; finished = true; clearTimeout(timer); live.delete(child); killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group
+      if (finished) return; finished = true; clearTimeout(timer); clearTimeout(killTimer); live.delete(child); killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group
       try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* closed */ } // a grandchild that left the group may hold the pipes open
       done({ code: timedOut ? 'timeout' : code, signal, secs: (Date.now() - t0) / 1000, out: out.text(), dir });
     };
@@ -200,7 +210,11 @@ async function main() {
   const stop = (sig, code) => { // kill every live suite group, then remove the temp root
     if (stopping) return; stopping = true; console.error(`\nrun-suites: ${sig}, stopping ${live.size} running suite(s)`);
     for (const c of live) killGroup(c.pid, 'SIGTERM');
-    setTimeout(() => { for (const c of live) killGroup(c.pid, 'SIGKILL'); try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } process.exit(code); }, 1500);
+    setTimeout(() => {
+      for (const c of live) killGroup(c.pid, 'SIGKILL');
+      try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
+      exitAfterFlush(code); // a piped stdout/stderr may still hold the last FAIL lines
+    }, 1500);
   };
   for (const [sig, n] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(sig, () => stop(sig, n));
 
@@ -238,6 +252,4 @@ async function main() {
 }
 
 const isMain = (() => { try { return realpathSync(process.argv[1] || '') === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
-// exit only after stdout has drained: a piped stdout is async and process.exit() would drop a failing suite's captured output
-const exitAfterFlush = (c) => process.stdout.write('', () => process.exit(c));
 if (isMain) main().then(exitAfterFlush, (e) => { console.error(e); exitAfterFlush(2); });
