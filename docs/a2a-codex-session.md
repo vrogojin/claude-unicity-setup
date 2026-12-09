@@ -60,7 +60,7 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
 * **Transport**: the socket must be a unix socket owned by the current user. The WebSocket client fails the connection on masked server frames, RSV bits,
   unknown opcodes, fragmented or >125-byte control frames, more than 4096 fragments, or a message above 16 MiB. Started detection polls the cheap
   `thread/queue/list` and reads the thread history (which can be large) only once the item has left the queue, with backoff.
-* **Unproven queue add**: a `queue/add` whose outcome is unknown (response lost, crash, or ownership lost right after the write-ahead) is never re-sent and ends `ambiguous`. After checking the Codex session (the pointer did not run), the operator clears the flag with `a2a-bridge.sh codex-clear-add --msg <id> --operator` and re-arms the message with `a2a-worker.mjs requeue <id>`.
+* **Unproven queue add**: a `queue/add` whose outcome is unknown (response lost, crash, or ownership lost right after the write-ahead) is never re-sent and ends `ambiguous`. After checking the Codex session (the pointer did not run), the operator clears the flag with `a2a-bridge.sh codex-clear-add --msg <id> --operator` and re-arms the message with `a2a-worker.mjs requeue <id>`. A lease held by another host (or under a changed hostname, e.g. macOS or containers) is refused; once you verified that no worker anywhere still works on the message, add `--force-foreign-claim` (needs `--operator`, prints a warning).
 * **Unregister** retracts this agent's still-queued pointers (best effort). A stray pointer is harmless: its read is refused.
 
 ## Caller identity (the A2A MCP server)

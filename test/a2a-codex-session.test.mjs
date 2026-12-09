@@ -820,6 +820,19 @@ await t('round4 P1-1: a cycle advance between the reply validation and publicati
   assert.equal(r.ok, false); assert.equal(r.code, 3); assert.ok(!existsSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`)), 'nothing published');
   assert.equal(og(id).gen, gen0 + 1);
 });
+await t('round5 P1: a reply paused between its second read and the publish, whose cycle is then advanced, is refused (3) and never occupies the slot: the successor reply is accepted', async () => {
+  const P = mkProject({ register: true }); const store = new BridgeStore();
+  const id = hex(1300); inboxPut(P, id); const put = P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT'); P.ib.update(id, (r) => { r.state = 'dispatched'; return r; });
+  const meta = (t) => ({ 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: t } });
+  const auth = authorizeCall({ project: P.project, meta: meta('T1'), id: id.slice(0, 20), nonce: put.rec.nonce, store }); assert.ok(auth.ok); assert.equal(readMessage(auth).ok, true);
+  const NONCE2 = 'b'.repeat(24); const og = auth.cd.get.bind(auth.cd); let n = 0;
+  auth.cd.get = (m) => { const r = og(m); if (++n === 2) auth.cd.update(m, (x) => { x.gen = (x.gen || 0) + 1; x.nonce = NONCE2; x.nonceHash = sha256(NONCE2); x.readTurnId = undefined; x.turnId = undefined; x.state = 'sending'; return x; }); return r; };   // pause right after the second read (now2): the successor cycle starts
+  const af = join(inboxRootFor(P.project), 'session-answers', `${id}.json`);
+  const r = replyMessage(auth, 'STALE ANSWER'); assert.equal(r.ok, false); assert.equal(r.code, 3, r.error); assert.ok(!existsSync(af), 'the stale answer never occupies the create-once slot');
+  const a2 = authorizeCall({ project: P.project, meta: meta('T2'), id: id.slice(0, 20), nonce: NONCE2, store }); assert.ok(a2.ok, a2.error); assert.equal(readMessage(a2).ok, true);
+  const r2 = replyMessage(a2, 'GOOD ANSWER'); assert.equal(r2.ok, true, r2.error); assert.equal(JSON.parse(readFileSync(af, 'utf-8')).text, 'GOOD ANSWER');
+});
 await t('round4 P1-2 + nit: codex-clear-add is refused while a live worker holds the lease, needs a `sending` record, and clears an inactive ambiguous one once', async () => {
   const P = mkProject({ register: true }); const id = hex(1201); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
   P.cd.update(id, (r) => { r.state = 'sending'; r.addAttempted = true; return r; });
@@ -858,6 +871,49 @@ await t('round4 nit 3: reconcile replaces children only AFTER the old ones exite
   old.retiring = Date.now() - 11000; b.reconcile(); assert.ok(sigs.includes('d:SIGKILL') && sigs.includes('w:SIGKILL'), 'stuck children are killed after the bound'); assert.deepEqual(started, []);
   old.daemon.proc = null; old.worker.proc = null; b.reconcile();
   assert.equal(b.children.get(P.selfHex).native, OTHER); assert.deepEqual(started.sort(), [`${OTHER}:daemon`, `${OTHER}:worker`]);
+});
+
+console.log('\n── round 5 ──');
+await t('round5 must-fix: registration A -> B -> A before the old children exited: the retiring children are still awaited, then replaced by fresh ones for A (supervision resumes)', async () => {
+  const P = mkProject({ register: false }); const OTHER = '01a23da9-1878-7880-b4bf-bbbbbbbbbbbb'; const sock = newSock();
+  const setReg = (tid) => new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: tid, socket: sock, registeredAt: new Date().toISOString() }; });
+  const fake = () => ({ restarts: 0, next: 0, proc: { kill: () => {} } });
+  const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); const started = []; b.ensure = (pk, c, kind) => { if (c.project === P.project) started.push(`${c.native}:${kind}`); };
+  const old = { project: P.project, native: THREAD, daemon: fake(), worker: fake() }; b.children.set(P.selfHex, old);
+  setReg(OTHER); b.reconcile(); assert.ok(old.retiring && old.daemon.disabled && old.worker.disabled);
+  setReg(THREAD); b.reconcile(); assert.deepEqual(started, [], 'old children still alive: nothing is started on the disabled ones'); assert.equal(b.children.get(P.selfHex), old);
+  old.daemon.proc = null; old.worker.proc = null; b.reconcile();
+  const c = b.children.get(P.selfHex); assert.notEqual(c, old, 'replaced'); assert.equal(c.native, THREAD); assert.ok(!c.retiring && !c.daemon.disabled && !c.worker.disabled);
+  assert.deepEqual(started.sort(), [`${THREAD}:daemon`, `${THREAD}:worker`], 'supervision resumed for the current native session');
+});
+await t('round5 nit: retiring children are SIGKILLed once the (configurable) deadline passes, not before', async () => {
+  const P = mkProject({ register: false }); const OTHER = '01a23da9-1878-7880-b4bf-bbbbbbbbbbbb';
+  new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { harness: 'codex', project: P.project, threadId: OTHER, socket: newSock(), registeredAt: new Date().toISOString() }; });
+  const sigs = []; const fake = (tag) => ({ restarts: 0, next: 0, proc: { kill: (sg = 'SIGTERM') => sigs.push(`${tag}:${sg}`) } });
+  const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); b.ensure = () => {}; b.retireKillMs = 150;
+  b.children.set(P.selfHex, { project: P.project, native: THREAD, daemon: fake('d'), worker: fake('w') });
+  b.reconcile(); b.reconcile(); assert.ok(!sigs.some((x) => x.endsWith('SIGKILL')), 'not before the deadline'); await sleep(200); b.reconcile();
+  assert.ok(sigs.includes('d:SIGKILL') && sigs.includes('w:SIGKILL'), JSON.stringify(sigs));
+});
+await t('round5 nit: the exit of a retiring child triggers a re-reconcile (and is not restarted); a non-retiring child exit does not', async () => {
+  const { EventEmitter } = await import('node:events');
+  const P = mkProject({ register: false }); const b = new Bridge({ store: new BridgeStore(), log: () => {}, supervise: false }); let rec = 0; b.reconcile = () => { rec++; };
+  const procs = []; b.spawn = () => { const p = new EventEmitter(); p.pid = 4242 + procs.length; p.kill = () => {}; procs.push(p); return p; };
+  const c = { project: P.project, native: THREAD, retiring: Date.now(), daemon: { restarts: 0, next: 0 }, worker: { restarts: 0, next: 0 } };
+  b.ensure(P.selfHex, c, 'daemon', ['sphere-daemon.mjs', 'start']); assert.equal(procs.length, 1); procs[0].emit('exit', 0); await sleep(30);
+  assert.equal(rec, 1, 'retiring exit re-runs reconcile'); assert.equal(c.daemon.restarts, 0, 'not restarted'); assert.equal(c.daemon.proc, null);
+  const c2 = { project: P.project, native: THREAD, daemon: { restarts: 0, next: 0 }, worker: { restarts: 0, next: 0 } };
+  b.ensure(P.selfHex, c2, 'worker', ['a2a-worker.mjs', 'run']); procs[1].emit('exit', 1); await sleep(30); assert.equal(rec, 1, 'ordinary exit: backoff restart, no reconcile'); assert.equal(c2.worker.restarts, 1);
+});
+await t('round5 nit: codex-clear-add refuses a claim of another host; --force-foreign-claim (with --operator) clears it, a LIVE same-host claim stays refused', async () => {
+  const P = mkProject({ register: true }); const id = hex(1310); inboxPut(P, id); P.cd.ensure({ msgId: id, threadId: THREAD, project: P.project });
+  P.cd.update(id, (r) => { r.state = 'sending'; r.addAttempted = true; return r; }); P.ib.update(id, (r) => { r.state = 'queued'; return r; }); assert.ok(P.ib.claimOwned(id, {}));
+  const r0 = await clearCodexAddAttempted(P.project, id, { forceForeignClaim: true }); assert.equal(r0.ok, false, 'a live claim on THIS host is never overridden'); assert.equal(P.cd.get(id).addAttempted, true);
+  P.ib.update(id, (r) => { r.claim.host = 'some-other-host'; return r; });
+  assert.equal((await clearCodexAddAttempted(P.project, id)).ok, false, 'default: refused'); assert.equal(P.cd.get(id).addAttempted, true);
+  const cli = (args) => spawnSync(process.execPath, [join(REPO, 'lib/a2a-bridge.mjs'), ...args], { encoding: 'utf-8', env: { ...process.env } });
+  assert.equal(cli(['codex-clear-add', '--project', P.project, '--msg', id, '--force-foreign-claim']).status, 2, 'the override needs --operator'); assert.equal(P.cd.get(id).addAttempted, true);
+  const ok = cli(['codex-clear-add', '--project', P.project, '--msg', id, '--operator', '--force-foreign-claim']); assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stderr, /WARNING/); assert.equal(P.cd.get(id).addAttempted, undefined);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
