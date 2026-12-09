@@ -83,10 +83,10 @@ console.log('== (1) Inbox.withLock never removes a lock directory recursively ==
 await t('R24-1: a file planted inside a held lock dir survives the release; the lock is still re-acquirable (ownerless steal) and the leftover is parked, not deleted', () => {
   const root = join(TMP, `lk-${++seq}`); const ib = new Inbox(root); const extra = () => join(ib.dirs.locks, 'probe.lock', 'planted');
   ib.withLock('probe', () => wf(extra(), 'KEEP'));
-  assert.ok(existsSync(extra()), 'the planted file was deleted by the lock release (recursive removal)');
-  let ran = false; ib.withLock('probe', () => { ran = true; }, { timeoutMs: 15000 }); assert.ok(ran, 'the lock could not be re-acquired');
+  // the release moves the lock aside before removing it: a directory holding a stray file is parked in a .stale grave (never deleted recursively) and the lock path is free at once
   const graves = ls(ib.dirs.locks).filter((n) => n.startsWith('probe.lock.stale.'));
-  assert.ok(graves.some((g) => existsSync(join(ib.dirs.locks, g, 'planted'))), `the leftover is parked in a .stale grave (${graves})`);
+  assert.ok(graves.some((g) => existsSync(join(ib.dirs.locks, g, 'planted'))), `the planted file was deleted by the lock release (recursive removal) or not parked (${graves})`);
+  let ran = false; ib.withLock('probe', () => { ran = true; }, { timeoutMs: 15000 }); assert.ok(ran, 'the lock could not be re-acquired');
   assert.doesNotMatch(readFileSync(join(REPO, 'lib/a2a-inbox.mjs'), 'utf-8'), /rmSync\(/, 'rmSync in a2a-inbox.mjs');
 });
 
