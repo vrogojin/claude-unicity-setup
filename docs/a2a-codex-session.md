@@ -69,6 +69,53 @@ peer DM ─▶ daemon ─▶ spool ─▶ worker ──(codex-session adapter)�
 * **Unproven queue add**: a `queue/add` whose outcome is unknown (response lost, crash, or ownership lost right after the write-ahead) is never re-sent and ends `ambiguous`. After checking the Codex session (the pointer did not run), the operator clears the flag with `a2a-bridge.sh codex-clear-add --msg <id> --operator` and re-arms the message with `a2a-worker.mjs requeue <id>`. A lease held by another host (or under a changed hostname, e.g. macOS or containers) is refused; once you verified that no worker anywhere still works on the message, add `--force-foreign-claim` (needs `--operator`, prints a warning).
 * **Unregister** retracts this agent's still-queued pointers (best effort). A stray pointer is harmless: its read is refused.
 
+## Delivery lifecycle contract
+
+This section is the contract the code is written against (`lib/a2a-codex-delivery.mjs` is its executable form; `test/a2a-codex-session.test.mjs` names a test per rule).
+A delivery is one durable record per message (`codex-deliveries/<msgId>.json`: `state`, delivery cycle `cycle`/`inc`/`gen`, `cuid`, `nonce`, `submissionId`, `addAttempted` = durable add intent, `readTurnId`).
+
+**Transport outcomes** of `thread/queue/add` (never read from exception spelling): `not_sent` (the connection was already closed: nothing left this process), `rejected` (a definite server
+error response), `accepted` (a `queuedSubmission.id` came back), `unknown` (response lost, timeout, unexpected response, crash after the write: the item may be queued, running or done).
+
+### State / evidence transition table
+
+| Event (who) | From | Evidence required | To | Rule |
+|---|---|---|---|---|
+| ensure (dispatch) | no record | none | `sending`, intent unset | **Prepared: no add can have been sent.** Only here is a re-send of the SAME pointer (same nonce, same `cuid`) allowed |
+| write-ahead (dispatch) | `sending`, intent unset | ownership + guard just checked | `sending`, intent set | **Durable add intent (outcome unknown).** Always persisted BEFORE the add can be sent; a lost response or a crash from here on never proves non-execution |
+| add -> `not_sent` | intent set | the connection was closed before the write | intent cleared | the only way back to "prepared" besides `rejected` |
+| add -> `rejected` | intent set | a server error response | intent cleared | nothing was queued: the next attempt may re-send |
+| add -> `accepted` | intent set | `queuedSubmission.id` | `queued` (+`submissionId`), intent cleared | queue accepted is NOT started |
+| add -> `unknown` | intent set | none | unchanged (`sending`, intent stays) | never re-sent, automatically or by any command; the message ends `ambiguous` (timeout) for the operator |
+| recovery lookup | `sending`/`queued` | queue first, then history | found in queue -> `queued`; found in a turn -> `started`; `sending` + intent + nowhere -> unchanged (unknown); `sending` + intent unset + nowhere -> re-send (prepared); `queued` + nowhere -> wait for evidence | a lookup that FAILS (dependency unreadable) changes nothing and is retried: unreadable is never absent |
+| start observed | `queued` / `sending` | history item with our `cuid`, an authenticated `a2a_read`, or an answer | `started` | reads and observed starts are monotonic evidence |
+| window end, deletion | `queued` | `queue/delete` returned `deleted:true` for OUR submission | `retracted` | the ONLY transition to `retracted`; under the delivery lock, unless the session read first (then `started`: read wins) |
+| window end, no deletion | `queued` | `deleted:false`, delete failed, item neither queued nor in history | unchanged (stamp `vanished_unproven`), outcome `timeout` -> `ambiguous` | may still run: never `retracted`, never re-sent |
+| authenticated read (MCP) | `queued`/`started`/`sending` | trusted `_meta` thread+turn, delivery nonce, active binding + native owner | records `readTurnId` under the delivery lock | a read after `retracted`/`closed` is refused; read vs retraction: the delivery lock decides |
+| answer published (MCP reply) | `queued`/`started`/`sending` with a read | same cycle `(inc,gen)`, nonce, owner, epoch, checked under the ANSWER lock | answer file visible | **Visible = irreversible knowledge.** Every later failure of that call (post-check, lock release, the final `answered` stamp) returns UNCERTAIN/PUBLISHED, never "retry"; nothing is deleted after visibility |
+| window close (worker) | any open state | same cycle, under the answer lock | tombstone, then `closed` | an old waiter never closes or tombstones its successor |
+| restart cycle | `closed`/`retracted` | stale answer/tombstone removed under the answer lock FIRST | next `cycle`/`gen`, new nonce/`cuid`, `sending`, intent unset | cleanup before advance: a failed cleanup leaves the old cycle untouched and is retried |
+| old cycle / owner / claim | any | completion carries an older `(inc,gen)`, claim token, binding epoch or owner | dropped (`E_FENCE`/held) | a stale completion never mutates a successor |
+| dependency unreadable | any | state directory refused (symlink/owner), corrupt record, lock timeout | no mutation | refused directory: `ready()` not ok, reason in worker-status/doctor (re-checked on every `ready()`); lock failure: retried or an explicit `timeout`/`ambiguous`, never an orphaned nonterminal record |
+
+Unknown outcomes stay inspectable (`a2a-doctor`, `a2a-worker.mjs status`, the record's `events`). **There is no command that re-arms an unknown add** (the daemon does not dedupe `clientUserMessageId`,
+so a re-arm can run the pointer twice). Operator limitation: after checking the Codex session by hand, an operator who is sure the pointer never ran may create a fresh message; there is no supported in-place rearm.
+
+### Lock order
+
+Locks are `Inbox.withLock` locks of the project's a2a state root: the **lease** lock (worker, outside the others), the **delivery** lock `cd-<msgId>` (record read-modify-write), the **answer** lock
+`answer-<hash>` (the answer file: publish, tombstone, stale cleanup). No code path holds two of them at once (publish takes the answer lock, reads the record without its lock, and stamps
+`answered` after releasing it). If that ever changes the order is lease -> delivery -> answer; the lease is never renewed while a delivery or answer lock is held (the worker's `guard({inLock})`).
+
+### Supported residual races (documented, not fixed)
+
+* Between the last guard check and the `queue/add` write there is a window of a few microseconds (no server-side fencing exists).
+* An accepted pointer that cannot be deleted (`deleted:false`) or whose deletion is unproven is not withdrawn: a stray pointer is harmless (its read is refused once the delivery is closed or the binding changed).
+* The safe-directory gate defends against static symlinks and accidents; a same-user process that swaps parents between check and use is outside the model (see `docs/a2a-identity-model.md`).
+* The wake allowlist (`peers`) is read by the worker at start: a change for an already running registration is refused by `register` (stop with `a2a-wake.sh disable`, then enable again); work queued from a peer that was removed needs that restart.
+* No automatic retention of delivery records, prompts or answers: they grow until the operator removes them.
+* The reply path promises "OK or UNCERTAIN", not end-to-end exactly-once: relay dedupe and the existing outbox keep their own contracts.
+
 ## Caller identity (the A2A MCP server)
 
 `CODEX_THREAD_ID` is forgeable by any command the model runs, so it is not trusted. Codex writes `_meta["x-codex-turn-metadata"].{thread_id,turn_id}` into
