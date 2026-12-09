@@ -80,7 +80,7 @@ const writeRecords = (root, P, n) => {
 const mkDebris = (d, names) => { mkdirSync(d, { recursive: true, mode: 0o700 }); for (const n of names) wf(join(d, n), 'debris'); };
 
 console.log('== (1) Inbox.withLock never removes a lock directory recursively ==');
-await t('R24-1: a file planted inside a held lock dir survives the release; the lock is still re-acquirable (ownerless steal) and the leftover is parked, not deleted', () => {
+await t('R24-1: a file planted inside a held lock dir survives the release; the leftover is parked in a .stale grave at the release (not deleted) and the lock is re-acquirable at once', () => {
   const root = join(TMP, `lk-${++seq}`); const ib = new Inbox(root); const extra = () => join(ib.dirs.locks, 'probe.lock', 'planted');
   ib.withLock('probe', () => wf(extra(), 'KEEP'));
   // the release moves the lock aside before removing it: a directory holding a stray file is parked in a .stale grave (never deleted recursively) and the lock path is free at once

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import * as core from '../lib/a2a-lock-core.mjs';
 import { Inbox } from '../lib/a2a-inbox.mjs';
 
-const { acquireStealGuard, releaseStealGuard, takeAside, removeStaleLock, identityOf, identityRecord, tokenOf, readOwnerFile, observeUnchanged, forgetObservation, pruneLockGraves, _setLockFaultsForTest, _setGuardTimingForTest, LOCK_GRAVE_MAX } = core;
+const { acquireStealGuard, releaseStealGuard, _setGraveCadenceForTest, takeAside, removeStaleLock, identityOf, identityRecord, tokenOf, readOwnerFile, observeUnchanged, forgetObservation, pruneLockGraves, _setLockFaultsForTest, _setGuardTimingForTest, LOCK_GRAVE_MAX } = core;
 const TMP = mkdtempSync(join(tmpdir(), 'a2alc-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0; let passed = 0; let n = 0;
 async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 8).join('\n        ')}`); } finally { _setLockFaultsForTest({}); } }
@@ -182,6 +182,36 @@ await t('removeStaleLock: removes only the very owner judged stale; the ownerles
   const other = path('lockdir'); mkdirSync(other); const id = identityOf(lstatSync(other)); assert.equal(removeStaleLock(other, { id: { ...id, ino: id.ino + 1 } }), false); assert.ok(existsSync(other));
   if (id.birth != null) { assert.equal(removeStaleLock(other, { id: { ...id, birth: id.birth + 1000 } }), false, 'same dev+ino but another birth time = a replacement (inode reuse)'); assert.ok(existsSync(other)); }
   assert.equal(removeStaleLock(other, { id }), true);
+});
+
+await t('a holder stalled between its owner create and its write (empty owner file read as ownerless, removed by a stealer) notices and retries instead of running unlocked (Inbox.withLock)', async () => {
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-q.lock'); let writes = 0; let ran = 0;
+  _setLockFaultsForTest({ write: (fd, data) => { if (++writes === 1) { rmSync(join(dir, 'owner')); rmSync(dir, { recursive: true }); } fs.writeSync(fd, data); } });   // the stealer removed our empty owner file and directory; the late write lands on the unlinked descriptor
+  ib.withLock('rec-q', () => { ran++; assert.ok(existsSync(join(dir, 'owner')) && tokenOf(readOwnerFile(join(dir, 'owner'))) !== '', 'we run only holding a real owner record'); });
+  assert.equal(ran, 1); assert.ok(writes >= 2, `the acquisition was retried (${writes} owner writes)`);
+});
+await t('the same for the steal guard: an initializer whose empty owner file was removed claims nothing', async () => {
+  const g = path('guard');
+  _setLockFaultsForTest({ write: (fd, data) => { rmSync(join(g, 'owner')); rmSync(g, { recursive: true }); fs.writeSync(fd, data); } });
+  assert.equal(acquireStealGuard(g), null); assert.ok(!existsSync(g));
+});
+await t('Inbox.withLock release when our own owner file cannot be read (EMFILE...): the identity fallback still removes the lock', async () => {
+  if (process.getuid && process.getuid() === 0) return;   // root reads everything
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-u.lock');
+  ib.withLock('rec-u', () => { chmodSync(join(dir, 'owner'), 0o000); });
+  assert.ok(!existsSync(dir), 'the lock was released, not left for the 300 s live-holder rule');
+});
+await t('graves left by releases of directories with stray files are pruned on release, at most once per cadence (no listing per release)', async () => {
+  const ib = new Inbox(path('inbox')); const old = _setGraveCadenceForTest(0);
+  try {
+    for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `x${i}.lock.stale.${5000 + i}.abcdef12`));
+    ib.withLock('rec-v', () => {});
+    assert.ok(readdirSync(ib.dirs.locks).filter((x) => /\.stale\.\d+\./.test(x)).length <= LOCK_GRAVE_MAX, 'bounded after a release');
+  } finally { _setGraveCadenceForTest(old); }
+  for (let i = 0; i < LOCK_GRAVE_MAX + 8; i++) mkdirSync(join(ib.dirs.locks, `y${i}.lock.stale.${6000 + i}.abcdef12`));
+  let listed = 0; _setLockFaultsForTest({}); const realReaddir = fs.readdirSync; fs.readdirSync = function (...a) { listed++; return realReaddir.apply(fs, a); }; syncBuiltinESMExports();
+  try { ib.withLock('rec-v', () => {}); } finally { fs.readdirSync = realReaddir; syncBuiltinESMExports(); }
+  assert.equal(listed, 0, 'a release inside the cadence does not list the locks directory');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

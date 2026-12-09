@@ -115,7 +115,7 @@ durable inbound A2A spool + lifecycle ledger.
 
 the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks can share them: process identity (boot id, pid namespace, process start time, is-the-owner-gone), the lock-directory machinery (lstat gat...
 
-* exports: `LOCK_GRAVE_MAX`, `_setGuardTimingForTest`, `_setLockFaultsForTest`, `_setLockUidForTest`, `acquireStealGuard`, `bootId`, `clearForeignLockReport`, `dropOwnerFile`, `forgetObservation`, `identityOf`, `identityRecord`, `lockKind`, `lockWatchSize`, `lockWriteIo`, `observeUnchanged`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `pruneLockGraves`, `readOwnerFile`, `releaseLockDir`, `releaseStealGuard`, `removeStaleLock`, `reportForeign`, `sameLocal`, `selfStart`, `takeAside`, `tokenOf`, `uidOf`, `unlinkNonDir`, `writeFileDurable`
+* exports: `LOCK_GRAVE_MAX`, `_setGraveCadenceForTest`, `_setGuardTimingForTest`, `_setLockFaultsForTest`, `_setLockUidForTest`, `acquireStealGuard`, `bootId`, `clearForeignLockReport`, `dropOwnerFile`, `forgetObservation`, `identityOf`, `identityRecord`, `lockKind`, `lockWatchSize`, `lockWriteIo`, `observeUnchanged`, `otherBoot`, `ownerFileIsOurs`, `pidAlive`, `pidGone`, `pidNs`, `pruneLockGraves`, `readOwnerFile`, `releaseLockDir`, `releaseStealGuard`, `removeStaleLock`, `reportForeign`, `sameLocal`, `selfStart`, `takeAside`, `tokenOf`, `uidOf`, `unlinkNonDir`, `writeFileDurable`
 * imports: (none)
 * imported by: `a2a-inbox.mjs`
 * imported by tests: `a2a-lock-core.test.mjs`
