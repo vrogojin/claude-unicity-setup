@@ -73,7 +73,7 @@ jobs:
             test/a2a-daemon-lifecycle.test.sh \
             test/team-coordination.test.sh test/windows-hooks.test.sh test/rc-emit-hardening.test.sh \
             test/onboarding-ticket.test.sh \
-            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh; do
+            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh test/a2a-probe-dm-note.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done
@@ -119,6 +119,7 @@ jobs:
           node test/a2a-round31.test.mjs
           node test/a2a-round32.test.mjs
           node test/a2a-round33.test.mjs
+          node test/a2a-doctor-headless-note.test.mjs
 
       - name: "A2A threads (hermetic - real BIP-340 crypto, core, store, service, CLI, worker)"
         run: |

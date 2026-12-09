@@ -81,7 +81,7 @@ one A2A bridge per host.
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -90,7 +90,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 
 * exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `isHarness`, `validateHarnessConfig`
 * imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
-* imported by: `a2a-worker.mjs`
+* imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-harnesses.test.mjs`
 
 ### `lib/a2a-identity.mjs`
