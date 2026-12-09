@@ -307,6 +307,7 @@ worker that answers authorized peers on its own; `bash .claude/hooks/a2a-bridge.
 interactive Claude session) lets authorized peers wake *that* session. Both keep the default-deny registry,
 never widen permissions, treat peer text as untrusted, and roll back with `a2a-wake.sh disable` /
 `a2a-bridge.sh unregister` (queued work is never deleted). Health: `node <clone>/lib/a2a-doctor.mjs --project .`.
+**Messages not waking an interactive session, or how to read them?** Nothing pushes a notice into a plain session: pull with `bash .claude/hooks/a2a.sh check`. A message wakes only when wake is enabled, the sender is authorized with `chat` and in the wake allowlist (if non-empty), and the handler is a running worker or a session registered with the bridge; a legacy `a2a dm` gets no receipt and no tracking, so use `a2a-send` for a confirmed one. `a2a.sh probe <peer>` checks an identity (silence is inconclusive). Decision tree: skill `/a2a` ("Receiving messages") and `docs/a2a-bridge.md`.
 **To upgrade an existing agent follow `docs/a2a-upgrade.md` in your unicity-setup clone — snapshot first, verify after, and read its risk register** (a project's peer registry was once overwritten by a stray file in the clone; the procedure and `setup.sh` now guard against it)
 (`git pull && ./setup.sh <project> --yes`, restart the daemon, pick one mode). Design: `docs/a2a-wake.md`, `docs/a2a-bridge.md`.
 

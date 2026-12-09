@@ -26,6 +26,8 @@ A2A_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || ec
 . "$A2A_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
 . "$A2A_HOOK_DIR/team-coord.sh"     2>/dev/null || true
 . "$A2A_HOOK_DIR/remote-coord.sh"   2>/dev/null || true
+# a2a_verify, a2a_probe and their shared helpers live in a2a-probe.sh (split out to keep this file small); verify depends on it, so a missing file is a loud error, never silent
+[ -f "$A2A_HOOK_DIR/a2a-probe.sh" ] && . "$A2A_HOOK_DIR/a2a-probe.sh" || { echo "ERROR(a2a): $A2A_HOOK_DIR/a2a-probe.sh is missing or unreadable (re-run setup.sh)" >&2; return 3 2>/dev/null || exit 3; }
 
 A2A_REGISTRY="$A2A_HOOK_DIR/agent-registry.sh"
 A2A_TICKET="$A2A_HOOK_DIR/ticket.sh"
@@ -143,97 +145,6 @@ a2a_check() {
 }
 
 # ══════════════════════════════════════════════════════════════════════════════════════
-# verify — end-to-end round-trip self-test with LOUD diagnosis (the missing check dmytro +
-# claude-test1 flagged). Step 1 = network-free crypto (sdk/node_modules). Step 2 = a LIVE
-# relay DM round-trip to self (identity + helper + relay + gift-wrap encrypt/decrypt). With
-# --peer, sends to a peer instead (their echo requires them to run `a2a check`/daemon).
-# ══════════════════════════════════════════════════════════════════════════════════════
-a2a_verify() {
-  local peer="" timeout=45
-  while [ $# -gt 0 ]; do case "$1" in
-    --peer) peer="$2"; shift 2;; --timeout) timeout="$2"; shift 2;; *) shift;; esac; done
-  local id cfg helper daemon npub relay
-  id="$(_a2a_identity)"; cfg="$(_a2a_config)"; helper="$(_a2a_helper)"; relay="$(_a2a_relay)"
-  npub="$(rc_self_npub 2>/dev/null)"
-
-  echo "── A2A round-trip self-test ──────────────────────────────────"
-  # Preflight the resolution the WHOLE stack depends on, each failure named.
-  local hard=0
-  if [ -f "$id" ] && [ -n "$npub" ]; then echo "  [ok] identity        $id ($npub)"
-  else echo "  [FAIL] identity      $id — missing or has no npub (run setup.sh)"; hard=1; fi
-  if [ -n "$helper" ] && [ -f "$helper" ]; then echo "  [ok] helper          $helper"
-  else echo "  [FAIL] helper        unresolved — set \$TEAM_SPHERE_HELPER or record transport.helper_path (setup.sh)"; hard=1; fi
-  if [ -f "$cfg" ]; then echo "  [ok] config          $cfg"
-  else echo "  [FAIL] config        $cfg — missing (run setup.sh)"; hard=1; fi
-  echo "  relay: $relay"
-  [ "$hard" = "0" ] || { echo "── RESULT: FAIL (configuration) ─────────────────────────────"; return 1; }
-
-  # Step 1 — crypto / sdk (network-free): ticket sign→verify via the stub relay.
-  if bash "$A2A_TICKET" self-test >/dev/null 2>&1; then
-    echo "  [ok] crypto/sdk      sign→verify round-trips (node_modules + schnorr + AES-GCM)"
-  else
-    # The self-test failed — do NOT assume the SDK is the cause. TEST the SDK directly and
-    # surface the real self-test error, so a filesystem/temp-dir or runtime failure is not
-    # misdiagnosed as "not resolvable" (which sends people to `npm install` for hours).
-    local _cloneroot _sterr
-    _cloneroot="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)"
-    _sterr="$(bash "$A2A_TICKET" self-test 2>&1 | tail -3)"
-    if NODE_PATH="$_cloneroot/node_modules:${NODE_PATH:-}" node -e "require.resolve('@unicitylabs/sphere-sdk')" >/dev/null 2>&1; then
-      echo "  [FAIL] crypto/sdk    self-test failed, but @unicitylabs/sphere-sdk RESOLVES — the SDK is NOT the cause."
-      echo "         Most likely a temp-dir / filesystem-permission issue (can this process write \$TMPDIR?)"
-      echo "         or a runtime error. Do NOT run npm install. Self-test output:"
-      printf '         %s\n' "$_sterr"
-      echo "── RESULT: FAIL (crypto self-test — cause is NOT the SDK) ────"; return 1
-    else
-      echo "  [FAIL] crypto/sdk    @unicitylabs/sphere-sdk does not resolve."
-      echo "         fix:  (cd \"$_cloneroot\" && npm install)"
-      echo "── RESULT: FAIL (sdk/node_modules) ──────────────────────────"; return 1
-    fi
-  fi
-
-  # Step 2 — live DM round-trip.
-  local target="${peer:-$npub}" thex nonce
-  nonce="a2a-verify-$(date +%s)-$RANDOM"
-  echo "  sending probe DM → ${peer:+peer }${peer:-self} ($target)…"
-  local _vj _vrc=0
-  _vj="$(printf '%s' "$nonce" | _a2a_run_helper send-dm "$target" --identity "$id" --relay "$relay" 2>/dev/null)" || _vrc=$?
-  if [ "$_vrc" -ne 0 ]; then
-    echo "  [FAIL] send          could not publish DM to $target: $(_tc_dm_verdict "$_vrc" "$_vj")"
-    case "$_vrc" in
-      3) echo "         → the relay answered but REFUSED the event (policy/auth/allow-list on $relay).";;
-      2) echo "         → no relay OK for the event (timeout/closed/wrong id): relay slow or access-controlled. Check network + RELAY_URL.";;
-      *) echo "         → relay unreachable ($relay) or identity/helper broken. Check network + RELAY_URL.";;
-    esac
-    echo "── RESULT: FAIL (send) ──────────────────────────────────────"; return 1
-  fi
-  echo "  [ok] send            probe accepted by the relay; waiting up to ${timeout}s for it to come back…"
-
-  if [ -n "$peer" ]; then
-    echo "  [note] --peer set: the return leg needs $peer to echo (their daemon/'a2a check' up)."
-  fi
-  local deadline; deadline=$(( $(date +%s) + timeout ))
-  local sinceTs; sinceTs=$(( $(date +%s) - 120 ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    local msgs hit
-    msgs="$(_a2a_run_helper check-messages --identity "$id" --config "$cfg" --since "$sinceTs" 2>/dev/null || echo '{"messages":[]}')"
-    hit="$(printf '%s' "$msgs" | jq -r --arg n "$nonce" '[.messages[]? | select((.body // "")|contains($n))] | length')"
-    if [ "${hit:-0}" -gt 0 ] 2>/dev/null; then
-      echo "  [ok] receive         probe returned — inbound path verified"
-      echo "── RESULT: PASS (send + receive round-trip OK via $relay) ───"; return 0
-    fi
-    sleep 5
-  done
-  echo "  [FAIL] receive       probe did NOT return within ${timeout}s"
-  if [ -n "$peer" ]; then
-    echo "         → outbound worked; the peer never echoed. Confirm $peer is live and ran 'a2a check'."
-  else
-    echo "         → outbound worked but self-delivery failed: relay may not retain/serve our gift-wrap,"
-    echo "           the relay dropped it, or the poll window missed it. Retry, or verify with --peer <npub>."
-  fi
-  echo "── RESULT: FAIL (receive) ───────────────────────────────────"; return 1
-}
-
-# ══════════════════════════════════════════════════════════════════════════════════════
 # daemon — thin passthrough to the session-lifecycle manager (start/stop/status/restart).
 # ══════════════════════════════════════════════════════════════════════════════════════
 a2a_daemon() {
@@ -346,6 +257,8 @@ a2a_dm() {
     # Say what the transport actually reported: relay acceptance (OK for the exact event id) is not the recipient's ingestion.
     sev="$(printf '%s' "$sres" | jq -r '.event_id // empty' 2>/dev/null | cut -c1-16)"; sconf="$(_tc_dm_verdict 0 "$sres")"
     echo "sent → ${to} ($(printf '%s' "$npub" | cut -c1-16)…)$( [ "$body" != "$msg" ] && echo ' (first-contact intro included)')${sev:+ event ${sev}…} [relay accepted; this command cannot confirm the recipient inbox received it]"
+    # a legacy DM is untracked (no receipt, nothing to confirm delivery): say so every time, in one loud line
+    echo "NOTE: legacy DM: no delivery receipt and no delivery tracking. Whether it wakes the recipient depends on wake being enabled there and this sender being authorized with chat and in its wake allowlist (otherwise it parks for its owner). Use a2a-send for a confirmed, tracked message (node lib/a2a-send.mjs --project <dir> --to <peer> --text-file F; skill /a2a, 'Receiving messages')"
   else
     # NOT sent as far as we can prove: 3 = the relay rejected it, 2 = submitted but the relay never confirmed (it may still hold it; a blind re-send can duplicate), other = transport failure.
     _a2a_err "$(_tc_dm_verdict "$srcode" "$sres"). $( [ "$srcode" = 2 ] && echo 'Check recipient before re-sending; ' )Try: a2a verify"; return 1
@@ -404,7 +317,8 @@ a2a.sh — one turnkey entry point for every A2A operation. All resolution is ba
 
   a2a whoami                         self npub/name, helper/identity/config/coord paths, daemon status
   a2a check [--since EPOCH|--all]    drain inbound NOW: poll+merge+route (ticket ingest + coordination queue)
-  a2a verify [--peer NPUB] [--timeout N]   end-to-end round-trip self-test, loud diagnosis
+  a2a verify [--peer NPUB] [--timeout N]   end-to-end round-trip self-test (a --peer probe must be ANSWERED by a person/model there: silence is inconclusive)
+  a2a probe <peer-name|npub|hex> [--timeout N]   ONE-command peer check: valid npub, registry, relay result, then a message the peer must answer (silence = inconclusive)
   a2a daemon {status|start|stop|restart}   session-managed message daemon
   a2a wake-allow <peer-name|64-hex> [--no-restart]   let one more authorized peer wake this agent (edits a2a-wake.json, restarts the worker)
 
@@ -440,6 +354,7 @@ _a2a_cli() {
     whoami)        a2a_whoami "$@";;
     check)         a2a_check "$@";;
     verify)        a2a_verify "$@";;
+    probe)         a2a_probe "$@";;
     daemon)        a2a_daemon "$@";;
     wake-allow)    bash "$A2A_HOOK_DIR/a2a-wake.sh" allow-peer "$@";;   # let one more authorized peer wake this agent (+ worker restart)
     identity)      bash "$A2A_HOOK_DIR/a2a-identity.sh" "$@";;   # per-session identity profiles: create|attach|fork|show|list|release|revoke|root

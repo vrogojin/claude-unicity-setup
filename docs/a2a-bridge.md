@@ -108,6 +108,81 @@ the rest wait durably queued and the sender still gets its receipt). Answers may
 * Logs hold ids, states and timings — no bodies. State dirs are 0700, files 0600.
 * Stored prompts/answers of finished deliveries are pruned after `deliveryTtlDays` (default 7): the bridge removes the message's prompt, answer/tombstone and `.closed` marker by exact name and normally drops the delivery record only when all are gone and the affected directories were fsynced (a failure keeps the record and is retried; after 10 failed passes the leftovers are moved to `session-answers/.quarantine/`). Exceptions where the record is dropped although that could not be proven: a directory fsync that keeps failing for 24 h after the first failure (reported as `abandoned`; the first-failure time is also kept in memory, so this fires even when the record itself cannot be rewritten), a canonical directory refused as unsafe (a symlink) after the retries (files left for the operator, reported `abandoned`), a leftover that cannot even be moved into the quarantine. The bridge NEVER deletes a delivery record because its project is absent or unavailable (review round 27): a project that is GONE (every ancestor of the absolute project path exists and is a directory or a resolving symlink, and only the final component fails `lstat` with ENOENT), a present project whose `.claude/agent/a2a` is positively absent (ENOENT, not a dangling symlink), or a project that is UNAVAILABLE (permission denied, I/O error, a parent with mode 000, a missing ancestor, a dangling symlink anywhere on the path, a relative or non-normalised recorded path) keeps all its records, whatever the clocks say, and nothing under the project is locked or created. Presence is checked before the record's `d-<key>` lock and checked AGAIN right after acquiring it (review round 28): a project moved or deleted while prune waited for the lock is left untouched, and the answer lock's Inbox is no-create, so prune can never recreate a vanished project tree. The records are tiny; the point is that no transient condition (an unmounted volume, a restore in progress, a clock step, frequent bridge restarts) can ever lose delivery-cycle evidence. Prune logs how many aged records it kept this way; after 7 days a2a-doctor reports them (`bridge_prune_project_unavailable`, `msgId:code:days` with code `ENOENT` / `A2A_ENOENT` for absent projects). A retired project is cleaned up EXPLICITLY by the operator with `a2a-bridge.sh prune-gone` (see Operate). Staged temporaries (`session-answers/.staging/`, `session-prompts/.staging/`) and quarantine copies (`session-answers/.quarantine/`) hold peer/answer text (0600) and are DEBRIS BY CONSTRUCTION: the worker's timer (at most once a minute, never the answer-poll path) removes an entry once it has observed it unchanged for `A2A_ANSWER_DEBRIS_TTL_MS` (default 1 h, floor 10 min) of MONOTONIC time, bounded to 500 entries read per directory per sweep (a directory stream kept open between sweeps, continuing where the last sweep stopped and wrapping only at the end of the directory) and 50 removals per directory per sweep, within a time budget; a STAGED file older than 24 h that pre-dates the worker's first sweep goes on the next sweep (never a quarantine copy: those are kept for the TTL from their arrival). Every debris directory is verified before use (a real directory - never a symlink - owned by the user, not group/world-writable, parents not symlinks): a STATICALLY planted symlink is refused and not followed; sub-directories are never removed. This is not a boundary against a session that swaps a directory WHILE the worker works on it (see "Threat model and known residuals" in `docs/a2a-identity-model.md`). The `session-answers` root holds canonical files only. Details: `docs/a2a-identity-model.md`, review rounds 21-22.
 
+## Receiving messages in an interactive session / coordinator sessions
+
+Canonical text (the `/a2a` skill carries the same decision tree and a cheat sheet). Written after a real incident: an interactive
+coordinator session whose cwd was not the A2A project did not wake on incoming messages and did not know how to read them. The cause
+there was the REGISTRATION and the wake allowlist, not the message kind (a plain DM from an authorized `chat` peer wakes when wake is on).
+
+Let `PROJ` be the project that owns the A2A identity (the directory with `.claude/agent/identity.json`), `CLONE` the unicity-setup
+clone (its `lib/`), `A2A=$PROJ/.claude/hooks/a2a.sh`. **If your session's cwd is not `PROJ`, nothing project-scoped is loaded:** the
+project's `/a2a` skill, its slash commands (`/check-messages`) and CLAUDE.md are not in context, so use the absolute commands below or `cd` to
+`PROJ`. Nothing ever pushes a notice into a plain interactive session: a message is only seen when the session reads it or is woken by the bridge.
+
+### The three situations
+
+| Situation | Who handles an inbound message | How you see it |
+|---|---|---|
+| **A. Plain interactive session, no bridge** (wake not enabled, or the wake config's harness is `claude`/`codex` and this session is NOT registered) | nobody wakes this session. A headless worker (if enabled) answers in its own separate session; this session never hears of it | **pull**: `bash $A2A check` (poll relays + route; safe, idempotent), then `node $CLONE/lib/a2a-inbox.mjs list --project $PROJ` (`<id> <state>`) and `node $CLONE/lib/a2a-inbox.mjs get <id> --project $PROJ`; with threads: `bash $PROJ/.claude/hooks/a2a-thread.sh list` / `show <tid>`. (`/check-messages` only when the session's cwd is `PROJ`) |
+| **B. Interactive session registered with the bridge** (`bash $PROJ/.claude/hooks/a2a-bridge.sh register`, run INSIDE that session) | this session | a short **pointer** arrives as a cross-session message ("A2A message ... is waiting for you") with the exact commands: `node $CLONE/lib/a2a-session.mjs read <id>` (text fenced as untrusted peer data), then `node $CLONE/lib/a2a-session.mjs reply <id> --text-file F` (or text on stdin; create-once). The worker turns the answer into the relay-confirmed reply. Re-run `register` after every restart of the session |
+| **C. Headless worker harness** (`a2a-wake.sh enable --harness claude\|codex --workspace <dir>`) | a throw-away headless turn in the workspace; the reply goes out by itself | `a2a-doctor` prints `messages are handled by headless harness <h>: an interactive session in this project is NOT woken`. Read what it did: the ledger (`a2a-inbox.mjs list/get`), `a2a-thread.sh show`. Moving the answering over to the interactive session is a **live-config change that needs the owner's decision**, see below |
+
+A coordinator that must answer itself is situation B. A coordinator that only needs to *read* is situation A with `a2a.sh check`.
+
+**Switching C to B (live config: the owner decides, and says when).** `register --replace` rewrites `a2a-wake.json` to `harness: session` and does NOT touch the running claude/codex worker (its own message says so), so two things would answer. `a2a-wake.sh enable` also installs systemd user units by default, and `disable` only stops the WORKER unit: both units stay enabled (`WantedBy=default.target`) and the daemon unit keeps running, so after `register --replace` sets `enabled: true, harness: session` the unit worker would come back at the next login/boot as a second worker beside the bridge-supervised one (claims are fenced, so double processing is not expected, but this is untested and there is no single-instance guard in the worker). Remove the units. The sequence is:
+1. `bash $PROJ/.claude/hooks/a2a-wake.sh disable` (stops the headless worker; queued work is kept), then, if units were installed (`systemctl --user list-units | grep unicity-a2a` shows `unicity-a2a-daemon-*` / `unicity-a2a-worker-*`): `bash $PROJ/.claude/hooks/a2a-wake.sh uninstall-units` (stops and removes both; the bridge supervises its own daemon and worker for a registered session);
+2. inside the interactive session: `bash $PROJ/.claude/hooks/a2a-bridge.sh register --replace [--receiver-class bypass|prompting]`. To register a session from OUTSIDE it (an operator or orchestrator), add `--pid <claude pid>`: the pid is the session's Claude Code process; find it in `~/.claude/sessions/*.json` (each file is named `<pid>.json` and holds the session's `name`, `cwd`, `sessionId` and `pid`; pick the one whose `cwd`/`name` is the target). Caveats: the bridge TRUSTS the pid you give (it only checks that the session file exists and the process is alive, same user only), so a wrong pid wakes the wrong session; verify name/cwd first and check `a2a-bridge.sh status` afterwards. Then allow the peers that should wake it (`a2a-wake.sh allow-peer <peer>`, an owner decision, see the tree below);
+3. rollback, if wanted: `bash $PROJ/.claude/hooks/a2a-bridge.sh unregister` (sets `enabled: false` and turns queued items back into manual work items; it does NOT restore the claude/codex harness), then `bash $PROJ/.claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace <dir>` (this REINSTALLS the units).
+
+### Why did it not wake? (decision tree: run these in order, stop at the first failure)
+
+Run from the RECEIVER's host unless said otherwise. A message wakes only when ALL of these hold: wake is enabled there, the daemon saw it (not only an `a2a check` poll), the sender is authorized WITH `chat` (or the capability its skill asks for) and passes the allowlist, and the registered handler (headless worker or bridge session) is running.
+
+1. **Who is the handler, and is it running?** `node $CLONE/lib/a2a-doctor.mjs --project $PROJ` (exit 0 ok / 4 degraded / 3 down; config, daemon, worker, adapter, spool, per-message last stage). A `headless_harness` line means a separate headless turn answers, not the interactive session; for situation B also `bash $PROJ/.claude/hooks/a2a-bridge.sh status` (flags `pointer_not_read`, `session_not_running`; no registered session = nobody is woken). `bash $A2A daemon status` for the relay listener.
+2. **Is the sender authorized with `chat`?** `bash $A2A peers authorized` must list the sender's pubkey (exact hex, not just a name) with `chat`. A pending/unknown sender is parked for the owner. Authorizing is a GRANT: the **owner decides** (`bash $A2A authorize <peer> <caps>`). A ticket redeem alone does not add the peer to the wake allowlist (next step).
+3. **Is the sender in the wake allowlist (if there is one)?** `peers` in `$PROJ/.claude/agent/a2a-wake.json`: an EMPTY list allows every authorized peer; if it is NON-empty it must contain the sender's 64-hex. Add with `bash $A2A wake-allow <peer-name|64-hex>` (an owner decision too: it widens who can wake a model).
+4. **Was the worker restarted after the allowlist/config change?** The worker reads `a2a-wake.json` at start. `wake-allow` restarts it unless `--no-restart`; otherwise restart the worker (or `a2a-wake.sh enable` again) and re-check with the doctor.
+5. **Right identity?** A message to a stale or wrong npub vanishes silently. `bash $A2A probe <name-or-npub>` checks locally what it can PROVE: the target decodes (bech32 checksum), the registry knows that key and agrees, the relay accepted the event, your own daemon state. Compare the printed hex with the peer's own `bash $A2A whoami` and with `bash $A2A peers`. The probe is an ordinary DM that a person or a woken model on the peer's side must choose to ANSWER, nothing replies automatically (and on a waking peer it costs one model turn): "no reply within Ns (inconclusive)" is the normal outcome for a healthy peer, not evidence of a wrong npub.
+6. **Did it arrive, and by which path?** `bash $A2A check`, then `a2a-inbox.mjs list --project $PROJ`. A message first seen by the `a2a check` poll (rather than the running daemon) has no spool record and is routed to the owner's queue, never woken. Present but not acted on: `node $CLONE/lib/a2a-inbox.mjs get <id> --project $PROJ` (state and reason), `node $CLONE/lib/a2a-worker.mjs requeue <id> --project $PROJ`.
+7. **What kind was it?** A plain text DM (`a2a.sh dm`, the legacy path) wakes under the same conditions as an `a2a.message`, but it gets NO receipt and NO delivery tracking (receipts need the envelope id that `a2a-send` adds), so the sender cannot tell it from a lost message. Use `a2a-send` for a confirmed, tracked message. Other envelope kinds (consult, team verbs, thread control) follow their own routing and do not wake a model. `a2a.sh dm` now says this after every send.
+
+### Sending a message you can prove (use `a2a-send`, not `a2a.sh dm`)
+
+```bash
+node $CLONE/lib/a2a-send.mjs --project $PROJ --to PEER --text-file F        # a2a.message with receipts (works with threads off)
+# only when "thread": {"enabled": true} (then plain sends are refused unless --legacy):
+node $CLONE/lib/a2a-send.mjs --project $PROJ --new-thread --topic T --to PEER --text-file F
+node $CLONE/lib/a2a-send.mjs --project $PROJ --thread <tid> --reply-to <mid> --text-file F
+```
+`--legacy` is only meaningful with threads enabled: it sends a plain, thread-less message instead of refusing it.
+
+### Proving delivery (never trust "sent")
+
+Each outbound stage is a different fact: `relay_accepted` is NOT "the recipient got it".
+
+* Send with `a2a-send`: it prints per recipient `relayAccepted` and `relayEventId` (the relay confirmed that exact event id: `relay_confirmed`). Anything else is not delivered as far as anyone can prove; do not blindly re-send an unconfirmed one (it may exist on the relay): check first.
+* The outbound ledger `$PROJ/.claude/agent/a2a/outbound/` and, with threads, `bash $PROJ/.claude/hooks/a2a-thread.sh show <tid>` / `pending` (undelivered pairs; `resend` re-sends identical bytes) show the stages: `relay_accepted` -> `receipt_received` (the recipient's worker durably queued it) -> `processing` (dispatched to its harness) -> `reply_received`.
+* Is a given event on the relay at all? `node <helper> relay-has <event-id>... --relay <url>` (helper path in `bash $A2A whoami`): exit 0 found / 2 none.
+
+### Reading a peer's liveness
+
+* `receipt_received` / `processing` stages for a recent `a2a-send` message = the peer's daemon and worker are up and wake on your messages. `relay_accepted` without a receipt after a minute or two = something in steps 1-5 on the peer's side (or a wrong npub).
+* `bash $A2A probe <peer>`: local identity/registry/decode checks plus a message the peer must answer; silence is inconclusive.
+* On the peer's own host: `a2a-doctor` (daemon heartbeat age, worker, last stage) and `a2a-bridge.sh status`.
+
+### Cheat sheet (one screen)
+
+```
+read now        bash $A2A check ; node $CLONE/lib/a2a-inbox.mjs list --project $PROJ ; node $CLONE/lib/a2a-inbox.mjs get <id> --project $PROJ
+registered?     node $CLONE/lib/a2a-session.mjs read <id> ; ... reply <id> --text-file F      (situation B: the pointer carries the id)
+wake THIS one   owner decision, live config:  a2a-wake.sh disable [+ uninstall-units if systemd units exist] ; (inside the session, or from outside with --pid N) a2a-bridge.sh register --replace ; undo: unregister + a2a-wake.sh enable --harness H --workspace W
+send + confirm  node $CLONE/lib/a2a-send.mjs --project $PROJ --to PEER --text-file F       (threads on: --new-thread --topic T | --thread TID --reply-to MID)
+peer check      bash $A2A probe PEER               (a message the peer must answer; silence = inconclusive)
+authorized?     bash $A2A peers authorized         allowlist (owner decision): bash $A2A wake-allow PEER   (restarts the worker)
+health          node $CLONE/lib/a2a-doctor.mjs --project $PROJ ; bash $PROJ/.claude/hooks/a2a-bridge.sh status
+proof           a2a-send relayEventId ; a2a-thread.sh show <tid> ; node <helper> relay-has <id> --relay URL
+```
+
 ## Operate
 
 ### Retiring delivery records of deleted projects: `a2a-bridge.sh prune-gone`

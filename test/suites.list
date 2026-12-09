@@ -25,6 +25,7 @@ test/rc-emit-hardening.test.sh
 test/onboarding-ticket.test.sh
 test/a2a-share-hook.test.sh
 test/a2a-dm-exit-codes.test.sh
+test/a2a-probe-dm-note.test.sh
 test/a2a-worker.test.mjs
 test/a2a-bridge.test.mjs
 test/a2a-bridge-races.test.mjs
@@ -58,6 +59,7 @@ test/a2a-round30.test.mjs
 test/a2a-round31.test.mjs
 test/a2a-round32.test.mjs
 test/a2a-round33.test.mjs
+test/a2a-doctor-headless-note.test.mjs
 test/a2a-thread-crypto.test.mjs
 test/a2a-thread-core.test.mjs
 test/a2a-thread-store.test.mjs
