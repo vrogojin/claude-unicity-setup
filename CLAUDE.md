@@ -18,7 +18,7 @@ Route per step (a feature may use Fable 5 to design, Sonnet 5 to implement, Opus
 
 ## Rules for any work on this codebase
 
-Canonical: [`docs/codebase-work-rules.md`](docs/codebase-work-rules.md). (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough.
+Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase-work-rules.md). (1) After each modification round and its passing tests: no duplication, dead code, spaghetti or large files; industry-standard formatting and file structure; fix, then re-test. (2) Then sync the map/index (`node lib/gen-codemap.mjs`, `AGENTS.md`); it must explain every module and symbol, not just name it. (3) Search and comprehend via `AGENTS.md` / `docs/CODEMAP.md` first; read raw source only when the map is not enough.
 
 ## Commands
 
