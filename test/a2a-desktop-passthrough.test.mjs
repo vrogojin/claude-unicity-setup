@@ -99,7 +99,7 @@ function mkProject(name, selfHex, peerHex, wake) {
 }
 
 // The whole loop. Claude side = claude-orchestrator (harness claude, fake model). Desktop side = the disposable identity (harness codex-desktop).
-function mkLoop({ answerTimeoutSec = 60, cThread = false } = {}) {
+function mkLoop({ answerTimeoutSec = 60, cThread = false, cd = {} } = {}) {
   writeFileSync(RELAY, '');
   const ws = join(TMP, `ws${seq + 1}`); mkdirSync(ws, { recursive: true });
   const C = mkProject('claude', CHEX, DHEX, { harness: 'claude', workspace: ws, claude: { bin: join(HERE, 'lib/fake-claude.mjs'), projectsDir: join(ws, '..', `projects${seq + 1}`) }, ...(cThread ? { thread: { enabled: true } } : {}) });
@@ -109,6 +109,7 @@ function mkLoop({ answerTimeoutSec = 60, cThread = false } = {}) {
   // the operator's enable step (the same CLI a2a-wake.sh enable --harness codex-desktop runs)
   const en = spawnSync(process.execPath, [join(LIB, 'a2a-desktop-harness.mjs'), 'enable', '--project', D.project, '--thread-id', THREAD, '--codex-bin', FAKE_CODEX, '--state-dir', stateDir, '--accepted-version', VERSION, '--answer-timeout-sec', String(answerTimeoutSec)], { encoding: 'utf-8' });
   assert.equal(en.status, 0, en.stderr);
+  if (Object.keys(cd).length) { const f = join(D.project, '.claude/agent/a2a-wake.json'); const w = JSON.parse(readFileSync(f, 'utf-8')); w.codexDesktop = { ...w.codexDesktop, ...cd }; writeFileSync(f, JSON.stringify(w)); }   // operator opt-ins
   const S = { C, D, stateDir, queue: join(D.base, 'desktop-queue.jsonl'), argv: join(D.base, 'codex-argv.jsonl'), mode: join(D.base, 'codex-mode'), cursor: 0, stub,
     claudeLog: join(C.base, 'fake-claude.log') };
   Object.assign(process.env, { TEAM_SPHERE_HELPER: join(HERE, 'lib/fake-helper.mjs'), FAKE_HELPER_LOG: RELAY, FAKE_HELPER_COUNT: join(TMP, 'relay.count'), FAKE_HELPER_FAIL_FIRST: '0',
@@ -216,8 +217,8 @@ await t('worker CRASH mid-flow (no shutdown release; after the pointer, and agai
   } finally { stopAll(S); }
 });
 
-await t('graceful worker SHUTDOWN releases an unread pointer: its read and reply are refused, the message ends ambiguous at the next start, nothing resent; a claimed one still answers', async () => {
-  const S = mkLoop(); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+await t('operator SHUTDOWN with releaseOnShutdown:true (opt-in) releases an unread pointer: its read and reply are refused, the message ends ambiguous at the next start, nothing resent; a claimed one still answers', async () => {
+  const S = mkLoop({ cd: { releaseOnShutdown: true } }); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
   try {
     S.desk.busy = true; claudeSend(S, 'CHALLENGE:stopped');
     await until(S, () => pointers(S) === 1);
@@ -247,19 +248,53 @@ await t('worker stopped by LEASE LOSS (no signal) does not release: the queued p
   } finally { stopAll(S); }
 });
 
-await t('ledger state while a pointer is queued and unread: dispatched (never finished/failed); window end without a claim -> ambiguous, never finished/failed', async () => {
-  const S = mkLoop({ answerTimeoutSec: 3 }); S.desk.busy = true; S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+await t('DEFAULT operator shutdown releases nothing (ambiguous stays held): the pointer stays readable and the next worker relays the late answer once', async () => {
+  const S = mkLoop(); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
   try {
-    claudeSend(S, 'CHALLENGE:unread'); await until(S, () => pointers(S) === 1);
-    const seen = new Set();
-    for (let i = 0; i < 12; i++) { await step(S); const [r] = dRec(S, (x) => x.verdict?.kind === 'a2a.message'); seen.add(r.state); if (r.state === 'ambiguous') break; await sleep(150); }
-    const [r0] = dRec(S, (x) => x.verdict?.kind === 'a2a.message');
-    await until(S, () => dRec(S, (x) => x.verdict?.kind === 'a2a.message' && x.state === 'ambiguous').length === 1, 20000);
-    const [r] = dRec(S, (x) => x.verdict?.kind === 'a2a.message'); seen.add(r0.state);
-    assert.ok(seen.has('dispatched'), `held dispatched while unread (saw ${[...seen]})`);
-    for (const bad of ['finished', 'failed', 'reply_queued', 'replied']) { assert.ok(!seen.has(bad), `never ${bad} while unread`); assert.ok(!r.stages[bad], `no ${bad} stage`); }
-    assert.equal(r.state, 'ambiguous'); assert.equal(pointers(S), 1, 'never resent'); assert.equal(repliesTo(S).length, 0);
+    S.desk.busy = true; const sent = claudeSend(S, 'CHALLENGE:keep'); await until(S, () => pointers(S) === 1);
+    S.dw.stop('signal');
+    assert.ok(readdirSync(S.stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce still live'); assert.ok(!readdirSync(S.stateDir).some((n) => /^cdx-[0-9a-f]{24}\.json$/.test(n) && JSON.parse(readFileSync(join(S.stateDir, n), 'utf-8')).state === 'released'));
+    S.dw = await startWorker(S.D); S.desk.busy = false;
+    await until(S, () => roundTripDone(S, sent, 'keep')); assert.equal(repliesTo(S, 'ANSWER-keep').length, 1); assert.equal(pointers(S), 1);
   } finally { stopAll(S); }
+});
+
+await t('AMBIGUOUS STAYS HELD (default): window end without a claim -> record stays dispatched (never finished/failed/ambiguous), status lists it HELD with its full id, nonce live, gate held, no release, no resend; a LATE claim is served and relayed once', async () => {
+  const S = mkLoop({ answerTimeoutSec: 2 }); S.desk.busy = true; S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+  try {
+    const sent = claudeSend(S, 'CHALLENGE:held'); await until(S, () => pointers(S) === 1);
+    const st = () => JSON.parse(spawnSync(process.execPath, [join(LIB, 'a2a-desktop-harness.mjs'), 'status', '--project', S.D.project, '--json'], { encoding: 'utf-8' }).stdout);
+    await until(S, () => st().held.length === 1, 20000);
+    const [r] = dRec(S, (x) => x.verdict?.kind === 'a2a.message');
+    assert.equal(r.state, 'dispatched'); for (const bad of ['finished', 'failed', 'ambiguous', 'reply_queued', 'replied']) assert.ok(!r.stages[bad], `no ${bad} stage while held`);
+    const h = st().held[0]; assert.equal(h.id, r.id, 'full id listed'); assert.match(h.evidence, /never|nothing is resent/i);
+    assert.ok(readdirSync(S.stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce still valid'); assert.equal(pointers(S), 1, 'never resent');
+    const b2 = claudeSend(S, 'CHALLENGE:behind'); for (let i = 0; i < 8; i++) { await step(S); await sleep(100); } assert.equal(pointers(S), 1, 'the thread gate stays held: the next message is not queued');
+    S.desk.busy = false;   // the queued pointer finally runs, long after the window
+    await until(S, () => roundTripDone(S, sent, 'held'), 30000); assert.equal(repliesTo(S, 'ANSWER-held').length, 1);
+    await until(S, () => roundTripDone(S, b2, 'behind'), 30000); assert.equal(pointers(S), 2);
+  } finally { stopAll(S); }
+});
+
+await t('held delivery: an OPERATOR release ends it as ambiguous (nonce revoked, read refused, nothing resent); releaseOnWindowEnd:true restores release at window end', async () => {
+  const S = mkLoop({ answerTimeoutSec: 2 }); S.desk.busy = true; S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+  try {
+    claudeSend(S, 'CHALLENGE:oprel'); await until(S, () => pointers(S) === 1);
+    const harness = (...a) => spawnSync(process.execPath, [join(LIB, 'a2a-desktop-harness.mjs'), ...a, '--project', S.D.project], { encoding: 'utf-8' });
+    await until(S, () => JSON.parse(harness('status', '--json').stdout).held.length === 1, 20000);
+    const id = JSON.parse(harness('status', '--json').stdout).held[0].id;
+    const rl = harness('release', '--id', id.slice(0, 12), '--yes'); assert.equal(rl.status, 0, rl.stderr);
+    await until(S, () => dRec(S, (x) => x.verdict?.kind === 'a2a.message' && x.state === 'ambiguous').length === 1, 15000);
+    assert.ok(!readdirSync(S.stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce revoked');
+    S.desk.busy = false; await until(S, () => S.desk.reads.length === 1); assert.equal(S.desk.reads[0].r.isError, true); assert.equal(pointers(S), 1); assert.equal(repliesTo(S).length, 0);
+  } finally { stopAll(S); }
+  const S2 = mkLoop({ answerTimeoutSec: 2, cd: { releaseOnWindowEnd: true } }); S2.desk.busy = true; S2.dw = await startWorker(S2.D); S2.cw = await startWorker(S2.C);
+  try {
+    claudeSend(S2, 'CHALLENGE:optin'); await until(S2, () => pointers(S2) === 1);
+    await until(S2, () => dRec(S2, (x) => x.verdict?.kind === 'a2a.message' && x.state === 'ambiguous').length === 1, 20000);
+    const recf = readdirSync(S2.stateDir).find((n) => /^cdx-[0-9a-f]{24}\.json$/.test(n)); assert.equal(JSON.parse(readFileSync(join(S2.stateDir, recf), 'utf-8')).state, 'released', 'opt-in: released at window end');
+    assert.equal(pointers(S2), 1);
+  } finally { stopAll(S2); }
 });
 
 await t('unknown queue outcome ends ambiguous: never resent (also after a restart), its pointer cannot be read, nothing is relayed', async () => {

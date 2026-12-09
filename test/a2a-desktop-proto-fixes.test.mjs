@@ -121,10 +121,10 @@ await t('tombstone write failure: the answer wait still ends as timeout (ledger 
   const r = await c.awaitAnswer({ msgId: hex('tw1'), timeoutMs: 150 }); assert.equal(r.status, 'timeout');
 });
 
-await t('harness: a window that ends with NO claim releases the delivery (nonce revoked, tombstone); a claimed one is left alone', async () => {
+await t('harness opt-in releaseOnWindowEnd: a window that ends with NO claim releases the delivery (nonce revoked, tombstone); a claimed one is left alone', async () => {
   const project = join(TMP, 'hr'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
   const stateDir = join(TMP, 'hr-state'); mkdirSync(stateDir); writeFileSync(ARGV, ''); writeFileSync(MODE, 'ok');
-  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20 }, { project, selfHex: SELF });
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20, releaseOnWindowEnd: true }, { project, selfHex: SELF });   // opt-in
   const id1 = hex('hr1'); assert.equal((await h.runTurn({ msgId: id1 })).status, 'pending');
   assert.equal((await h.awaitAnswer({ msgId: id1, timeoutMs: 150 })).status, 'timeout');
   const m1 = markerFor(SELF, id1); assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${m1}.json`), 'utf-8')).state, 'released');
@@ -136,18 +136,39 @@ await t('harness: a window that ends with NO claim releases the delivery (nonce 
   h.close();
 });
 
+await t('harness DEFAULT hold: window end with no claim -> held marker, nonce live, record accepted, wait continues; a late claim proceeds to the answer protocol; an operator release ends the wait as timeout', async () => {
+  const project = join(TMP, 'hold'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const stateDir = join(TMP, 'hold-state'); mkdirSync(stateDir); writeFileSync(MODE, 'ok');
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20 }, { project, selfHex: SELF });
+  const a = hex('hold1'); await h.runTurn({ msgId: a }); const ma = markerFor(SELF, a);
+  let done = null; h.awaitAnswer({ msgId: a, timeoutMs: 150 }).then((r) => { done = r; });
+  await sleep(400);
+  assert.equal(done, null, 'still waiting after the window'); assert.ok(existsSync(join(stateDir, `cdx-windowend-${ma}.json`)), 'held marker');
+  assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${ma}.json`), 'utf-8')).state, 'accepted'); assert.ok(readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce live');
+  assert.equal(desktopStatus(stateDir).held[0].id, a);
+  writeFileSync(join(stateDir, `cdx-receipt-${ma}.json`), JSON.stringify({ v: 1, marker: ma, threadId: THREAD, turnId: 't', mid: a })); writeFileSync(join(stateDir, `cdx-mid-${a}.json`), JSON.stringify({ v: 1, mid: a, marker: ma, at: new Date().toISOString() }));
+  for (let i = 0; i < 40 && !done; i++) await sleep(50);
+  assert.ok(done, 'a late claim moves on to the answer protocol'); assert.equal(done.status, 'timeout', 'no answer within the window after the claim');
+  const b = hex('hold2'); await h.runTurn({ msgId: b }).catch(() => {}); // busy behind? the first one is claimed now: the gate is free
+  let done2 = null; h.awaitAnswer({ msgId: b, timeoutMs: 100 }).then((r) => { done2 = r; }); await sleep(300); assert.equal(done2, null);
+  assert.equal(h.adapter.clearAccepted({ identity: SELF, delivery_ref: b }).cleared, true);
+  for (let i = 0; i < 40 && !done2; i++) await sleep(50);
+  assert.equal(done2?.status, 'timeout', 'operator release ends the held wait (ledger ambiguous)'); h.close();
+});
+
 await t('harness shutdown releases every outstanding UNCLAIMED delivery (idempotent), leaves claimed ones, and can be switched off', async () => {
   const project = join(TMP, 'sd'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
   const mkH = (extra = {}) => { const stateDir = join(TMP, `sd-state${++seq}`); mkdirSync(stateDir); writeFileSync(MODE, 'ok'); return { stateDir, h: new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], ...extra }, { project, selfHex: SELF }) }; };
   const stateOf = (sd, id) => JSON.parse(readFileSync(join(sd, `cdx-${markerFor(SELF, id)}.json`), 'utf-8')).state;
-  { const { stateDir, h } = mkH(); const a = hex('sd1'); assert.equal((await h.runTurn({ msgId: a })).status, 'pending');
+  { const { stateDir, h } = mkH(); const a = hex('sd0'); await h.runTurn({ msgId: a }); h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, a), 'accepted', 'DEFAULT: an operator shutdown releases nothing (ambiguous stays held)'); }
+  { const { stateDir, h } = mkH({ releaseOnShutdown: true }); const a = hex('sd1'); assert.equal((await h.runTurn({ msgId: a })).status, 'pending');
     h.close(); assert.equal(stateOf(stateDir, a), 'accepted', 'a close without a signal (lease lost, teardown) releases nothing');
     h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, a), 'released'); assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')));
     assert.equal(h.releaseOutstanding(), 1, 'a second release on a released record still converges (idempotent)'); assert.equal(stateOf(stateDir, a), 'released'); }
-  { const { stateDir, h } = mkH(); const b = hex('sd2'); await h.runTurn({ msgId: b }); const m = markerFor(SELF, b);
+  { const { stateDir, h } = mkH({ releaseOnShutdown: true }); const b = hex('sd2'); await h.runTurn({ msgId: b }); const m = markerFor(SELF, b);
     writeFileSync(join(stateDir, `cdx-receipt-${m}.json`), JSON.stringify({ v: 1, marker: m, threadId: THREAD, turnId: 't', mid: b })); writeFileSync(join(stateDir, `cdx-mid-${b}.json`), JSON.stringify({ v: 1, mid: b, marker: m, at: new Date().toISOString() }));
     h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, b), 'accepted', 'a claimed delivery is not released'); }
-  { const { stateDir, h } = mkH({ releaseOnShutdown: false }); const c = hex('sd3'); await h.runTurn({ msgId: c }); h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, c), 'accepted', 'opt-out keeps the pointer alive'); }
+  { const { stateDir, h } = mkH({ releaseOnShutdown: false }); const c = hex('sd3'); await h.runTurn({ msgId: c }); h.close({ reason: 'signal' }); assert.equal(stateOf(stateDir, c), 'accepted', 'explicit false keeps the pointer alive'); }
 });
 
 await t('probe jq checks: absent jq -> FAIL with the install text while every other check still runs; CRLF-unless-b jq passes via -b and the shim; a jq without -b fails', async () => {
@@ -169,6 +190,23 @@ await t('probe jq checks: absent jq -> FAIL with the install text while every ot
   r = probe(`${old}:${process.env.PATH}`);
   assert.match(r.stdout, /^FAIL jq: jq present: yes; version: jq-1\.6; emits CRLF without -b: yes; with -b: n\/a \(-b rejected: jq older than 1\.7\)\. install the official jq 1\.7 or newer/m);
   assert.match(r.stdout, /^PASS jq shim: /m, 'the shim still strips CR from an old jq');
+});
+
+await t('mcp-config writes the PROJECT-LOCAL block (DIR/.codex/config.toml, create-only, needs a .git project root, state dir pinned); --target global is a marked fallback', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const project = join(TMP, 'mcpp'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const ws = join(TMP, "desk ws o'neil"); mkdirSync(ws); const sd = join(TMP, 'mcp-state'); mkdirSync(sd);
+  const run = (...a) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'mcp-config', '--project', project, ...a], { encoding: 'utf-8' });
+  let r = run('--workspace', ws, '--state-dir', sd, '--write'); assert.notEqual(r.status, 0); assert.match(r.stderr, /no \.git/);
+  mkdirSync(join(ws, '.git'));
+  r = run('--state-dir', sd); assert.notEqual(r.status, 0); assert.match(r.stderr, /--workspace/);
+  r = run('--workspace', ws, '--state-dir', sd, '--write'); assert.equal(r.status, 0, r.stderr);
+  const f = join(ws, '.codex', 'config.toml'); const toml = readFileSync(f, 'utf-8');
+  assert.match(toml, /^\[mcp_servers\.a2a\]$/m); assert.match(toml, /default_tools_approval_mode = "approve"/); assert.ok(toml.includes(JSON.stringify(sd)), 'state dir pinned'); assert.ok(toml.includes(JSON.stringify(project)));
+  r = run('--workspace', ws, '--state-dir', sd, '--write'); assert.notEqual(r.status, 0, 'never overwrites'); assert.match(r.stderr, /already exists/);
+  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ codexDesktop: { stateDir: join(TMP, 'other-state') } }));
+  r = run('--workspace', ws, '--state-dir', sd); assert.notEqual(r.status, 0); assert.match(r.stderr, /differs from codexDesktop\.stateDir/);
+  r = run('--target', 'global'); assert.equal(r.status, 0); assert.match(r.stdout, /FALLBACK/); assert.match(r.stdout, /STOP and flag/);
 });
 
 await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {

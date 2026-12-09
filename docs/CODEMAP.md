@@ -124,7 +124,7 @@ worker-side consumer of the answer a Codex DESKTOP session wrote through `a2a_re
 
 PROTOTYPE worker harness `codex-desktop` (docs/proto-desktop-passthrough.md): wakes ONE bound Codex Desktop thread for incoming A2A messages.
 
-* exports: `DesktopHarness`, `JQ_FIX`, `PROTO_PINNED_VERSION`, `PROTO_VERSION`, `classifyReach`, `desktopStatus`, `desktopWakeConfig`, `resolveDeliveryId`, `tomlStr`, `validateDesktopHarnessConfig`
+* exports: `DesktopHarness`, `JQ_FIX`, `PROTO_PINNED_VERSION`, `PROTO_VERSION`, `classifyReach`, `desktopStatus`, `desktopWakeConfig`, `mcpBlock`, `resolveDeliveryId`, `tomlStr`, `validateDesktopHarnessConfig`
 * imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-harnesses.mjs`
 * imported by tests: `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-proto-fixes.test.mjs`
