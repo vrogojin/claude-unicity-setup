@@ -149,7 +149,7 @@ await t('explanations: text inside strings, templates, regexes and block comment
   const d = Object.fromEntries(exportDecls(src).map((e) => [e.name, e]));
   assert.deepEqual(Object.keys(d).sort(), ['real', 'real2', 'real3', 'x', 'y']);
   for (const n of ['real', 'real2', 'real3']) assert.equal(d[n].explanation, null, n);
-  assert.equal(d.x.explanation, null, 'multi-name statement: no explanation, split it'); assert.ok(d.x.shared && d.y.shared);
+  assert.equal(d.x.explanation, null, 'multi-name statement: no explanation, split it'); assert.equal(d.y.explanation, null);
 });
 await t('explanations: a statement that exports several names gets none; export lists need a per-name local explanation; same-line exports are not documented', () => {
   const src = ['/** Two constants sharing one comment. */', 'export const a = 1, b = 2;', '/** Does the local work for callers. */', 'function local() {}', '/** Holds one value. */', 'const val = 1;',
@@ -163,6 +163,25 @@ await t('explanations: a statement that exports several names gets none; export 
 await t('inventory fails closed: an export it cannot classify throws instead of being omitted; an object key or member named export is not an export', () => {
   for (const bad of ['export enum X {}', 'export interface Y {}', 'export async x;', 'export const = 1;', 'export const { a ] = o;']) assert.throws(() => exportDecls(bad), /codemap/, bad);
   assert.deepEqual(exportDecls('const o = { export: 1 }; o.export(2); x.export;').map((e) => e.name), []);
+});
+await t('lexer: postfix ++/-- before / is a division, an if/while/for header paren before / is a regex, unterminated constructs fail closed naming the file', () => {
+  const names = (src) => exportDecls(src).map((e) => e.name);
+  assert.deepEqual(names("let i = 0, t; i++ / 2, t = 'a/'; export const leak = 1;"), ['leak']);
+  assert.deepEqual(names("let i = 0; i-- / 2; const u = 'x/'; export const leak2 = 1;"), ['leak2']);
+  assert.deepEqual(names('if (x) /`/.test(y);\nexport const afterIf = 1;'), ['afterIf']);
+  assert.deepEqual(names('while (x) /"/.test(y);\nfor (;;) /\'/.test(y);\nexport const afterLoops = 1;'), ['afterLoops']);
+  assert.deepEqual(names('const r = (a) / 2; const s = a[0] / 3; export const afterDiv = 1;'), ['afterDiv']);
+  assert.deepEqual(names('const z = ++i / 2; const w = + /re"/.source; export const afterPrefix = 1;'), ['afterPrefix']);
+  for (const [bad, what] of [['export const a = 1;\nconst t = `never closed;\n', 'template literal'], ["const s = 'open\nexport const b = 1;", 'string'], ['export const c = 1;\n/* never closed', 'block comment'], ['const r = /abc\nexport const d = 1;', 'regex literal']]) {
+    assert.throws(() => exportDecls(bad, 'lib/broken.mjs'), (e) => e.message.includes('lib/broken.mjs') && e.message.includes(what), what);
+  }
+  assert.throws(() => exportDecls('export enum X {}', 'lib/x.mjs'), /lib\/x\.mjs: cannot classify export at line 1/);
+});
+await t('explanations: the comment above an export list wins over the local declaration; only top-level declarations supply local docs', () => {
+  const src = ['/** Documented at the local declaration. */', 'const x = 1;', '/** Documented at the export list instead. */', 'export { x };',
+    'function outer() {', '  /** A nested declaration must not document the export. */', '  const nested = 1; return nested;', '}', 'const nested = 2;', 'export { nested };'].join('\n');
+  const d = Object.fromEntries(exportDecls(src).map((e) => [e.name, e.explanation]));
+  assert.equal(d.x, 'Documented at the export list instead.'); assert.equal(d.nested, null);
 });
 await t('specs: table cells parse with pipes inside backticks; the real inbox row gives its own two specs; malformed rows throw; tool rows point at AGENTS.md', () => {
   const md = ['## lib/ modules (x)', '', '| File | Resp | Spec |', '|---|---|---|', '| `a.mjs` | thing | a2a-wake.md |', '| `x/{b,c}.mjs` | uses `put|stage|get` and \\| | spec.md section 2 |', '| `d.mjs` | none | |', '## next', '| `e.mjs` | y | no.md |'].join('\n');

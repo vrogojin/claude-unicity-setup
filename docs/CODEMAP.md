@@ -60,7 +60,7 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 * exports:
   * `CodexAdapter`: Worker harness adapter: drives one Codex App Server turn per message over JSON-RPC stdio, never auto-approving requests, with resumable threads.
   * `TESTED_VERSION`: Codex CLI version whose app-server JSON-RPC schema this adapter was generated and verified against.
-  * `validateConfig`: Returns refusal strings for a codex config: only the allowlisted approval policies (untrusted, on-request) and sandboxes (read-only, workspace-write) pass, so anything else (including approvals disabled or a wider sandbox) is refused and peer turns stay gated.
+  * `validateConfig`: Returns refusal strings for the two gating keys of a codex config: approvalPolicy must be untrusted or on-request and sandbox read-only or workspace-write (an allowlist, so approvals disabled or a wider sandbox are refused); other keys such as serverArgs and bin are operator configuration passed through unchecked.
 * imports: `a2a-adapters/prompt.mjs`
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-harnesses.test.mjs`
@@ -69,6 +69,7 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 
 how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 
+* spec: a2a-wake.md, a2a-threads.md
 * exports:
   * `THREAD_RULES`: The default (variant "thread") THREAD RULES text, precomputed for callers that need the standard rules.
   * `buildPrompt`: Frame an authenticated-but-untrusted peer message as fenced DATA with a sanitized trusted header, capability boundary and reply instructions for the harness.
@@ -157,7 +158,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
   * `answerMovable`: True only when an answer file is provably not live (a previous owner while binding is active, or another cycle), so a both-lock writer may move it aside.
   * `answerPublishable`: Single read-only rule deciding whether a session answer may be published, judged on one fresh delivery snapshot.
   * `answerRead`: Reads an answer file once and returns its kind plus the parsed object that decision was made on, so callers never re-read a path that could have changed.
-  * `answerStampMatches`: False when the answer's cycle (inc, gen) differs from the current delivery record, or when the writer (a.owner) or the owner it observed (a.cycle.owner) is present but no longer the record's owner evidence; absent writer fields are not themselves rejected here.
+  * `answerStampMatches`: False when there is no delivery record or the answer's cycle (inc, gen) differs from it, or when the owner the answer observed (a.cycle.owner) is set and differs from the record's owner evidence (including a record with none); the writer (a.owner) is compared only when the record has owner evidence, and absent writer fields are not themselves rejected.
   * `answerStatus`: Window status of an answer file (open, answered, tombstone, closed) as a plain string.
   * `answerStatusRead`: Decides the answer window status (closed, tombstone, answered, open) for the current cycle and returns the answer object the decision used.
   * `answerValidity`: Classifies an answer as valid, stale (other cycle), foreign (not the active owner's) or unverifiable (stamped answer without a record, or a released, revoked or corrupt binding): unverifiable answers are ignored by readers and must never be treated as removable.
@@ -273,7 +274,7 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
   * `IdentityStore`: The store of identity profiles and their bindings: create/attach/fork/list/release/revoke with epoch-fenced, durable binding.json writes.
   * `STATES`: Re-export of the only valid binding lifecycle states; any other value makes a binding invalid.
   * `_setDirSyncForTest`: Test seam: replace the directory-fsync function, returning the previous one so a test can restore it.
-  * `bindingGate`: Decides whether a long-running component may still act for its state root, failing closed on released, revoked, corrupt or foreign-session bindings and re-pinning on same-session epoch bumps.
+  * `bindingGate`: Decides whether a long-running component may still act for its state root: fails closed on released, revoked, corrupt, missing or other-identity bindings and when both the epoch and the native session changed; a different session at the same epoch passes, which relies on attach and fork always bumping the epoch.
   * `bindingOf`: Re-export of the single binding.json reader/validator (invalid on disk reads as corrupt and fails closed) so identity callers share it.
   * `bindingProblem`: Re-export of the binding validator: null for a complete binding, else a short reason it is not.
   * `identityRoot`: Directory holding all identity profiles: $A2A_IDENTITY_ROOT or ~/.unicity-a2a/identities.
@@ -338,7 +339,7 @@ the ONE outbound content-guard (sif) check every A2A sender uses.
   * `GUARD_UNAVAILABLE_REASON`: Reason code returned while the guard circuit breaker is open and screening is required, a re-armable hold rather than a quarantine.
   * `guardBreakerSec`: How long the circuit breaker stays open after a guard timeout/spawn failure (env, config or 30 s; 0 disables).
   * `guardDeadlineMs`: The node-side deadline for a guard run: never below the guard's own timeout, plus grace.
-  * `guardEnabled`: Cheaply reports whether the outbound content guard would actually run (sif enabled and the script present), letting callers skip screening entirely when it cannot.
+  * `guardEnabled`: Cheaply reports whether the outbound content guard applies: sif is enabled and (the guard is required or sif-guard.sh is present); when it is false callers may skip screening, and a required guard with a missing script still returns true so the send is blocked rather than skipped.
   * `guardOutboxRecord`: Convenience for an outbox record: allowed unless it carries text that the guard blocks.
   * `guardTimeoutMs`: The guard's own timeout (env or sif.timeout_ms, default 4000 ms).
   * `isGuardedOutbox`: True for outbox kinds whose peer-visible text must pass the content guard before sending.
@@ -456,7 +457,7 @@ pure helpers for A2A file sharing (docs/a2a-sharing.md): the streaming AEAD, the
   * `DecryptStream`: Transform that authenticates and decrypts STREAM records; any tamper, reorder or truncation fails instead of yielding partial plaintext.
   * `ENC_ALG`: Identifier of the chunked AES-256-GCM stream format recorded in a manifest enc block.
   * `EncryptStream`: Transform that encrypts a byte stream into AES-256-GCM STREAM records with a final-record flag in the AAD.
-  * `LIMITS`: docs/a2a-sharing.md "Limits". schemas/a2a-attachments.schema.json carries the same numbers (test/a2a-share-manifest.test.mjs checks they agree).
+  * `LIMITS`: The frozen size and count limits for attachment manifests, links, names and chunked encryption (docs/a2a-sharing.md "Limits"); schemas/a2a-attachments.schema.json carries the same numbers and test/a2a-share-manifest.test.mjs checks they agree.
   * `POLICIES`: The allowed per-file access policies a manifest entry may carry.
   * `SCHEMA_ID`: Schema identifier that every a2a-attachments manifest must declare.
   * `ShareError`: Error type for all sharing failures; carries a stable machine-readable `code` next to the message.
@@ -471,14 +472,14 @@ pure helpers for A2A file sharing (docs/a2a-sharing.md): the streaming AEAD, the
   * `parseDuration`: Parse a TTL such as 90s, 30m, 24h or 7d into milliseconds; any other form throws bad_ttl.
   * `parseKey`: Strictly decode a canonical base64url 256-bit key; anything else throws bad_key so malformed keys never reach the cipher.
   * `parseManifest`: Size-bound, JSON-parse and strictly validate manifest text, returning { ok, errors, value } and never throwing.
-  * `readSecretFile`: A secret from a file: refused unless the file is owner-only (a token in a world-readable file is a leak).
+  * `readSecretFile`: Reads a secret from a regular file, refusing it when group or other bits are set (a token in a world-readable file is a leak); the owner-only check is skipped on win32.
   * `redactText`: Every error or log line passes through this: known secrets and every http(s) URL query are removed.
   * `redactUrl`: A URL for output: userinfo dropped and the query replaced by a marker (presigned URLs and `query` credentials live there).
   * `sanitizeFilename`: A safe leaf name: no path parts, no control characters, no leading dot/space/hyphen, bounded, never a Windows device name.
   * `schemaText`: Read the bundled a2a-attachments JSON Schema file as text.
   * `secretsOf`: Collect the secret strings (enc key, auth token) of a manifest entry so they can be redacted from logs and errors.
   * `summarize`: Output-safe summary of a validated manifest (no key, no token; untrusted strings cleaned).
-  * `validateManifest`: -> { ok, errors, value }. `value` is the parsed object when ok. Never throws on hostile input.
+  * `validateManifest`: Validates an a2a-attachments manifest against the schema id, shape and LIMITS, returning { ok, errors (at most 20), value } where value is the manifest when ok; it never throws on hostile input.
 * imports: (none)
 * imported by: `a2a-share-backends/gdrive.mjs`, `a2a-share-backends/http.mjs`, `a2a-share-backends/index.mjs`, `a2a-share-backends/kubo.mjs`, `a2a-share-backends/local.mjs`, `a2a-share-net.mjs`, `a2a-share-xfer.mjs`, `a2a-share.mjs`
 * imported by tests: `a2a-share-backends.test.mjs`, `a2a-share-crypto.test.mjs`, `a2a-share-fetch.test.mjs`, `a2a-share-kubo-real.test.mjs`, `a2a-share-manifest.test.mjs`
@@ -573,7 +574,7 @@ wires the thread service to a real project: identity, signing key, registry adap
   * `isThreadOutbox`: True for outbox records that carry thread traffic and so need send-time authorization.
   * `lastAttemptExtra`: ledger extras for a failed send: the last attempt's exact outer event id (NOT relayEventId, which means accepted), relay and time
   * `ledgerStateOf`: Ledger state of a thread message: the delivery truth (design §5) is the inbox record reached via alias `env\|author\|mid`.
-  * `makeCanSendTo`: The registry is read UNCACHED here: a revocation must take effect on the very next send, not after a cache TTL.
+  * `makeCanSendTo`: Builds the send-time recipient check: reads the authorized-agents registry uncached (a revocation applies to the very next send, a read failure fails closed) and requires the recipient to hold the chat capability and pass the thread service's own canSendTo; the returned function gives a boolean and .check(hex) gives { ok, reason } with reason registry_unavailable or recipient_not_authorized.
   * `makeRegistry`: Builds a synchronous, never-throwing registry adapter over agent-registry.sh that serves lookups from a TTL snapshot so hostile authors cost no extra registry calls.
   * `mergeSendAttempts`: Folds a send result attempts into the outbox record bounded sendAttempts list, replacing a pre-publish in_flight entry for the same event id with its verdict.
   * `npubToHex`: Re-export of the bech32 npub decoder so thread callers resolve recipients without importing the inbox.
@@ -605,7 +606,7 @@ the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 
 * spec: a2a-threads.md sections 4-7
 * exports:
-  * `ThreadService`: The thread engine: admission gate, causal delivery, gap recovery, sync serving, receipts and outbox creation; deterministic, all time injected.
+  * `ThreadService`: The thread engine: admission gate, causal delivery, gap recovery, sync serving, receipts and outbox creation; protocol decisions use the injected clock, while cache expiry, log rate limits and heal backoff read Date.now().
   * `atomicWrite`: Durably replaces a file via an O_EXCL, unguessably named temp file, fsync, rename and directory fsync; the exclusive create protects the temp name only, parent directories are not validated here.
   * `default`: Default export alias of ThreadService for callers that import the module's default.
 * imports: `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
@@ -664,7 +665,7 @@ export and explanation extraction for lib/gen-codemap.mjs (split out to keep the
 
 * spec: AGENTS.md
 * exports:
-  * `exportDecls`: Lists every exported name of a module with its one-line explanation (null when missing) and a marker for names of multi-name statements; throws on an export it cannot classify, so nothing is silently omitted.
+  * `exportDecls`: Lists every exported name of a module with its one-line explanation (null when missing); throws, naming the file, on an export it cannot classify or on source the lexer cannot follow to the end, so nothing is silently omitted.
   * `specsFromAgents`: Reads the AGENTS.md lib/ table into a map from lib-relative file to its governing spec cell, throwing on a malformed row so a stray pipe cannot shift the column.
 * imports: `codemap-lex.mjs`
 * imported by: `gen-codemap.mjs`
@@ -676,7 +677,7 @@ a small dependency-free JavaScript lexer for the code map: masks strings, templa
 
 * spec: AGENTS.md
 * exports:
-  * `lex`: Masks strings, template text, regex literals and comments of JavaScript source (same length and lines) and returns the comments with their positions, so declarations and explanations are read only from real code and real comments.
+  * `lex`: Masks strings, template text, regex literals and comments of JavaScript source (same length and lines) and returns the comments with their positions plus which construct, if any, was left unterminated at the end, so declarations and explanations are read only from real code and real comments.
 * imports: (none)
 * imported by: `codemap-exports.mjs`
 * imported by tests: `codemap-fresh.test.mjs`
@@ -752,7 +753,7 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
   * `saveCursor`: Durably persist the poll cursor; failures are logged so polling continues.
   * `seenPruneFloor`: Computes the created_at floor below which seen ids may be pruned, covering the relay re-offer window plus clock skew so relay-eligible wraps are never dropped.
   * `stateDirFor`: Per-project state directory under /tmp/claude, keyed by a hash of the resolved project path, holding the daemon pid, heartbeat, seen set and cursor.
-  * `writeGenerational`: Writes a file atomically while keeping the previous valid generation as a hard-linked .prev, so a crash can never leave only a malformed file.
+  * `writeGenerational`: Writes a file atomically and first keeps the previous valid generation as .prev on a best-effort basis (errors are swallowed); a crash cannot leave only a malformed file because the main write itself is atomic, not because of .prev.
 * imports: `a2a-identity.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`, `poller-nip59.test.mjs`
