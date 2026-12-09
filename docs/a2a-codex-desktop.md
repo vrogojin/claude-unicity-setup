@@ -44,16 +44,16 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
   sending a second item.
 * **State records** (`lib/a2a-adapters/codex-desktop-state.mjs`, one rule for every transport). States: `intent` (written before the write), `accepted`,
   `ambiguous`, `rejected`, `retracted`. Only a missing file means "no record". An unreadable, corrupt or semantically damaged record (unknown state, missing
-  `threadId`/`updatedAt`, wrong field types) reads as `unreadable`: it holds the delivery (`submit` returns `ambiguous`, `reconcile` returns `unknown`) until an
+  `threadId`/`updatedAt`, wrong field types; only an operator-cleared `rejected` record may carry `threadId: null`) reads as `unreadable`: it holds the delivery (`submit` returns `ambiguous`, `reconcile` returns `unknown`) until an
   operator clears it (`clearAmbiguous`) or the pointer is found. A resend is allowed only after `rejected`/`retracted`, or for an `intent` (crash after the
-  write) or non-blind `ambiguous` record once `absentGraceMs` has passed AND two looks `absentConfirmMs` apart find nothing. A `blind` record (a CLI send that
+  write) or non-blind `ambiguous` record once `absentGraceMs` has passed AND two looks `absentConfirmMs` apart find nothing. Adopting a pointer found in the queue or in a turn persists `accepted` before success is reported. A `blind` record (a CLI send that
   could not be observed) is never cleared automatically, whatever transport is used later. Records are written durably (create-once temp file, rename, fsync of
   the directory through the inbox's `fsyncDir`: a real fsync failure aborts the submit).
 * **Per-thread lock** (`lib/a2a-file-lock.mjs`). Look-then-send runs under a lock file `lock-<threadId>` in `stateDir`, so adapters or processes sharing a
   `stateDir` neither queue one delivery twice nor exceed `maxQueued`. The owner record carries pid, host, boot id, pid namespace and process start time; a
   holder refreshes the lock while it runs; a same-host owner whose process is gone is taken over at once, any other owner only after `lockStaleMs` of unchanged
   observation on a monotonic clock (never from wall-clock timestamps). Stealing is serialized behind a guard and re-verified; the holder re-checks ownership
-  immediately before the write (`thread_lock_lost`, nothing sent). Waiting is bounded by `lockWaitMs`; a busy lock returns `busy` (the message stays queued).
+  immediately before every pre-send record write and again right before the write (`thread_lock_lost`, nothing sent; a suspended or silent holder fences itself, so a stale holder cannot replace a successor's record). Waiting is bounded by `lockWaitMs`; a busy lock returns `busy` (the message stays queued). Durations must be finite (<= 24 h). The shared steal guard is documented in `docs/a2a-concurrency-audit.md`.
   **bundled-cli process limits.** On a timeout or output cap only the direct child is killed (`kill()`, then a forced kill after `killGraceMs`, default 1.5 s); grandchildren the binary may start are not reached.
   **bundled-cli, ambiguous results.** A `codex queue` run that exits non-zero, times out or floods leaves the record in state `ambiguous` (the pointer may have landed). It is never
   cleared by elapsed time alone. Observable (a socket/proxy answers): `submit` first adopts a landed item; otherwise it clears the record only on a **verified absent** (grace passed

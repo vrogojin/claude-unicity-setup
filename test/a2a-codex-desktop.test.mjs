@@ -740,8 +740,7 @@ await t('FINDING 5 spawn options: every child is started with shell:false and an
 });
 
 
-// ---- review fixes for PR #95 (Astra P1/P2 + Opus must-fix/nits) ----
-await t('REVIEW lock: adapters sharing a stateDir never queue the same delivery twice', async () => {
+await t('lock: adapters sharing a stateDir never queue the same delivery twice', async () => {
   const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`);
   try {
     const mk = () => adapter(srv, { stateDir, lockWaitMs: 15000 });
@@ -750,7 +749,7 @@ await t('REVIEW lock: adapters sharing a stateDir never queue the same delivery 
     assert.ok(rs.every((r) => r.accepted === true), JSON.stringify(rs));
   } finally { await srv.stop(); }
 });
-await t('REVIEW lock: different deliveries on one thread respect maxQueued across instances', async () => {
+await t('lock: different deliveries on one thread respect maxQueued across instances', async () => {
   const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`);
   try {
     const mk = () => adapter(srv, { stateDir, lockWaitMs: 15000, maxQueued: 1 });
@@ -759,7 +758,7 @@ await t('REVIEW lock: different deliveries on one thread respect maxQueued acros
     assert.equal(rs.filter((r) => r.accepted).length, 1); assert.ok(rs.filter((r) => !r.accepted).every((r) => r.busy === true));
   } finally { await srv.stop(); }
 });
-await t('REVIEW lock: a dead owner is stolen, a live fresh owner blocks (busy, nothing sent)', async () => {
+await t('lock: a dead owner is stolen, a live fresh owner blocks (busy, nothing sent)', async () => {
   const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`); mkdirSync(stateDir, { recursive: true });
   try {
     const lock = join(stateDir, `lock-${T1}`);
@@ -771,7 +770,7 @@ await t('REVIEW lock: a dead owner is stolen, a live fresh owner blocks (busy, n
     assert.ok(existsSync(lock), 'a live lock is not stolen');
   } finally { await srv.stop(); }
 });
-await t('REVIEW getRec: an unreadable or corrupt record holds the delivery (no second send)', async () => {
+await t('getRec: an unreadable or corrupt record holds the delivery (no second send)', async () => {
   const srv = await server({ autoStart: false });
   try {
     for (const kind of ['dir', 'corrupt']) {
@@ -783,17 +782,17 @@ await t('REVIEW getRec: an unreadable or corrupt record holds the delivery (no s
     }
   } finally { await srv.stop(); }
 });
-await t('REVIEW getRec: a missing record is still "no record"', async () => {
+await t('getRec: a missing record is still "no record"', async () => {
   const a = adapter(null); assert.equal(a.getRec('0'.repeat(24)), null);
 });
-await t('REVIEW version: a prerelease server version is kept, so an exact prerelease pin is accepted', async () => {
+await t('version: a prerelease server version is kept, so an exact prerelease pin is accepted', async () => {
   const srv = await server({ autoStart: false, version: '0.174.0-alpha.17' });
   try {
     const ok = await sub(adapter(srv, { acceptedVersions: ['0.174.0-alpha.17'] }), 78); assert.equal(ok.accepted, true, JSON.stringify(ok));
     const bad = await sub(adapter(srv, { acceptedVersions: ['0.175.0'] }), 79); assert.equal(bad.accepted, false); assert.match(bad.error, /0\.174\.0-alpha\.17/);
   } finally { await srv.stop(); }
 });
-await t('REVIEW cli env: the spawned codex gets CODEX_HOME from cfg.codexHome', async () => {
+await t('cli env: the spawned codex gets CODEX_HOME from cfg.codexHome', async () => {
   const srv = await server({ autoStart: true }); const seen = []; const home = join(TMP, 'chome'); mkdirSync(home, { recursive: true });
   try {
     await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket, CODEX_HOME: join(TMP, 'other-home') }, async () => {
@@ -803,7 +802,7 @@ await t('REVIEW cli env: the spawned codex gets CODEX_HOME from cfg.codexHome', 
     assert.ok(seen.some((c) => c.args[0] === 'queue')); for (const c of seen) assert.equal(c.env.CODEX_HOME, home);
   } finally { await srv.stop(); }
 });
-await t('REVIEW socket timeout: an unknown add outcome is recorded ambiguous, not intent; never resent before verified absent', async () => {
+await t('socket timeout: an unknown add outcome is recorded ambiguous, not intent; never resent before verified absent', async () => {
   const srv = await server({ autoStart: false }); srv.holdAdd = true;
   try {
     const a = adapter(srv, { requestTimeoutMs: 300, absentGraceMs: 60000 }); const r = await sub(a, 81);
@@ -813,7 +812,7 @@ await t('REVIEW socket timeout: an unknown add outcome is recorded ambiguous, no
   } finally { await srv.stop(); }
 });
 
-await t('REVIEW kit tier: derived from observed turns and continuity, not the requested state', async () => {
+await t('kit tier: derived from observed turns and continuity, not the requested state', async () => {
   const ok = (n) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900, turnsWithMarker: 1 }));
   const rejected = Array.from({ length: 3 }, () => ({ submit: { accepted: false, busy: true } }));
   const stalled = Array.from({ length: 3 }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: null, miss: true }));
@@ -830,12 +829,11 @@ await t('REVIEW kit tier: derived from observed turns and continuity, not the re
 });
 
 
-// ---- PR #95 round 2 ----
 const recFile = (a, n) => a.recPath(markerFor(ID_A, DREF(n)));
 const OLD = new Date(Date.now() - 3600e3).toISOString();
 const seed = (a, n, rec) => writeFileSync(recFile(a, n), JSON.stringify({ threadId: T1, updatedAt: OLD, ...rec }));
 const lists = (srv) => srv.calls.filter((c) => c.method === 'thread/queue/list').length;
-await t('R2 fence: a lock taken away before the write stops the send (nothing queued)', async () => {
+await t('fence: a lock taken away before the write stops the send (nothing queued)', async () => {
   const srv = await server({ autoStart: false });
   try {
     const a = adapter(srv); const lockPath = join(a.cfg.stateDir, `lock-${T1}`);
@@ -843,7 +841,7 @@ await t('R2 fence: a lock taken away before the write stops the send (nothing qu
     assert.equal(r.accepted, false); assert.match(r.error, /thread_lock_lost/); assert.equal(adds(srv).length, 0);
   } finally { await srv.stop(); }
 });
-await t('R2 config: lockStaleMs below the floor is refused; an embedded prerelease desktopCodexVersion is accepted', async () => {
+await t('config: lockStaleMs below the floor is refused; an embedded prerelease desktopCodexVersion is accepted', async () => {
   const base = { bindings: { [ID_A]: T1 }, stateDir: join(TMP, 'x'), socket: '/x/s' };
   assert.ok(validateConfig({ ...base, lockStaleMs: 0 }, 'linux').some((e) => /lockStaleMs/.test(e)));
   assert.ok(validateConfig({ ...base, lockStaleMs: 1100, requestTimeoutMs: 500, cliTimeoutMs: 100, absentConfirmMs: 0 }, 'linux').some((e) => /lockStaleMs/.test(e)) === false);
@@ -851,14 +849,14 @@ await t('R2 config: lockStaleMs below the floor is refused; an embedded prerelea
   assert.deepEqual(validateConfig({ ...emb, desktopCodexVersion: '0.174.0-alpha.17' }, 'linux').filter((e) => /desktopCodexVersion/.test(e)), []);
   assert.ok(validateConfig({ ...emb, desktopCodexVersion: 'latest' }, 'linux').some((e) => /desktopCodexVersion/.test(e)));
 });
-await t('R2 prior: a blind ambiguous record is never cleared by the socket transport', async () => {
+await t('prior: a blind ambiguous record is never cleared by the socket transport', async () => {
   const srv = await server({ autoStart: false });
   try {
     const a = adapter(srv); seed(a, 91, { state: 'ambiguous', blind: true });
     const r = await sub(a, 91); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true); assert.match(r.error, /blind/); assert.equal(adds(srv).length, 0);
   } finally { await srv.stop(); }
 });
-await t('R2 prior: a crashed `intent` needs two looks (grace passed) before a resend; a blind intent is never resent; within grace it holds', async () => {
+await t('prior: a crashed `intent` needs two looks (grace passed) before a resend; a blind intent is never resent; within grace it holds', async () => {
   const srv = await server({ autoStart: false });
   try {
     const a = adapter(srv); seed(a, 92, { state: 'intent', cuid: cuidFor(markerFor(ID_A, DREF(92))) });
@@ -868,7 +866,7 @@ await t('R2 prior: a crashed `intent` needs two looks (grace passed) before a re
     const rg = await sub(b, 94); assert.equal(rg.ambiguous, true); assert.equal(adds(srv).length, n);
   } finally { await srv.stop(); }
 });
-await t('R2 records: unknown state or missing fields fail closed (no send, reconcile unknown)', async () => {
+await t('records: unknown state or missing fields fail closed (no send, reconcile unknown)', async () => {
   const srv = await server({ autoStart: false });
   try {
     const a = adapter(srv); let n = 95;
@@ -880,17 +878,17 @@ await t('R2 records: unknown state or missing fields fail closed (no send, recon
     assert.equal(adds(srv).length, 0);
   } finally { await srv.stop(); }
 });
-await t('R2 clearAmbiguous: an unreadable record that is a directory returns cleared:false and leaves no temp file', async () => {
+await t('clearAmbiguous: an unreadable record that is a directory returns cleared:false and leaves no temp file', async () => {
   const a = adapter(null); const p = recFile(a, 99); mkdirSync(p);
   const r = a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(99) }); assert.equal(r.cleared, false); assert.ok(r.error);
   assert.deepEqual(readdirSync(a.cfg.stateDir).filter((f) => f.includes('.tmp.')), []);
   const b = adapter(null); seed(b, 98, { state: 'ambiguous', blind: true }); assert.equal(b.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(98) }).cleared, true);
 });
-await t('R2 durability: a directory-fsync failure is an error, not swallowed', async () => {
+await t('durability: a directory-fsync failure is an error, not swallowed', async () => {
   const a = adapter(null); const e = new Error('io'); e.code = 'EIO';
   assert.throws(() => writeRec(recFile(a, 97), { state: 'intent', threadId: T1 }, { fsync: () => { throw e; } }), /io/);
 });
-await t('R2 kit tier: criteria are enforced before state wording', async () => {
+await t('kit tier: criteria are enforced before state wording', async () => {
   const mk = (n, o = {}) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900, turnsWithMarker: 1, ...o }));
   assert.match(deriveKitTier({ state: 'loaded', samples: mk(20, { receiptToTurnStartMs: 30000 }), visible: 'y' }), /^not supported: p95/);
   assert.match(deriveKitTier({ state: 'loaded', samples: mk(3, { turnsWithMarker: 'unreadable: x', unknown: false }), visible: 'y' }), /^unknown: the duplicate count/);
@@ -900,6 +898,75 @@ await t('R2 kit tier: criteria are enforced before state wording', async () => {
   assert.match(deriveKitTier({ state: 'unloaded', samples: mk(3), visible: 'y' }), /^not graded: 3\/3 pointer turn/);
   assert.match(deriveKitTier({ state: 'unloaded', samples: unl({ turnsWithMarker: undefined }) }), /^queued, not started/);
   assert.match(deriveKitTier({ state: 'loaded', samples: mk(3), visible: 'reload' }), /^queued, not started in the live window/);
+});
+
+
+// ---- ownership protocol: every record write and the send are fenced ----
+const fencedLock = async (a, n = 1) => { const lk = await a._lockThread(T1); assert.equal(lk.ok, true); return lk; };
+await t('fence: a holder that stalls after writing intent (lock taken over) never sends', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    const a = adapter(srv); const lockPath = join(a.cfg.stateDir, `lock-${T1}`); let calls = 0;
+    const r = await a.submit({ identity: ID_A, delivery_ref: DREF(100), prompt_ref: PROMPT }, { holds: () => { if (++calls === 2) rmSync(lockPath); return true; } });   // the 2nd check is the one after `intent`
+    assert.equal(calls, 2); assert.equal(r.accepted, false); assert.match(r.error, /thread_lock_lost/); assert.equal(adds(srv).length, 0);
+    assert.equal(a.getRec(markerFor(ID_A, DREF(100))).state, 'intent', 'the successor resolves the intent (grace + two looks)');
+  } finally { await srv.stop(); }
+});
+await t('fence: a stale holder cannot overwrite a successor\'s record, but a post-send outcome is still recorded', async () => {
+  const a = adapter(null); const marker = markerFor(ID_A, DREF(101)); const lk = await fencedLock(a);
+  rmSync(join(a.cfg.stateDir, `lock-${T1}`));   // taken over
+  writeFileSync(recFile(a, 101), JSON.stringify({ state: 'accepted', threadId: T1, updatedAt: new Date().toISOString(), receipt: 'cdx:successor' }));
+  assert.throws(() => a.putRec(marker, { state: 'rejected', threadId: T1 }, lk), /thread_lock_lost/);
+  assert.equal(a.getRec(marker).state, 'accepted', 'the successor\'s record survives');
+  assert.deepEqual(readdirSync(a.cfg.stateDir).filter((f) => f.includes('.tmp.')), []);
+  a.putRec(marker, { state: 'ambiguous', threadId: T1, why: 'outcome_unknown' }, lk, false);
+  assert.equal(a.getRec(marker).state, 'ambiguous');
+});
+await t('adopting an observed turn persists `accepted`: after a restart two empty observations never clear or resend it', async () => {
+  const a = adapter(null); const marker = markerFor(ID_A, DREF(102)); const cuid = cuidFor(marker);
+  seed(a, 102, { state: 'ambiguous' });
+  let reads = 0; const rpc = { request: async (m) => (m === 'thread/queue/list' ? { data: [] } : m === 'thread/read' ? { thread: { turns: ++reads >= 1 ? [{ id: 'turn-x', items: [{ type: 'userMessage', clientUserMessageId: cuid }] }] : [] } } : {}) };
+  const r = await a._resolvePrior(marker, T1, a.getRec(marker), rpc, null);
+  assert.equal(r.accepted, true); assert.match(r.native_turn_ref, /turn-x/); assert.equal(a.getRec(marker).state, 'accepted');
+  const b = new CodexDesktopAdapter({ ...a.cfg }, { platform: 'linux' });   // restart: same stateDir
+  const empty = { request: async (m) => (m === 'thread/queue/list' ? { data: [] } : { thread: { turns: [] } }) };
+  const again = await b._resolvePrior(marker, T1, b.getRec(marker), empty, null);
+  assert.equal(again.accepted, false); assert.equal(again.ambiguous, true); assert.equal(b.getRec(marker).state, 'accepted');
+});
+await t('clearAmbiguous through the kit path (no bindings) turns an unreadable record into a valid operator-cleared one', async () => {
+  const dir = join(TMP, `kit${++sockN}`); mkdirSync(dir, { recursive: true });
+  const kit = new CodexDesktopAdapter({ transport: 'bundled-cli', stateDir: dir }, { platform: 'linux' }); const marker = markerFor('kit', DREF(103));
+  writeFileSync(kit.recPath(marker), '{corrupt'); assert.equal(kit.getRec(marker).state, 'unreadable');
+  assert.deepEqual(kit.clearAmbiguous({ identity: 'kit', delivery_ref: DREF(103) }), { cleared: true });
+  const rec = kit.getRec(marker); assert.equal(rec.state, 'rejected'); assert.equal(rec.clearedBy, 'operator');
+  const srv = await server({ autoStart: false });
+  try { const a = adapter(srv, { stateDir: dir, bindings: { kit: T1 } }); const r = await a.submit({ identity: 'kit', delivery_ref: DREF(103), prompt_ref: PROMPT }); assert.equal(r.accepted, true, JSON.stringify(r)); } finally { await srv.stop(); }
+});
+await t('config: lockWaitMs / lockStaleMs must be finite and capped (no Infinity, NaN, strings, huge values)', async () => {
+  const base = { bindings: { [ID_A]: T1 }, stateDir: join(TMP, 'x'), socket: '/x/s' };
+  for (const bad of [Infinity, NaN, 'Infinity', 1e12]) {
+    assert.ok(validateConfig({ ...base, lockWaitMs: bad }, 'linux').some((e) => /lockWaitMs/.test(e)), `lockWaitMs ${bad}`);
+    assert.ok(validateConfig({ ...base, lockStaleMs: bad }, 'linux').some((e) => /lockStaleMs/.test(e)), `lockStaleMs ${bad}`);
+  }
+  assert.deepEqual(validateConfig({ ...base, lockWaitMs: 1000, lockStaleMs: 120000 }, 'linux').filter((e) => /lock/.test(e)), []);
+});
+await t('bundled-cli: when recording the outcome fails after the send, submit still returns an ambiguous result (never throws)', async () => {
+  if (process.getuid && process.getuid() === 0) return;   // root ignores directory permissions
+  const srv = await server({ autoStart: true }); const dir = join(TMP, `ro${++sockN}`);
+  try {
+    await withEnv({ FAKE_DESKTOP_STORE_SOCK: srv.socket }, async () => {
+      const a = adapter(srv, { transport: 'bundled-cli', codexBin: FAKE_CODEX2, acceptedVersions: ['0.163.0'], maxQueued: 10, stateDir: dir },
+        { spawn: (cmd, args, opts) => { if (args[0] === 'queue') chmodSync(dir, 0o500); return spawn(cmd, args, opts); } });
+      try { const r = await sub(a, 104); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true); } finally { chmodSync(dir, 0o700); }
+    });
+  } finally { await srv.stop(); }
+});
+await t('kit tier: a stalled sample is never "supported"; the "only X/n" message does not appear when every pointer started', async () => {
+  const fast = (n) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900, turnsWithMarker: 1 }));
+  assert.match(deriveKitTier({ state: 'loaded', samples: [...fast(19), { submit: { accepted: true }, stalled: 'queue_stalled: x', turnsWithMarker: undefined }], visible: 'y' }), /^not supported: 1 pointer\(s\) stalled/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: [...fast(19), { submit: { accepted: false, stalled: true } }], visible: 'y' }), /stalled/);
+  const odd = deriveKitTier({ state: 'loaded', samples: [...fast(2), { submit: { accepted: false }, receiptToTurnStartMs: 900, turnsWithMarker: 1 }], visible: 'y' });
+  assert.match(odd, /not accepted/); assert.doesNotMatch(odd, /only/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

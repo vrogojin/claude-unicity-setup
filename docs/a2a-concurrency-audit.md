@@ -49,7 +49,7 @@ containers can share a hostname and state dir), so a record from another boot, n
 | **ownerless** lock dir (holder died between `mkdir` and its owner write) | wall age >= `ownerlessMs` (2 s) AND 2 s of monotonic observation of that same incarnation (inode + mtime); the count starts the first time the process sees it and is kept across `withLock` calls, so a caller with a 250 ms timeout builds it up over repeated calls |
 | **not `sameLocal`** (another host, boot or pid namespace) | lock: wall age >= `staleMs` (30 s) AND `observeMs` (2 s) of monotonic observation; lease: wall expiry |
 
-A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal) is reclaimed (`reclaimGuard`) once its AGE is at least 30 s AND this process has
+The guard code lives once, in `lib/a2a-lock-core.mjs` (`acquireStealGuard` / `releaseStealGuard`), and is used by `Inbox.withLock` and by the async `lib/a2a-file-lock.mjs`. A guard is a directory holding an `owner` record with the acquirer's own random token and process identity; release removes it only if the token is still the releaser's, and a guard whose recorded same-host owner process is gone is reclaimed at once (identity and owner token re-checked as part of the rename). A stuck steal guard (`<lock>.steal`, a stealer that died mid-steal, or one without an owner record) is reclaimed (`reclaimGuard`) once its AGE is at least 30 s AND this process has
 observed that same guard incarnation unchanged for 5 s of monotonic time. AGE is the larger of its wall age (clamped at 0: an mtime in the future counts as
 "now", so clock skew or a backward step never extends the block) and this process's monotonic observation of it, which is kept across `withLock` calls (a
 sequence of short-timeout callers builds it up); so a dead stealer's guard blocks for at most 30 s of observation by one process. A guard owned by another
@@ -86,3 +86,14 @@ claim (`outboxStale` / `claimTtlMs`, `lib/a2a-thread-runtime.mjs`) follows the s
 * `upsert-pending` never changes an authorized/denied entry (decision inside the jq filter under the registry lock).
 
 Reproduction scripts for the demonstrated findings were run from throw-away directories and are not kept in the repository; the regression tests listed above encode the cases.
+
+## Async file lock (`lib/a2a-file-lock.mjs`, Codex Desktop per-thread look-then-send)
+
+`Inbox.withLock` is synchronous; a section that awaits uses the file lock. Same rules (owner token + process identity, no wall-clock evidence, serialized steal re-verified under the shared guard) plus a FENCE, because a holder can be suspended after it passed a check:
+
+* the holder heartbeats the lock's mtime; a heartbeat that fails, finds the lock gone or not ours, or fires `staleMs` or more after the previous one marks the lock lost for good (`assertHeld()` throws, `held()` is false);
+* a stealer re-checks, under the guard, that the lock is the very incarnation it judged stale (same token, inode and mtime: a heartbeat since the verdict means alive), renames it aside and requires the grave to hold the judged token, else restores it with `link()` (never over a path);
+* the adapter re-verifies ownership immediately before every pre-send record write (after the temp file is durable, before the rename) and again right before the send, in the same tick the frame leaves; a post-send outcome is still recorded (strict=false) because losing evidence is worse;
+* durations are finite and capped (`waitMs`, `staleMs` <= 24 h); every wait yields to the event loop.
+
+Residual: a process suspended between the last `held()` and the instruction that puts the frame on the socket is not preventable in user space; the window is one synchronous tick, and the successor still needs the lock stale for `lockStaleMs` plus the intent grace period and two looks before it may resend. Operator actions (`clearAmbiguous`, `retract`) take no lock. Tests: `test/a2a-file-lock.test.mjs` (real child processes: concurrent steals including a dead stealer's guard, a SIGSTOPped holder), `test/a2a-codex-desktop.test.mjs`.
