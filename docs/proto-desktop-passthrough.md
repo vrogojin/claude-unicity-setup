@@ -1,0 +1,354 @@
+# PROTOTYPE: Claude -> Codex Desktop -> Claude A2A pass-through
+
+Status: **prototype, hermetically tested, never run against a real Codex Desktop, never run on native Windows.** Branch `proto/codex-desktop-passthrough` =
+PR #104 at `4c43f9a` (`feat/a2a-desktop-claim-receipt`, round-2 review fixes) + PR #112 at `807c4fb` (`feat/a2a-desktop-answer-consumer`; its import of
+`claimReceipt` is re-pointed to `a2a-desktop-state.mjs`, where #104 moved it) + the prototype wiring below. The proper track (PRs #87, #95, #104,
+#112, under review) replaces it; this branch is built so that switching is a checkout update, not a re-pairing (see "Swap to the proper stack").
+
+Goal: the claude-orchestrator session sends an A2A message to a DISPOSABLE Unicity identity whose wake harness is a Codex Desktop thread; the Desktop thread
+is woken by a queued pointer, reads the message through the a2a MCP server, answers once, and the answer travels back to the SAME Claude session as the
+normal relay-confirmed `a2a.reply`, which wakes it.
+
+Path: relay -> daemon -> `classify-inbound.sh` (sole authorization decider) -> ledger `queued` -> worker (harness `codex-desktop`) -> Desktop adapter
+`bundled-cli` + `observe:"receipt"`: `codex queue --thread <bound uuid> --message <pointer with nonce>` (blind queue add, no observer) -> Desktop runs
+the pointer as a turn -> model calls MCP `a2a_read {id, nonce}` (caller = `_meta["x-codex-turn-metadata"]` thread+turn, written by Codex) -> claim receipt
++ body (UNTRUSTED framing) -> model calls `a2a_reply {id, nonce, text}` -> create-once answer file -> `DesktopAnswerConsumer` -> worker `markConsumed` ->
+outbox -> relay-confirmed reply -> the orchestrator's bridge wakes its session.
+
+Owner refinements (2026-12-09): prove Claude -> Desktop -> the SAME Claude session, plus a short loop (6 sequential round trips and 2 messages sent while
+Desktop is busy, fixed synthetic text). Both ends are NEW disposable identities with a NEW grant only between them. Inherited open findings are accepted
+as-is, except anything that allows a double send, a body served to the wrong turn, or an unauthenticated reply (fixed, see "Corners cut").
+
+## Gap list
+
+What was missing between the combined #104 + #112 branch and a Desktop session that wakes and answers, and the decision per gap.
+
+| # | Gap | Decision | Notes / risk |
+|---|---|---|---|
+| G1 | `codex-desktop` is not in `lib/a2a-harnesses.mjs`; the worker cannot construct it (the #112 tests compose adapter + consumer by hand) | **built** | `lib/a2a-desktop-harness.mjs` (`DesktopHarness` = adapter `submit` + consumer `awaitAnswer`/`reconcile`), one registry entry, config key `codexDesktop` |
+| G2 | `loadWakeConfig` drops unknown sections: `codexDesktop` never reaches the harness | **built** | one-key touch point in `lib/a2a-worker.mjs` |
+| G3 | Result mapping adapter -> worker statuses | **built** | accepted = `pending` (answer awaited), busy = `busy` (rewind + retry, nothing sent), ambiguous / released = `crashed` (ledger `ambiguous`, never resent), definite refusal = `failed` before start (the adapter record says nothing was sent), claim lost = `held` |
+| G4 | Recovery: the consumer's `reconcile` is always `pending`, so a crash between `dispatched` and the submit waits a whole window | **built** | no adapter record at all (written BEFORE the CLI runs) = verified absent = re-dispatch; anything else falls through to the consumer |
+| G5 | MCP tool surface for Desktop | **already present** (#104 `lib/a2a-mcp.mjs` + `A2A_DESKTOP_STATE_DIR`) | the separate PR #88 server is not used |
+| G6 | Installing the MCP server into Desktop's config | **cut corner** | `mcp-config` prints the block; the operator backs up `config.toml` and pastes it (runbook step 3) |
+| G7 | Enable path | **built** | `a2a-wake.sh enable --harness codex-desktop` -> `a2a-desktop-harness.mjs enable` (validates, writes `a2a-wake.json` atomically, keeps the first backup); `--peers`/`--workspace` are refused for this harness |
+| G8 | Config validation | **built** | adapter `validateConfig` + prototype rules: `bundled-cli`, `receipt`, exactly one binding keyed by this agent's 64-hex pubkey |
+| G9 | Doctor line | **built** | `desktop:` line; `codex_desktop_pointer_unclaimed` (> 5 min), `codex_desktop_ambiguous` (ambiguous, corrupt, or a submit stuck > 10 min; an in-flight submit is NOT a warning), full ids |
+| G10 | Bridge wiring | **deferred** | not needed: plain worker harness, run in the foreground on the VM |
+| G11 | Delivery of config to the Windows VM | **cut corner** | runbook steps; `setup.sh` gained `SETUP_SKIP_GROUP=1` / `SETUP_SKIP_SERENA=1` for an isolated install |
+| G12 | Cross-process per-thread submit lock (PR #95) | **deferred** | exactly ONE worker per state dir (the worker's session lease enforces one per project) |
+| G13 | Operator release of a stuck pointer | **built** | `release` / `clear-ambiguous --id <full id or unique prefix>`; `status` lists full ids |
+| G14 | Threads on the Desktop side | **deferred** | Desktop replies are plain `a2a.reply`; an incoming thread message is still served (envelope validated, parents checked) |
+| G15 | Inherited findings that could double-send, serve a body to the wrong turn, or accept an unauthenticated reply | **fixed (most in #104 `4c43f9a`, the rest here) + direct tests** | see "Corners cut"; `test/a2a-desktop-proto-fixes.test.mjs` |
+| G22 | `a2a_read` framing: #104 serves the worker's own prompt from `session-prompts/<id>.txt` when it exists (degraded framing otherwise) | **built** | the harness stages the worker's prompt (registry label, capabilities, thread context, MCP `replyHow`) there, 0600, BEFORE the pointer is queued |
+| G16 | Version gate for the VM build (bundled codex-cli `0.174.0-alpha.17`, Desktop 26.1201.5006.0) | **built** | `PROTO_PINNED_VERSION = '0.174.0-alpha.17'` is the default `acceptedVersions`; exact string (`-alpha.18`, `0.174.0`, `0.174.1-alpha.17`, `0.163.0` refused; tested) |
+| G17 | Transport probe that sends nothing to a real thread | **built** | `a2a-desktop-harness.mjs probe --codex-bin <exe> [--reach]` (runbook step 1) |
+| G18 | Node v26 on the VM (v26.13.0) | **checked on Linux** | no removed/deprecated API in `lib/`; the desktop + worker suites pass under v22.23.4 and v26.13.0 (linux-x64, on PATH for the hooks too). Not run on Windows |
+| G19 | Native Windows paths (`C:\...`) | **fixed** | the worker's workspace check required a leading `/`, so the generated config could not start the worker on Windows; now `isAbsPath` is platform-aware (win32: drive or UNC; POSIX unchanged), with tests using an injected platform |
+| G20 | CRLF checkouts on Windows (`core.autocrlf=true`) | **fixed** | `.gitattributes` forces LF for `*.sh *.mjs *.js *.json *.toml *.service setup.sh`; runbook clones with `-c core.autocrlf=false`; `probe` fails on CRLF in `claude_conf/hooks/*.sh` or `setup.sh` |
+| G21 | Rollback on Git Bash | **fixed** | `stop_worker` no longer treats a failed MSYS `kill -0` as "stopped": on MINGW/MSYS/Cygwin it asks `tasklist` and refuses (`cannot verify`) unless the pid is shown gone; tested |
+
+### If the adapter's transport cannot reach Desktop's app server on the VM
+
+The prototype route does **not** use `codex app-server proxy` (the route that failed on UNIBRO-WIN with os error 10050). In receipt mode the adapter never opens
+an observer connection: its only external call is the bundled CLI, `codex.exe queue --thread <uuid> --message <pointer>`, and the CLI finds Desktop's app
+server by its own means. If that call cannot reach it:
+
+* **The CLI cannot start** (bad path, Store package not executable, a `.cmd` shim): `cli_spawn_failed`, nothing sent, retried `maxDispatchAttempts` times, then `failed`.
+* **The CLI starts but exits non-zero**: the adapter cannot tell "refused" from "queued then crashed", so the delivery is `ambiguous` and never resent. Every
+  message would end `ambiguous`: safe but useless. This is why runbook step 1 probes first.
+* **The CLI exits 0 but queued into a server that does not own the thread** (for example an embedded fallback): no claim arrives; the pointer is `unclaimed`,
+  the window ends, the delivery is released. Visible in `status` / doctor; nothing resent.
+
+Fallback routes, cheapest first (none built; each needs its own canary):
+
+| Route | What it is | Cost | Risk |
+|---|---|---|---|
+| R1 `codex queue` (current) | bundled CLI, its own route to Desktop's server | built | unverified on UNIBRO-WIN (proven only on Rocinante); the step 1 probe answers it |
+| R2 `codex queue --remote <addr>` | the CLI talks to an explicit app-server WebSocket address | small (one argv pair + config key), only if the bundled CLI lists `--remote` (the probe reports it) | needs a listener that owns the thread; Desktop's loopback listeners are unidentified and connecting to them is rejected by design (docs/a2a-codex-desktop.md); WebSocket on TCP is "experimental and unsupported" upstream |
+| R3 another socket/pipe route | dial the AF_UNIX control socket from Node, or a named pipe | medium | Node on Windows treats a path as a named pipe, not AF_UNIX; 10050 points at the AF_UNIX path itself; no Desktop named pipe is known; not recommended |
+| R4 `embedded` transport (exists, OFF) | a private `codex app-server --listen stdio://` on Desktop's CODEX_HOME | config only | upstream `codex queue` forbids it while a daemon answers; a second writer on the thread; Desktop may never run an item another server wrote |
+| R5 no wake, polling | a loop prompt that calls `a2a_read` | none | not a wake; out of scope |
+
+### Windows: what remains unverified
+
+Nothing below has run on native Windows; CI runs Ubuntu and macOS (plus a bash 3.2 emulation), and `test/windows-hooks.test.sh` is an emulation.
+
+* The daemon -> `on-dm.sh` -> `classify-inbound.sh` -> `jq` intake under Git Bash with native `node.exe` and `jq.exe` (the probe's `bash`, `jq`, `bash+jq` lines check the basics).
+* **State dir split.** Node resolves `stateDirFor()` to `/tmp/claude/<key>`, which on Windows means `C:\tmp\claude\<key>` with a key hashed from `c:\...`;
+  the bash hooks use Git Bash's `/tmp` with a key hashed from `/c/...`. The durable ledger (`<project>/.claude/agent/a2a/`) is shared, so wake works, but the
+  daemon's pid/heartbeat/seen files and the hooks' state files live in different directories, and `a2a-wake.sh disable` writes rolled-back work items to
+  the Node directory, where `/process-agent-requests` (bash) does not look. The ledger still marks those records `review` (visible in the doctor).
+* Create-once files use hard links (NTFS supports them); directory fsync is skipped on Windows.
+* `spawn('codex.exe', ['queue', '--thread', uuid, '--message', <multi-line text with quotes>])` without a shell (Node quotes arguments for CreateProcess).
+* Desktop spawning `node.exe lib/a2a-mcp.mjs` from `config.toml`, passing `_meta["x-codex-turn-metadata"]` and honouring `default_tools_approval_mode`
+  (that key was used by the codex-session pilot on CLI 0.163.0, spike S6; unverified on Desktop 0.174).
+* `tasklist` PID checks from Git Bash; Node v26 on Windows.
+
+## What the end-to-end hermetic tests prove
+
+`node test/a2a-desktop-passthrough.test.mjs` and `node test/a2a-desktop-proto-fixes.test.mjs` (both in both CI lists). Real in the e2e test: `a2a-send` on the
+Claude side, intake on both ends (`a2a-inbox.mjs put` + `on-dm.sh` -> `classify-inbound.sh`), two real Workers (Claude side harness `claude` with
+`test/lib/fake-claude.mjs` standing in for the interactive session; Desktop side harness `codex-desktop` built by the registry from the config `enable`
+wrote), the stdio MCP server process `lib/a2a-mcp.mjs` with `A2A_DESKTOP_STATE_DIR`. Fake: one shared transport log (`test/lib/fake-helper.mjs`, the
+"relay"), a `codex` binary (queue appends to the thread queue; it knows only the bound thread; `app-server proxy` fails with 10050), and a Desktop "model"
+that runs each queued pointer as one turn: `a2a_read` with Codex turn metadata, then `a2a_reply`.
+
+| Test | Asserts |
+|---|---|
+| one round trip | one `codex queue` call / one pointer -> one claim receipt (turn-1) -> body with UNTRUSTED framing -> answer relayed exactly once (outbox `sent` with a relay event id, ledger `replied`) -> it reaches the SAME Claude agent (outbound ledger `relay_accepted`, `reply_received`, `reply_read_by_harness`; its harness turn saw the answer); extra pump rounds change nothing |
+| short loop | 2 messages while Desktop is busy: ONE pointer queued (per-thread serial gate), the second waits; both answered afterwards; then 6 sequential round trips; 8 answers, each once, in order, 8 pointers |
+| worker restart mid-flow | restart after the pointer and again after the claim: no second pointer; the later answer relayed once |
+| ledger state while unread | a queued, unread pointer keeps the record `dispatched` (never `finished`/`failed`/`replied`); the window end without a claim gives `ambiguous`, never resent (the #104 canary precondition) |
+| unknown outcome | `codex queue` queues then exits non-zero: ledger `ambiguous`, never resent (also after a restart), the stray pointer's read is refused, nothing relayed |
+| forged turn | another thread id or no Codex metadata: no body, reply refused; another turn of the bound thread cannot answer |
+| Claude thread messages | `a2a-send --new-thread`, then `--thread <tid> --reply-to <mid>`: both round trip through the Desktop identity |
+| probe + pin | pinned prerelease passes exactly, neighbour builds fail; `--reach` never targets the bound thread and queues nothing |
+| proto fixes (separate file) | corrupt current record -> ambiguous with zero CLI calls and reconcile `unknown`; invalid-shaped foreign record -> busy; revoked nonce -> "no such message" for read/reply/ack and the codex-session authorizer is never consulted; interrupted release (both orders) finished by a re-run and a released marker refused by `a2a_read`; replaced nonce revoked; held parent pending, claimed parent delivered, unreadable dir pending; tombstone write failure -> timeout; window timeout without a claim releases the delivery, a claimed one is left alone; win32/POSIX workspace check with an injected platform; TOML strings, id prefixes, status buckets, reach classification |
+
+Not proven hermetically: anything about a real Desktop or native Windows (see the list above). The live canary exists for exactly these.
+
+## Windows operator runbook (Unibro, UNIBRO-WIN). NOT executed by the author.
+
+Two ends, both NEW and DISPOSABLE: **proto-claude** (a new identity profile owned by the claude-orchestrator session) and **proto-desktop** (a new project and
+identity on the VM). The only grant created is `chat` between these two. Every place the procedure touches shared state is listed in "Effects and how to
+undo them" below; read it before step 1b. Use a NEW Desktop thread created for this test, never a working thread.
+
+Conventions: Git Bash on the VM, everything under `$HOME/a2a-proto` (= `%USERPROFILE%\a2a-proto`, which only your user can read by default; do not use
+`C:\a2a-proto`, whose inherited ACL gives Authenticated Users modify rights). `REVIEWED_SHA` is the commit the coordinator hands you; never check out the
+moving branch. Every step says what success looks like; on anything else STOP, keep the output, and report it (nothing below needs a retry loop).
+
+### 0. Prerequisites (VM)
+
+* Codex Desktop 26.1201.5006.0 signed in; the absolute path of its bundled `codex.exe` (the one whose `--version` printed `0.174.0-alpha.17`). It must be the
+  real `.exe`, not a `.cmd` shim. Git for Windows 2.56 (Git Bash), Node v26.13.0, `jq` on the Git Bash PATH (`winget install --id jqlang.jq -e`).
+
+### 1. VM: TRANSPORT-ONLY probe (sends nothing to any real thread; no identity, no config, no daemon)
+
+```bash
+REVIEWED_SHA=<sha from the coordinator>
+CODEX='C:\Path\To\codex.exe'
+[ ! -e "$HOME/a2a-proto" ] || { echo "STOP: $HOME/a2a-proto already exists (this procedure needs NEW directories)"; }
+mkdir -p "$HOME/a2a-proto" && cd "$HOME/a2a-proto"
+git clone -c core.autocrlf=false https://github.com/vrogojin/claude-unicity-setup.git clone
+cd clone && git -c advice.detachedHead=false checkout --detach "$REVIEWED_SHA" && git rev-parse HEAD && npm install
+node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX"           # A: local checks only
+node lib/a2a-desktop-harness.mjs probe --codex-bin "$CODEX" --reach   # B: also queues to a fresh RANDOM thread id
+```
+Paste back `git rev-parse HEAD` and the full output of A and B. Reading it (one `PASS|FAIL|INFO <check>` line each, then `PROBE RESULT: PASS|FAIL|INCONCLUSIVE`):
+* `node`, `checkout` (modules import, entry points syntax-check), `line endings` (no CRLF in hooks/`setup.sh`), `deps`, `bash`, `jq` (LF output), `bash+jq`
+  (jq output compares equal inside bash, which the intake hooks rely on): the checkout can run here.
+* `codex --version`: PASS only for exactly `0.174.0-alpha.17`. `codex queue --help`: the `queue --thread --message` form exists (it also notes `--remote`, fallback R2).
+* `reach` (B only, attempted only if the two checks above passed): **PASS** only when the CLI rejected the random id with a message that names that uuid as an
+  unknown thread (it reached an app server that knows threads). **FAIL**: it could not reach any server, or it ACCEPTED an item for the random id (stop and
+  report: the item targets no real thread). **INFO** (result `INCONCLUSIVE`): anything else; paste it back.
+
+Continue only with `PROBE RESULT: PASS` from B.
+
+### 1b. Orchestrator host: create the disposable Claude end and an invite ticket
+
+Run inside the claude-orchestrator Claude Code session (the profile is bound to, and wakes, THIS session):
+```bash
+OUT="$(bash .claude/hooks/a2a.sh identity create --name proto-claude --register)" || echo "STOP: identity create was refused"
+echo "$OUT" | jq '{id, id8, npub, state_root, state, register}'
+jq -e '.register.exit == 0' <<<"$OUT" >/dev/null || echo "STOP: bridge registration failed (see .register.error)"
+PROTO_ID="$(jq -r .id <<<"$OUT")"; PROFILE="$(jq -r .state_root <<<"$OUT")"; PROTO_CLAUDE_HEX="$(jq -r '.public_key[2:]' "$PROFILE/.claude/agent/identity.json")"
+RELAY="$(jq -r '.group.relays[0] // .relays[0] // empty' "$PROFILE/.claude/agent/config.json")"; NETWORK="$(jq -r '.network // "testnet"' "$PROFILE/.claude/agent/config.json")"
+echo "proto-claude $PROTO_CLAUDE_HEX relay $RELAY network $NETWORK"
+bash .claude/hooks/a2a-bridge.sh status                                # proto-claude listed, its daemon alive
+CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/ticket.sh" issue --name proto-desktop --caps chat --grant-back chat --ttl 30m
+```
+* If `identity create` is refused because this session already owns a profile: **STOP**. Never release, revoke or reuse that profile; start a fresh
+  Claude Code session for the orchestrator end, or report. Do not fall back to `identity show` (it would return the EXISTING profile).
+* Hand the VM operator, over a private channel: the `ut2_...` ticket (a bearer secret, valid 30 min, single use), `PROTO_CLAUDE_HEX`, `RELAY`, `NETWORK`.
+
+### 2. VM: a new disposable project, its identity, and the ticket redemption
+
+```bash
+P="$HOME/a2a-proto/desktop-proj"; S="$HOME/a2a-proto/desktop-state"
+[ ! -e "$P" ] && [ ! -e "$S" ] || echo "STOP: $P or $S already exists"
+mkdir -p "$P" && git -C "$P" init -q
+cd "$HOME/a2a-proto/clone"
+SETUP_AGENT_NAMETAG=proto-desktop SETUP_RELAY_URL="<RELAY>" SETUP_NETWORK="<NETWORK>" SETUP_SKIP_GROUP=1 SETUP_SKIP_SERENA=1 SETUP_DEPS=none \
+  ./setup.sh "$P" --yes > "$HOME/a2a-proto/setup.log" 2>&1; echo "setup exit $?"
+```
+`setup.log` contains the new identity's **mnemonic**: never share it or paste it anywhere; report only the exit code and the lines you are asked for. Success =
+`setup exit 0` and `$P/.claude/agent/identity.json` exists. Then redeem the ticket WITHOUT putting it in argv or shell history:
+```bash
+( umask 077; printf 'paste the ticket, then Enter: ' >&2; IFS= read -rs T; printf '%s' "$T" > "$HOME/a2a-proto/ticket.txt"; unset T ); echo
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/ticket.sh" redeem --ticket-file "$HOME/a2a-proto/ticket.txt" --yes; echo "redeem exit $?"
+rm -f "$HOME/a2a-proto/ticket.txt"
+DESKTOP_HEX="$(jq -r '.public_key[2:]' "$P/.claude/agent/identity.json")"; echo "proto-desktop $DESKTOP_HEX"
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a.sh" peers          # exactly ONE authorized peer: PROTO_CLAUDE_HEX, caps chat
+```
+Success = `MUTUAL AUTH complete`, `redeem exit 0`, and `peers` shows only `PROTO_CLAUDE_HEX` with `chat`. Send `DESKTOP_HEX` to the orchestrator, which checks
+`CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a.sh" peers` shows `DESKTOP_HEX` authorized with `chat`. The nametag `proto-desktop` is only a
+label: every send below uses the verified hex.
+* **Redeem failed:** STOP. The project now has an identity but no grant (partially onboarded). Inspect `peers` on both ends and the redeem output. Retry only
+  by asking the orchestrator for a NEW ticket and repeating the redeem block; never re-run `setup.sh` with `FORCE_NEW_IDENTITY`. A stale half-grant on the
+  orchestrator side is removed there with `CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a.sh" deny <hex>` only if the owner agrees.
+
+### 3. VM: find the thread id, enable the harness, register the MCP server
+
+Thread id: create a new Desktop thread for this test and send it one message containing a unique word (for example `a2a-proto-marker-$RANDOM`; note the word).
+Desktop writes the thread's rollout file under its CODEX_HOME (default `%USERPROFILE%\.codex`); the file name ends with the thread uuid:
+```bash
+WORD=<the unique word>
+F="$(grep -rl "$WORD" "${CODEX_HOME:-$HOME/.codex}/sessions" 2>/dev/null | tail -1)"; echo "$F"
+TID="$(basename "$F" .jsonl | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')"; echo "thread $TID"
+```
+If nothing is found, Desktop stores rollouts elsewhere: search `%LOCALAPPDATA%\Packages\*Codex*` the same way, or STOP and report. Then:
+```bash
+mkdir "$S"; S_WIN="$(cygpath -w "$S")"
+bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-desktop --thread-id "$TID" --codex-bin "$CODEX" --state-dir "$S_WIN" --no-services; echo "enable exit $?"
+jq '{harness, enabled, codexDesktop}' "$P/.claude/agent/a2a-wake.json"
+node lib/a2a-desktop-harness.mjs probe --project "$P" --reach        # config line must be PASS now
+```
+`enable --no-services` ends by running the doctor, which exits **3 (down)** here because the daemon and worker are not running yet: a nonzero exit at this point
+does NOT mean nothing changed; the `jq` line shows the written config (`acceptedVersions` defaults to the pin; add `--accepted-version <exact>` only for
+another build; `--answer-timeout-sec 1800` widens the 600 s answer window).
+
+MCP server (this edits Desktop's SHARED config, read by every thread; do it while Desktop has no running turn):
+```bash
+C="${CODEX_HOME:-$HOME/.codex}/config.toml"
+[ -f "$C" ] && cp -p "$C" "$HOME/a2a-proto/config.toml.before" || echo "(no config.toml yet: restoring = deleting the file)"
+grep -n '^\[mcp_servers\.a2a\]' "$C" 2>/dev/null && echo "an [mcp_servers.a2a] block exists: use --server-name a2a_proto below"
+node lib/a2a-desktop-harness.mjs mcp-config --project "$P"          # or: ... mcp-config --project "$P" --server-name a2a_proto
+```
+Append the printed block to `config.toml` (never replace an existing block), save, restart Desktop.
+
+### 4. VM: start the daemon and the worker (two Git Bash windows, foreground)
+
+```bash
+cd "$HOME/a2a-proto/clone"; P="$HOME/a2a-proto/desktop-proj"
+node lib/sphere-daemon.mjs start --project "$P" --live          # window 1
+node lib/a2a-worker.mjs run --project "$P"                      # window 2: exactly ONE worker for this state dir
+node lib/a2a-doctor.mjs --project "$P"                          # window 3: adapter ready, harness codex-desktop, "desktop:" line, exit 0
+```
+If the worker exits immediately, paste its output (config errors are printed one per line) and STOP.
+
+### 5. Arm check (no A2A message yet)
+
+In the test thread type: `Call the a2a MCP tool a2a_read with {"id":"00000000000000000000","nonce":"x"} and tell me exactly what it returned.`
+Success: the tool runs **without an approval prompt** and returns `no such message for this session`. Tool missing = the config block or restart is wrong
+(STOP). An approval prompt = `default_tools_approval_mode` is not honoured by this Desktop build: note it in the report, approve the a2a server's tools
+permanently in Desktop's prompt if it offers that, otherwise STOP (each pointer would wait for a human).
+
+### 6. Pickup-only canary (one message)
+
+Orchestrator session:
+```bash
+node <clone>/lib/a2a-send.mjs --project "$PROFILE" --to "$DESKTOP_HEX" --text 'CANARY-1: read this and reply with exactly PONG-1'
+```
+VM, reading the result:
+```bash
+node lib/a2a-desktop-harness.mjs status --project "$P"          # success: "claimed 1"; ids are printed in full
+ls "$S"                                                         # cdx-<marker>.json, cdx-receipt-<marker>.json = THE pickup proof
+cat "$S"/cdx-receipt-*.json                                     # threadId == TID, turnId set (no secrets in it)
+node lib/a2a-inbox.mjs list --project "$P"                      # the message: dispatched -> replied (or ambiguous after the window)
+```
+* **Pickup success**: a receipt whose `threadId` is `TID` and whose `turnId` is set. It proves the blind `codex queue` woke the loaded thread, the model
+  called `a2a_read`, and Desktop passed the trusted turn metadata.
+* **Queued, not picked up**: `unclaimed` (doctor `codex_desktop_pointer_unclaimed`): Desktop closed, thread not loaded, approval pending, tools missing. Look
+  at the thread. Nothing is resent; when the answer window (600 s) ends the delivery is released automatically and the message is `ambiguous`.
+* **Queue call failed**: worker log retries / `FAILED` with `cli_spawn_failed` or `codex_version_..._not_accepted`.
+* **Unknown outcome**: ledger `ambiguous` at once (doctor `codex_desktop_ambiguous` lists the full id): `codex queue` exited non-zero. Check the thread; never
+  resent; `node lib/a2a-desktop-harness.mjs clear-ambiguous --project "$P" --id <id or prefix> --yes` only after checking.
+* **Read refused** ("no such message for this session"): `A2A_DESKTOP_STATE_DIR` in `config.toml` differs from `codexDesktop.stateDir` (it must be the exact
+  string `mcp-config` printed), or Desktop sends no `_meta` turn metadata (then the prototype cannot work on this build: STOP and report).
+
+### 7. Full loop and short loop
+
+* **Full loop**: after the pickup, the model's `a2a_reply` relays `PONG-1` to proto-claude and the bridge wakes the orchestrator session with it. Evidence:
+  VM `a2a-inbox.mjs list` shows `replied`; the orchestrator's `$PROFILE/.claude/agent/a2a/outbound/` record shows `reply_received`, and the session saw it.
+* **Short loop**: send `CANARY-2` .. `CANARY-7` one after another, each after the previous reply arrived (6 sequential round trips). Then type a long
+  request into the thread (a human turn) and, while it runs, send `BUSY-1` and `BUSY-2`: only one pointer is queued until the first is read; both are answered
+  afterwards, in order. Keep that human turn well under the answer window (600 s by default): if it outlasts the window, BUSY-1 is released and ends
+  `ambiguous` (never resent) and only BUSY-2 is answered.
+* Totals counting CANARY-1: **9 messages, 9 replies, each exactly once; `status` shows `claimed 9`**.
+
+### 8. Rollback to manual and cleanup
+
+```bash
+# 1) window 2: Ctrl-C the worker. 2) prove it has exited (Git Bash cannot always see native Windows pids):
+WPID="$(jq -r .pid "$P/.claude/agent/a2a/worker-status.json")"; tasklist //FI "PID eq $WPID"     # must say: No tasks are running ...
+# 3) then the one rollback command:
+bash "$P/.claude/hooks/a2a-wake.sh" disable
+```
+What `disable` does: sets `enabled:false` (new DMs take the manual path), stops a worker it can verify, and converts still-`queued` records into manual work
+items (`review` in the ledger). It does NOT touch `dispatched`/`started`/`ambiguous` records, does not retract anything from the Desktop queue (a stale
+pointer is refused on read), and does not stop the daemon. On Git Bash it refuses ("cannot verify") while `tasklist` still shows the worker pid.
+Then: Ctrl-C the daemon (window 1); restore Desktop's config (`cp -p "$HOME/a2a-proto/config.toml.before" "$C"`, or remove only the block you appended if
+there was no file before) and restart Desktop; in the orchestrator session `bash .claude/hooks/a2a-bridge.sh unregister` (if still registered) and
+`bash .claude/hooks/a2a.sh identity revoke --id "$PROTO_ID"`. The VM directory `$HOME/a2a-proto` can then be deleted.
+
+### Effects and how to undo them
+
+| Where | Effect | Undo |
+|---|---|---|
+| VM `$HOME/a2a-proto` | clone, new project, new identity (mnemonic in `setup.log`), state dir | delete the directory after step 8 |
+| VM Desktop `config.toml` (shared by all threads) | one appended `[mcp_servers.a2a]` (or `a2a_proto`) block; Desktop restarted | restore `config.toml.before`; restart Desktop |
+| VM network | the new identity's nametag `proto-desktop` (and its keys) are published/used on the relay; the relay self-test of setup sends a DM to itself | none needed (disposable identity) |
+| VM shared Claude memory | setup Phase 9 writes a memory record under `~/.claude/projects/<slug-of-the-new-project>/memory/` | delete that slug directory |
+| VM group | **not joined** (`SETUP_SKIP_GROUP=1`); Serena/Docker not touched (`SETUP_SKIP_SERENA=1`) | none |
+| VM temp | hook state under Git Bash `/tmp/claude/<key>`, daemon state under `C:\tmp\claude\<key>` | delete both after step 8 |
+| Orchestrator identity index | a new profile under `~/.unicity-a2a/identities/<id8>/` bound to the session | `a2a.sh identity revoke --id "$PROTO_ID"` |
+| Orchestrator bridge registry | `--register` adds the profile; the bridge supervises a daemon + worker for it | `a2a-bridge.sh unregister` |
+| Relay | the ticket's encrypted authorization event; the A2A messages | expires (30 min) / none |
+| Grants | `chat` between proto-claude and proto-desktop only | revoking the profile and deleting the VM project ends both |
+
+## Swap to the proper stack
+
+Identical to the proper track, so the VM is updated by a checkout and re-verified, not re-paired: config key `codexDesktop` with the adapter's own fields
+(`transport`, `observe`, `codexBin`, `stateDir`, `bindings`, `acceptedVersions`), the adapter state layout in `stateDir` (`cdx-<marker>.json`, `cdx-nonce-*`,
+`cdx-receipt-*`, `cdx-held-*`, `cdx-mid-*`), the answer files (`session-answers/`, `codex-deliveries/`), the MCP server CLI `lib/a2a-mcp.mjs --project` +
+`A2A_DESKTOP_STATE_DIR`, the identity, registry and grants, the worker/daemon/doctor CLIs and `a2a-wake.sh disable`. Prototype-only, to be replaced: the
+harness name `codex-desktop`, `lib/a2a-desktop-harness.mjs` (verbs `probe|enable|mcp-config|status|release|clear-ambiguous`), the `a2a-wake.sh enable --harness
+codex-desktop` branch, the keys `answerTimeoutSec|pollMs|maxInFlight` in `codexDesktop`, and `cdx-issued-*` marker files (harmless if left). If the proper
+stack names the harness differently, only `harness` in `a2a-wake.json` changes.
+
+## Corners cut and findings
+
+Shortcuts taken by the prototype:
+
+| Corner | Risk | OK for this prototype? |
+|---|---|---|
+| One worker process per `stateDir`; the per-thread gate is in-process only (PR #95's lock is not on this branch) | two workers sharing a state dir could each queue a pointer | yes: one worker per project (session lease); the runbook starts exactly one |
+| MCP server registered by appending a printed block to the shared `config.toml` | hand-edit mistakes; affects all Desktop threads (the tools refuse everything without a valid nonce) | yes: backup/restore + arm check |
+| Desktop side non-threaded; a thread message held on a missing parent is served only if the model reads again | liveness on causal gaps | yes: the canary is non-threaded |
+| An unclaimed pointer is released automatically when its answer window ends (nonce revoked, delivery tombstoned) | the stale pointer may still run later: its read is refused | yes |
+| `capabilities` reported as `queue_only`/`no` | none | yes |
+| **Canary precondition (ledger compatibility with #104):** while a pointer is queued and unread the worker holds the record in `dispatched`; the harness never stages `finished` or `failed` for it. Mapping: accepted -> `pending` (stays `dispatched` until the answer), window end without an answer -> `started`+`ambiguous`, released / unknown outcome -> `ambiguous`; `finished` only after a valid answer. A definite refusal (nothing queued) ends `failed` after `maxDispatchAttempts`; #104's ledger still counts a `failed` record that had a `dispatched` stage as a delivered parent, which matters only for thread children (#104 fixes the ledger side) | out-of-order children / body-less duplicate if violated | yes; asserted by the e2e test "ledger state while a pointer is queued and unread" |
+| Windows directory fsync skipped; state dir split between Node and Git Bash (see "unverified") | a power loss could lose a receipt; rolled-back work items land in the Node state dir | yes for a disposable canary |
+| No installer support for the VM; isolation via `SETUP_SKIP_GROUP` / `SETUP_SKIP_SERENA` | operator steps | yes |
+
+Fixed even for the prototype (each could lead to a double send, a body served to the wrong turn, or an unauthenticated reply). After the rebase onto #104
+`4c43f9a`, the #104 items are fixed upstream (the prototype's own versions of those fixes were dropped in favour of upstream's); each one keeps a direct test in
+`test/a2a-desktop-proto-fixes.test.mjs` so the prototype notices a regression:
+
+| Finding (source) | Where fixed | Test |
+|---|---|---|
+| Corrupt/unreadable record of the CURRENT delivery read as "no record": submit resends, reconcile says absent (#104 r2 P1-3) | #104 `4c43f9a` (`receiptPreflight`, `readRec`): ambiguous before any CLI call, reconcile `unknown`; invalid-shaped foreign records block the gate | "corrupt CURRENT delivery record", "invalid-shaped record of ANOTHER delivery" |
+| Revoked Desktop nonce falls through to the codex-session authorizer (#104 r2 P1-5) | #104 `4c43f9a` (`desktop:`-prefixed nonce hash on the delivery record) | "revoked Desktop nonce" (with a codex-session registration for the same thread) |
+| Interrupted `clearAccepted` leaves a live nonce (#104 r2 P1-4) | #104 `4c43f9a` (`releaseAccepted`: revoke first, re-run finishes; reads refuse a released delivery) | "release: revoke-then-tombstone" |
+| Nonce replacement loses the previous nonce (#104 r2 P2) | #104 `4c43f9a` | "replaced nonce" |
+| Held parent counted as delivered; unreadable state fails open (#104 r2 P1-1, Opus) | #104 `4c43f9a` (`a2a-desktop-ledger.mjs`: delivered = `cdx-mid` entry; held/unread/unreadable = pending) | "causal parents" |
+| Tombstone write failure strands the message (#112 P1-1) | here (`a2a-desktop-answer.mjs`): the wait ends as `timeout` (ledger `ambiguous`); `replyMessage` refuses an ambiguous message | "tombstone write failure" |
+| (prototype) gate stuck behind an unread pointer | here (harness): window timeout without a claim releases the delivery | "harness: a window that ends with NO claim" |
+
+Accepted as-is (owner decision "accept all as-is"; in a single-worker, non-threaded, disposable setup none can double-send, serve a body to the wrong turn
+or accept an unauthenticated reply):
+
+* #104 r2 P1-2: locally authored thread parents keep a peer's reply pending (liveness, threads only).
+* #104 r2 code health: a second create-once primitive in `a2a-desktop-receipt.mjs`; copied parent lookup diverging from `ThreadService`; ineffective recovery branch in `desktopAuthorize`; review-round narration in `test/a2a-desktop-receipt.test.mjs`; adapter size.
+* #112 P1-2: an old waiter can close a replacement delivery cycle (needs an operator-driven cycle restart; none in the prototype). #112 P2: answer-window machinery duplicated from the session adapter.
+* #95 r3 P1-1..3 and P2-1..3 (`a2a-file-lock.mjs` races, turn adoption not persisted, ownerless lock records, unbounded waits, stalled grading sample): that code is not on this branch (older #95 head); replaced by "one worker".
+* Opus: a failure right after the claim loses the body (message ends `ambiguous`; never resent); single process only; remaining nonce lifecycle gaps (held markers not bound to a nonce generation).
+* Wall-clock stall detection / grace periods (observer modes only; unused in receipt mode). Remote-SSH and embedded modes: unsupported / off.
+
+## Remaining steps for a live canary
+
+1. VM: transport-only probe at `REVIEWED_SHA` (step 1); continue only on `PROBE RESULT: PASS` from `--reach`.
+2. Orchestrator: create `proto-claude` + ticket (1b). VM: setup + redeem (2), thread id + enable + MCP block (3), daemon + worker (4).
+3. Arm check (5), pickup-only canary (6): report the receipt (thread, turn) and ledger states.
+4. Full loop + short loop (7), then rollback and cleanup (8).

@@ -78,6 +78,8 @@
 #    FORCE_NEW_IDENTITY=1   DESTRUCTIVE: regenerate the identity (loses the
 #                           keypair AND every peer authorization)
 #    SETUP_SKIP_VERIFY=1    skip the live-relay round-trip self-test (CI/offline)
+#    SETUP_SKIP_GROUP=1     do not join the shared UNICITY_DEV_AGENTS group (isolated/disposable installs)
+#    SETUP_SKIP_SERENA=1    do not deploy the Serena MCP config / build its Docker image
 #
 #  PHASES
 #    1 file deploy → 2 identity → 3 owner → 3b coordinator (optional) →
@@ -744,7 +746,7 @@ fi
 # Broad, read-only, identity-mounted workspace root so Serena sees every
 # branch/worktree/repo/folder under it; project data is relocated onto a
 # writable volume (see deploy_serena_mcp).
-deploy_serena_mcp
+if [ "${SETUP_SKIP_SERENA:-}" = 1 ]; then info "Serena MCP skipped (SETUP_SKIP_SERENA=1)"; else deploy_serena_mcp; fi
 
 # Create agent directory
 run_or_dry mkdir -p "$CLAUDE_DIR/agent"
@@ -1166,6 +1168,9 @@ GROUP_ID=""
 if [ -n "$EX_GROUP_ID" ] && [[ "$EX_GROUP_ID" != unicity-dev-agents-* ]]; then
   GROUP_ID="$EX_GROUP_ID"
   ok "Group preserved: $GROUP_NAME ($GROUP_ID)"
+elif [ "${SETUP_SKIP_GROUP:-}" = 1 ]; then
+  GROUP_ID="${EX_GROUP_ID:-unicity-dev-agents-${NETWORK}}"   # placeholder: nothing is published; a later run without the flag joins
+  ok "Group join skipped (SETUP_SKIP_GROUP=1): $GROUP_NAME not joined"
 else
   if [ "$SPHERE_SDK_AVAILABLE" = "true" ]; then
     info "Joining $GROUP_NAME on $RELAY_URL..."

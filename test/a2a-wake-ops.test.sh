@@ -56,6 +56,26 @@ chk "nothing was deleted from the durable spool"             '[ "$(ls "$P/.claud
 chk "disable is idempotent"                                  '$W disable >/dev/null 2>&1 && [ "$(st 1)" = review ]'
 chk "a disabled worker exits 3 (so a supervisor does not restart-loop it)" '(cd "$P" && node "$REPO/lib/a2a-worker.mjs" run --project "$P" >/dev/null 2>&1; [ $? -eq 3 ])'
 
+echo "── disable on Git Bash / MSYS: a native Windows worker pid that kill -0 cannot see is never assumed stopped ──"
+cat > "$TMP/seed5.mjs" <<JS
+import { Inbox } from '$REPO/lib/a2a-inbox.mjs';
+const ib = new Inbox('$P/.claude/agent/a2a'); const id = (5).toString(16).padStart(64, '0');
+ib.put({ id, type: 'dm', from: '$PEER', to: '$SELF', body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'e5', text: 'hello 5' }) });
+ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: '', noReply: false } });
+JS
+node "$TMP/seed5.mjs"
+WPID=4190001; while kill -0 "$WPID" 2>/dev/null; do WPID=$((WPID + 1)); done   # a pid this shell cannot see (stands in for a native node.exe pid)
+printf '{"pid":%s}' "$WPID" > "$P/.claude/agent/a2a/worker-status.json"
+TB1="$TMP/tb-alive"; TB2="$TMP/tb-gone"; mkdir -p "$TB1" "$TB2"
+printf '#!/bin/sh\necho "node.exe   %s Console   1   50,000 K"\n' "$WPID" > "$TB1/tasklist"; printf '#!/bin/sh\necho "INFO: No tasks are running which match the specified criteria."\n' > "$TB2/tasklist"; chmod +x "$TB1/tasklist" "$TB2/tasklist"
+en() { jq '.enabled=true' "$P/.claude/agent/a2a-wake.json" > "$TMP/c.json" && mv "$TMP/c.json" "$P/.claude/agent/a2a-wake.json"; }
+en
+chk "MSYS, tasklist shows the pid alive: disable refuses (nonzero), record stays queued, config stays enabled" '! A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB1:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ] && [ "$(jq -r .enabled "$P/.claude/agent/a2a-wake.json")" = true ]'
+chk "MSYS without tasklist: cannot verify, refuses"              '! A2A_WAKE_UNAME=MINGW64_NT-10.0 $W disable >/dev/null 2>&1 && [ "$(st 5)" = queued ]'
+chk "MSYS, tasklist says the pid is gone: disable proceeds"      'A2A_WAKE_UNAME=MINGW64_NT-10.0 PATH="$TB2:$PATH" $W disable >/dev/null 2>&1 && [ "$(st 5)" = review ]'
+rm -f "$P/.claude/agent/a2a/worker-status.json"
+BEFORE="$(ls "$P/.claude/agent/a2a/inbox" | wc -l | tr -d ' ')"   # one more record now
+
 echo "── service units ──"
 cat > "$BIN/systemctl" <<'SH'
 #!/bin/sh

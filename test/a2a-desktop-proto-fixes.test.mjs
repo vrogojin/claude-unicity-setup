@@ -1,0 +1,170 @@
+// a2a-desktop-proto-fixes.test.mjs — direct regression tests for the fixes the Codex Desktop PROTOTYPE carries on top of PRs #104/#112
+// (docs/proto-desktop-passthrough.md "Corners cut and findings"), the harness auto-release, the platform-aware workspace check and the operator helpers.
+//   node test/a2a-desktop-proto-fixes.test.mjs
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync, chmodSync, realpathSync, readdirSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+import { loadWakeConfig, isAbsPath } from '../lib/a2a-worker.mjs';
+import { CodexDesktopAdapter, markerFor } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { issueNonce, revokeNonce, isDesktopNonce } from '../lib/a2a-desktop-state.mjs';
+import { desktopRead } from '../lib/a2a-desktop-receipt.mjs';
+import { defaultLedger } from '../lib/a2a-desktop-ledger.mjs';
+import { CodexDeliveries } from '../lib/a2a-codex-lib.mjs';
+import { DesktopAnswerConsumer } from '../lib/a2a-desktop-answer.mjs';
+import { DesktopHarness, desktopStatus, tomlStr, resolveDeliveryId, classifyReach } from '../lib/a2a-desktop-harness.mjs';
+import { callTool } from '../lib/a2a-mcp.mjs';
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-dpf-')));
+process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+let failed = 0; let passed = 0;
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n   ${String(e && e.stack || e).split('\n').slice(0, 6).join('\n   ')}`); } }
+const hex = (s) => createHash('sha256').update(String(s)).digest('hex');
+const SELF = hex('self'); const THREAD = '019c0000-0000-7000-8000-0000000000d1';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// a fake bundled `codex`: logs every argv; `queue` succeeds unless FAKE_MODE=fail (queued, then exit 1)
+const ARGV = join(TMP, 'argv.jsonl'); const CODEX = join(TMP, 'codex'); const MODE = join(TMP, 'mode');
+writeFileSync(CODEX, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const a = process.argv.slice(2); appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
+let m = 'ok'; try { m = readFileSync(${JSON.stringify(MODE)}, 'utf-8').trim(); } catch {}
+if (a[0] === '--version') { console.log('codex-cli 0.174.0-alpha.17'); process.exit(0); }
+if (a[0] === 'queue') { if (m === 'fail') process.exit(1); console.log(JSON.stringify({ queuedSubmission: { id: 'q' + Date.now() } })); process.exit(0); }
+process.exit(64);
+`); chmodSync(CODEX, 0o755);
+const calls = () => (existsSync(ARGV) ? readFileSync(ARGV, 'utf-8').split('\n').filter(Boolean).length : 0);
+let seq = 0;
+const mk = (extra = {}) => { const stateDir = join(TMP, `st${++seq}`); mkdirSync(stateDir, { recursive: true }); writeFileSync(ARGV, ''); writeFileSync(MODE, 'ok');
+  return { stateDir, ad: new CodexDesktopAdapter({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], ...extra }, {}) }; };
+const sub = (ad, n) => ad.submit({ identity: SELF, delivery_ref: hex(`m${n}`), prompt_ref: 'p' });
+const recFile = (stateDir, n) => join(stateDir, `cdx-${markerFor(SELF, hex(`m${n}`))}.json`);
+
+console.log('codex-desktop prototype fixes (direct regression tests)');
+
+await t('corrupt CURRENT delivery record (unparsable or wrong shape) -> ambiguous with zero CLI calls; reconcile unknown, never absent', async () => {
+  for (const content of ['{not json', '{}', '[]', JSON.stringify({ state: 'weird', threadId: THREAD })]) {
+    const { stateDir, ad } = mk(); writeFileSync(recFile(stateDir, 1), content);
+    const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true, content); assert.equal(calls(), 0, 'no codex call at all');
+    assert.equal((await ad.reconcile({ identity: SELF, delivery_ref: hex('m1') })).result, 'unknown');
+  }
+});
+
+await t('an invalid-shaped record of ANOTHER delivery on the thread blocks a new send (busy, fail closed)', async () => {
+  const { stateDir, ad } = mk(); writeFileSync(join(stateDir, `cdx-${'a'.repeat(24)}.json`), '{}');
+  const r = await sub(ad, 2); assert.equal(r.busy, true); assert.equal(calls(), 0);
+});
+
+await t('revoked Desktop nonce: a2a_read / a2a_reply / a2a_ack answer "no such message", even where a codex-session registration for the same thread exists', async () => {
+  const { stateDir } = mk(); const project = join(TMP, `proj${seq}`); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + SELF }));
+  const id = hex('m3'); const { nonce, hash } = issueNonce(stateDir, { marker: 'b'.repeat(24), threadId: THREAD, id20: id.slice(0, 20) });
+  // the delivery record a successful Desktop read leaves behind (Desktop-prefixed nonce hash), then the revocation
+  const cd = new CodexDeliveries(inboxRootFor(project)); cd.ensure({ msgId: id, threadId: THREAD, project }); cd.update(id, (r) => { r.nonceHash = `desktop:${hash}`; r.readTurnId = 't1'; r.state = 'started'; r.desktopMarker = 'b'.repeat(24); return r; });
+  assert.ok(isDesktopNonce(stateDir, nonce)); revokeNonce(stateDir, hash); assert.ok(!isDesktopNonce(stateDir, nonce));
+  const store = { entryFor: () => ({ harness: 'codex', project, threadId: THREAD }) };   // worst case: the legacy authorizer would recognise this thread
+  const meta = { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 't1' } };
+  for (const name of ['a2a_read', 'a2a_reply', 'a2a_ack']) { const r = callTool(project, name, { id: id.slice(0, 20), nonce, text: 'x' }, meta, store, stateDir); assert.equal(r.ok, false, name); assert.match(r.error, /no such message/); }
+  assert.ok(!existsSync(join(inboxRootFor(project), 'session-answers', `${id}.json`)), 'no answer recorded');
+});
+
+await t('release: revoke-then-tombstone; an interrupted release (either order) is finished by a re-run and a released marker is refused by a2a_read', async () => {
+  const { stateDir, ad } = mk(); const r = await sub(ad, 4); assert.equal(r.accepted, true);
+  const rec = JSON.parse(readFileSync(recFile(stateDir, 4), 'utf-8')); assert.equal(rec.state, 'accepted'); assert.ok(rec.nonceHash);
+  // crash AFTER the revocation, BEFORE the tombstone: accepted + dead nonce; the re-run completes it
+  revokeNonce(stateDir, rec.nonceHash); assert.equal(ad.clearAccepted({ identity: SELF, delivery_ref: hex('m4') }).cleared, true);
+  assert.equal(JSON.parse(readFileSync(recFile(stateDir, 4), 'utf-8')).state, 'released');
+  // a legacy-order leftover: released record but the nonce file still present -> re-run revokes it (idempotent), and the read is refused meanwhile
+  const { stateDir: sd2, ad: ad2 } = mk(); await sub(ad2, 5); const r5 = JSON.parse(readFileSync(recFile(sd2, 5), 'utf-8'));
+  writeFileSync(recFile(sd2, 5), JSON.stringify({ ...r5, state: 'released' }));
+  const nf = readdirSync(sd2).find((n) => n.startsWith('cdx-nonce-')); assert.ok(nf, 'nonce still present');
+  const nonceArg = (() => { const q = readFileSync(ARGV, 'utf-8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((a) => a[0] === 'queue'); return JSON.parse(/a2a_read (\{[^}]*\})/.exec(q[4])[1]); })();
+  const rd = desktopRead({ project: TMP, stateDir: sd2, args: nonceArg, meta: { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 't' } }, ledger: { find: () => { throw new Error('must not get this far'); } } });
+  assert.equal(rd.ok, false); assert.match(rd.error, /no such message/);
+  assert.equal(ad2.clearAccepted({ identity: SELF, delivery_ref: hex('m5') }).cleared, true); assert.ok(!readdirSync(sd2).some((n) => n.startsWith('cdx-nonce-')), 'revoked on the re-run');
+});
+
+await t('replaced nonce: an ambiguous attempt keeps its nonce identity, and the next attempt (after clear-ambiguous) revokes it before issuing a new one', async () => {
+  const { stateDir, ad } = mk(); writeFileSync(MODE, 'fail');
+  const r1 = await sub(ad, 6); assert.equal(r1.ambiguous, true);
+  const rec = JSON.parse(readFileSync(recFile(stateDir, 6), 'utf-8')); assert.equal(rec.state, 'ambiguous'); assert.ok(rec.nonceHash, 'nonce hash kept on the ambiguous record');
+  const oldNonce = readdirSync(stateDir).filter((n) => n.startsWith('cdx-nonce-')); assert.equal(oldNonce.length, 1);
+  assert.equal(ad.clearAmbiguous({ identity: SELF, delivery_ref: hex('m6') }).cleared, true);
+  assert.equal(JSON.parse(readFileSync(recFile(stateDir, 6), 'utf-8')).nonceHash, rec.nonceHash, 'kept across the operator clear');
+  writeFileSync(MODE, 'ok'); const r2 = await sub(ad, 6); assert.equal(r2.accepted, true);
+  const now = readdirSync(stateDir).filter((n) => n.startsWith('cdx-nonce-')); assert.equal(now.length, 1); assert.notEqual(now[0], oldNonce[0], 'the old nonce was revoked');
+});
+
+await t('causal parents: a HELD parent is pending (never delivered), a claimed one is delivered, an unreadable state dir is pending (fail closed)', async () => {
+  const project = join(TMP, 'pl'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); const ib = new Inbox(inboxRootFor(project));
+  const pid = hex('parent'); ib.put({ id: pid, type: 'dm', from: hex('peer'), to: SELF, body: '{}' }); ib.stage(pid, 'classified'); ib.stage(pid, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); ib.stage(pid, 'dispatched');
+  const sd = join(TMP, 'pl-state'); mkdirSync(sd); const mk24 = 'c'.repeat(24);
+  writeFileSync(join(sd, `cdx-${mk24}.json`), JSON.stringify({ state: 'accepted', threadId: THREAD, dref: pid }));
+  writeFileSync(join(sd, `cdx-held-${mk24}.json`), JSON.stringify({ v: 1, marker: mk24, threadId: THREAD, turnId: 't' }));
+  const L = defaultLedger(project);
+  assert.equal(L.parentState('tid', pid, sd), 'pending', 'held parent is not delivered');
+  assert.equal(L.parentState('tid', pid, join(TMP, 'no-such-dir')), 'pending', 'unreadable dir fails closed');
+  writeFileSync(join(sd, `cdx-receipt-${mk24}.json`), JSON.stringify({ v: 1, marker: mk24, threadId: THREAD, turnId: 't', mid: pid }));
+  assert.equal(L.parentState('tid', pid, sd), 'pending', 'a receipt without the delivered-ledger entry is not delivery');
+  writeFileSync(join(sd, `cdx-mid-${pid}.json`), JSON.stringify({ v: 1, mid: pid, marker: mk24, at: new Date().toISOString() }));
+  assert.equal(L.parentState('tid', pid, sd), 'delivered', 'claimed (delivered entry written) parent is delivered');
+});
+
+await t('tombstone write failure: the answer wait still ends as timeout (ledger ambiguous), nothing thrown', async () => {
+  const project = join(TMP, 'tw'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const c = new DesktopAnswerConsumer({ pollMs: 20 }, { project, stateDir: join(TMP, 'tw-state') });
+  rmSync(c.cd.dirs.answers, { recursive: true, force: true }); writeFileSync(c.cd.dirs.answers, 'not a directory');   // createOnceFile now fails (ENOTDIR)
+  const r = await c.awaitAnswer({ msgId: hex('tw1'), timeoutMs: 150 }); assert.equal(r.status, 'timeout');
+});
+
+await t('harness: a window that ends with NO claim releases the delivery (nonce revoked, tombstone); a claimed one is left alone', async () => {
+  const project = join(TMP, 'hr'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const stateDir = join(TMP, 'hr-state'); mkdirSync(stateDir); writeFileSync(ARGV, ''); writeFileSync(MODE, 'ok');
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20 }, { project, selfHex: SELF });
+  const id1 = hex('hr1'); assert.equal((await h.runTurn({ msgId: id1 })).status, 'pending');
+  assert.equal((await h.awaitAnswer({ msgId: id1, timeoutMs: 150 })).status, 'timeout');
+  const m1 = markerFor(SELF, id1); assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${m1}.json`), 'utf-8')).state, 'released');
+  assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce revoked');
+  const id2 = hex('hr2'); assert.equal((await h.runTurn({ msgId: id2 })).status, 'pending', 'the gate is free again');
+  const m2 = markerFor(SELF, id2); writeFileSync(join(stateDir, `cdx-receipt-${m2}.json`), JSON.stringify({ v: 1, marker: m2, threadId: THREAD, turnId: 't9', mid: id2 })); writeFileSync(join(stateDir, `cdx-mid-${id2}.json`), JSON.stringify({ v: 1, mid: id2, marker: m2, at: new Date().toISOString() }));
+  assert.equal((await h.awaitAnswer({ msgId: id2, timeoutMs: 150 })).status, 'timeout');
+  assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${m2}.json`), 'utf-8')).state, 'accepted', 'claimed delivery is not released');
+  h.close();
+});
+
+await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {
+  for (const [p, pl, ok] of [['C:\\a2a-proto\\desktop-proj', 'win32', true], ['c:/x/y', 'win32', true], ['\\\\srv\\share\\p', 'win32', true], ['/tmp/x', 'win32', false], ['\\x', 'win32', false], ['C:x', 'win32', false], ['/tmp/x', 'linux', true], ['/tmp/x', 'darwin', true], ['C:\\x', 'linux', false], ['rel/x', 'linux', false], ['', 'win32', false]]) assert.equal(isAbsPath(p, pl), ok, `${pl} ${p}`);
+  const project = join(TMP, 'ws'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const base = { version: 1, enabled: true, harness: 'codex-desktop', codexDesktop: { transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir: join(TMP, 'ws-state'), bindings: { [SELF]: THREAD } } };
+  const put = (ws) => writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ ...base, workspace: ws }));
+  const wsErr = (lc) => lc.errors.some((e) => /workspace must be an absolute path/.test(e));
+  put('C:\\a2a-proto\\desktop-proj'); let lc = loadWakeConfig(project, { platform: 'win32', exists: () => true }); assert.ok(!wsErr(lc), lc.errors.join('; ')); assert.ok(lc.ok, lc.errors.join('; '));
+  lc = loadWakeConfig(project, { platform: 'linux', exists: () => true }); assert.ok(wsErr(lc), 'POSIX still requires a leading /');
+  put('/tmp/x'); lc = loadWakeConfig(project, { platform: 'win32', exists: () => true }); assert.ok(wsErr(lc), 'a POSIX path is not absolute on win32');
+  put(undefined); lc = loadWakeConfig(project); assert.ok(!wsErr(lc) && lc.ok, `default workspace = project (${lc.errors})`);
+});
+
+await t('operator helpers: TOML strings round-trip any path, unique id prefixes resolve, status separates submitting from ambiguous with full ids', async () => {
+  for (const p of ["C:\\Users\\o'brien\\a2a", 'C:\\a "b"\\c', '/home/x/y']) assert.equal(JSON.parse(tomlStr(p)), p);
+  const { stateDir, ad } = mk(); await sub(ad, 7); await sub(ad, 8);   // the second is busy (serial gate): only one record
+  assert.equal(resolveDeliveryId(stateDir, hex('m7').slice(0, 10)).id, hex('m7')); assert.match(resolveDeliveryId(stateDir, 'abc').error, /at least 8/); assert.match(resolveDeliveryId(stateDir, '00000000').error, /no delivery/);
+  writeFileSync(join(stateDir, `cdx-${'d'.repeat(24)}.json`), JSON.stringify({ state: 'intent', threadId: THREAD, dref: hex('m9'), updatedAt: new Date().toISOString() }));
+  writeFileSync(join(stateDir, `cdx-${'e'.repeat(24)}.json`), JSON.stringify({ state: 'ambiguous', threadId: THREAD, dref: hex('m10') }));
+  const st = desktopStatus(stateDir); assert.deepEqual(st.submitting.map((u) => u.id), [hex('m9')]); assert.deepEqual(st.ambiguous.map((u) => u.id), [hex('m10')]); assert.equal(st.unclaimed[0].id, hex('m7'));
+});
+
+await t('probe reach classification: PASS only for a rejection naming the random uuid; accepted, config/connection errors and unnamed messages are not PASS', async () => {
+  const u = '3f2b0c1e-0000-4000-8000-000000000abc';
+  assert.equal(classifyReach({ code: 1, out: `Error: thread not found: ${u}` }, u)[0], 'PASS');
+  assert.equal(classifyReach({ code: 1, out: 'Error: configuration file not found' }, u)[0], 'INFO');
+  assert.equal(classifyReach({ code: 1, out: 'thread not found' }, u)[0], 'INFO', 'must name the generated uuid');
+  assert.equal(classifyReach({ code: 0, out: '{"queuedSubmission":{"id":"x"}}' }, u)[0], 'FAIL');
+  assert.equal(classifyReach({ code: 1, out: 'proxy: (os error 10050)' }, u)[0], 'FAIL');
+  assert.equal(classifyReach({ code: null, err: 'ETIMEDOUT', out: '' }, u)[0], 'FAIL');
+});
+
+await sleep(10);
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

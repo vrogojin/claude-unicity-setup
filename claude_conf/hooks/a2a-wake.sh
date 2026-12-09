@@ -3,6 +3,8 @@
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
+#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--no-services]
+#                                  PROTOTYPE: wake one Codex Desktop thread (docs/proto-desktop-passthrough.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -64,6 +66,8 @@ cmd_uninstall_units() {
   have_systemd && systemctl --user daemon-reload
   echo "units removed (queue untouched)"
 }
+# Git Bash / MSYS / Cygwin: `kill -0` and `ps` see MSYS pids, not the native Windows pid a node.exe worker records, so a failed `kill -0` proves nothing there.
+_aw_msys() { case "${A2A_WAKE_UNAME:-$(uname -s 2>/dev/null)}" in MINGW*|MSYS*|CYGWIN*) return 0;; esac; return 1; }
 stop_worker() {
   if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
@@ -79,15 +83,25 @@ stop_worker() {
         if kill -0 "$pid" 2>/dev/null; then echo "a2a-wake: worker pid $pid did not exit within 30s — NOT rolling back (queued work stays with the worker); retry 'a2a-wake.sh disable' once it is gone" >&2; return 1; fi ;;
       *) : ;;   # not the worker (stale pid): nothing to stop
     esac
+  elif [ -n "$pid" ] && _aw_msys; then
+    # FAIL CLOSED on Windows: only `tasklist` can say whether the native pid still runs; without it the worker cannot be verified as stopped
+    if command -v tasklist >/dev/null 2>&1; then
+      if tasklist //NH //FI "PID eq $pid" 2>/dev/null | grep -qw "$pid"; then
+        echo "a2a-wake: worker pid $pid is a native Windows process this shell cannot stop or identify — NOT rolling back. Stop the worker window (Ctrl-C), check with: tasklist /FI \"PID eq $pid\", then retry 'a2a-wake.sh disable'" >&2; return 1
+      fi
+    else
+      echo "a2a-wake: cannot verify whether worker pid $pid has exited (no tasklist on PATH) — NOT rolling back; stop the worker window, then retry" >&2; return 1
+    fi
   fi
   return 0
 }
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""
     while [ $# -gt 0 ]; do case "$1" in
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
+      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
     if [ "$H" = codex-session ]; then
@@ -97,6 +111,15 @@ case "${1:-}" in
       [ -n "$TID" ] && set -- "$@" --thread-id "$TID"
       [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
       exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
+    if [ "$H" = codex-desktop ]; then
+      # PROTOTYPE Codex Desktop thread: the node CLI validates and writes a2a-wake.json (identity/registry/grants untouched); then the usual services + doctor step
+      [ -f "$LIB/a2a-desktop-harness.mjs" ] || { err "this lib has no codex-desktop harness: update the claude-unicity-setup clone ($LIB)"; exit 2; }
+      [ -z "$PEERS" ] || { err "--peers is not supported with --harness codex-desktop (the grant between the two disposable ends is the allowlist; use a2a-wake.sh allow-peer later)"; exit 2; }
+      [ -z "$WS" ] || { err "--workspace is not used by --harness codex-desktop (the Desktop thread is not spawned in a workspace)"; exit 2; }
+      "$NODE" "$LIB/a2a-desktop-harness.mjs" enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER" || exit 2
+      if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually: a2a-wake.sh supervise   (or: node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &)"; fi
+      sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT"
     fi
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
