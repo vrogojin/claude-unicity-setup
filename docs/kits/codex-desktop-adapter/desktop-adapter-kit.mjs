@@ -37,6 +37,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..', '..');
 const D = await import(pathToFileURL(join(REPO, 'lib', 'a2a-adapters', 'codex-desktop.mjs')).href);
+const { deriveKitTier, median, p95 } = await import(pathToFileURL(join(REPO, 'lib', 'a2a-adapters', 'codex-desktop-grade.mjs')).href);
 const PLAT = process.env.KIT_PLATFORM || osPlatform();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -46,8 +47,6 @@ const flag = (k) => argv.includes(`--${k}`);
 const HOME = homedir();
 const redact = (s) => String(s ?? '').split(HOME).join('~').replace(/(sk-|Bearer\s+)[A-Za-z0-9._-]+/g, '$1[redacted]');
 const tid = (t) => (t ? `${t.slice(0, 8)}…${t.slice(-6)}` : null);
-const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
-const p95 = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.ceil(0.95 * s.length) - 1)]; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: 'utf-8', timeout: 10000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
 // one persistent line reader (works for a terminal and for piped input); EOF answers '' (= not confirmed)
@@ -259,7 +258,7 @@ async function queueTest() {
           // duplicates: how many turns carry this marker? (same connection)
           if (rpc) try { const th = (await rpc.request('thread/read', { threadId: thread.toLowerCase(), includeTurns: true }))?.thread; const mk = D.markerFor('kit', dref); s.turnsWithMarker = (th?.turns || []).filter((t) => (t.items || []).some((it) => it.type === 'userMessage' && JSON.stringify(it).includes(mk))).length; } catch (e) { s.turnsWithMarker = `unreadable: ${redact(e.message).slice(0, 80)}`; }
         }
-        s.unknown = blind || !!s.connectionLost || s.observation === 'unavailable' || !!(s.reconcile && s.reconcile !== 'found' && !s.submit.accepted);
+        s.unknown = blind || typeof s.turnsWithMarker === 'string' || !!s.connectionLost || s.observation === 'unavailable' || !!(s.reconcile && s.reconcile !== 'found' && !s.submit.accepted);
         samples.push(s); console.log(JSON.stringify(s));
         if (i + 1 < count) await sleep(interval);
       }
@@ -270,7 +269,7 @@ async function queueTest() {
   const lat = samples.map((s) => s.receiptToTurnStartMs).filter((x) => typeof x === 'number'); const rlat = samples.map((s) => s.receiptToTurnEndMs).filter((x) => typeof x === 'number');
   const visible = await ask('Did the pointer turn(s) appear in the ORIGINAL Desktop thread window (y = live, reload = only after reopening, n = not there, other = a different thread)? ');
   const rep = { kit: 'codex-desktop-adapter queue-test', at: new Date().toISOString(), os: { platform: PLAT, release: release(), arch: arch() }, node: process.version,
-    row: { tier: D.deriveKitTier({ state, blind, samples, visible }),
+    row: { tier: deriveKitTier({ state, blind, samples, visible, expected: count }),
       platform: PLAT, transport, state, appServerVersion: rpcVersion || (transport === 'bundled-cli' ? null : pr.version) || null, binaryVersion: transport === 'bundled-cli' ? (await a.cliVersion()) : null, codexVersionAtLaunch: CODEX_VERSION, observation: blind ? 'unavailable' : 'available', codex: CODEX ? redact(CODEX) : null, thread: tid(thread), threadContinuity: visible || 'unanswered',
       samples: samples.length, accepted: samples.filter((s) => s.submit.accepted || s.reconcile === 'found').length, misses: samples.filter((s) => s.miss).length, unknownOutcomes: samples.filter((s) => s.unknown).length, tierNote: (blind || samples.some((s) => s.unknown)) ? 'tier is unknown: at least one sample could not be observed (blind run, lost connection or unresolved submit); the state label alone proves nothing' : undefined, retractCommands: pending,
       duplicates: samples.filter((s) => typeof s.turnsWithMarker === 'number' && s.turnsWithMarker > 1).length,

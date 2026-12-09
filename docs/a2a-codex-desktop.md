@@ -42,6 +42,18 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
   the turns. Everything else that may have been sent is `unknown`, including an item that was accepted earlier but is now neither queued nor visible in a
   turn (it may sit between the queue and the persisted history). `submit` for a delivery with an unresolved earlier send returns `ambiguous` instead of
   sending a second item.
+* **State records** (`lib/a2a-adapters/codex-desktop-state.mjs`, one rule for every transport). States: `intent` (written before the write), `accepted`,
+  `ambiguous`, `rejected`, `retracted`. Only a missing file means "no record". An unreadable, corrupt or semantically damaged record (unknown state, missing
+  `threadId`/`updatedAt`, wrong field types) reads as `unreadable`: it holds the delivery (`submit` returns `ambiguous`, `reconcile` returns `unknown`) until an
+  operator clears it (`clearAmbiguous`) or the pointer is found. A resend is allowed only after `rejected`/`retracted`, or for an `intent` (crash after the
+  write) or non-blind `ambiguous` record once `absentGraceMs` has passed AND two looks `absentConfirmMs` apart find nothing. A `blind` record (a CLI send that
+  could not be observed) is never cleared automatically, whatever transport is used later. Records are written durably (create-once temp file, rename, fsync of
+  the directory through the inbox's `fsyncDir`: a real fsync failure aborts the submit).
+* **Per-thread lock** (`lib/a2a-file-lock.mjs`). Look-then-send runs under a lock file `lock-<threadId>` in `stateDir`, so adapters or processes sharing a
+  `stateDir` neither queue one delivery twice nor exceed `maxQueued`. The owner record carries pid, host, boot id, pid namespace and process start time; a
+  holder refreshes the lock while it runs; a same-host owner whose process is gone is taken over at once, any other owner only after `lockStaleMs` of unchanged
+  observation on a monotonic clock (never from wall-clock timestamps). Stealing is serialized behind a guard and re-verified; the holder re-checks ownership
+  immediately before the write (`thread_lock_lost`, nothing sent). Waiting is bounded by `lockWaitMs`; a busy lock returns `busy` (the message stays queued).
   **bundled-cli process limits.** On a timeout or output cap only the direct child is killed (`kill()`, then a forced kill after `killGraceMs`, default 1.5 s); grandchildren the binary may start are not reached.
   **bundled-cli, ambiguous results.** A `codex queue` run that exits non-zero, times out or floods leaves the record in state `ambiguous` (the pointer may have landed). It is never
   cleared by elapsed time alone. Observable (a socket/proxy answers): `submit` first adopts a landed item; otherwise it clears the record only on a **verified absent** (grace passed
@@ -97,8 +109,8 @@ reconcile({identity, delivery_ref}) → found{queued, queue_receipt} | found{nat
 
 `bindings` {identity: threadId} (required) · `stateDir` (**required**, absolute) · `transport` socket|proxy|bundled-cli|embedded (default: socket, or proxy on Windows) ·
 `socket` · `codexBin` (absolute; proxy and embedded) · `codexHome` · `queueWhenUnloaded` · `acceptedVersions` (default `["0.163.0"]`; each >= 0.148.0) ·
-`strictVersion` · `verified` · `maxQueued` · `requestTimeoutMs` · `absentConfirmMs` · `absentGraceMs` · `stallAfterMs` · `maxMessageBytes` · `mode` (only
-`local`; bundled-cli only: `observe` auto|socket|proxy|none, `allowBlindQueue`, `cliTimeoutMs` (30000), `cliMaxOutputBytes` (65536); anything else, such as `remote-ssh`, is refused: unsupported in v1). Embedded only: `allowEmbeddedExperimental`, `desktopCodexVersion`, `maxEmbeddedSpawns`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
+`strictVersion` · `verified` · `maxQueued` · `requestTimeoutMs` · `absentConfirmMs` · `absentGraceMs` · `lockWaitMs` (default 2 x requestTimeoutMs + 5000) · `lockStaleMs` (default max(floor, 120000); must be >= 2 x requestTimeoutMs + cliTimeoutMs + absentConfirmMs) · `stallAfterMs` · `maxMessageBytes` · `mode` (only
+`local`; bundled-cli only: `observe` auto|socket|proxy|none, `allowBlindQueue`, `cliTimeoutMs` (30000), `cliMaxOutputBytes` (65536); anything else, such as `remote-ssh`, is refused: unsupported in v1). Embedded only: `allowEmbeddedExperimental`, `desktopCodexVersion` (X.Y.Z or an exact prerelease such as `0.174.0-alpha.17`), `maxEmbeddedSpawns`. Refused: `model`, `effort`, `approvalPolicy`, `sandbox`, `cwd`, `permissionMode`,
 `serverArgs`, `threadId`. No secret ever goes on a child's command line: the proxy gets `app-server proxy [--sock PATH]` and the embedded server gets
 `app-server --listen stdio://`.
 
@@ -176,7 +188,7 @@ exists. We are waiting for the Codex developer's answer before going further.
   the Praxis dev platform is expected to pick it up.
 * **Embedded mode**: experimental, off, pending the Codex developer's answers (questions below).
 * **Open races**: the stall detector and the unresolved-send grace use wall-clock thresholds, not queue-history evidence; two worker processes sharing one
-  `stateDir` are not coordinated by a lock; an item that moves from the queue into a turn between two reads is covered by queue-then-turns order, but history
+  `stateDir` are serialized per thread by the lock above (a host that does not share the directory is not); an item that moves from the queue into a turn between two reads is covered by queue-then-turns order, but history
   lag longer than `absentGraceMs` could still produce a false `absent`; the worker integration (PR #93 `durableSubmit`) is not wired yet.
 
 ## 5. Rollback
@@ -188,7 +200,7 @@ thread's queue in Desktop. The adapter keeps advisory records in `stateDir` (ref
 
 ## 6. Reused and rejected
 
-Reused: `CodexRpc` (hard method allow-list, approvals never answered), `checkSocket` (owner-checked symlinks), `versionOf`, the dependency-free WebSocket
+Reused: `CodexRpc` (hard method allow-list, approvals never answered), `checkSocket` (owner-checked symlinks), the inbox's `bootId`/`pidNs`/`selfStart`/`pidGone` and durable-write primitives, the dependency-free WebSocket
 client (now also over a duplex stream), the look-before-send and queue-then-history order of the CLI adapter, the fake app server (extended), and the official
 `codex app-server proxy` and the `codex queue` embedded-server pattern. Rejected: `turn/start`/`turn/steer` injection, `thread/resume`, `thread/queue/start`,
 `thread/inject_items`, Desktop's private IPC and its unidentified loopback listeners, UI automation, focus stealing, session-file edits, and substitute CLI

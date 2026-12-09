@@ -9,10 +9,12 @@ import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, copyFileSync, chmodSync, mkdirSync, existsSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { CodexDesktopAdapter, validateConfig, versionDecision, pointerText, markerFor, cuidFor, parseRef, connectDesktopRpc, CAP_KEYS, deriveKitTier } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { CodexDesktopAdapter, validateConfig, versionDecision, pointerText, markerFor, cuidFor, parseRef, connectDesktopRpc, CAP_KEYS } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { writeRec } from '../lib/a2a-adapters/codex-desktop-state.mjs';
+import { deriveKitTier } from '../lib/a2a-adapters/codex-desktop-grade.mjs';
 import { startFakeAppServer } from './lib/fake-app-server.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -761,9 +763,9 @@ await t('REVIEW lock: a dead owner is stolen, a live fresh owner blocks (busy, n
   const srv = await server({ autoStart: false }); const stateDir = join(TMP, `shared${++sockN}`); mkdirSync(stateDir, { recursive: true });
   try {
     const lock = join(stateDir, `lock-${T1}`);
-    writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, token: 'x', at: Date.now() }));   // pid beyond pid_max: dead
+    writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), token: 'x', at: Date.now() }));   // pid beyond pid_max: dead
     const r1 = await sub(adapter(srv, { stateDir, lockWaitMs: 500 }), 74); assert.equal(r1.accepted, true, JSON.stringify(r1));
-    writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live', at: Date.now() }));   // alive (us), fresh
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname(), token: 'live', at: 0 }));   // alive (us), fresh
     const n = adds(srv).length; const r2 = await sub(adapter(srv, { stateDir, lockWaitMs: 200 }), 75);
     assert.equal(r2.accepted, false); assert.equal(r2.busy, true); assert.match(r2.error, /locked_by_another_submitter/); assert.equal(adds(srv).length, n);
     assert.ok(existsSync(lock), 'a live lock is not stolen');
@@ -812,7 +814,7 @@ await t('REVIEW socket timeout: an unknown add outcome is recorded ambiguous, no
 });
 
 await t('REVIEW kit tier: derived from observed turns and continuity, not the requested state', async () => {
-  const ok = (n) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900 }));
+  const ok = (n) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900, turnsWithMarker: 1 }));
   const rejected = Array.from({ length: 3 }, () => ({ submit: { accepted: false, busy: true } }));
   const stalled = Array.from({ length: 3 }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: null, miss: true }));
   assert.equal(deriveKitTier({ state: 'loaded', samples: ok(20), visible: 'y' }), 'supported (loaded-and-idle wake)');
@@ -825,6 +827,79 @@ await t('REVIEW kit tier: derived from observed turns and continuity, not the re
   assert.match(deriveKitTier({ state: 'busy', samples: rejected, visible: 'y' }), /^not supported/);
   assert.match(deriveKitTier({ state: 'unloaded', samples: rejected }), /^not supported: no submission/);
   assert.match(deriveKitTier({ state: 'unloaded', samples: ok(1).map((x) => ({ ...x, receiptToTurnStartMs: null })) }), /^queued, not started/);
+});
+
+
+// ---- PR #95 round 2 ----
+const recFile = (a, n) => a.recPath(markerFor(ID_A, DREF(n)));
+const OLD = new Date(Date.now() - 3600e3).toISOString();
+const seed = (a, n, rec) => writeFileSync(recFile(a, n), JSON.stringify({ threadId: T1, updatedAt: OLD, ...rec }));
+const lists = (srv) => srv.calls.filter((c) => c.method === 'thread/queue/list').length;
+await t('R2 fence: a lock taken away before the write stops the send (nothing queued)', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    const a = adapter(srv); const lockPath = join(a.cfg.stateDir, `lock-${T1}`);
+    const r = await a.submit({ identity: ID_A, delivery_ref: DREF(90), prompt_ref: PROMPT }, { holds: () => { rmSync(lockPath); return true; } });
+    assert.equal(r.accepted, false); assert.match(r.error, /thread_lock_lost/); assert.equal(adds(srv).length, 0);
+  } finally { await srv.stop(); }
+});
+await t('R2 config: lockStaleMs below the floor is refused; an embedded prerelease desktopCodexVersion is accepted', async () => {
+  const base = { bindings: { [ID_A]: T1 }, stateDir: join(TMP, 'x'), socket: '/x/s' };
+  assert.ok(validateConfig({ ...base, lockStaleMs: 0 }, 'linux').some((e) => /lockStaleMs/.test(e)));
+  assert.ok(validateConfig({ ...base, lockStaleMs: 1100, requestTimeoutMs: 500, cliTimeoutMs: 100, absentConfirmMs: 0 }, 'linux').some((e) => /lockStaleMs/.test(e)) === false);
+  const emb = { ...base, transport: 'embedded', codexBin: '/x/codex', allowEmbeddedExperimental: true };
+  assert.deepEqual(validateConfig({ ...emb, desktopCodexVersion: '0.174.0-alpha.17' }, 'linux').filter((e) => /desktopCodexVersion/.test(e)), []);
+  assert.ok(validateConfig({ ...emb, desktopCodexVersion: 'latest' }, 'linux').some((e) => /desktopCodexVersion/.test(e)));
+});
+await t('R2 prior: a blind ambiguous record is never cleared by the socket transport', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    const a = adapter(srv); seed(a, 91, { state: 'ambiguous', blind: true });
+    const r = await sub(a, 91); assert.equal(r.accepted, false); assert.equal(r.ambiguous, true); assert.match(r.error, /blind/); assert.equal(adds(srv).length, 0);
+  } finally { await srv.stop(); }
+});
+await t('R2 prior: a crashed `intent` needs two looks (grace passed) before a resend; a blind intent is never resent; within grace it holds', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    const a = adapter(srv); seed(a, 92, { state: 'intent', cuid: cuidFor(markerFor(ID_A, DREF(92))) });
+    const before = lists(srv); const r = await sub(a, 92); assert.equal(r.accepted, true, JSON.stringify(r)); assert.ok(lists(srv) - before >= 2, `two looks, got ${lists(srv) - before}`);
+    seed(a, 93, { state: 'intent', blind: true }); const n = adds(srv).length; const rb = await sub(a, 93); assert.equal(rb.ambiguous, true); assert.equal(adds(srv).length, n);
+    const b = adapter(srv, { absentGraceMs: 600000 }); writeFileSync(recFile(b, 94), JSON.stringify({ state: 'intent', threadId: T1, updatedAt: new Date().toISOString() }));
+    const rg = await sub(b, 94); assert.equal(rg.ambiguous, true); assert.equal(adds(srv).length, n);
+  } finally { await srv.stop(); }
+});
+await t('R2 records: unknown state or missing fields fail closed (no send, reconcile unknown)', async () => {
+  const srv = await server({ autoStart: false });
+  try {
+    const a = adapter(srv); let n = 95;
+    for (const rec of [{ state: 'weird' }, { state: 'rejected', threadId: undefined }, { state: 'accepted', receipt: 5 }, { state: 'intent', blind: 'yes' }]) {
+      writeFileSync(recFile(a, n), JSON.stringify({ updatedAt: OLD, threadId: T1, ...rec }));
+      const r = await sub(a, n); assert.equal(r.accepted, false, JSON.stringify(rec)); assert.equal(r.ambiguous, true);
+      assert.equal((await a.reconcile({ identity: ID_A, delivery_ref: DREF(n) })).result, 'unknown'); n++;
+    }
+    assert.equal(adds(srv).length, 0);
+  } finally { await srv.stop(); }
+});
+await t('R2 clearAmbiguous: an unreadable record that is a directory returns cleared:false and leaves no temp file', async () => {
+  const a = adapter(null); const p = recFile(a, 99); mkdirSync(p);
+  const r = a.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(99) }); assert.equal(r.cleared, false); assert.ok(r.error);
+  assert.deepEqual(readdirSync(a.cfg.stateDir).filter((f) => f.includes('.tmp.')), []);
+  const b = adapter(null); seed(b, 98, { state: 'ambiguous', blind: true }); assert.equal(b.clearAmbiguous({ identity: ID_A, delivery_ref: DREF(98) }).cleared, true);
+});
+await t('R2 durability: a directory-fsync failure is an error, not swallowed', async () => {
+  const a = adapter(null); const e = new Error('io'); e.code = 'EIO';
+  assert.throws(() => writeRec(recFile(a, 97), { state: 'intent', threadId: T1 }, { fsync: () => { throw e; } }), /io/);
+});
+await t('R2 kit tier: criteria are enforced before state wording', async () => {
+  const mk = (n, o = {}) => Array.from({ length: n }, () => ({ submit: { accepted: true }, receiptToTurnStartMs: 900, turnsWithMarker: 1, ...o }));
+  assert.match(deriveKitTier({ state: 'loaded', samples: mk(20, { receiptToTurnStartMs: 30000 }), visible: 'y' }), /^not supported: p95/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: mk(3, { turnsWithMarker: 'unreadable: x', unknown: false }), visible: 'y' }), /^unknown: the duplicate count/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: mk(3), visible: 'y', expected: 5 }), /^unknown: the run is partial \(3\/5/);
+  const unl = (o) => mk(3, { receiptToTurnStartMs: null, ...o });
+  assert.match(deriveKitTier({ state: 'unloaded', samples: unl({ turnsWithMarker: 2, receiptToTurnStartMs: 900 }) }), /^not supported: 3 duplicate/);
+  assert.match(deriveKitTier({ state: 'unloaded', samples: mk(3), visible: 'y' }), /^not graded: 3\/3 pointer turn/);
+  assert.match(deriveKitTier({ state: 'unloaded', samples: unl({ turnsWithMarker: undefined }) }), /^queued, not started/);
+  assert.match(deriveKitTier({ state: 'loaded', samples: mk(3), visible: 'reload' }), /^queued, not started in the live window/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
