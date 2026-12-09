@@ -7,7 +7,8 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { generate, importsOf } from '../lib/gen-codemap.mjs';
+import { generate, importsOf, missingExplanations } from '../lib/gen-codemap.mjs';
+import { exportDecls, specsFromAgents } from '../lib/codemap-exports.mjs';
 import { measure, compare, baselineProblem } from '../lib/size-lint.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..'); const LINT = join(ROOT, 'lib', 'size-lint.mjs');
@@ -57,6 +58,41 @@ await t('importsOf(): single-line, multiline, namespace, side-effect and export-
   const src = "import a from './one.mjs';\nimport {\n  b,\n  c as d,\n} from './two.mjs';\nimport * as e from './three.mjs';\nimport './four.mjs';\nexport {\n x\n} from './five.mjs';\nimport { z } from 'node:fs';\n// import something here\nconst s = 1; // from './no.mjs'\n";
   assert.deepEqual(importsOf(f, src), ['lib/five.mjs', 'lib/four.mjs', 'lib/one.mjs', 'lib/three.mjs', 'lib/two.mjs']);
   assert.ok(/### `lib\/a2a-share\.mjs`[^#]*\* imports:[^\n]*a2a-share-lib\.mjs/.test(generate()), 'a2a-share.mjs imports a2a-share-lib.mjs (multiline import)');
+});
+await t('every export of every map-covered lib file has a one-line explanation (no allowlist)', () => {
+  assert.deepEqual(missingExplanations(), [], 'add a `// what and why` line directly above each export listed');
+  assert.ok(!generate().includes('MISSING EXPLANATION'));
+});
+await t('exportDecls(): explanation parsed from `//` and `/** */` lines directly above; missing, blank-separated, directive and too-short comments are missing', () => {
+  const src = ['// Adds two numbers for the caller.', 'export function add() {}', '/** Holds the answer constant. */', 'export const A = 1;', '', 'export const B = 2;',
+    '// eslint-disable-next-line no-x', 'export function c() {}', '// short', 'export class D {', '  // members need no comment', '  m() {}', '}',
+    '// Default entry point of the module.', 'export default function make() {}',
+    '// A longer block explaining the history', '// and ending in a fragment of the sentence.', 'export function frag() {}',
+    '// A longer block explaining the history', '/** The clean one-line explanation instead. */', 'export function clean() {}'].join('\n');
+  const d = Object.fromEntries(exportDecls(src).map((e) => [e.name, e.explanation]));
+  assert.equal(d.add, 'Adds two numbers for the caller.'); assert.equal(d.A, 'Holds the answer constant.');
+  assert.equal(d.B, null); assert.equal(d.c, null); assert.equal(d.D, null); assert.equal(d.default, 'Default entry point of the module.');
+  assert.equal(d.frag, null, 'the tail of a multi-line // block is a fragment'); assert.equal(d.clean, 'The clean one-line explanation instead.');
+});
+await t('exportDecls(): multi-name const, export lists, local-declaration comments and re-exports', () => {
+  const src = ['// Two constants sharing one comment.', 'export const a = 1, b = [2, 3], c = { x: 1, y: 2 };', 'export const z = 1, w = 2;', 'export const tc = 5; // trailing, comment with commas, nothing more',
+    '// Does the local work for callers.', 'function local() {}', 'const bare = 1;', '// Exports a mix of local and bare names.', 'export { local, bare as renamed };',
+    'export {', '  q,', '  r as s,', "} from './m.mjs';", '// Re-exports helpers from the neighbour module.', "export { t } from './n.mjs';"].join('\n');
+  const d = Object.fromEntries(exportDecls(src).map((e) => [e.name, e.explanation]));
+  assert.deepEqual(Object.keys(d).sort(), ['a', 'b', 'c', 'local', 'q', 'renamed', 's', 't', 'tc', 'w', 'z']);
+  assert.equal(d.a, 'Two constants sharing one comment.'); assert.equal(d.b, d.a); assert.equal(d.c, d.a);
+  assert.equal(d.z, null); assert.equal(d.w, null);
+  assert.equal(d.local, 'Does the local work for callers.'); assert.equal(d.renamed, 'Exports a mix of local and bare names.');
+  assert.equal(d.q, null); assert.equal(d.s, null); assert.equal(d.t, 'Re-exports helpers from the neighbour module.');
+});
+await t('specsFromAgents(): spec column per lib file, braces expanded; generated map shows spec and explanation next to the symbol', () => {
+  const md = ['## lib/ modules (x)', '', '| File | Resp | Spec |', '|---|---|---|', '| `a.mjs` | thing | a2a-wake.md |', '| `x/{b,c}.mjs` | things | spec.md section 2 |', '| `d.mjs` | none | |', '## next', '| `e.mjs` | y | no.md |'].join('\n');
+  const s = specsFromAgents(md); assert.equal(s.get('a.mjs'), 'a2a-wake.md'); assert.equal(s.get('x/b.mjs'), 'spec.md section 2'); assert.equal(s.get('x/c.mjs'), 'spec.md section 2');
+  assert.ok(!s.has('d.mjs') && !s.has('e.mjs'));
+  const g = generate(); assert.match(g, /### `lib\/a2a-share-net\.mjs`[^#]*\* spec: a2a-sharing\.md/); assert.match(g, /\n {2}\* `guardedGet`: \S/);
+});
+await t('gen-codemap --missing and --check exit 0 on the checked-in tree', () => {
+  for (const a of ['--missing', '--check']) { const r = spawnSync(process.execPath, [join(ROOT, 'lib', 'gen-codemap.mjs'), a], { encoding: 'utf-8' }); assert.equal(r.status, 0, r.stdout + r.stderr); }
 });
 await t('baselineProblem(): only a plain object of non-negative integers is valid', () => {
   assert.equal(baselineProblem({ a: 0, b: 12 }), null);
