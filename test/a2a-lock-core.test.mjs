@@ -36,19 +36,19 @@ await t('takeover BETWEEN the check and the rename: a file successor survives (n
   _setLockFaultsForTest({ beforeRename: once((p) => { renameSync(p, `${p}.gone`); writeFileSync(p, 'successor'); }) });
   assert.equal(takeAside(f, 'stale', (x) => readFileSync(x, 'utf-8') === 'old'), null); assert.equal(readFileSync(f, 'utf-8'), 'successor');
 });
-await t('a rejected file whose put-back fails (ENOSPC, EPERM, EMLINK) is NOT lost: renamed back when the path is free, the grave kept when it is not; only EEXIST drops it', async () => {
+await t('a rejected file whose put-back fails (ENOSPC, EPERM, EMLINK) is NOT lost: the grave is kept and reported, and never renamed over a path (a contender may have initialized it); only EEXIST drops it', async () => {
   for (const code of ['ENOSPC', 'EPERM', 'EMLINK']) {
     const f = path('file'); writeFileSync(f, 'displaced'); _setLockFaultsForTest({ link: () => { throw err(code); } });
-    assert.equal(takeAside(f, 'stale', () => false), null); assert.equal(readFileSync(f, 'utf-8'), 'displaced', `${code}: put back by rename`);
-    const f2 = path('file'); writeFileSync(f2, 'displaced2');   // the path is taken meanwhile AND link fails with a non-EEXIST error: the grave must survive
-    _setLockFaultsForTest({ link: (g, p) => { writeFileSync(p, 'newer'); throw err(code); } });
-    assert.equal(takeAside(f2, 'stale', () => false), null); assert.equal(readFileSync(f2, 'utf-8'), 'newer');
-    const kept = graves(f2.split('/').pop()); assert.equal(kept.length, 1, `${code}: grave kept`); assert.equal(readFileSync(join(TMP, kept[0]), 'utf-8'), 'displaced2');
+    assert.equal(takeAside(f, 'stale', () => false), null); assert.ok(!existsSync(f), `${code}: no overwriting rename fallback`);
+    const kept = graves(f.split('/').pop()); assert.equal(kept.length, 1, `${code}: grave kept`); assert.equal(readFileSync(join(TMP, kept[0]), 'utf-8'), 'displaced');
+    const f2 = path('file'); writeFileSync(f2, 'displaced2');   // a contender creates and initializes the lock file right after the failed link: it must not be overwritten
+    _setLockFaultsForTest({ link: (g, p) => { writeFileSync(p, 'contender'); throw err(code); } });
+    assert.equal(takeAside(f2, 'stale', () => false), null); assert.equal(readFileSync(f2, 'utf-8'), 'contender', `${code}: the contender's file survives`);
   }
   const f3 = path('file'); writeFileSync(f3, 'old'); _setLockFaultsForTest({ link: (g, p) => { writeFileSync(p, 'newer'); throw err('EEXIST'); } });
   assert.equal(takeAside(f3, 'stale', () => false), null); assert.deepEqual(graves(f3.split('/').pop()), [], 'EEXIST: the occupied path means the grave is dead weight');
 });
-await t('grave names are reserved: a colliding name is skipped, an existing file is never overwritten', async () => {
+await t('grave names are random and checked absent: a colliding name is skipped, an existing file is never overwritten', async () => {
   const f = path('file'); writeFileSync(f, 'lock'); const taken = `${f}.stale.1.aaaaaaaa`; writeFileSync(taken, 'existing grave');
   _setLockFaultsForTest({ graveName: (p, k, i) => (i === 0 ? taken : `${p}.${k}.1.bbbbbbb${i}`) });
   const g = takeAside(f, 'stale', () => true); assert.ok(g && g !== taken); assert.equal(readFileSync(taken, 'utf-8'), 'existing grave', 'the existing grave was not overwritten');
@@ -212,6 +212,18 @@ await t('graves left by releases of directories with stray files are pruned on r
   let listed = 0; _setLockFaultsForTest({}); const realReaddir = fs.readdirSync; fs.readdirSync = function (...a) { listed++; return realReaddir.apply(fs, a); }; syncBuiltinESMExports();
   try { ib.withLock('rec-v', () => {}); } finally { fs.readdirSync = realReaddir; syncBuiltinESMExports(); }
   assert.equal(listed, 0, 'a release inside the cadence does not list the locks directory');
+});
+
+await t('failed initialization cleanup is rename-then-verify: a contender that reclaimed and initialized the lock AFTER our identity check but before the unlink keeps its owner file (Inbox.withLock and the guard)', async () => {
+  const ib = new Inbox(path('inbox')); const dir = join(ib.dirs.locks, 'rec-d.lock');
+  _setLockFaultsForTest({
+    write: () => { throw err('EIO'); },   // our owner write fails: an empty owner file of ours is left behind
+    beforeRename: once((p, kind) => { if (kind === 'stale' && p === join(dir, 'owner')) swapDir(dir, 'contender'); }),   // cleanup is paused at its move; the contender reclaims and initializes meanwhile
+  });
+  assert.throws(() => ib.withLock('rec-d', () => {}), /EIO/); assert.equal(ownerOf(dir), 'contender', 'the contender\'s owner file and directory survive our cleanup');
+  const g = path('guard');
+  _setLockFaultsForTest({ write: () => { throw err('EIO'); }, beforeRename: once((p, kind) => { if (kind === 'stale' && p === join(g, 'owner')) swapDir(g, 'contender'); }) });
+  assert.equal(acquireStealGuard(g), null); assert.equal(ownerOf(g), 'contender');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
