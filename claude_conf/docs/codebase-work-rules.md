@@ -28,6 +28,10 @@ The map must let an agent understand the whole project, and any piece of it, WIT
 
 A change is not done while the map is stale or a new symbol has no explanation. (Today `docs/CODEMAP.md` lists exports/imports/importers/tests with one summary line per file; per-symbol explanations are a tracked gap in `docs/TECH-DEBT.md`.)
 
+### Exception: customer repositories managed by Praxis
+
+Owner decision (2026-12-09, recorded as C8 in the Praxis owner decisions): for customer repositories whose gate is enforced by the Praxis coordinator, the first map may carry its explanatory prose per module, with per-symbol explanations added later. Everything else in rule 2 still applies there: the map must regenerate byte-identically from the source, list dependencies, dependents and tests, and stay synced after every change. The exception does not apply to this repository or to the Praxis repository's own map.
+
 ## 3. Map first, source second
 
 To search, comprehend or modify anything: start from the mapping and indexing files (`AGENTS.md`, `docs/CODEMAP.md`, and where available the semantic tools, e.g. Serena). Do not begin by grepping or reading raw source files. Open raw source only for what the map does not answer, and then read only the relevant range. If the map was not enough, fix the map as part of the change (rule 2).
