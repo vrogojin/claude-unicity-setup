@@ -77,5 +77,8 @@ assert.equal(pick(['lib/y.mjs', 'something/unknown.txt']), null, 'one unclassifi
 for (const f of ['docs/CODEMAP.md', 'docs/a2a-wake.md', 'CHANGELOG.md', 'AGENTS.md', 'package-lock.json', 'claude_conf/settings.json', '.github/workflows/ci.yml']) assert.equal(pick([f]), null,
   `${f} runs ALL`);
 assert.deepEqual(pick([]), [], 'no changed files selects nothing (the caller refuses to pass silently in CI)');
+const sh = parseList('RATE_ONLY=1. test/a.test.mjs\nRATE_ONLY=2. test/a.test.mjs\ntest/c.test.mjs\n');
+assert.deepEqual(relatedSuites(sh, ['lib/x.mjs'], cm, () => '').filter((x) => x.path === 'test/a.test.mjs').map((x) => x.env.RATE_ONLY), ['1.', '2.'], 'every shard of a changed file is selected');
+assert.deepEqual(relatedSuites(sh, ['test/a.test.mjs'], cm, () => '').length, 2);
 ok('parseList and relatedSuites behave');
 console.log(`PASS ${n}/${n}`);

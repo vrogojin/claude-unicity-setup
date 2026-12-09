@@ -84,15 +84,18 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
     m = /^\* imported by tests: (.*)$/.exec(l); if (m) testsOf.set(cur, [...m[1].matchAll(/`([^`]+)`/g)].map((x) => x[1]));
   }
   const srcs = new Map(); const src = (p) => { if (!srcs.has(p)) { try { srcs.set(p, readSrc(p)); } catch { srcs.set(p, ''); } } return srcs.get(p); };
-  const byTestName = new Map(suites.map((s) => [basename(s.path), s]));
+  const byTestName = new Map(); for (const s of suites) { const k = basename(s.path); byTestName.set(k, [...(byTestName.get(k) || []), s]); } // all shards of a file
   const picked = new Set();
   for (const f of changed) {
     if (RUN_ALL.some((re) => re.test(f))) return null;
     const own = suites.filter((s) => s.path === f); const before = picked.size; let hit = own.length > 0; for (const s of own) picked.add(s);
     const names = new Set([basename(f)]); const libs = new Set();
     if (f.startsWith('lib/')) {
-      const visit = (lib) => { if (libs.has(lib)) return; libs.add(lib); names.add(basename(lib)); for (const t of testsOf.get(lib) || []) if (byTestName.has(t)) { picked.add(byTestName.get(t));
-        hit = true; } for (const i of importersOf.get(lib) || []) visit(i); };
+      const visit = (lib) => {
+        if (libs.has(lib)) return; libs.add(lib); names.add(basename(lib));
+        for (const t of testsOf.get(lib) || []) if (byTestName.has(t)) { for (const x of byTestName.get(t)) picked.add(x); hit = true; }
+        for (const i of importersOf.get(lib) || []) visit(i);
+      };
       visit(f);
     }
     for (let grew = true; grew;) { // hooks that mention any known name, and then the hooks that mention those
@@ -105,15 +108,15 @@ export function relatedSuites(suites, changed, codemap, readSrc, hooks = new Map
   return suites.filter((s) => picked.has(s));
 }
 
-// untracked files only count under the trees the suites cover (a stray untracked .claude/ must not force a full run)
-const RELEVANT_UNTRACKED = /^(lib|test|claude_conf|docs)\//;
+// untracked files count unless they are tooling state (a stray untracked .claude/ or node_modules/ must not force a full run)
+const IRRELEVANT_UNTRACKED = /^(node_modules\/|test\/\.suite-timings\.json|\.claude\/|\.serena\/)/; // anything else untracked can change what a suite sees
 
 function changedFiles() { // null on any git error: the caller then runs everything
   const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     let base = 'origin/main'; try { git('rev-parse', '--verify', '-q', base); } catch { base = 'main'; git('rev-parse', '--verify', '-q', base); }
     return [...new Set([...git('diff', '--name-only', `${base}...HEAD`).split('\n'), ...git('diff', '--name-only', 'HEAD').split('\n'), ...git('ls-files', '--others',
-      '--exclude-standard').split('\n').filter((f) => RELEVANT_UNTRACKED.test(f))].filter(Boolean))];
+      '--exclude-standard').split('\n').filter((f) => !IRRELEVANT_UNTRACKED.test(f))].filter(Boolean))];
   } catch { return null; }
 }
 
@@ -121,7 +124,13 @@ const readHooks = () => { const d = join(ROOT, 'claude_conf', 'hooks'); const m 
   'utf-8')); } catch { /* none */ } return m; };
 
 // exit only after stdout and stderr have drained: a piped stream is async and process.exit() would drop captured output
-const exitAfterFlush = (c) => process.stderr.write('', () => process.stdout.write('', () => process.exit(c)));
+// 5 s cap: a stalled reader must not hang the exit
+const exitAfterFlush = (c) => {
+  setTimeout(() => process.exit(c), 5000).unref();
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(c)));
+};
+
+const labelOf = (s) => s.path + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join('') + (s.args.length ? ' ' + s.args.join(' ') : ''); // path + shard env/args
 
 const live = new Set(); // child processes currently running, killed by GROUP on a signal
 const killGroup = (pid, sig) => { try { process.kill(-pid, sig); } catch { /* already gone */ } };
@@ -227,7 +236,7 @@ async function main() {
       do { r = await runOne(s, o, root, attempt, trailingSlash); tries.push(r); attempt++; } while (r.code !== 0 && attempt <= o.retry && !stopping);
       const ok = r.code === 0; const flaky = ok && tries.length > 1;
       results.push({ s, ok, flaky, r, tries });
-      console.log(`${ok ? (flaky ? 'FLAKY' : 'PASS ') : 'FAIL '} ${r.secs.toFixed(1).padStart(6)}s  ${s.path}${r.code === 'timeout' ? '  (TIMEOUT)' : ''}  [${results.length}/${order.length}]`);
+      console.log(`${ok ? (flaky ? 'FLAKY' : 'PASS ') : 'FAIL '} ${r.secs.toFixed(1).padStart(6)}s  ${labelOf(s)}${r.code === 'timeout' ? '  (TIMEOUT)' : ''}  [${results.length}/${order.length}]`);
       if (!ok || flaky) for (const [i, t] of tries.entries()) if (t.code !== 0) { cleanup = false;
         console.log(`--- ${s.path} attempt ${i + 1}: exit ${t.code}${t.signal ? ' ' + t.signal : ''} ---\n${t.out.replace(/\n*$/, '\n')}--- end ${s.path} ---`); }
       for (const t of tries) t.out = ''; // passing output is never needed again; do not hold it
@@ -240,10 +249,10 @@ async function main() {
   const failed = results.filter((x) => !x.ok); const flaky = results.filter((x) => x.flaky);
   const sum = results.reduce((a, x) => a + x.r.secs, 0).toFixed(0);
   console.log(`\n== ${results.length - failed.length}/${results.length} passed, ${failed.length} failed, ${flaky.length} flaky; wall ${wall.toFixed(1)}s, jobs ${o.jobs}, suite sum ${sum}s ==`);
-  console.log('slowest 10:'); for (const x of [...results].sort((a, b) => b.r.secs - a.r.secs).slice(0, 10)) console.log(`  ${x.r.secs.toFixed(1).padStart(7)}s  ${x.s.path}`);
-  for (const x of flaky) { console.log(`FLAKY (failed then passed on retry): ${x.s.path}`);
+  console.log('slowest 10:'); for (const x of [...results].sort((a, b) => b.r.secs - a.r.secs).slice(0, 10)) console.log(`  ${x.r.secs.toFixed(1).padStart(7)}s  ${labelOf(x.s)}`);
+  for (const x of flaky) { console.log(`FLAKY (failed then passed on retry): ${labelOf(x.s)}`);
     if (process.env.GITHUB_ACTIONS) console.log(`::warning title=FLAKY::${x.s.path} failed and then passed on retry`); }
-  for (const x of failed) console.log(`FAILED: ${x.s.path}`);
+  for (const x of failed) console.log(`FAILED: ${labelOf(x.s)}`);
   const tooFlaky = flaky.length > o.maxFlaky; if (tooFlaky) console.log(`FAILED: ${flaky.length} flaky suites exceed --max-flaky ${o.maxFlaky}`);
   if (o.timings) { // record pass durations only (a failing/timeout run would skew the schedule); merge into the previous record
     for (const x of results) if (x.ok) timings[x.s.key] = x.tries[x.tries.length - 1].secs;

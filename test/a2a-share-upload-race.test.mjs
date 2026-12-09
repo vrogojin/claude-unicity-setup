@@ -1,7 +1,8 @@
-// a2a-share-upload-race.test.mjs — uploadFile must not read the plaintext/ciphertext digests (or destroy the body pipeline) before the
-// pipeline has flushed. A fast store answers as soon as it has received the last byte, which can be BEFORE the source stream ends; reading
-// the Tap digests then gave sha256 null ("composed manifest is invalid: files[0].sha256") and made the share e2e suites flaky under load.
-// Hermetic: a fake backend in this process, no network.   Run: node test/a2a-share-upload-race.test.mjs
+// a2a-share-upload-race.test.mjs — uploadFile's body accounting. (1) A store may answer on the last byte, or abort the request body right after
+// answering, before the source stream's end/flush is observed: the taps' running digests of all bytes that passed must be used (a null sha256
+// made the share e2e suites flaky: "composed manifest is invalid: files[0].sha256"). (2) A store that answers without TAKING the body (answers
+// after a delay, or after reading part of it) must not get a manifest: bytes taken = last tap size minus what is still unread in its buffer.
+// Hermetic: fake backends in this process, no network.   Run: node test/a2a-share-upload-race.test.mjs
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,11 +47,21 @@ for (const policy of ['public', 'encrypted']) {
     n++;
   }
 }
-// a backend that answers without reading the body must never get a manifest, for small files (the taps buffer them whole) and encrypted ones
-const lazy = { name: 'lazy', policies: ['public', 'encrypted'], upload: async () => ({ url: 'http://127.0.0.1:1/x' }) };
+// A backend that answers WITHOUT taking the body, as a real network call does (it answers after a delay, the source having been read into the
+// taps' buffers meanwhile), or after taking only part of it, must never yield a manifest. The answer must come LATER than the first reads: an
+// instant answer is refused by the zero byte counts and proves nothing about the readableLength check.
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const lazy = { name: 'lazy', policies: ['public', 'encrypted'], upload: async () => { await wait(50); return { url: 'http://127.0.0.1:1/x' }; } };
+const partial = { name: 'partial', policies: ['public', 'encrypted'], upload: (stream) => new Promise((resolve, reject) => {
+  stream.on('error', () => {}); stream.once('readable', () => { stream.read(50); setTimeout(() => resolve({ url: 'http://127.0.0.1:1/x' }), 50); }); stream.on('close', () => {});
+  setTimeout(() => reject(new Error('no data')), 5000).unref();
+}) };
 const small = join(dir, 'small.bin'); writeFileSync(small, randomBytes(40 * 1024));
 const tiny = join(dir, 'tiny.bin'); writeFileSync(tiny, randomBytes(100));
-for (const [f, policy] of [[file, 'public'], [small, 'public'], [tiny, 'public'], [file, 'encrypted'], [small, 'encrypted'], [tiny, 'encrypted']]) {
-  await assert.rejects(uploadFile({ file: f, backend: lazy, policy, maxBytes: 1 << 30 }), /store answered before receiving the body/, `${f} ${policy}`);
+let refused = 0;
+for (const backend of [lazy, partial]) {
+  for (const [f, policy] of [[file, 'public'], [small, 'public'], [tiny, 'public'], [file, 'encrypted'], [small, 'encrypted'], [tiny, 'encrypted']]) {
+    await assert.rejects(uploadFile({ file: f, backend, policy, maxBytes: 1 << 30 }), /store answered before receiving the body/, `${backend.name} ${f} ${policy}`); refused++;
+  }
 }
-console.log(`a2a-share-upload-race: ${n} uploads ok, 6 unread-body uploads refused`);
+console.log(`a2a-share-upload-race: ${n} uploads ok, ${refused} unread/partly-read-body uploads refused`);
