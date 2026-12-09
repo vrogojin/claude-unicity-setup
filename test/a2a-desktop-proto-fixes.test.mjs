@@ -139,7 +139,7 @@ await t('harness opt-in releaseOnWindowEnd: a window that ends with NO claim rel
 await t('harness DEFAULT hold: window end with no claim -> held marker, nonce live, record accepted, wait continues; a late claim proceeds to the answer protocol; an operator release ends the wait as timeout', async () => {
   const project = join(TMP, 'hold'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
   const stateDir = join(TMP, 'hold-state'); mkdirSync(stateDir); writeFileSync(MODE, 'ok');
-  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20 }, { project, selfHex: SELF });
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20, answerTimeoutSec: 1 }, { project, selfHex: SELF });
   const a = hex('hold1'); await h.runTurn({ msgId: a }); const ma = markerFor(SELF, a);
   let done = null; h.awaitAnswer({ msgId: a, timeoutMs: 150 }).then((r) => { done = r; });
   await sleep(400);
@@ -147,7 +147,7 @@ await t('harness DEFAULT hold: window end with no claim -> held marker, nonce li
   assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${ma}.json`), 'utf-8')).state, 'accepted'); assert.ok(readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce live');
   assert.equal(desktopStatus(stateDir).held[0].id, a);
   writeFileSync(join(stateDir, `cdx-receipt-${ma}.json`), JSON.stringify({ v: 1, marker: ma, threadId: THREAD, turnId: 't', mid: a })); writeFileSync(join(stateDir, `cdx-mid-${a}.json`), JSON.stringify({ v: 1, mid: a, marker: ma, at: new Date().toISOString() }));
-  for (let i = 0; i < 40 && !done; i++) await sleep(50);
+  for (let i = 0; i < 60 && !done; i++) await sleep(50);
   assert.ok(done, 'a late claim moves on to the answer protocol'); assert.equal(done.status, 'timeout', 'no answer within the window after the claim');
   const b = hex('hold2'); await h.runTurn({ msgId: b }).catch(() => {}); // busy behind? the first one is claimed now: the gate is free
   let done2 = null; h.awaitAnswer({ msgId: b, timeoutMs: 100 }).then((r) => { done2 = r; }); await sleep(300); assert.equal(done2, null);
@@ -207,6 +207,49 @@ await t('mcp-config writes the PROJECT-LOCAL block (DIR/.codex/config.toml, crea
   writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ codexDesktop: { stateDir: join(TMP, 'other-state') } }));
   r = run('--workspace', ws, '--state-dir', sd); assert.notEqual(r.status, 0); assert.match(r.stderr, /differs from codexDesktop\.stateDir/);
   r = run('--target', 'global'); assert.equal(r.status, 0); assert.match(r.stdout, /FALLBACK/); assert.match(r.stdout, /STOP and flag/);
+});
+
+await t('hold never ends by itself (timer chunks re-arm, no cancelled/ambiguous); after a late claim the FULL answer window applies even when the worker handed in a short remaining window', async () => {
+  const project = join(TMP, 'hold2'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const stateDir = join(TMP, 'hold2-state'); mkdirSync(stateDir); writeFileSync(MODE, 'ok');
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20, answerTimeoutSec: 2 }, { project, selfHex: SELF });
+  h.holdChunkMs = 40;   // many timer chunks within the test
+  const a = hex('hc1'); await h.runTurn({ msgId: a }); const ma = markerFor(SELF, a);
+  let done = null; h.awaitAnswer({ msgId: a, timeoutMs: 50 }).then((r) => { done = r; });   // a recovery wait: only 50 ms "left"
+  await sleep(600); assert.equal(done, null, 'still held after ~15 timer chunks (never cancelled, never ambiguous by itself)');
+  const tClaim = Date.now();
+  writeFileSync(join(stateDir, `cdx-receipt-${ma}.json`), JSON.stringify({ v: 1, marker: ma, threadId: THREAD, turnId: 't', mid: a })); writeFileSync(join(stateDir, `cdx-mid-${a}.json`), JSON.stringify({ v: 1, mid: a, marker: ma, at: new Date().toISOString() }));
+  for (let i = 0; i < 120 && !done; i++) await sleep(50);
+  assert.ok(done); assert.equal(done.status, 'timeout');
+  assert.ok(Date.now() - tClaim >= 1500, `the claimed delivery got the full 2 s window, not the 50 ms remainder (${Date.now() - tClaim} ms)`);
+  h.close();
+});
+
+await t('arm nonce: a2a_read with it takes the DESKTOP path (refusal without the id in quotes) which proves A2A_DESKTOP_STATE_DIR; the dummy nonce takes the generic path; --clear revokes it', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const project = join(TMP, 'arm'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + SELF }));
+  const stateDir = join(TMP, 'arm-state'); mkdirSync(stateDir);
+  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ harness: 'codex-desktop', codexDesktop: { stateDir, bindings: { [SELF]: THREAD } } }));
+  const run = (...x) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'arm-nonce', '--project', project, ...x], { encoding: 'utf-8' });
+  const r = run('--server-name', 'a2a_proto_test'); assert.equal(r.status, 0, r.stderr);
+  const nonce = /"nonce":"([0-9a-f]{24})"/.exec(r.stdout)[1]; assert.match(r.stdout, /MCP server a2a_proto_test/); assert.match(r.stdout, /^expected \(exactly\): no such message for this session$/m);
+  const meta = { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'arm-turn' } };
+  const store = { entryFor: () => null };
+  const d = callTool(project, 'a2a_read', { id: '00000000000000000000', nonce }, meta, store, stateDir); assert.equal(d.ok, false); assert.equal(d.error, 'no such message for this session');
+  const g = callTool(project, 'a2a_read', { id: '00000000000000000000', nonce: 'x' }, meta, store, stateDir); assert.equal(g.ok, false); assert.equal(g.error, 'no such message "00000000000000000000" for this session');
+  const g2 = callTool(project, 'a2a_read', { id: '00000000000000000000', nonce }, meta, store, null); assert.equal(g2.error, 'no such message "00000000000000000000" for this session', 'without A2A_DESKTOP_STATE_DIR the arm nonce takes the generic path');
+  assert.notEqual(run().status, 0, 'a second arm nonce needs --clear first');
+  assert.equal(run('--clear').status, 0); assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'revoked');
+  assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-receipt-')), 'the arm check writes no receipt');
+});
+
+await t('TOML strings: DEL is escaped, lone surrogates refused; mcp-config refuses a symlinked .codex', async () => {
+  const { spawnSync, execFileSync } = await import('node:child_process');
+  assert.equal(tomlStr('a\x7fb'), '"a\\u007Fb"'); assert.throws(() => tomlStr('a\ud800b')); assert.equal(tomlStr('😀'), '"😀"');
+  const project = join(TMP, 'mcpl'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const ws = join(TMP, 'mcpl-ws'); mkdirSync(join(ws, '.git'), { recursive: true }); const target = join(TMP, 'elsewhere'); mkdirSync(target); execFileSync('ln', ['-s', target, join(ws, '.codex')]);
+  const r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'mcp-config', '--project', project, '--workspace', ws, '--state-dir', join(TMP, 'x-state'), '--write'], { encoding: 'utf-8' });
+  assert.notEqual(r.status, 0); assert.match(r.stderr, /symlink/); assert.ok(!existsSync(join(target, 'config.toml')));
 });
 
 await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {

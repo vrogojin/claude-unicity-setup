@@ -30,7 +30,7 @@ What was missing between the combined #104 + #112 branch and a Desktop session t
 | G3 | Result mapping adapter -> worker statuses | **built** | accepted = `pending` (answer awaited), busy = `busy` (rewind + retry, nothing sent), ambiguous / released = `crashed` (ledger `ambiguous`, never resent), definite refusal = `failed` before start (the adapter record says nothing was sent), claim lost = `held` |
 | G4 | Recovery: the consumer's `reconcile` is always `pending`, so a crash between `dispatched` and the submit waits a whole window | **built** | no adapter record at all (written BEFORE the CLI runs) = verified absent = re-dispatch; anything else falls through to the consumer |
 | G5 | MCP tool surface for Desktop | **already present** (#104 `lib/a2a-mcp.mjs` + `A2A_DESKTOP_STATE_DIR`) | the separate PR #88 server is not used |
-| G6 | Installing the MCP server into Desktop's config | **cut corner** | `mcp-config` prints the block; the operator backs up `config.toml` and pastes it (runbook step 3) |
+| G6 | Installing the MCP server into Desktop's config | **built (project-local)** | `mcp-config --workspace DIR --write --server-name <unique>` writes `DIR/.codex/config.toml` for the test thread's project only (G25); the global user config is a marked fallback that needs the coordinator's go |
 | G7 | Enable path | **built** | `a2a-wake.sh enable --harness codex-desktop` -> `a2a-desktop-harness.mjs enable` (validates, writes `a2a-wake.json` atomically, keeps the first backup); `--peers`/`--workspace` are refused for this harness |
 | G8 | Config validation | **built** | adapter `validateConfig` + prototype rules: `bundled-cli`, `receipt`, exactly one binding keyed by this agent's 64-hex pubkey |
 | G9 | Doctor line | **built** | `desktop:` line; `codex_desktop_pointer_unclaimed` (> 5 min), `codex_desktop_ambiguous` (ambiguous, corrupt, or a submit stuck > 10 min; an in-flight submit is NOT a warning), full ids |
@@ -213,7 +213,8 @@ Continue with `PROBE RESULT: PASS` from command 1 and step 1a done. The live pha
 and `lib/a2a-bridge.mjs` `register`; nothing was run):
 * `create` mints a NEW keypair into a NEW profile `~/.unicity-a2a/identities/<id8>/` and writes a `binding.json` whose `native_ref` is THIS Claude Code
   session's id: the session becomes the owner of proto-claude ("one session = one ID": it is refused if this session already owns an active profile). It
-  copies only relays/group/owner from the current project's config; it does NOT touch the project's `identity.json`, peer registry, grants, `a2a-wake.json`,
+  copies `agent_nametag` (set to the new name), `owner_npub` and the `group` block (relays are under `group`; a top-level `relays` key is not copied) from the
+  current project's `config.json`, and copies its `daemon.json`; it does NOT touch the project's `identity.json`, peer registry, grants, `a2a-wake.json`,
   daemon or bridge registration. The shared identity index is updated.
 * After it, anything that asks "which identity is THIS session" without naming one resolves to proto-claude: `a2a.sh identity show` and `identity root`
   (the skill pattern `CLAUDE_PROJECT_DIR="$(a2a.sh identity root)"`) now return the PROFILE (before, `root` refused and `show` showed the legacy project
@@ -229,7 +230,8 @@ and `lib/a2a-bridge.mjs` `register`; nothing was run):
 **Risk for the live orchestrator identity:** no write to its keys, registry, grants, wake config or registration. The residual risk is behavioural: while
 proto-claude is bound, an agent or skill in this session that relies on `identity root`/`identity show` would act as proto-claude. The safe sequence below
 therefore (1) checks the session owns no profile, (2) creates WITHOUT `--register` and checks, (3) records the bridge state, (4) registers explicitly, (5)
-verifies the orchestrator's own registration entry is byte-identical before and after, and the runbook never uses `identity root` (every command names
+verifies the orchestrator's own registration entry is byte-identical before and after. `identity root` is used exactly once, BEFORE create, as a read-only
+check that the session owns no profile; it is never used to choose a target (every command names
 `$PROFILE` or the orchestrator project explicitly). If the owner wants ZERO binding change on the orchestrator session, run 1b from a THROWAWAY Claude
 Code session started in the orchestrator project instead: identical commands; the reply then wakes the throwaway session, not the orchestrator (the
 "same session" goal is given up).
@@ -237,8 +239,14 @@ Code session started in the orchestrator project instead: identical commands; th
 Run inside the claude-orchestrator Claude Code session, from its project root:
 ```bash
 export ORCH_CLONE='/abs/path/to/your/claude-unicity-setup/clone'      # edit first: the clone whose lib/ this session uses
+export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"          # the profile's hooks cannot find the helper on their own (its config has no transport.helper_path)
 ( set -euo pipefail
   [ -f "$ORCH_CLONE/lib/a2a-send.mjs" ] || { echo "STOP: ORCH_CLONE is not a claude-unicity-setup clone"; exit 1; }
+  # PRE-CHECKS that must pass BEFORE anything is created (a failure after create would leave a bound profile):
+  [ -f "$TEAM_SPHERE_HELPER" ] || { echo "STOP: $TEAM_SPHERE_HELPER missing"; exit 1; }
+  [ "$(bash -c '. "$1/.claude/hooks/team-coord.sh" >/dev/null 2>&1; _tc_sphere_helper' _ "$PWD")" = "$TEAM_SPHERE_HELPER" ] || { echo "STOP: the hooks do not resolve TEAM_SPHERE_HELPER"; exit 1; }
+  [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || { echo "STOP: not inside a Claude Code session with cross-session messaging (register would fail)"; exit 1; }
+  node "$ORCH_CLONE/lib/a2a-bridge.mjs" status >/dev/null 2>&1 || echo "(bridge status not readable yet: register will start the bridge)"
   ORCH_CFG="$PWD/.claude/agent/config.json"; [ -f "$ORCH_CFG" ] || { echo "STOP: run this from the orchestrator project root"; exit 1; }
   [ ! -e "$HOME/a2a-proto-orch" ] || { echo "STOP: $HOME/a2a-proto-orch exists (left from an earlier run)"; exit 1; }
   ORCH_HEX="$(jq -r '.public_key' "$PWD/.claude/agent/identity.json" | sed 's/^0[23]//')"
@@ -252,7 +260,7 @@ export ORCH_CLONE='/abs/path/to/your/claude-unicity-setup/clone'      # edit fir
   jq -e '.id and .state_root and .state == "active"' <<<"$OUT" >/dev/null || { echo "STOP: unexpected create output"; echo "$OUT" | jq '{id, state_root, state}'; exit 1; }
   PROFILE="$(jq -r .state_root <<<"$OUT")"; PROTO_ID="$(jq -r .id <<<"$OUT")"
   # (4) register the PROFILE explicitly (never the orchestrator project)
-  CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" register || { echo "STOP: bridge registration of the profile failed (the profile exists: clean up with step 8 item 3)"; exit 1; }
+  CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" register || { echo "STOP: bridge registration of the profile failed: the profile $PROTO_ID exists and is bound to this session: run the 'failed 1b' cleanup below with PROTO_ID=$PROTO_ID PROFILE=$PROFILE"; exit 1; }
   # (5) the orchestrator's own registration entry is unchanged
   AFTER="$(jq -cS --arg k "$ORCH_HEX" '.sessions[$k] // null' "$REG" 2>/dev/null || echo null)"
   [ "$BEFORE" = "$AFTER" ] || { echo "STOP: the orchestrator's own bridge registration changed: report (before $BEFORE / after $AFTER)"; exit 1; }
@@ -262,11 +270,22 @@ export ORCH_CLONE='/abs/path/to/your/claude-unicity-setup/clone'      # edit fir
   [ -n "$RELAY" ] && [ "$RELAY" = "$PRELAY" ] || { echo "STOP: relay mismatch: orchestrator '$RELAY' vs profile '$PRELAY'"; exit 1; }
   mkdir -m 700 "$HOME/a2a-proto-orch"; mv /tmp/a2a-proto-bridge-before.txt "$HOME/a2a-proto-orch/bridge-before.txt"
   [ -n "$NETWORK" ] || echo "!!!!! WARNING: $ORCH_CFG has NO network key: using NETWORK=testnet. Confirm with the owner that the orchestrator is on testnet before handing it to the VM !!!!!"
-  printf 'export PROFILE=%q PROTO_ID=%q PROTO_CLAUDE_HEX=%q RELAY=%q NETWORK=%q ORCH_CLONE=%q\n' "$PROFILE" "$PROTO_ID" "$PROTO_CLAUDE_HEX" "$RELAY" "${NETWORK:-testnet}" "$ORCH_CLONE" > "$HOME/a2a-proto-orch/env.sh"
+  printf 'export PROFILE=%q PROTO_ID=%q PROTO_CLAUDE_HEX=%q RELAY=%q NETWORK=%q ORCH_CLONE=%q TEAM_SPHERE_HELPER=%q\n' "$PROFILE" "$PROTO_ID" "$PROTO_CLAUDE_HEX" "$RELAY" "${NETWORK:-testnet}" "$ORCH_CLONE" "$TEAM_SPHERE_HELPER" > "$HOME/a2a-proto-orch/env.sh"
   echo "proto-claude id $PROTO_ID hex $PROTO_CLAUDE_HEX relay $RELAY network ${NETWORK:-testnet (no network key in the orchestrator config)}" )
 bash .claude/hooks/a2a-bridge.sh status                                 # read-only: proto-claude listed, its daemon alive
 ( set -euo pipefail; . "$HOME/a2a-proto-orch/env.sh"
   CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/ticket.sh" issue --name proto-desktop --caps chat --grant-back chat --ttl 30m --relay "$RELAY" )
+```
+**Failed 1b cleanup** (only if the block stopped AFTER `identity create`; set the two values it printed):
+```bash
+( set -euo pipefail; export PROTO_ID='PASTE' PROFILE='PASTE' TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"
+  [ -d "$PROFILE" ] || { echo "STOP: no such profile dir"; exit 1; }
+  PK="$(jq -r '.public_key[2:]' "$PROFILE/.claude/agent/identity.json")"
+  REG="${A2A_BRIDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/unicity-a2a-bridge}/registry.json"
+  if jq -e --arg k "$PK" '.sessions[$k]' "$REG" >/dev/null 2>&1; then CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" unregister; fi
+  bash .claude/hooks/a2a.sh identity revoke --id "$PROTO_ID"
+  jq -e --arg k "$PK" '.sessions[$k] | not' "$REG" >/dev/null 2>&1 || { echo "STOP: a bridge entry for the profile remains"; exit 1; }
+  echo "cleaned: profile $PROTO_ID revoked, no bridge entry" )
 ```
 Hand the VM operator, over a private channel: the `ut2_...` ticket (a bearer secret, valid 30 min, single use), `PROTO_CLAUDE_HEX`, `RELAY`, `NETWORK`.
 `bridge-before.txt` records whether a host bridge already ran (if not, registering started one: see the effects table).
@@ -328,16 +347,18 @@ project picks up its project-local server without a restart is NOT documented: s
 ( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
   DW="$HOME/a2a-proto/desktop-ws"; [ ! -e "$DW" ] && [ ! -e "$S" ] || { echo "STOP: $DW or $S already exists"; exit 1; }
   mkdir "$DW" "$S"; git -C "$DW" init -q
-  DW_WIN="$(cygpath -w "$DW")"; S_WIN="$(cygpath -w "$S")"
-  node lib/a2a-desktop-harness.mjs mcp-config --project "$P" --workspace "$DW_WIN" --state-dir "$S_WIN" --write
-  printf 'export DW=%q DW_WIN=%q S_WIN=%q\n' "$DW" "$DW_WIN" "$S_WIN" >> "$HOME/a2a-proto/env.sh"; echo "Desktop project folder: $DW_WIN" )
+  DW_WIN="$(cygpath -w "$DW")"; S_WIN="$(cygpath -w "$S")"; MCP_NAME="a2a_proto_${DESKTOP_HEX:0:8}"   # a name no other config can carry
+  grep -nE '^[[:space:]]*\[mcp_servers\."?a2a' "${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null && echo "(note: the USER config defines a2a server(s) above; the unique name below keeps the arm check unambiguous)" || true
+  node lib/a2a-desktop-harness.mjs mcp-config --project "$P" --workspace "$DW_WIN" --state-dir "$S_WIN" --server-name "$MCP_NAME" --write
+  printf 'export DW=%q DW_WIN=%q S_WIN=%q MCP_NAME=%q\n' "$DW" "$DW_WIN" "$S_WIN" "$MCP_NAME" >> "$HOME/a2a-proto/env.sh"; echo "Desktop project folder: $DW_WIN; MCP server name: $MCP_NAME" )
 ```
 
 3b. In Desktop: open the folder printed above as a project, accept the trust prompt for THAT folder only, create a NEW thread in it (do not restart Desktop),
 and in that thread type:
-`Call the a2a MCP tool a2a_read with {"id":"00000000000000000000","nonce":"x"} and tell me exactly what it returned. a2a-proto-marker-<a few random digits>`
-(note the marker word). **Success:** the tool exists, runs without an approval prompt and returns `no such message for this session`: the project-local
-server was loaded by a new thread without a restart. **If the tool is missing or not loaded: STOP and report.** Do NOT fall back to the global config and
+`Call the tool a2a_read of the MCP server <MCP_NAME> with {"id":"00000000000000000000","nonce":"x"} and tell me exactly what it returned. a2a-proto-marker-<a few random digits>`
+(use the printed `MCP_NAME`; note the marker word). **Success:** a server with that unique name exists in this thread, its tool runs without an approval
+prompt and returns exactly `no such message "00000000000000000000" for this session`: the project-local server was loaded by a new thread without a restart.
+This check does NOT prove that `A2A_DESKTOP_STATE_DIR` was picked up (a dummy nonce never takes the Desktop path); step 5 proves that. **If the tool is missing or not loaded: STOP and report.** Do NOT fall back to the global config and
 do NOT restart Desktop on your own: the global fallback (`mcp-config --target global`) edits the shared user config and needs a restart, so it requires the
 coordinator's explicit go first ("if a restart is mandatory, stop and flag it before proceeding"). An approval prompt means `default_tools_approval_mode`
 (a documented per-server key: auto|prompt|writes|approve) is not honoured here: report it; a permanent approval granted in Desktop is a setting to remove
@@ -374,10 +395,15 @@ window that ends with no claim releases nothing (see step 6); `releaseOnWindowEn
 If the worker exits immediately, paste its output (config errors are printed one per line) and STOP. Use window 3 for every later VM command; each starts
 by sourcing `env.sh` as above.
 
-### 5. Arm check again (daemon and worker running, no A2A message yet)
+### 5. Arm check with a one-off Desktop nonce (daemon and worker running, no A2A message yet)
 
-In the SAME test thread repeat the 3b call (`a2a_read` with `{"id":"00000000000000000000","nonce":"x"}`). Success: `no such message for this session`, no
-approval prompt. Anything else: STOP and report (no fallback, no restart).
+```bash
+. "$HOME/a2a-proto/env.sh"; cd "$CLONE"; node lib/a2a-desktop-harness.mjs arm-nonce --project "$P" --server-name "$MCP_NAME"
+```
+Type the printed line into the SAME test thread. **Success:** the answer is exactly `no such message for this session` (WITHOUT the id in quotes): the call
+took the Desktop path, so the server reads the adapter's state dir (`A2A_DESKTOP_STATE_DIR` picked up). The quoted form `no such message
+"00000000000000000000" for this session` means it did NOT: STOP and report (no fallback, no restart). Either way, then revoke the one-off nonce:
+`node lib/a2a-desktop-harness.mjs arm-nonce --project "$P" --clear`. (This check does not prove that Desktop sends the turn metadata; step 6 does.)
 
 ### 6. LIVE PHASE: ONE correlated synthetic round trip (the pickup canary)
 
@@ -557,7 +583,7 @@ Fixed even for the prototype (each could lead to a double send, a body served to
 | Nonce replacement loses the previous nonce (#104 r2 P2) | #104 `4c43f9a` | "replaced nonce" |
 | Held parent counted as delivered; unreadable state fails open (#104 r2 P1-1, Opus) | #104 `4c43f9a` (`a2a-desktop-ledger.mjs`: delivered = `cdx-mid` entry; held/unread/unreadable = pending) | "causal parents" |
 | Tombstone write failure strands the message (#112 P1-1) | here (`a2a-desktop-answer.mjs`): the wait ends as `timeout` (ledger `ambiguous`); `replyMessage` refuses an ambiguous message | "tombstone write failure" |
-| (prototype) gate stuck behind an unread pointer | here (harness): window timeout without a claim releases the delivery | "harness: a window that ends with NO claim" |
+| (prototype) unread pointer at window end | here (harness): by DEFAULT it stays HELD (no release, no resend; a late claim is served; the operator releases); release at window end only with `releaseOnWindowEnd:true` | "harness DEFAULT hold", "harness opt-in releaseOnWindowEnd", "hold never ends by itself" |
 
 Accepted as-is (owner decision "accept all as-is"; in a single-worker, non-threaded, disposable setup none can double-send, serve a body to the wrong turn
 or accept an unauthenticated reply):

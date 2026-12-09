@@ -57,9 +57,12 @@ chk "jq.exe is a candidate (native Windows name)"           'r="$(PATH="$SHIM:$X
 chk "a PATH entry with spaces works"                        'r="$(PATH="$SHIM:$SP:$E" A2A_JQ_SHIM_WHICH=1 "$SHIM/jq")"; [ "$r" = "real=$SP/jq mode=auto" ] && [ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$SP:/usr/bin:/bin" jq -r .a | hexout)" = "x \\n" ]'
 chk "a symlink to the shim never resolves to the shim itself" 'r="$(PATH="$L:$SHIM:$B:$E" A2A_JQ_SHIM_WHICH=1 jq)"; [ "$r" = "real=$B/jq mode=auto" ]'
 chk "the diagnostics show the cached mode"                  'r="$(PATH="$SHIM:$B:$E" A2A_JQ_SHIM_MODE=binary A2A_JQ_SHIM_WHICH=1 "$SHIM/jq")"; [ "$r" = "real=$B/jq mode=binary" ]'
-T0=$(date +%s)
-chk "TWO copies of the shim on PATH: exit 126 with a clear message, no recursion" 'out="$(printf "{}" | PATH="$SHIM:$S2:$B:/usr/bin:/bin" jq -c . 2>&1)"; rc=$?; [ $rc -eq 126 ] && printf "%s" "$out" | grep -q "two copies of proto-shim are on PATH"'
-chk "... and it returns at once (no runaway nesting)"        '[ $(( $(date +%s) - T0 )) -lt 10 ]'
+# portable hang guard (no GNU timeout on macOS): run in the background, kill it if it is still alive after 10 s
+( printf "{}" | PATH="$SHIM:$S2:$B:/usr/bin:/bin" jq -c . > "$TMP/two.out" 2>&1; echo $? > "$TMP/two.rc" ) & G=$!
+n=0; while kill -0 "$G" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
+if kill -0 "$G" 2>/dev/null; then kill -9 "$G" 2>/dev/null; HUNG=1; else HUNG=0; fi
+chk "TWO copies of the shim on PATH: it returns at once (no runaway nesting; killed after 10 s otherwise)" '[ "$HUNG" = 0 ]'
+chk "... with exit 126 and a clear message"                  '[ "$(cat "$TMP/two.rc" 2>/dev/null)" = 126 ] && grep -q "two copies of proto-shim are on PATH" "$TMP/two.out"'
 chk "the guard does not leak into the caller (a second call still works)" '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$B:/usr/bin:/bin" jq -r .a)" = x ]'
 chk "the shim file has LF line endings and is executable"    '! grep -q "$(printf "\r")" "$SHIM/jq" && [ -x "$SHIM/jq" ]'
 
