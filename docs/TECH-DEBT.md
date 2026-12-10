@@ -16,6 +16,13 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - **Worker-owned state inside the session-writable tree.** The structural fix for everything above is to move what only the worker and bridge write (locks, debris directories, delivery-side answer state, `worker-status.json`) out of `.claude/agent/a2a` into a directory the sandbox cannot write, such as the bridge root or an XDG state dir. That requires reworking the reply-CLI handoff, because today the session publishes its answer into `session-answers/`.
 - **Fallback window on macOS and Windows.** Without `/proc/self/fd`, `same()` is re-verified right before each rename or unlink. A swap can still land in the microseconds between the check and the operation. The fix is the same handle-anchored walk.
 
+## Sphere SDK 0.19.2 follow-ups (PR #121 review)
+
+- **`NIP17.unwrap` does not recompute the seal id.** nostr-js-sdk verifies the seal signature against the id the seal supplies without recomputing that id from the seal fields (upstream sphere-sdk issue #836 covers the unverified gift-wrap outer id and the dedupe keyed on it). Our helper verifies the outer wrap id and signature and the spool keys on the relay event id, so the residual is a wrong seal id inside a validly wrapped DM. Deferred to an upstream fix or a local seal-id recompute in the helper.
+- **No `send-group` implementation exists.** `join-group` only connects and prints the group configuration (no NIP-29 join request is published); nothing in `lib/` sends group messages. Group traffic is receive-side only until a send path is designed.
+- **Nametag resolution still depends on the relay for single ownership.** The helper ignores wrong-`d` events and refuses to pick among several claimants, so two valid-looking bindings make a name unresolved (fail closed), not owned. Live relay behaviour with 0.6.1 and legacy bindings is unverified.
+- **`setup.sh` accepts any already-resolvable SDK.** After a rollback the dependencies must be restored explicitly (`npm ci`; see `docs/a2a-upgrade.md` R22); setup does not compare the installed version with the pin.
+
 ## Codex / harness integration
 
 - **Codex Desktop remote-SSH verification**: deferred. The adapter transport exists in draft PR #95 but has not been verified. Windows remote-SSH has an open upstream failure (openai/codex issue #22965), and no SSH test host is available. v1 supports local Desktop only (Windows, macOS, Linux); remote-SSH is documented as unsupported. Revisit when the local path is proven and the upstream issue moves.

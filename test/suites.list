@@ -97,3 +97,5 @@ test/a2a-conversation-soak.test.mjs --n 60 @ci-only
 test/suites-list.test.mjs
 test/run-suites.test.mjs
 test/a2a-share-upload-race.test.mjs
+test/sphere-helper-nametag.test.mjs
+test/setup-sdk-pin.test.sh

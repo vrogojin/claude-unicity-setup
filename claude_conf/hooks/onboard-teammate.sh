@@ -49,8 +49,12 @@ if [ -z "$npub" ] && [ -n "$nametag" ]; then
     [ -f "$p" ] && { HELPER="$p"; break; }; done
   [ -n "$HELPER" ] || { echo "ERR: sphere-helper.mjs not found to resolve nametag '$nametag'" >&2; exit 1; }
   echo "== Resolving nametag '$nametag' -> npub via the Sphere SDK ..."
+  # Fail closed: anything but a well-formed npub (unbound, contested/ambiguous, unreachable relay, helper error) aborts; nothing is authorized.
   npub="$(node "$HELPER" resolve-nametag "$nametag" 2>/dev/null | jq -r '.npub // empty' 2>/dev/null)"
-  [ -n "$npub" ] || { echo "ERR: nametag '$nametag' did not resolve (registered? sphere-helper working?)" >&2; exit 1; }
+  case "$npub" in
+    npub1[02-9ac-hj-np-z]*) ;;
+    *) echo "ERR: nametag '$nametag' did not resolve to a single owner (unregistered, contested by several keys, relay unreachable, or sphere-helper not working) - nothing was authorized" >&2; exit 1;;
+  esac
   echo "   -> $npub"
 fi
 [ -n "$npub" ] || { echo "ERR: pass the teammate's npub OR their Unicity nametag" >&2; exit 2; }

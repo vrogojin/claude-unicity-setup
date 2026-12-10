@@ -862,7 +862,7 @@ rc_resolve_target() {
   hex="$(printf '%s' "$out" | jq -r '.hex // ""' 2>/dev/null || echo "")"
   case "$npub" in
     npub1*) ;;
-    *) echo "ERR: nametag '$target' did not resolve to an npub" >&2; return 1;;
+    *) echo "ERR: nametag '$target' did not resolve to a single owner (unregistered, contested by several keys, or relay unreachable) - nothing sent" >&2; return 1;;
   esac
   # Cache nametag↔npub for future local lookups (best-effort; never blocks the send).
   if printf '%s' "$hex" | grep -Eiq '^[0-9a-f]{64}$'; then

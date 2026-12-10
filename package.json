@@ -11,5 +11,8 @@
   "dependencies": {
     "@unicitylabs/nostr-js-sdk": "0.6.1",
     "@unicitylabs/sphere-sdk": "0.19.2"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

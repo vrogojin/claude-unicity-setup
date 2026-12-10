@@ -58,6 +58,7 @@ what the procedure below does about it, and what to do if it happens anyway.
 | R19 | **A woken Codex turn is sandboxed for writes, not necessarily for reads.** The headless Codex adapter uses `workspace-write`; a turn talked into reading files outside its workspace (for example another project's `identity.json`) could put them in its reply, which is sent automatically. Argued from the sandbox model, **not verified here**. | low / high if it happens | the workspace validator refuses `/`, `$HOME`, the project and any directory that is or sits inside a project; keep the content guard (SIF) on for hosts that run Codex workers; use a dedicated empty workspace | report it; rotate the identity if a secret leaked |
 | R20 | **Impersonation is flagged, not prevented, for look-alike names.** Name comparison is ASCII-case-insensitive; a Unicode look-alike (a Cyrillic `a` in `alice`) is a different name and is not flagged. | low / medium | owner flows show the public key; `authorize`/`deny`/`set-name` refuse a name claimed by more than one entry | always authorize and deny by public key (`/authorize-agent <pubkey>`) |
 | R21 | **Team failover is member-driven and manual, and a remote coordinator can still put keys on our roster while its lease is valid.** Teams created before this release keep working (the legacy roster and task assignees count as members). Only a member that has seen a roster from the live coordinator can take over a lapsed lease (`claim-coord`). Only canonical-key roster tokens are adopted; roster keys cannot receive our broadcasts unless our registry authorizes them by exact key; a held event is replayed only if its sender is still authorized with the right capability (a registry that fails `registry-ok` keeps held events and makes broadcasts return 3 to retry). An award from a coordinator whose lease lapsed is not applied for a third party, so a legitimate award delivered after the lapse is dropped and recovered via `team.snapshot`. Held events are capped at 50 (5 per sender), so a many-sender flood can evict others' entries; entries of a later-denied sender are discarded at the next replay or after 7 days. A claim made while the old lease still looks valid is not held (re-send). Members are only added, never removed. Bids must be plain numbers 0..1000000 and auto-award considers members only. | low / low | `team-status`; `docs/team-coordination.md` section 5.1 | have the coordinator send a heartbeat/snapshot after the upgrade so members learn the roster; re-send an ignored claim |
+| R22 | **SDK bump 0.14.3 -> 0.19.2 (`nostr-js-sdk` 0.6.0 -> 0.6.1, `state-transition-sdk` 3.0.1).** Verified identical to the old pair: key derivation (mnemonic -> keys, npub, nametag hash) and the NIP-17/NIP-59 wire format; DMs interoperate old <-> new in both directions (private-relay tests, not a live relay). Changed: **nametag resolution** - only bindings whose `d` tag equals the name's hash count and a name claimed by several keys is *unresolved* (exit 2, `reason: ambiguous`), where it used to be the earliest self-reported claim; `sphere-helper` applies the same rule in its raw fallback, so `resolve-nametag`, `onboard-teammate` and team sends fail closed on a contested name, and `register-nametag` refuses it. Node >= 22 is what the SDK declares (20.x works, unsupported). The SDK is installed from the lockfile (`npm ci`), never from npm `latest`. Not verified live: the real relay's UNIP-01 policy and legacy bindings. | certain / low | step 3 installs from the lockfile; step 5 compares the DERIVED public key, not only the `identity.json` checksum | rollback restores the dependencies from the previous lockfile (step 3 Undo, Roll back table); resolve a contested name by public key (`/authorize-agent <pubkey>`) |
 
 ## Recovery if something was changed or lost
 
@@ -86,7 +87,7 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasu
 ### 0. Pre-flight (read-only; nothing is changed)
 
 ```bash
-node --version                                   # needs >= 20
+node --version                                   # needs >= 22 (the SDK's declared engine; 20.x merely works, unsupported, with an EBADENGINE warning)
 jq --version; git --version                      # setup.sh needs jq and a git target
 claude --version; codex --version                # whichever you use; tested: claude 2.1.322, codex-cli 0.163.0
 test -d "$PROJ/.git" || echo "STOP: $PROJ is not a git repository (setup.sh refuses)"
@@ -119,6 +120,10 @@ for f in hooks skills templates docker settings.json settings.local.json CLAUDE.
 [ -f "$PROJ/.mcp.json" ] && cp -a "$PROJ/.mcp.json" "$SNAP/"
 for f in agent-registry.json config.json daemon.json a2a-wake.json; do [ -f "$PROJ/.claude/agent/$f" ] && cp -p "$PROJ/.claude/agent/$f" "$SNAP/agent-$f"; done
 ( cd "$PROJ/.claude/agent" && sha identity.json agent-registry.json config.json daemon.json ) > "$SNAP/agent-state.sha256"
+# the DERIVED public key (an unchanged identity.json checksum cannot show that a new SDK derives a different key from the same mnemonic); prints the public key only:
+node "$CLONE/lib/sphere-helper.mjs" signing-key --identity "$PROJ/.claude/agent/identity.json" | jq -r .public_key_x > "$SNAP/derived-pubkey.txt"
+# the exact dependency set you are leaving, for an offline rollback (R22):
+cp -p "$CLONE/package.json" "$CLONE/package-lock.json" "$SNAP/" 2>/dev/null || true
 # the grants themselves, in a form that can be compared after live traffic changed unrelated registry metadata:
 if [ -f "$PROJ/.claude/agent/agent-registry.json" ]; then jq -S '.agents | map_values({status, capabilities})' "$PROJ/.claude/agent/agent-registry.json" > "$SNAP/registry-grants.json"; else echo '{}' > "$SNAP/registry-grants.json"; fi
 # recovery evidence that lives in /tmp and does not survive a reboot (authorization stamps per message, queued work items):
@@ -170,10 +175,11 @@ node -p "'framework ' + require('$CLONE/package.json').version"   # expect 1.1.0
 git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf      # still MUST print nothing
 git -C "$CLONE" log --oneline -1
 # dependencies: setup.sh installs the SDK only when it is missing, not when versions change.
-# sphere-sdk 0.19.x needs Node >= 22 (check `node --version` first); package.json pins it exactly.
-git -C "$CLONE" diff --quiet <previous-revision> HEAD -- package.json package-lock.json || (cd "$CLONE" && npm install)
+# sphere-sdk 0.19.x needs Node >= 22 (check `node --version` first); package.json pins it exactly. Install from the lockfile (integrity-checked):
+git -C "$CLONE" diff --quiet <previous-revision> HEAD -- package.json package-lock.json || (cd "$CLONE" && npm ci --no-audit --no-fund)
+node -p "require('$CLONE/node_modules/@unicitylabs/sphere-sdk/package.json').version"   # expect the version package.json pins (0.19.2)
 ```
-Undo: `git -C "$CLONE" checkout <previous revision>` (this leaves HEAD detached; run `git checkout main` before the next upgrade or `pull --ff-only` fails).
+Undo: `git -C "$CLONE" checkout <previous revision>` (this leaves HEAD detached; run `git checkout main` before the next upgrade or `pull --ff-only` fails), **then restore the dependencies too**: `(cd "$CLONE" && npm ci --no-audit --no-fund)` reinstalls exactly the previous lockfile (setup.sh accepts any already-installed SDK, so without this the rolled-back code keeps running on the new SDK). Offline host: `npm ci --offline` works only if the previous packages are in the npm cache (`npm config get cache`), otherwise keep a copy of the old `node_modules` before upgrading; `$SNAP/package-lock.json` is the previous lockfile if the checkout is not possible.
 
 ### 4. Redeploy the framework files (idempotent; preserves identity, grants, relays)
 
@@ -193,6 +199,8 @@ Undo: restore from the snapshot (Recovery), or check out the previous revision a
 cd "$PROJ"
 # 5a. identity.json must be byte-identical (any mismatch = STOP, no exceptions); config/daemon/registry get a semantic check below
 ( cd .claude/agent && sha -c "$SNAP/agent-state.sha256" ) ; echo "(identity.json must say OK; the others may differ only as explained below)"
+# 5a'. the identity must still DERIVE the same public key with the new SDK (identity.json unchanged is not enough): both lines must be identical
+cat "$SNAP/derived-pubkey.txt"; node "$CLONE/lib/sphere-helper.mjs" signing-key --identity .claude/agent/identity.json | jq -r .public_key_x   # a mismatch = STOP and roll the dependencies back
 # config.json: only transport.helper_path (re-pointed at this clone) and a placeholder group id may differ; daemon.json: additions only
 diff <(jq -S . "$SNAP/agent-config.json") <(jq -S . .claude/agent/config.json)
 diff <(jq -S . "$SNAP/agent-daemon.json") <(jq -S . .claude/agent/daemon.json)
@@ -339,7 +347,7 @@ Threads are off by default; until you do the steps below nothing changes (behavi
 | bridge → manual | `bash .claude/hooks/a2a-bridge.sh unregister`; whole host: `bash .claude/hooks/a2a-bridge.sh stop` and `uninstall-unit` |
 | threads → ordinary messages | set `"thread": {"enabled": false}` in `a2a-wake.json`, restart the worker (thread files stay) |
 | remove units | `bash .claude/hooks/a2a-wake.sh uninstall-units` |
-| code | stop the daemon (step 2), `git checkout <previous revision>` in your clone, re-run `./setup.sh <project> --yes`, then restore any customised file from the snapshot and start the daemon (step 6). Before running an OLDER worker make sure no outbox record is `creating` (R9). Re-run the step-0 clean check after the checkout (a `setup.sh` older than PR #82 has no state guard), and `git checkout main` before the next upgrade |
+| code | stop the daemon (step 2), `git checkout <previous revision>` in your clone, `(cd "$CLONE" && npm ci)` to restore the previous dependencies (R22), re-run `./setup.sh <project> --yes`, then restore any customised file from the snapshot and start the daemon (step 6). Before running an OLDER worker make sure no outbox record is `creating` (R9). Re-run the step-0 clean check after the checkout (a `setup.sh` older than PR #82 has no state guard), and `git checkout main` before the next upgrade |
 | a file you did not mean to change | restore it from the snapshot (Recovery section); `setup.sh` never needs to be re-run for that |
 
 The durable spool (`.claude/agent/a2a/`) stays and is covered by `.gitignore`; it is safe to keep.

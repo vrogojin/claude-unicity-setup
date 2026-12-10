@@ -1,6 +1,7 @@
 # Approximates the macOS CI job on a Linux host: REAL bash 3.2 + a strict userland where the GNU-only tools/flags macOS lacks fail.
 # It is an approximation (musl/busybox, not Darwin) — it catches the portability class that has bitten this repo, not everything.
 FROM bash:3.2 AS b32
+# alpine 3.20 ships Node 20.15: intentionally the OLDER-runtime check (CI on ubuntu/macOS runs Node 22; see README).
 FROM alpine:3.20
 RUN apk add --no-cache nodejs jq git ncurses-libs curl
 COPY --from=b32 /usr/local/bin/bash /opt/bash3/bash

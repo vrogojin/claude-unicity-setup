@@ -330,8 +330,8 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
 
 CLI helper wrapping @unicitylabs/sphere-sdk for agent operations.
 
-* exports: `GIFTWRAP_LOOKBACK_SECONDS`, `awaitPublishAck`, `fetchEventsRaw`, `giftwrapSince`, `publishEventRaw`, `verifyNostrEvent`
-* imports: `a2a-thread-crypto.mjs`, `exit-flush.mjs`
+* exports: `GIFTWRAP_LOOKBACK_SECONDS`, `awaitPublishAck`, `fetchEventsRaw`, `giftwrapSince`, `pickBindingOwner`, `publishEventRaw`, `verifyNostrEvent`
+* imports: `a2a-thread-crypto.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `nostr-event-verify.test.mjs`, `poller-nip59.test.mjs`
 

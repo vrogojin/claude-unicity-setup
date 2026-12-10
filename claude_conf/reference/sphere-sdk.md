@@ -11,30 +11,25 @@ npx eslint .      # Lint
 npx tsc --noEmit  # Type check only
 ```
 
-## Public API
+## Public API (root export `@unicitylabs/sphere-sdk`, checked against 0.19.2)
+
+Subpath exports: `./impl/nodejs`, `./impl/browser` (provider factories `createNodeProviders` / `createBrowserProviders`), `./impl/shared/wallet-api`, `./core`, `./token-engine`, `./payments-v2`, `./connect*`.
 
 ### Core
-- **`Sphere`** — Main entry point. Instantiated with config, provides access to all modules.
-- **`SphereConfig`** — Configuration: network endpoints, providers, identity.
-- **`Identity`** — secp256k1 keypair (BIP-39 mnemonic, BIP-32 derivation). Signs transactions.
+- **`Sphere`** — Main entry point (`Sphere.init/load/import`); needs `storage`, `transport`, `oracle`, `walletApi` and `network` (see the 0.19.x notes). Exposes `sphere.payments` (absent with `walletApi: 'none'`), communications and group-chat modules.
+- Identity helpers — `generateMnemonic`, `identityFromMnemonicSync`, `deriveKeyAtPath`, `DEFAULT_DERIVATION_PATH` (`m/44'/0'/0'/0/0`), `getPublicKey`; nametag helpers `normalizeNametag`, `isValidNametag`, `hashNametag`.
 
-### Modules
-- **`PaymentsModule`** — L2 (BFT) token transfers: send, receive, track, list transactions.
-- **`L1PaymentsModule`** — L1 (PoW) operations: UTXO management, coinbase, anchoring.
-- **`TokensModule`** — Token lifecycle: create, transfer, split, join, query state.
-- **`ProofsModule`** — Inclusion proof retrieval and verification via aggregator.
+### Modules (runtime exports: `CommunicationsModule`, `GroupChatModule`, `MarketModule`, `createPriceProvider`; payments live behind `sphere.payments` and `./payments-v2`)
+- **Payments (v2)** — token transfers with server-side custody in wallet-api (not a root-exported class).
+- Communications / group chat — Nostr DMs and NIP-29 groups. There are no root-exported `L1PaymentsModule`, `TokensModule` or `ProofsModule`, and no `SphereConfig` type; those names belonged to the 0.5-0.8 line.
 
-### Providers
-- **`TransportProvider`** — Interface for peer communication (Nostr implementation).
-- **`OracleProvider`** — Interface for state oracle queries.
-- **`StorageProvider`** — Interface for persistent storage (IPFS implementation).
+### Provider interfaces (types)
+- **`TransportProvider`** — peer communication (Nostr implementation).
+- **`OracleProvider`** — state/inclusion-proof oracle.
+- **`StorageProvider`** — local key-value storage (file / IndexedDB / localStorage). IPFS storage was removed; token custody is the wallet-api backend.
 
 ### Types
-- **`TransferRequest`** — Describes a token transfer (amount, recipient, metadata).
-- **`TransferResult`** — Outcome of a transfer operation.
-- **`TrackedAddress`** — Address being monitored for incoming transactions.
-- **`TokenState`** — Current state of a token (owner predicate, data, proof chain).
-- **`InclusionProof`** — SMT proof from aggregator (L3).
+- `TransferRequest`, `TransferResult`, `TrackedAddress` are exported types; token state and inclusion proofs come from `state-transition-sdk`.
 
 ## Version 0.19.x notes (breaking vs 0.14.x)
 
@@ -70,4 +65,4 @@ npx tsc --noEmit  # Type check only
 
 ## Status
 
-Core payments, identity, and token modules are production-ready. L1 payments and proof verification are functional. Provider implementations for Nostr and IPFS are stable.
+Identity, Nostr transport, communications and the wallet-api-backed payments path are the supported surface in 0.19.x. IPFS/IPNS sync and local token storage no longer exist.

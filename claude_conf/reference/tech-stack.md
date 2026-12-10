@@ -5,7 +5,7 @@
 ## TypeScript Repositories
 
 ### sphere-sdk
-- **Runtime**: Node.js 20+
+- **Runtime**: Node.js 22+ (declared `engines`)
 - **Build**: tsup (esbuild-based bundler)
 - **Test**: Vitest
 - **Lint**: ESLint + TypeScript ESLint
@@ -19,7 +19,7 @@
 - **Key deps**: sphere-sdk, @tanstack/react-query
 
 ### state-transition-sdk
-- **Runtime**: Node.js 20+
+- **Runtime**: Node.js 22+ (declared `engines`)
 - **Build**: tsup
 - **Test**: Vitest
 - **Key deps**: @noble/secp256k1
