@@ -44,19 +44,26 @@ for (const f of readdirSync(join(ROOT, 'test')).filter((x) => /\.test\.(mjs|sh)$
 for (const f of Object.keys(EXCLUDED)) assert.ok(existsSync(join(ROOT, f)) && !listed.has(f), `stale EXCLUDED entry ${f}`);
 ok('every test file is listed or deliberately excluded');
 
-// 3. ci.yml and run-ci.sh run the WHOLE list through the runner with an exact invocation and carry no second copy or narrowing flag
+// 3. ci.yml and run-ci.sh run the list through the runner with an exact invocation and carry no second copy or narrowing flag.
+// ci.yml invokes the runner twice: the full list (unix jobs) and --profile win (the windows job, which skips only @no-win entries).
 const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 2';
+const WIN_RUN = '        run: node test/run-suites.mjs --profile win --jobs 2 --retry-flaky 1 --max-flaky 2';
 const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 --max-flaky 2 </dev/null || rc=1';
-for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', CI_RUN, /--only|--changed|--list|--profile|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', EMU_RUN,
+for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', [CI_RUN, WIN_RUN], /--only|--changed|--list|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', [EMU_RUN],
   /--only|--changed|--list|\|\|\s*true/]]) {
   const lines = read(file).split('\n').filter((l) => !/^\s*#/.test(l)); const src = lines.join('\n'); // comments may name the divergence test
-  assert.equal(lines.filter((l) => l.includes('run-suites.mjs')).length, 1, `${file} must invoke the runner exactly once`);
-  assert.ok(lines.includes(exact), `${file} must contain exactly: ${exact}`);
-  const run = lines.find((l) => l.includes('run-suites.mjs')); assert.ok(!forbidden.test(run), `${file}: the suite step must not narrow or ignore failures: ${run}`);
+  assert.equal(lines.filter((l) => l.includes('run-suites.mjs')).length, exact.length, `${file} must invoke the runner exactly ${exact.length} time(s)`);
+  for (const e of exact) assert.ok(lines.includes(e), `${file} must contain exactly: ${e}`);
+  for (const run of lines.filter((l) => l.includes('run-suites.mjs'))) assert.ok(!forbidden.test(run), `${file}: the suite step must not narrow or ignore failures: ${run}`);
   const copies = suites.filter((x) => src.includes(x.path)).map((x) => x.path);
   assert.deepEqual(copies, [], `${file} names suites directly (a second copy of the list): ${copies.join(', ')}`);
 }
 assert.match(read('.github/workflows/ci.yml'), /^\s+timeout-minutes: \d+/m, 'ci.yml needs a job timeout-minutes');
+assert.match(read('.github/workflows/ci.yml'), /ubuntu-24\.04-arm/, 'ci.yml must run the list on Linux ARM');
+// every @no-win tag carries a reason from the documented vocabulary; the windows profile keeps the suites that prove the Windows work
+const REASONS = ['symlinks', 'posix-signals', 'posix-file-modes', 'posix-ipc', 'posix-shebang-fakes'];
+for (const s of suites.filter((x) => x.noWin)) assert.ok(REASONS.includes(s.noWin), `${s.path}: unknown @no-win reason ${s.noWin}`);
+for (const p of ['test/windows-portability.test.mjs', 'test/line-endings.test.mjs', 'test/jq-shim.test.sh', 'test/a2a-wake-stop-win.test.sh', 'test/windows-real-smoke.test.mjs']) assert.ok(suites.find((x) => x.path === p && !x.noWin), `${p} must run on Windows`);
 ok('ci.yml and run-ci.sh read only test/suites.list');
 
 // 4. parseList + relatedSuites (null = cannot narrow: run ALL)
@@ -80,5 +87,9 @@ assert.deepEqual(pick([]), [], 'no changed files selects nothing (the caller ref
 const sh = parseList('RATE_ONLY=1. test/a.test.mjs\nRATE_ONLY=2. test/a.test.mjs\ntest/c.test.mjs\n');
 assert.deepEqual(relatedSuites(sh, ['lib/x.mjs'], cm, () => '').filter((x) => x.path === 'test/a.test.mjs').map((x) => x.env.RATE_ONLY), ['1.', '2.'], 'every shard of a changed file is selected');
 assert.deepEqual(relatedSuites(sh, ['test/a.test.mjs'], cm, () => '').length, 2);
+const tg = parseList('test/a.test.mjs @no-win=symlinks\nlib/size-lint.mjs @ci-only @no-win=posix-ipc\n');
+assert.deepEqual(tg.map((x) => [x.path, x.ciOnly, x.noWin]), [['test/a.test.mjs', false, 'symlinks'], ['lib/size-lint.mjs', true, 'posix-ipc']], '@ci-only and @no-win=<reason> combine');
+assert.throws(() => parseList('test/a.test.mjs @no-win\n'), /unknown tag/, 'a @no-win without a reason is refused');
+assert.throws(() => parseList('test/a.test.mjs @nope\n'), /unknown tag/);
 ok('parseList and relatedSuites behave');
 console.log(`PASS ${n}/${n}`);

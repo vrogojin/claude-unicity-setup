@@ -601,10 +601,10 @@ await t('R6-3: falsy malformed records (null/false/0/"") are EXISTING records: E
 });
 await t('R6-4: every rename in the identity/bridge libraries is followed by a parent-directory fsync (static check)', () => {
   for (const f of ['a2a-identity.mjs', 'a2a-bridge-lib.mjs', 'a2a-session.mjs']) {
-    const src = readFileSync(join(HERE, '..', 'lib', f), 'utf-8'); let i = -1;
-    while ((i = src.indexOf('renameSync(', i + 1)) >= 0) { const line = src.slice(i, src.indexOf('\n', i)); assert.match(src.slice(i, i + 400), /fsyncDir\(|_dirSync\(|fsyncDirSafe\(|dirDurable\(/, `${f}: ${line.slice(0, 80)} lacks fsyncDir`); }
+    const src = readFileSync(join(HERE, '..', 'lib', f), 'utf-8');
+    for (const mt of src.matchAll(/rename(?:Sync|Retry)\(/g)) { const i = mt.index; const line = src.slice(i, src.indexOf('\n', i)); assert.match(src.slice(i, i + 400), /fsyncDir\(|_dirSync\(|fsyncDirSafe\(|dirDurable\(/, `${f}: ${line.slice(0, 80)} lacks fsyncDir`); }
   }
-  const idsrc = readFileSync(join(HERE, '..', 'lib', 'a2a-identity.mjs'), 'utf-8'); assert.match(idsrc, /fsyncTree\(stage\); renameSync\(stage, final\); this\._note\(dirDurable\(this\.root\)\)/, 'profile publication');
+  const idsrc = readFileSync(join(HERE, '..', 'lib', 'a2a-identity.mjs'), 'utf-8'); assert.match(idsrc, /fsyncTree\(stage\); renameRetry\(stage, final\); this\._note\(dirDurable\(this\.root\)\)/, 'profile publication');
 });
 await t('R6-c: the .closed marker means CLOSED everywhere: readAnswer/reconcile/answerKind ignore an answer file under it', async () => {
   const { answerKind, closedMarkerOf, answerWindowClosed } = await import('../lib/a2a-bridge-lib.mjs');

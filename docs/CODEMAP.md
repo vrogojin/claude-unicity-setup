@@ -10,7 +10,7 @@ Summary lines are each file's own header comment; the hand-written module guide 
 the vendor-neutral ADAPTER CONTRACT between the A2A delivery layer and a session harness (Claude interactive/headless, Codex CLI/Desktop, ...).
 
 * exports: `CAPABILITY_KEYS`, `CAPABILITY_VALUES`, `DEFAULT_CLAIM_LEASE_MS`, `MAX_REF`, `RECONCILE_RESULTS`, `SHIM_DEFAULT_TIMEOUT_MS`, `STATUSES`, `deliveryRefOf`, `durableObserve`, `durableRecordProblem`, `durableStateProblem`, `durableSubmit`, `fileState`, `isRef`, `legacyShim`, `refProblems`, `submitWithReconcile`, `validateAdapter`, `validateCapabilities`, `validateReconcileResult`, `validateStatusResult`, `validateSubmitArgs`, `validateSubmitResult`
-* imports: `a2a-inbox.mjs`
+* imports: `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -18,10 +18,10 @@ the vendor-neutral ADAPTER CONTRACT between the A2A delivery layer and a session
 
 Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, persisted A2A session (`--session-id` the first time, `--resume` afterwards).
 
-* exports: `ClaudeAdapter`, `TESTED_VERSION`, `groupAlive`, `validateConfig`
-* imports: (none)
+* exports: `ClaudeAdapter`, `TESTED_VERSION`, `childExited`, `groupAlive`, `killChild`, `validateConfig`
+* imports: `a2a-platform.mjs`
 * imported by: `a2a-harnesses.mjs`
-* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`
+* imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`, `windows-portability.test.mjs`
 
 ### `lib/a2a-adapters/codex-session.mjs`
 
@@ -71,7 +71,7 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
 shared state for the per-host A2A bridge: paths, session registry, session liveness, and the durable delivery queue.
 
 * exports: `BridgeStore`, `DEBRIS_ABS_MS`, `DEBRIS_FAIL_MAX`, `DEBRIS_LIST_MAX`, `DEBRIS_REFUSED_MAX`, `DEBRIS_TRACK_MAX`, `DEBRIS_TTL_FLOOR_MS`, `DebrisSweeper`, `HEX64`, `INBOX_CLOSED`, `LEGACY_BATCH`, `LEGACY_DELIVERY_TMP_RE`, `LEGACY_REGISTRY_TMP_RE`, `LEGACY_STALE_RE`, `LEGACY_TMP_RE`, `LegacyMigrator`, `MAX_REPLY`, `PRUNE_SCAN_MAX`, `PRUNE_UNAVAILABLE_WARN_MS`, `STAGING`, `_setDirSyncForTest`, `activeOwner`, `answerFileOf`, `answerKind`, `answerMovable`, `answerPublishable`, `answerRead`, `answerStampMatches`, `answerStatus`, `answerStatusRead`, `answerValidity`, `answerWindowClosed`, `bridgeRoot`, `cleanEnv`, `closeAnswerWindow`, `closedMarkerOf`, `consumedAnswerMatches`, `consumedEvidence`, `createOnceFile`, `createOnceFileEx`, `cycleStamp`, `debrisDirsOf`, `debrisTtlMs`, `deliveryOwnerEvidence`, `ensureInc`, `fenceOf`, `genOf`, `inboxOpen`, `iso`, `lastActivityMs`, `legacyPlanOf`, `linkStaged`, `liveSession`, `migrateLegacyDebris`, `nativeOf`, `newTok`, `openSafeDir`, `ownerMismatch`, `pidAlive`, `projectPresenceEx`, `promptFileOf`, `pubkeyOf`, `publishAnswerOnce`, `publishAnswerOnceEx`, `publishSessionAnswer`, `quarantineDirOf`, `quarantineStaleAnswer`, `readSessionFile`, `reopenAnswerWindow`, `restartCycle`, `safeDebrisDir`, `sameAttempt`, `sameCycle`, `sameGen`, `selfSession`, `sessionsDir`, `shellQuote`, `stageFile`, `stagingDirOf`, `staleOwnerAnswer`, `stampArrival`, `stampStale`, `windowNeedsHeal`, `windowVerdict`, `withAnswerLock`
-* imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
+* imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`
 * imported by: `a2a-adapters/codex-session.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp.mjs`, `a2a-session.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -80,7 +80,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 one A2A bridge per host.
 
 * exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `registerClaudeTx`, `unregisterTx`, `waitWorkerGone`
-* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`, `exit-flush.mjs`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`
 
@@ -97,7 +97,7 @@ THE delivery-transition interface of the interactive Codex wake (docs/a2a-codex-
 bridge-CLI side of the interactive Codex wake (docs/a2a-codex-session.md): register a loaded Codex thread, report whether it is live, and take back its queued pointers on unregister.
 
 * exports: `codexLive`, `codexPin`, `readWakeCfg`, `registerCodex`, `registryProblem`, `replaceJson`, `retractOnUnregister`, `wakeFileOf`
-* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-rpc.mjs`, `a2a-inbox.mjs`, `a2a-peers.mjs`, `a2a-worker.mjs`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-rpc.mjs`, `a2a-inbox.mjs`, `a2a-peers.mjs`, `a2a-platform.mjs`, `a2a-worker.mjs`
 * imported by: `a2a-bridge.mjs`
 
 ### `lib/a2a-codex-rpc.mjs`
@@ -131,7 +131,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 per-session Unicity identity profiles and session bindings (design: docs/a2a-identity-model.md).
 
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `exit-flush.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -140,7 +140,7 @@ per-session Unicity identity profiles and session bindings (design: docs/a2a-ide
 durable inbound A2A spool + lifecycle ledger.
 
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockLeftoverReports`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
-* imports: `a2a-lock-core.mjs`
+* imports: `a2a-lock-core.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
@@ -176,6 +176,15 @@ the ONE parser of a `--peers` value (docs/a2a-codex-session.md "--peers"): which
 * exports: `parsePeers`, `samePeers`
 * imports: (none)
 * imported by: `a2a-codex-register.mjs`
+
+### `lib/a2a-platform.mjs`
+
+the few platform differences the durable layer must know about (native Windows: Node + Git Bash).
+
+* exports: `PS_STATE_SCRIPT`, `PS_TICKS_SCRIPT`, `RENAME_BACKOFF_MS`, `RENAME_RETRY_CODES`, `START_TOLERANCE_MS`, `installJqShim`, `isAbsPath`, `killTree`, `processCreationTicks`, `processState`, `renameRetry`, `withJqShim`
+* imports: (none)
+* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by tests: `windows-portability.test.mjs`, `windows-real-smoke.test.mjs`
 
 ### `lib/a2a-safe-dir.mjs`
 
@@ -309,7 +318,7 @@ wires the thread service to a real project: identity, signing key, registry adap
 the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 
 * exports: `ThreadService`, `atomicWrite`, `default`
-* imports: `a2a-inbox.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
+* imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bugfixes.test.mjs`, `a2a-scale.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-service.test.mjs`
 
@@ -318,7 +327,7 @@ the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 durable filesystem persistence for A2A threads (design: docs/a2a-threads-design.md §7-§10).
 
 * exports: `ThreadStore`
-* imports: `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
+* imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`
 * imported by: `a2a-thread-runtime.mjs`
 * imported by tests: `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-store.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
@@ -336,9 +345,9 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and returns a correlated reply.
 
 * exports: `Worker`, `checkWakeConfig`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-codex-register.mjs`, `a2a-doctor.mjs`
-* imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+* imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`, `windows-portability.test.mjs`
 
 ### `lib/a2a-ws.mjs`
 
@@ -380,7 +389,7 @@ ratcheting file-size lint: docs/size-baseline.json records the line count of eve
 Background daemon that polls for Nostr messages and triggers hook scripts for the Claude Code agent.
 
 * exports: `BACKFILL_MAX_AGE_S`, `BACKFILL_MAX_BACKOFF_MS`, `BACKFILL_MIN_GAP_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquirePidfile`, `atomicWrite`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookLockState`, `inflightHookCount`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `makePidIdentity`, `markStopping`, `nextCursor`, `parsePidfile`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readGenerational`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirFor`, `writeGenerational`
-* imports: `a2a-identity.mjs`, `a2a-inbox.mjs`
+* imports: `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`, `poller-nip59.test.mjs`
 
@@ -404,7 +413,8 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
 | `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `team-coord.sh` |
 | `a2a-thread.sh` | operator/skill entry point for A2A threads (docs/a2a-threads-design.md). | `team-coord.sh` |
-| `a2a-wake.sh` | operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs). | `team-coord.sh` |
+| `a2a-wake-win.sh` | SOURCED by a2a-wake.sh: the native-Windows (Git Bash / MSYS / Cygwin) pieces, kept out of the main script so it stays small. |  |
+| `a2a-wake.sh` | operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs). | `a2a-wake-win.sh`, `team-coord.sh` |
 | `a2a.sh` | one turnkey entry point for EVERY agent-to-agent (A2A) operation. |  |
 | `agent-comms-check.sh` | Async PostToolUse hook: fallback polling for agent messages. | `notify.sh`, `pflock.sh`, `state-overflow.sh` |
 | `agent-registry.sh` | authorized-agents registry: single source of truth for WHO a remote Claude agent is (cryptographic pubkey) and WHAT it may ask us to do (explicit capability grants). |  |
@@ -431,3 +441,5 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `steelman-plan.sh` | PreToolUse hook for ExitPlanMode: forces steelman critique. |  |
 | `team-coord.sh` | the team-coordination engine: one place for the Contract-Net-over-A2A protocol state machine that /team-* skills and classify-inbound.sh both drive. | `agent-registry.sh`, `state-dir.sh` |
 | `ticket.sh` | one-time invite tickets for single-command mutual onboarding. | `agent-registry.sh`, `remote-coord.sh` |
+| `win-stop-worker.ps1` | win-stop-worker.ps1 - run by a2a-wake-win.sh (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ...`): VERIFY and TERMINATE the A2A worker in ONE script, holding an OS handle to the process from the... |  |
+| `shim/jq` | hooks/shim/jq — PATH shim for native Windows (Git Bash with a native jq.exe). |  |
