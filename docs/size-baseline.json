@@ -43,7 +43,7 @@
   "lib/a2a-bridge.mjs": 541,
   "lib/a2a-doctor.mjs": 309,
   "lib/a2a-harnesses.mjs": 71,
-  "lib/a2a-identity.mjs": 439,
+  "lib/a2a-identity.mjs": 438,
   "lib/a2a-inbox.mjs": 817,
   "lib/a2a-lock-core.mjs": 232,
   "lib/a2a-outbound-guard.mjs": 189,

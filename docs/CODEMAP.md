@@ -98,7 +98,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 per-session Unicity identity profiles and session bindings (design: docs/a2a-identity-model.md).
 
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -297,7 +297,7 @@ exitFlush(code): process.exit(code) AFTER everything already written to stdout/s
 
 * exports: `exitFlush`
 * imports: (none)
-* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`
+* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`
 
 ### `lib/gen-codemap.mjs`
 
