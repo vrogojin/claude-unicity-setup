@@ -98,7 +98,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 per-session Unicity identity profiles and session bindings (design: docs/a2a-identity-model.md).
 
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -149,7 +149,7 @@ send a correlated A2A message and track what actually happened to it.
 what a registered INTERACTIVE session runs when the bridge points it at a message.
 
 * exports: (none; script)
-* imports: `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`
+* imports: `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-share-backends/gdrive.mjs`
@@ -293,11 +293,11 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 
 ### `lib/exit-flush.mjs`
 
-exitFlush(code): process.exit(code) AFTER everything already written to stdout/stderr has been flushed.
+exitFlush([code]): the ONE "exit after stdout/stderr are flushed" helper (lib/sphere-helper.mjs uses it too).
 
 * exports: `exitFlush`
 * imports: (none)
-* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`
+* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-session.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`, `sphere-helper.mjs`
 
 ### `lib/gen-codemap.mjs`
 
@@ -331,7 +331,7 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
 CLI helper wrapping @unicitylabs/sphere-sdk for agent operations.
 
 * exports: `GIFTWRAP_LOOKBACK_SECONDS`, `awaitPublishAck`, `fetchEventsRaw`, `giftwrapSince`, `publishEventRaw`, `verifyNostrEvent`
-* imports: `a2a-thread-crypto.mjs`
+* imports: `a2a-thread-crypto.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `nostr-event-verify.test.mjs`, `poller-nip59.test.mjs`
 

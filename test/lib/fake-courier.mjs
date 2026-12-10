@@ -5,8 +5,9 @@
 // Modes (FAKE_CTL json {mode, failFirst}): ok | alter | refuse | no_tool | two_calls | no_result | hang | crash
 import { readFileSync, appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { exitFlush } from '../../lib/exit-flush.mjs';   // protocol lines written just before an exit must reach the bridge (a bare exit can drop them)
 const argv = process.argv.slice(2);
-if (argv.includes('--version')) { console.log('2.1.322 (Claude Code)'); process.exit(0); }
+if (argv.includes('--version')) { console.log('2.1.322 (Claude Code)'); await exitFlush(0); }
 const arg = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
 const prompt = readFileSync(0, 'utf-8');
 const log = (o) => appendFileSync(process.env.FAKE_LOG, JSON.stringify({ t: Date.now(), ...o }) + '\n');
@@ -19,7 +20,7 @@ if (ctl.failFirst) { const f = `${process.env.FAKE_LOG}.n`; const n = existsSync
 const emit = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const sid = randomUUID();
 emit({ type: 'system', subtype: 'init', session_id: sid, tools: ['SendMessage'], permissionMode: arg('--permission-mode') });
-const finish = (ok = true) => { emit({ type: 'result', subtype: 'success', is_error: false, result: 'DONE', session_id: sid, uuid: randomUUID(), permission_denials: [] }); process.exit(0); };
+const finish = (ok = true) => { emit({ type: 'result', subtype: 'success', is_error: false, result: 'DONE', session_id: sid, uuid: randomUUID(), permission_denials: [] }); return exitFlush(0); };
 if (mode === 'hang') setInterval(() => {}, 1 << 30);
 else if (mode === 'crash') process.exit(1);
 else if (mode === 'no_tool') { emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'I will not.' }], stop_reason: 'end_turn' } }); finish(); }
@@ -32,7 +33,7 @@ else {
   const ok = mode !== 'refuse';
   const held = ctl.receiverMode && arg('--permission-mode') !== ctl.receiverMode;                                                 // class mismatch: Claude Code HOLDS it (success reported, nothing wakes)
   if (ok && !held) appendFileSync(process.env.FAKE_INBOX, JSON.stringify({ t: Date.now(), to: sent.to, message: sent.message }) + '\n');   // the message really went out
-  if (mode === 'no_result') process.exit(1);                                                                                     // …but the result was lost
+  if (mode === 'no_result') await exitFlush(1);                                                                                     // …but the result was lost
   emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: !ok, content: ok ? JSON.stringify({ success: true, message: `“${sent.summary}” → ${sent.to} (another Claude session on this machine; in that session's inbox, not yet read by its Claude)`, msg_id: randomUUID() }) : 'No such session' }] } });
   finish();
 }

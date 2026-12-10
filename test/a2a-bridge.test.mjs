@@ -27,7 +27,11 @@ const hex = (n) => createHash('sha256').update(`bridge-test|${n}`).digest('hex')
 const PEER = 'a'.repeat(64); const SELF = 'b'.repeat(64);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
-async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } }
+// Every started session/worker/bridge is stopped when its test ends, PASS OR FAIL (a failed assertion used to leave them running against
+// the shared in-process bridge, which cascaded into the next tests' courier/pointer counts). The fake logs are reset by the tests themselves (resetFakes()), because the happy-path cases share one message.
+const live = new Set();
+const tracked = (x) => { live.add(x); return x; };
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const had = live.size; for (const a of live) { try { a.stop(); } catch {} } live.clear(); if (had) await sleep(150); } }
 const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
@@ -40,6 +44,11 @@ const ctl = (o) => writeFileSync(FAKE_CTL, JSON.stringify(o));
 const courierLog = () => (existsSync(FAKE_LOG) ? readFileSync(FAKE_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.ev) : []);
 const pointers = () => (existsSync(FAKE_INBOX) ? readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const resetFakes = () => { for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
+// courier invocations / delivery record of ONE message (the logs are global; counting them per message tells a real double send from a leak)
+const courierFor = (id) => courierLog().filter((e) => String(e.stdin).includes(id.slice(0, 20)));
+const deliveryOf = (P, id) => { const st = new BridgeStore(); return st.getDelivery(st.keyFor(id, P.selfHex)); };
+const replies = (P) => P.sent().filter((m) => { try { return JSON.parse(m.body).kind === 'a2a.reply'; } catch { return false; } });
+const stages = (d, stage) => (d?.events || []).filter((e) => e.stage === stage).length;
 const putSession = (pid, name, sessionId = `sid-${pid}`) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: '/x', kind: 'interactive' }));
 const ME = process.pid; putSession(ME, 'fake-session');
 
@@ -88,12 +97,12 @@ function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWE
       await sleep(30);
     }
   })();
-  return { stop: () => { alive = false; }, handled, reads };
+  return tracked({ stop: () => { alive = false; }, handled, reads });
 }
-async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); return b; }
+async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); return b; }   // NOT tracked: the shared bridge lives across tests
 async function startWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
-  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return w;
+  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return tracked(w);
 }
 const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) { await w.drain(); await w.pump(); const open = P.ib.list((r) => ['queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued'].includes(r.state) && r.verdict?.wake); const pend = P.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)); if (!open.length && !pend.length) return; if (Date.now() - t0 > ms) return; await sleep(50); } };
 
@@ -364,6 +373,8 @@ await t('delivery the bridge GAVE UP on is retried by the worker (reset), not st
   resetFakes(); ctl({ mode: 'ok', failFirst: 3, failMode: 'refuse' }); const P = mkProject(); const id = queue(P, 80, 'CHALLENGE:reset');
   const s = startSession(); const w = await startWorker(P); await settleAll(w, P, 30000); s.stop(); w.stop();
   assert.equal(P.ib.get(id).state, 'replied', JSON.stringify(P.ib.get(id).events).slice(0, 600)); assert.equal(courierLog().length, 4);
+  assert.equal(courierFor(id).length, 4, 'all four courier runs belong to THIS message (none leaked from another test)');
+  const d = deliveryOf(P, id); assert.equal(stages(d, 'sending'), 4, JSON.stringify(d?.events).slice(0, 500)); assert.equal(d.state, 'delivered'); assert.equal(replies(P).length, 1, 'one reply relayed (receipts are separate messages)');
 });
 await t('worker restart while the delivery is still `sending`: resumes waiting (not ambiguous), pointer sent once, one reply', async () => {
   resetFakes(); const P = mkProject(); const id = queue(P, 81, 'CHALLENGE:sending');
@@ -373,6 +384,7 @@ await t('worker restart while the delivery is still `sending`: resumes waiting (
   const w = await startWorker(P);                                                    // recover(): sending → keep waiting
   assert.notEqual(P.ib.get(id).state, 'ambiguous'); const s = startSession({ text: () => 'answered' });
   await settleAll(w, P, 25000); s.stop(); w.stop(); assert.equal(P.ib.get(id).state, 'replied'); assert.equal(pointers().length, 1);
+  assert.equal(replies(P).length, 1, 'exactly one reply relayed to the peer'); assert.equal(P.sent().length, replies(P).length + P.sent().filter((m) => JSON.parse(m.body).kind === 'a2a.receipt').length, 'nothing else was sent'); assert.equal(courierFor(id).length, 1, 'the pointer was sent by exactly one courier run');
 });
 await t('receiver-class learning: a BUSY session never triggers a fallback and the learned class does not flip', async () => {
   resetFakes(); bridgeCfg({ readGraceSec: 0.4 }); bridge.cfg = new BridgeStore().config(); ctl({});
