@@ -188,6 +188,8 @@ cd "$CLONE"
 ./setup.sh "$PROJ" --dry-run --yes      # preview (see below)
 ./setup.sh "$PROJ" --yes                # deploy hooks, skills, templates; merge settings; refresh .mcp.json; run the transport self-test
 #   offline host or CI:  SETUP_SKIP_VERIFY=1 ./setup.sh "$PROJ" --yes
+#   isolated / disposable install (no shared group join, no Serena/Docker):  SETUP_SKIP_GROUP=1 SETUP_SKIP_SERENA=1 ./setup.sh "$PROJ" --yes
+#     (an upgrade of an agent already in the group keeps its group: SETUP_SKIP_GROUP only skips a join that has not happened yet)
 ```
 **What the dry run shows** (it cannot show a stray-file overwrite: only step 0's clean check prevents that): `Keeping existing identity (non-interactive …)`, `[dry-run] Deep-merge … config.json`, `[dry-run] Union-merge … daemon.json`, `[dry-run] cp -r … claude_conf/. …/.claude/`. **STOP** if it mentions `FORCE_NEW_IDENTITY` or regenerating the identity, or says it will write `config.json` / `daemon.json` as new files for a project that has them.
 **Real run:** no prompts; `Keeping existing identity`; `Setup Complete`; the self-test ends in `RESULT: PASS`. A line starting `[warn] restored …` means the copy step tried to replace an agent state file and `setup.sh` put it back — the project is safe, but find and remove the stray file in the clone (step 0). Needs `jq`.

@@ -15,6 +15,7 @@ test/gitignore-append.test.sh @no-win=posix-shebang-fakes
 test/remote-sync-fetch-failure.test.sh @no-win=posix-shebang-fakes
 test/a2a-intake-durability.test.sh @no-win=posix-file-modes
 test/a2a-wake-ops.test.sh @no-win=posix-file-modes
+test/codex-desktop-runbook-1b.test.sh @no-win=posix-shebang-fakes
 test/a2a-thread-classifier.test.sh @no-win=posix-shebang-fakes
 test/a2a-dm-body-file.test.sh @no-win=posix-shebang-fakes
 test/shell-registry-races.test.sh @no-win=symlinks
@@ -40,6 +41,10 @@ test/a2a-harnesses.test.mjs
 test/a2a-codex-rpc.test.mjs @no-win=posix-ipc
 test/a2a-codex-delivery.test.mjs
 test/a2a-codex-session.test.mjs @no-win=posix-ipc
+test/a2a-codex-desktop.test.mjs @no-win=posix-shebang-fakes
+test/a2a-desktop-receipt.test.mjs @no-win=posix-shebang-fakes
+test/a2a-desktop-answer.test.mjs @no-win=posix-shebang-fakes
+test/a2a-desktop-passthrough.test.mjs @no-win=posix-shebang-fakes
 test/a2a-codex-bridge.test.mjs @no-win=posix-ipc
 test/a2a-bugfixes.test.mjs @no-win=symlinks
 test/codemap-fresh.test.mjs @no-win=symlinks
