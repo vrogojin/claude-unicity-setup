@@ -4,6 +4,8 @@
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH] [--peers hex,hex] [--no-services]
 #                                  wake the INTERACTIVE Codex thread (run inside it): same as a2a-bridge.sh register --harness codex (docs/a2a-codex-session.md)
+#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--answer-timeout-sec S] [--mcp-server-name N] [--no-services]
+#                                  EXPERIMENTAL, opt-in: wake one Codex Desktop thread (docs/codex-desktop-experimental.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -66,6 +68,15 @@ cmd_uninstall_units() {
   have_systemd && systemctl --user daemon-reload
   echo "units removed (queue untouched)"
 }
+# codex-desktop guard: a CLAUDE_PROJECT_DIR inherited from another session must never redirect enable/disable to a project these hooks do not belong to.
+_aw_hooks_project() { (cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd -P); }
+_aw_is_desktop_cfg() { jq -e '.harness == "codex-desktop"' "$1/.claude/agent/a2a-wake.json" >/dev/null 2>&1; }
+_aw_project_guard() {   # $1 = action; returns 1 (refuse) when CLAUDE_PROJECT_DIR is set and is not the project of these hooks
+  [ -n "${CLAUDE_PROJECT_DIR:-}" ] || return 0
+  local a b; a="$(cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P)"; b="$(_aw_hooks_project)"
+  [ -n "$a" ] && [ "$a" = "$b" ] && return 0
+  err "CLAUDE_PROJECT_DIR ($CLAUDE_PROJECT_DIR) is not the project these hooks belong to (${b:-unknown}): refusing '$1' for codex-desktop; re-run as CLAUDE_PROJECT_DIR=\"${b}\" bash ${b}/.claude/hooks/a2a-wake.sh $1 ..."; return 1
+}
 stop_worker() {
   if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
@@ -92,10 +103,11 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; PEERS_SET=0; SVC=1; TID=""; CSOCK=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; PEERS_SET=0; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""; ATO=""; MSN=""
     while [ $# -gt 0 ]; do case "$1" in
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
+      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;; --answer-timeout-sec) ATO="$2"; shift 2;; --mcp-server-name) MSN="$2"; shift 2;;
       --peers) PEERS="$2"; PEERS_SET=1; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
     if [ "$H" = codex-session ]; then
       # Interactive Codex thread: the bridge owns registration + supervision. Every option is handed over UNPARSED; `--peers=VALUE` keeps "given but
@@ -108,6 +120,20 @@ case "${1:-}" in
       [ "$SVC" = 0 ] && set -- "$@" --no-start   # this command does not START the bridge; one that already runs still reconciles the registration
       exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
     fi
+    if [ "$H" = codex-desktop ]; then
+      # EXPERIMENTAL Codex Desktop thread: the node CLI validates and writes a2a-wake.json (identity/registry/grants untouched); then the usual services + doctor step
+      [ -f "$LIB/a2a-desktop-cli.mjs" ] || { err "this lib has no codex-desktop harness: update the claude-unicity-setup clone ($LIB)"; exit 2; }
+      _aw_project_guard enable || exit 2
+      [ "$PEERS_SET" = 0 ] || { err "--peers is not supported with --harness codex-desktop (the grant between the two ends is the allowlist; use a2a-wake.sh allow-peer later)"; exit 2; }
+      [ -z "$WS$CSOCK" ] || { err "--workspace / --socket are not used by --harness codex-desktop"; exit 2; }
+      set -- enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER"
+      [ -n "$ATO" ] && set -- "$@" --answer-timeout-sec "$ATO"
+      [ -n "$MSN" ] && set -- "$@" --mcp-server-name "$MSN"
+      "$NODE" "$LIB/a2a-desktop-cli.mjs" "$@" || exit 2
+      if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually: a2a-wake.sh supervise   (or: node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &)"; fi
+      sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT"
+    fi
+    [ -z "$CBIN$SDIR$AVER$ATO$MSN" ] || { err "--codex-bin/--state-dir/--accepted-version/--answer-timeout-sec/--mcp-server-name apply to --harness codex-desktop only"; exit 2; }
     [ -z "$TID$CSOCK" ] || { err "--thread-id and --socket apply to --harness codex-session only"; exit 2; }
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
@@ -131,6 +157,7 @@ case "${1:-}" in
     if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually (docs/a2a-wake.md): node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &"; fi
     sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT" ;;
   disable)
+    if _aw_is_desktop_cfg "$PROJECT" || { _hp="$(_aw_hooks_project)"; [ -n "$_hp" ] && _aw_is_desktop_cfg "$_hp"; }; then _aw_project_guard disable || exit 2; fi
     [ -f "$CFG" ] && { tmp="$CFG.tmp.$$"; jq '.enabled=false' "$CFG" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CFG"; }
     if ! stop_worker; then
       # the rollback did not happen: leave a CONSISTENT state (still enabled) so the retry message below is true

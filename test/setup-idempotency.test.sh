@@ -328,6 +328,17 @@ P14="$SBX/proj14"; seed_configured "$P14"
 OUT14="$(PATH="$SBX/oldjq:$PATH" bash "$SETUP" "$P14" --dry-run --yes </dev/null 2>&1)"; RC14=$?
 check "[ $RC14 -ne 0 ] && grep -q 'too old' <<< \"\$OUT14\"" "jq 1.5 is rejected with a clear message"
 
+echo "== T15: SETUP_SKIP_GROUP=1 / SETUP_SKIP_SERENA=1 (isolated installs, docs/codex-desktop-experimental.md step 2) =="
+P15="$SBX/proj15"; mkdir -p "$P15/.git"
+OUT15="$(SETUP_SKIP_GROUP=1 SETUP_SKIP_SERENA=1 SETUP_AGENT_NAMETAG=iso-agent SETUP_DEPS=none bash "$SETUP" "$P15" --yes </dev/null 2>&1)"; RC15=$?
+check "grep -q 'Serena MCP skipped (SETUP_SKIP_SERENA=1)' <<< \"\$OUT15\"" "SETUP_SKIP_SERENA skips the Serena deploy"
+check "[ ! -f '$P15/.mcp.json' ] || ! grep -q serena '$P15/.mcp.json'" "no Serena MCP config written"
+if [ "$SDK_OK" = true ]; then
+  check "[ $RC15 -eq 0 ] && grep -q 'Group join skipped (SETUP_SKIP_GROUP=1)' <<< \"\$OUT15\"" "SETUP_SKIP_GROUP skips the group join (setup still succeeds)"
+  check "! grep -q 'Joining UNICITY_DEV_AGENTS' <<< \"\$OUT15\"" "no join attempted"
+  check "jq -e '.group.id | startswith(\"unicity-dev-agents-\")' '$P15/.claude/agent/config.json' >/dev/null" "the group id stays a placeholder, so a later run without the flag joins"
+fi
+
 echo ""
 echo "== setup-idempotency: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]
