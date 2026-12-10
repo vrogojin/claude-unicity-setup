@@ -35,7 +35,7 @@ Concierge side, a build, or a redeploy, you **consult the coordinator** and it d
 ### Coordinator coordinates (fill these in — current values)
 | | |
 |---|---|
-| Coordinator **nametag** | `<coordinator-nametag>` — *preferred*: address it by name, resolved to the npub below via the Sphere SDK (global + authenticated) |
+| Coordinator **nametag** | `<coordinator-nametag>` — *preferred*: address it by name, resolved to the npub below by `sphere-helper resolve-nametag` (one completed relay query; a name claimed by several keys or an unanswered query resolves to nothing) |
 | Coordinator npub | `<coordinator-npub — shared privately with authorized peers>` — the fallback / first‑boot value the nametag resolves to |
 | Relay | `wss://nostr-relay.testnet.unicity.network` |
 | Framework repo | `git@github.com:vrogojin/claude-unicity-setup.git` |

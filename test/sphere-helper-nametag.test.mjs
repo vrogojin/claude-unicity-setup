@@ -104,22 +104,26 @@ await t('relay that accepts the socket and never answers (timeout): exit 2, npub
   try { const r = resolve(`ws://127.0.0.1:${srv.address().port}`); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); } finally { srv.close(); }
 });
 // A relay that serves some events and then stalls BEFORE EOSE (or never answers a REQ at all).
-async function stallRelay(events, tail = null) {   // tail: null = just stall; 'close' = drop the socket; 'closed' = send CLOSED; 'otherEose' = EOSE for an UNRELATED id
+async function stallRelay(events, tail = null) {   // tail: null = just stall; 'close' = drop the socket; 'closed' = send CLOSED; 'otherEose' = EOSE for an UNRELATED id; 'otherEoseClose' = that, then drop; 'q0Close'/'q0Stall' = EOSE for the FIRST REQ only, then drop / stall; 'allEose' = EOSE for every REQ
   const srv = createHttp(); const socks = new Set();
   srv.on('upgrade', (req, sock) => {
     socks.add(sock); sock.on('error', () => {});
     const acc = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acc}\r\n\r\n`);
     const send = (obj) => { const b = Buffer.from(JSON.stringify(obj)); const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]); sock.write(Buffer.concat([h, b])); };
-    sock.on('data', (d) => {   // one masked client text frame: answer a REQ with the events but NEVER an EOSE
+    let nReq = 0;
+    sock.on('data', (buf) => {   // masked client text frames (several may arrive in one chunk): answer each REQ per `tail`; EOSE only when told to
       try {
-        const len = d[1] & 127; if (len > 125) return; const mask = d.subarray(2, 6);
-        const m = JSON.parse(Buffer.from(d.subarray(6, 6 + len).map((x, i) => x ^ mask[i % 4])).toString());
-        if (Array.isArray(m) && m[0] === 'REQ') {
+        for (let off = 0; off + 6 <= buf.length;) {
+          const len = buf[off + 1] & 127; if (len > 125) return; const mask = buf.subarray(off + 2, off + 6);
+          const m = JSON.parse(Buffer.from(buf.subarray(off + 6, off + 6 + len).map((x, i) => x ^ mask[i % 4])).toString()); off += 6 + len;
+          if (!Array.isArray(m) || m[0] !== 'REQ') continue;
+          nReq++;
           for (const e of events) send(['EVENT', m[1], e]);
-          if (tail === 'close') setTimeout(() => sock.destroy(), 50);
+          if (tail === 'close' || tail === 'otherEoseClose' || tail === 'q0Close') setTimeout(() => sock.destroy(), 200);
           if (tail === 'closed') send(['CLOSED', m[1], 'error: shutting down']);
-          if (tail === 'otherEose') send(['EOSE', 'unrelated-sub']);
+          if (tail === 'otherEose' || tail === 'otherEoseClose') send(['EOSE', 'unrelated-sub']);
+          if (tail === 'allEose' || ((tail === 'q0Close' || tail === 'q0Stall') && nReq === 1)) send(['EOSE', m[1]]);
         }
       } catch {}
     });
@@ -131,8 +135,8 @@ await t('relay answers ONE binding then stalls before EOSE: no owner is picked f
   const st = await stallRelay([ev(km())]);
   try { const r = await runAsync(['resolve-nametag', 'alice', '--relay', st.url]); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); assert.equal(r.j.reason, 'incomplete'); } finally { st.stop(); }
 });
-for (const tail of ['close', 'closed', 'otherEose']) {
-  await t(`relay sends ONE binding then ${tail === 'close' ? 'drops the socket' : tail === 'closed' ? 'sends CLOSED' : 'sends EOSE for an unrelated subscription id'}: no owner from the partial answer (exit 2, reason incomplete)`, async () => {
+for (const tail of ['close', 'closed', 'otherEose', 'otherEoseClose']) {
+  await t(`relay sends ONE binding then ${tail === 'close' ? 'drops the socket' : tail === 'closed' ? 'sends CLOSED' : tail === 'otherEoseClose' ? 'sends EOSE for an unrelated id and then drops the socket' : 'sends EOSE for an unrelated subscription id'}: no owner from the partial answer (exit 2, reason incomplete)`, async () => {
     const st = await stallRelay([ev(km())], tail);
     try { const r = await runAsync(['resolve-nametag', 'alice', '--relay', st.url]); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); assert.equal(r.j.reason, 'incomplete'); } finally { st.stop(); }
   });
@@ -140,6 +144,19 @@ for (const tail of ['close', 'closed', 'otherEose']) {
 await t('fetchEventsRaw: completion needs EOSE for EVERY expected subscription (EOSE of an unrelated id, or of one of two filters, is not completion)', async () => {
   const st = await stallRelay([], 'otherEose'); const d1 = {};
   try { await fetchEventsRaw(st.url, [{ kinds: [30078] }, { kinds: [1] }], 1500, d1); assert.equal(d1.eose, false); assert.equal(d1.timedOut, true); } finally { st.stop(); }
+});
+await t('fetchEventsRaw, two filters: EOSE for the first only, then the socket closes OR the relay stalls -> still incomplete; EOSE for both -> complete', async () => {
+  const F = [{ kinds: [30078] }, { kinds: [1] }];
+  for (const tail of ['q0Close', 'q0Stall']) {
+    const st = await stallRelay([], tail); const d = {};
+    try { await fetchEventsRaw(st.url, F, 1500, d); assert.equal(d.eose, false, tail); } finally { st.stop(); }
+  }
+  const st = await stallRelay([], 'allEose'); const d = {};
+  try { await fetchEventsRaw(st.url, F, 3000, d); assert.equal(d.eose, true); assert.equal(d.timedOut, false); } finally { st.stop(); }
+});
+await t('EOSE for an unrelated subscription, then the socket closes: still incomplete (single filter)', async () => {
+  const st = await stallRelay([], 'otherEoseClose'); const d = {};
+  try { await fetchEventsRaw(st.url, [{ kinds: [30078] }], 3000, d); assert.equal(d.eose, false); } finally { st.stop(); }
 });
 await t('register-nametag: a pre-check that gets nothing (stall, no EOSE) is NOT "free": refuses, nothing published', async () => {
   const st = await stallRelay([]); const me = ident();
@@ -158,7 +175,7 @@ await t('register-nametag when THIS key is one of two claimants: not refused as 
   await put(url, ev(myKm, { at: 1600000000 })); await put(url, ev(km()));
   const r = run(['register-nametag', 'alice', '--identity', me.f, '--relay', url]);
   assert.ok(!/refusing to register/.test(r.out), r.out);   // the helper no longer pre-refuses; whatever the SDK then decides (re-publish or refuse) is its call
-  assert.equal(r.code, 0, r.out); assert.equal(r.j.status, 'registered'); assert.equal(r.j.contested, true); assert.match(r.j.note, /still claimed/);   // exact outcome: published, and it says the name is still contested
+  assert.equal(r.code, 0, r.out); assert.equal(r.j.status, 'registered'); assert.equal(r.j.contested_at_check, true); assert.match(r.j.note, /when checked before publishing/);   // exact outcome: published, and it says the name is still contested
 });
 await t('register-nametag ignores a wrong-`d` forgery (free name registers) and a repeat is already-registered', async () => {
   const url = await relay(); await put(url, ev(km(), { d: HEX('f'), at: 1600000000 }));

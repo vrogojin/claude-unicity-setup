@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
     npub1*) npub="$1"; shift;;
     -h|--help) grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     # A bare Unicity nametag (lowercase alnum / - / _) is accepted and resolved to an npub
-    # via the Sphere SDK, so you can authorize a teammate by the NAME they gave you.
+    # via sphere-helper (one completed relay query, exact ownership rules), so you can authorize a teammate by the NAME they gave you.
     [a-z0-9]*) nametag="$1"; shift;;
     *) echo "onboard-teammate: unknown arg '$1'" >&2; exit 2;;
   esac
@@ -42,13 +42,13 @@ done
 [ -n "$name" ] || name="$nametag"
 [ -n "$name" ] || { echo "ERR: --name <name> required (or pass a nametag)" >&2; exit 2; }
 
-# If given a nametag instead of an npub, resolve it -> npub via the Sphere SDK.
+# If given a nametag instead of an npub, resolve it -> npub via sphere-helper.
 if [ -z "$npub" ] && [ -n "$nametag" ]; then
   HELPER="$(command -v sphere-helper.mjs 2>/dev/null || true)"
   [ -n "$HELPER" ] || for p in "$HOME"/claude*unicity*setup/lib/sphere-helper.mjs; do
     [ -f "$p" ] && { HELPER="$p"; break; }; done
   [ -n "$HELPER" ] || { echo "ERR: sphere-helper.mjs not found to resolve nametag '$nametag'" >&2; exit 1; }
-  echo "== Resolving nametag '$nametag' -> npub via the Sphere SDK ..."
+  echo "== Resolving nametag '$nametag' -> npub via sphere-helper ..."
   # Fail closed: anything but a well-formed npub (unbound, contested/ambiguous, unreachable relay, helper error) aborts; nothing is authorized.
   # the helper exits 2 for an unresolved/contested name: under `set -e` that must not end the script before the explanation below
   npub="$(node "$HELPER" resolve-nametag "$nametag" 2>/dev/null | jq -r '.npub // empty' 2>/dev/null)" || npub=""
