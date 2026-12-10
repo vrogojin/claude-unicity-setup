@@ -354,7 +354,8 @@ await t('a slow/absent session does NOT block the queue: later messages are poin
 });
 await t('in-flight cap: more than maxInFlight unanswered pointers wait durably queued (nothing lost)', async () => {
   resetFakes(); const P = mkProject({ wake: { bridge: { answerTimeoutSec: 20, deliveryTimeoutSec: 10, maxInFlight: 2 } } }); const ids = [70, 71, 72, 73].map((n) => queue(P, n, `CHALLENGE:c${n}`)); const s = startSession({ readOnly: true }); const w = await startWorker(P); w.drain();
-  await sleep(1500); assert.equal(pointers().length, 2, 'only 2 in flight'); assert.equal(ids.filter((id) => P.ib.get(id).state === 'queued').length, 2, 'the rest stay queued');
+  await waitFor(() => pointers().length >= 2, 20000); await sleep(1000);   // wait for the cap to be reached (a fixed 1.5 s was flaky on a loaded macOS runner), then confirm no third one follows
+  assert.equal(pointers().length, 2, 'only 2 in flight'); assert.equal(ids.filter((id) => P.ib.get(id).state === 'queued').length, 2, 'the rest stay queued');
   for (const id of ids.slice(0, 2)) cli(['reply', id.slice(0, 20)], { input: 'ok' });
   await waitFor(() => pointers().length === 4, 15000); for (const id of ids.slice(2)) cli(['reply', id.slice(0, 20)], { input: 'ok' });
   await settleAll(w, P, 20000); s.stop(); w.stop(); for (const id of ids) assert.equal(P.ib.get(id).state, 'replied');

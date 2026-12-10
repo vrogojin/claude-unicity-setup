@@ -72,7 +72,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 one A2A bridge per host.
 
 * exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `waitWorkerGone`
-* imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
+* imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`
 
@@ -81,7 +81,7 @@ one A2A bridge per host.
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -98,7 +98,7 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 per-session Unicity identity profiles and session bindings (design: docs/a2a-identity-model.md).
 
 * exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
@@ -225,7 +225,7 @@ the two data paths: `uploadFile` (file -> [encrypt] -> backend -> manifest) and 
 share large files and binaries between A2A agents as ordinary Markdown links + an optional manifest (docs/a2a-sharing.md).
 
 * exports: `main`
-* imports: `a2a-share-backends/index.mjs`, `a2a-share-lib.mjs`, `a2a-share-xfer.mjs`
+* imports: `a2a-share-backends/index.mjs`, `a2a-share-lib.mjs`, `a2a-share-xfer.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-thread-cli.mjs`
@@ -233,7 +233,7 @@ share large files and binaries between A2A agents as ordinary Markdown links + a
 operator view of A2A threads (docs/a2a-threads.md).
 
 * exports: `parseArgs`, `runCli`
-* imports: `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
+* imports: `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`
 
@@ -290,6 +290,14 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 * imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-doctor.mjs`
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+
+### `lib/exit-flush.mjs`
+
+exitFlush(code): process.exit(code) AFTER everything already written to stdout/stderr has been flushed.
+
+* exports: `exitFlush`
+* imports: (none)
+* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`
 
 ### `lib/gen-codemap.mjs`
 
