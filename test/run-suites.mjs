@@ -11,6 +11,7 @@
 //                        failing on every one of the N+1 attempts = FAILED
 //   --max-flaky K        fail the run when more than K suites were flaky (CI uses a small K so flakes cannot accumulate unseen)
 //   --profile emu        skip @ci-only entries (macOS-emulation container)      --list  print the selected suites and exit
+//   --profile win        skip @no-win=<reason> entries (native Windows: Node + Git Bash)
 //   --pass-env NAME      keep one A2A_*/SIF_*/CLAUDE_*/CODEX_* variable (repeatable); all others of those prefixes are scrubbed
 //   --keep               keep per-suite logs and temp dirs     --no-timings   do not read/write test/.suite-timings.json
 // Failing suites print the TAIL of their captured output; passing ones are silent. Exit 1 on any failure; SIGINT/SIGTERM/SIGHUP kill every
@@ -31,11 +32,12 @@ export function parseList(text) {
   const out = [];
   for (const raw of text.split('\n')) {
     const line = raw.replace(/#.*$/, '').trim(); if (!line) continue;
-    const toks = line.split(/\s+/); const ciOnly = toks[toks.length - 1] === '@ci-only'; if (ciOnly) toks.pop();
+    const toks = line.split(/\s+/); let ciOnly = false, noWin = '';
+    while (toks.length > 1 && toks[toks.length - 1].startsWith('@')) { const tag = toks.pop(); if (tag === '@ci-only') ciOnly = true; else if (/^@no-win=\S+$/.test(tag)) noWin = tag.slice(8); else throw new Error(`suites.list: unknown tag ${tag} on: ${line}`); }
     const env = {}; // leading NAME=value tokens: one file listed several times with different env = one suite split into parallel shards
     while (toks.length > 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0])) { const t = toks.shift(); const i = t.indexOf('='); env[t.slice(0, i)] = t.slice(i + 1); }
     const [path, ...args] = toks;
-    out.push({ path, args, env, ciOnly, key: toks.join(' ') + (Object.keys(env).length ? ' ' + JSON.stringify(env) : ''), cmd: path.endsWith('.sh') ? 'bash' : 'node' });
+    out.push({ path, args, env, ciOnly, noWin, key: toks.join(' ') + (Object.keys(env).length ? ' ' + JSON.stringify(env) : ''), cmd: path.endsWith('.sh') ? 'bash' : 'node' });
   }
   return out;
 }
@@ -133,7 +135,10 @@ const exitAfterFlush = (c) => {
 const labelOf = (s) => s.path + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join('') + (s.args.length ? ' ' + s.args.join(' ') : ''); // path + shard env/args
 
 const live = new Set(); // child processes currently running, killed by GROUP on a signal
-const killGroup = (pid, sig) => { try { process.kill(-pid, sig); } catch { /* already gone */ } };
+const killGroup = (pid, sig) => {
+  if (process.platform === 'win32') { try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ } return; }   // no process groups on Windows: kill the tree
+  try { process.kill(-pid, sig); } catch { /* already gone */ }
+};
 
 // Keeps the TAIL of a stream (what a failing suite printed last matters most); a marker says when the head was dropped.
 class Tail {
@@ -142,10 +147,15 @@ class Tail {
   text() { return (this.dropped ? `[... ${this.dropped} bytes of earlier output dropped; showing the last ${this.bytes} ...]\n` : '') + Buffer.concat(this.chunks).toString('utf-8'); }
 }
 
-export function suiteEnv(base, tmp, home, passEnv = []) {
+// win32: Node's os.homedir()/os.tmpdir() read USERPROFILE and TEMP/TMP, not HOME/TMPDIR, so those are isolated too (a local run must never touch the real profile).
+export function winEnv(tmp, home) {
+  const m = /^([A-Za-z]:)(.*)$/.exec(home);
+  return { USERPROFILE: home, ...(m ? { HOMEDRIVE: m[1], HOMEPATH: m[2] } : {}), TEMP: tmp, TMP: tmp, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local') };
+}
+export function suiteEnv(base, tmp, home, passEnv = [], platform = process.platform) {
   const env = { ...base };
   for (const k of Object.keys(env)) if (SCRUB.test(k) && !passEnv.includes(k)) delete env[k];
-  return { ...env, TMPDIR: tmp, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.local', 'state'),
+  return { ...env, ...(platform === 'win32' ? winEnv(tmp, home) : {}), TMPDIR: tmp, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.local', 'state'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: base.GIT_AUTHOR_NAME || 'ci', GIT_AUTHOR_EMAIL: base.GIT_AUTHOR_EMAIL || 'ci@x',
     GIT_COMMITTER_NAME: base.GIT_COMMITTER_NAME || 'ci', GIT_COMMITTER_EMAIL: base.GIT_COMMITTER_EMAIL || 'ci@x', CI_SUITE_RUNNER: '1' };
 }
@@ -158,7 +168,7 @@ function runOne(suite, o, root, attempt, trailingSlash) {
   return new Promise((done) => {
     const t0 = Date.now(); const out = new Tail(MAX_OUT); let timedOut = false; let finished = false; let exit = null;
     // detached: its own process group so a timeout/signal can kill the suite's tree by group id (never by name)
-    const child = spawn(suite.cmd, [suite.path, ...suite.args], { cwd: ROOT, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(suite.cmd, [suite.path, ...suite.args], { cwd: ROOT, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     live.add(child);
     child.stdout.on('data', (b) => out.push(b)); child.stderr.on('data', (b) => out.push(b));
     let killTimer = null; // the SIGKILL escalation: cancelled when the suite ends first (the pgid could be reused), and re-checked when it fires
@@ -167,13 +177,16 @@ function runOne(suite, o, root, attempt, trailingSlash) {
       killTimer = setTimeout(() => { if (!finished && live.has(child)) killGroup(child.pid, 'SIGKILL'); }, 3000); killTimer.unref();
     }, o.timeout * 1000);
     const finish = (code, signal) => {
-      if (finished) return; finished = true; clearTimeout(timer); clearTimeout(killTimer); live.delete(child); killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group
+      if (finished) return; finished = true; clearTimeout(timer); clearTimeout(killTimer); live.delete(child); if (process.platform !== 'win32') killGroup(child.pid, 'SIGKILL'); // reap stragglers still in the group (POSIX only: on win32 the pid may already belong to another process, and taskkill by pid after exit could kill it)
       try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* closed */ } // a grandchild that left the group may hold the pipes open
       done({ code: timedOut ? 'timeout' : code, signal, secs: (Date.now() - t0) / 1000, out: out.text(), dir });
     };
     child.on('error', (e) => { out.push(Buffer.from(String(e))); finish(127, null); });
     // resolve on 'exit' (the suite itself ended) and give the pipes a short grace to drain; 'close' alone can hang forever on an escaped grandchild
-    child.on('exit', (code, signal) => { exit = { code, signal }; setTimeout(() => finish(exit.code, exit.signal), 1500).unref(); });
+    child.on('exit', (code, signal) => { exit = { code, signal };
+      // win32: from here the pid may be reused, so the child is no longer eligible for a PID-based kill (timeout, SIGTERM escalation, runner shutdown)
+      if (process.platform === 'win32') { clearTimeout(timer); clearTimeout(killTimer); live.delete(child); }
+      setTimeout(() => finish(exit.code, exit.signal), 1500).unref(); });
     child.on('close', (code, signal) => finish(code, signal));
   });
 }
@@ -188,6 +201,7 @@ async function main() {
   const inCI = !!(process.env.CI || process.env.GITHUB_ACTIONS);
   let suites = parseList(readFileSync(LIST, 'utf-8'));
   if (o.profile === 'emu') suites = suites.filter((s) => !s.ciOnly);
+  else if (o.profile === 'win') suites = suites.filter((s) => !s.noWin);
   else if (o.profile !== 'ci') { console.error(`unknown --profile ${o.profile}`); process.exit(2); }
   if (o.only.length) {
     const ms = o.only.map(matcher); suites = suites.filter((s) => ms.some((m) => m(s.path)));
@@ -208,7 +222,7 @@ async function main() {
   if (o.list) {
     for (const s of order) {
       const args = (s.args.length ? ' ' + s.args.join(' ') : '') + Object.entries(s.env).map(([k, v]) => ` ${k}=${v}`).join(''); const t = timings[s.key] ? `  (${timings[s.key].toFixed(1)}s)` : '';
-      console.log(`${s.path}${args}${s.ciOnly ? ' @ci-only' : ''}${t}`);
+      console.log(`${s.path}${args}${s.ciOnly ? ' @ci-only' : ''}${s.noWin ? ` @no-win=${s.noWin}` : ''}${t}`);
     }
     return 0;
   }

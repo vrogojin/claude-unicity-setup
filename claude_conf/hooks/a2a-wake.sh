@@ -19,6 +19,7 @@ set -uo pipefail
 AW_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$AW_HOOK_DIR/team-coord.sh" 2>/dev/null || true     # defines _tc_sphere_helper (helper resolver)
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
+. "$AW_HOOK_DIR/a2a-wake-win.sh" || { echo "ERROR(a2a-wake): a2a-wake-win.sh is missing beside a2a-wake.sh (half-deployed hooks): re-run setup.sh" >&2; exit 3; }   # Git Bash helpers + jq shim PATH
 CFG="$PROJECT/.claude/agent/a2a-wake.json"
 err() { echo "ERROR(a2a-wake): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
@@ -68,6 +69,11 @@ cmd_uninstall_units() {
 stop_worker() {
   if have_systemd && systemctl --user is-enabled "unicity-a2a-worker-$KEY.service" >/dev/null 2>&1; then systemctl --user stop "unicity-a2a-worker-$KEY.service" 2>/dev/null; fi
   local pid; pid="$(jq -r '.pid // empty' "$PROJECT/.claude/agent/a2a/worker-status.json" 2>/dev/null)"
+  if _aw_msys; then   # Git Bash: fail closed. No status file = prove no worker runs; an unreadable status or empty pid is never "stopped"
+    [ -e "$PROJECT/.claude/agent/a2a/worker-status.json" ] || { _aw_win_no_worker; return; }
+    [ -n "$pid" ] || { echo "a2a-wake: worker-status.json is unreadable or has no pid — NOT rolling back; stop the worker window, fix or remove the file, then retry" >&2; return 1; }
+    _aw_stop_win "$pid"; return
+  fi
   # by PID, never pkill -f; and only a pid whose command line really is the A2A worker (a stale status file can carry a reused pid)
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     local _cmd; _cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
@@ -107,7 +113,7 @@ case "${1:-}" in
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
     grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the harness check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
     _hm="$("$NODE" "$LIB/a2a-worker.mjs" check-harness --harness "$H" 2>&1 >/dev/null)" || { err "${_hm:---harness claude|codex required}"; exit 2; }
-    case "$WS" in /*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac
+    case "$WS" in /*|[A-Za-z]:[\\/]*|\\\\*) ;; *) err "--workspace must be an absolute path"; exit 2;; esac   # POSIX, or a Windows drive/UNC path (Git Bash); lib/a2a-worker.mjs check-workspace is the authority
     [ -d "$WS" ] || { err "workspace does not exist: $WS (create a DEDICATED directory; the harness is bound to it)"; exit 2; }
     # Workspace rules: ONE implementation (lib/a2a-worker.mjs workspaceRuleViolation, the same check the worker applies at start).
     command -v "$NODE" >/dev/null 2>&1 || { err "node is required to validate the workspace ($NODE not found)"; exit 2; }

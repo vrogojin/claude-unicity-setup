@@ -11,6 +11,7 @@ FAIL=0
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=1; }
 chk()  { if eval "$2"; then pass "$1"; else fail "$1 — [$2]"; fi; }
+pchk() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) printf '  SKIP %s (POSIX filename semantics: backslash is a separator on this native Windows host)\n' "$1";; *) chk "$@";; esac; }
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_HOOKS="${HOOKS_UNDER_TEST:-$REPO/claude_conf/hooks}"
@@ -34,11 +35,11 @@ chk "backslash path outside any repo is allowed" '[ -z "$(guard "${TMP//\//\\}\\
 # POSIX: backslash is a filename char. Exploit: a main-checkout path that, if '\'->'/' normalized, resolves into a feature worktree.
 FW="$TMP/feat"; git -C "$R" worktree add -q -b feat "$FW" 2>/dev/null
 EVIL="$R/sub\\..\\..\\feat\\evil.txt"
-chk "POSIX backslash path is not misresolved (still blocked)" 'BRANCH_GUARD_UNAME=Linux guard "$EVIL" | grep -q "\"block\""'
+pchk "POSIX backslash path is not misresolved (still blocked)" 'BRANCH_GUARD_UNAME=Linux guard "$EVIL" | grep -q "\"block\""'
 chk "feature worktree backslash path allowed under simulated MINGW" '[ -z "$(BRANCH_GUARD_UNAME=MINGW64_NT-10.0 guard "${FW//\//\\}\\f.txt")" ]'
 guard_in_main() { jq -nc --arg f "$1" '{tool_input:{file_path:$f}}' | ( cd "$R" && CLAUDE_PROJECT_DIR="$R" BRANCH_GUARD_UNAME=Linux bash "$SRC_HOOKS/branch-guard.sh" ); }
-chk "POSIX: relative UNC-form name inside main is NOT rewritten into a feature worktree (blocked)" 'guard_in_main "\\${FW//\//\\}\\x.ts" | grep -q "\"block\""'
-chk "POSIX: relative drive-form name inside main is NOT rewritten (blocked)" 'mkdir -p "$R/C:" && guard_in_main "C:\\..\\..\\feat\\x.ts" | grep -q "\"block\""'
+pchk "POSIX: relative UNC-form name inside main is NOT rewritten into a feature worktree (blocked)" 'guard_in_main "\\${FW//\//\\}\\x.ts" | grep -q "\"block\""'
+pchk "POSIX: relative drive-form name inside main is NOT rewritten (blocked)" 'mkdir -p "$R/C:" && guard_in_main "C:\\..\\..\\feat\\x.ts" | grep -q "\"block\""'
 
 echo "── classify-inbound: unattributable sender ──"
 HOOKS="$TMP/hooks"; cp -r "$SRC_HOOKS" "$HOOKS"

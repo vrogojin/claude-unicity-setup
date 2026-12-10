@@ -5,7 +5,8 @@ name: ci
 # cluster of "Setup Complete but transport unusable" bugs shipped because nothing ever
 # ran setup.sh on a Mac. This workflow runs the syntax sweep, the hermetic test suite,
 # and a dry-run install on BOTH ubuntu-latest AND macos-latest so BSD-userland
-# regressions are caught before release, not by the next Mac user.
+# regressions are caught before release, not by the next Mac user. ubuntu-24.04-arm runs the same list on aarch64.
+# The `windows` job runs native Windows (Node + Git Bash) with core.autocrlf=true set BEFORE checkout, so a missing eol=lf pin fails it.
 
 on:
   push:
@@ -17,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest ]   # ubuntu-24.04-arm = the hermetic Linux ARM column (same list as ubuntu)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45 # macOS is unmeasured: raise or lower once a real run is timed
     steps:
@@ -67,3 +68,51 @@ jobs:
           git init -q "$target"            # setup.sh requires the target to be a git repo
           # A dry-run must complete cleanly on both userlands and make NO changes.
           bash setup.sh "$target" --dry-run --yes
+
+  windows:
+    # Native Windows, Git Bash: the suites of test/suites.list that carry no @no-win tag (--profile win). A convention, not enforcement: main has no branch
+    # protection, so nothing is REQUIRED unless the repository settings add this job as a required check. The @no-win tags were assigned by static inspection
+    # and then corrected against real runs of this job; a tagged suite that would now pass natively should lose its tag (see the header of test/suites.list).
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Windows default checkout behaviour (CRLF on checkout unless .gitattributes pins LF)
+        run: git config --global core.autocrlf true
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Report shell + userland (bash must be Git Bash, not WSL; jq must be on PATH)
+        run: |
+          echo "bash: $(command -v bash) $(bash --version | head -1)"
+          echo "uname: $(uname -s)"
+          command -v jq >/dev/null 2>&1 || choco install jq -y --no-progress
+          echo "jq: $(command -v jq) $(jq --version)"
+
+      - name: Syntax sweep — every shell script
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            if bash -n "$f"; then echo "  ok   $f"; else echo "  FAIL $f"; rc=1; fi
+          done < <(find . -name '*.sh' -not -path './.git/*' -not -path './node_modules/*')
+          exit $rc
+
+      - name: Syntax check — every JS module
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            if node --check "$f"; then echo "  ok   $f"; else echo "  FAIL $f"; rc=1; fi
+          done < <(find . -name '*.mjs' -not -path './.git/*' -not -path './node_modules/*')
+          exit $rc
+
+      - name: "Hermetic suites (--profile win skips the @no-win entries of test/suites.list)"
+        run: node test/run-suites.mjs --profile win --jobs 2 --retry-flaky 1 --max-flaky 2

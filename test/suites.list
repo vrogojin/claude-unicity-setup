@@ -1,105 +1,113 @@
 # Single source of truth for the hermetic suite list. Read by test/run-suites.mjs (the parallel runner),
 # by .github/workflows/ci.yml and test/ci-macos-emulation/run-ci.sh (both invoke the runner), and checked by test/suites-list.test.mjs.
-# Format: <path> [args...] [@ci-only]   (.sh runs under bash, .mjs under node; '#' starts a comment)
+# Format: <path> [args...] [@ci-only] [@no-win=<reason>]   (.sh runs under bash, .mjs under node; '#' starts a comment; trailing words that start with '@' are tags, so a suite argument may not)
 # @ci-only: runs in the real CI job but not in the macOS-emulation container (size-lint is a repo-layout check; the soak is CPU
 #           heavy, run at a reduced size (--n 60) in CI).
+# @no-win=<reason>: skipped by --profile win (the windows-latest job: native Node + Git Bash). The reason names what the suite needs that native Windows lacks
+#           (symlinks, posix-signals = process groups/kill, posix-file-modes = mode bits/getuid, posix-ipc = flock/AF_UNIX/proc, posix-shebang-fakes = fake
+#           harness binaries that are shebang scripts: native Windows cannot spawn them). Assigned by static inspection and then corrected against real windows-latest runs: a tagged suite that would now pass natively should lose its tag.
 # A leading NAME=value runs the same file as parallel shards (a file listed several times with different env; a test checks the
 # shards together cover every test of the file).
 # Add a new suite HERE and nowhere else. Live gates (*-live.mjs) and benches never belong in this list.
-test/portable-lock.test.sh
-test/ticket-secret-gen.test.sh
-test/gitignore-append.test.sh
-test/remote-sync-fetch-failure.test.sh
-test/a2a-intake-durability.test.sh
-test/a2a-wake-ops.test.sh
-test/a2a-thread-classifier.test.sh
-test/a2a-dm-body-file.test.sh
-test/shell-registry-races.test.sh
-test/coord-races.test.sh
-test/intake-limits.test.sh
-test/sif-guard-limits.test.sh
-test/sif-guard-transport.test.sh
-test/setup-idempotency.test.sh
-test/a2a-daemon-lifecycle.test.sh
-test/team-coordination.test.sh
+test/portable-lock.test.sh @no-win=posix-file-modes
+test/ticket-secret-gen.test.sh @no-win=posix-shebang-fakes
+test/gitignore-append.test.sh @no-win=posix-shebang-fakes
+test/remote-sync-fetch-failure.test.sh @no-win=posix-shebang-fakes
+test/a2a-intake-durability.test.sh @no-win=posix-file-modes
+test/a2a-wake-ops.test.sh @no-win=posix-file-modes
+test/a2a-thread-classifier.test.sh @no-win=posix-shebang-fakes
+test/a2a-dm-body-file.test.sh @no-win=posix-shebang-fakes
+test/shell-registry-races.test.sh @no-win=symlinks
+test/coord-races.test.sh @no-win=symlinks
+test/intake-limits.test.sh @no-win=symlinks
+test/sif-guard-limits.test.sh @no-win=posix-shebang-fakes
+test/sif-guard-transport.test.sh @no-win=symlinks
+test/setup-idempotency.test.sh @no-win=symlinks
+test/a2a-daemon-lifecycle.test.sh @no-win=posix-shebang-fakes
+test/team-coordination.test.sh @no-win=posix-file-modes
 test/windows-hooks.test.sh
-test/rc-emit-hardening.test.sh
-test/onboarding-ticket.test.sh
-test/a2a-share-hook.test.sh
-test/a2a-dm-exit-codes.test.sh
-test/a2a-probe-dm-note.test.sh
-test/a2a-worker.test.mjs
-test/a2a-bridge.test.mjs
-test/a2a-bridge-races.test.mjs
-test/a2a-identity-cli.test.mjs
-test/a2a-adapter-contract.test.mjs
+test/rc-emit-hardening.test.sh @no-win=posix-ipc
+test/onboarding-ticket.test.sh @no-win=symlinks
+test/a2a-share-hook.test.sh @no-win=posix-file-modes
+test/a2a-dm-exit-codes.test.sh @no-win=posix-shebang-fakes
+test/a2a-probe-dm-note.test.sh @no-win=posix-shebang-fakes
+test/a2a-worker.test.mjs @no-win=posix-shebang-fakes
+test/a2a-bridge.test.mjs @no-win=symlinks
+test/a2a-bridge-races.test.mjs @no-win=posix-signals
+test/a2a-identity-cli.test.mjs @no-win=posix-signals
+test/a2a-adapter-contract.test.mjs @no-win=posix-shebang-fakes
 test/a2a-harnesses.test.mjs
-test/a2a-codex-rpc.test.mjs
+test/a2a-codex-rpc.test.mjs @no-win=posix-ipc
 test/a2a-codex-delivery.test.mjs
-test/a2a-codex-session.test.mjs
-test/a2a-codex-bridge.test.mjs
-test/a2a-bugfixes.test.mjs
-test/codemap-fresh.test.mjs
+test/a2a-codex-session.test.mjs @no-win=posix-ipc
+test/a2a-codex-bridge.test.mjs @no-win=posix-ipc
+test/a2a-bugfixes.test.mjs @no-win=symlinks
+test/codemap-fresh.test.mjs @no-win=symlinks
 lib/size-lint.mjs @ci-only
-test/a2a-identity.test.mjs
-test/a2a-round8.test.mjs
+test/a2a-identity.test.mjs @no-win=posix-signals
+test/a2a-round8.test.mjs @no-win=posix-shebang-fakes
 test/a2a-round9.test.mjs
-test/a2a-round10.test.mjs
-test/a2a-round11.test.mjs
-test/a2a-round12.test.mjs
-test/a2a-round13.test.mjs
-test/a2a-round17.test.mjs
-test/a2a-round18.test.mjs
-test/a2a-round19.test.mjs
-test/a2a-round20.test.mjs
-test/a2a-round21.test.mjs
-test/a2a-round22.test.mjs
-test/a2a-round23.test.mjs
-test/a2a-round24.test.mjs
-test/a2a-round25.test.mjs
-test/a2a-round26.test.mjs
-test/a2a-round27.test.mjs
-test/a2a-round28.test.mjs
-test/a2a-round29.test.mjs
-test/a2a-round30.test.mjs
-test/a2a-round31.test.mjs
-test/a2a-round32.test.mjs
-test/a2a-round33.test.mjs
+test/a2a-round10.test.mjs @no-win=posix-shebang-fakes
+test/a2a-round11.test.mjs @no-win=posix-shebang-fakes
+test/a2a-round12.test.mjs @no-win=posix-ipc
+test/a2a-round13.test.mjs @no-win=posix-file-modes
+test/a2a-round17.test.mjs @no-win=posix-file-modes
+test/a2a-round18.test.mjs @no-win=posix-file-modes
+test/a2a-round19.test.mjs @no-win=posix-file-modes
+test/a2a-round20.test.mjs @no-win=posix-file-modes
+test/a2a-round21.test.mjs @no-win=posix-file-modes
+test/a2a-round22.test.mjs @no-win=posix-file-modes
+test/a2a-round23.test.mjs @no-win=symlinks
+test/a2a-round24.test.mjs @no-win=symlinks
+test/a2a-round25.test.mjs @no-win=symlinks
+test/a2a-round26.test.mjs @no-win=posix-file-modes
+test/a2a-round27.test.mjs @no-win=symlinks
+test/a2a-round28.test.mjs @no-win=posix-file-modes
+test/a2a-round29.test.mjs @no-win=symlinks
+test/a2a-round30.test.mjs @no-win=symlinks
+test/a2a-round31.test.mjs @no-win=symlinks
+test/a2a-round32.test.mjs @no-win=posix-file-modes
+test/a2a-round33.test.mjs @no-win=posix-file-modes
 test/exit-flush.test.mjs
 test/a2a-doctor-headless-note.test.mjs
 test/a2a-thread-crypto.test.mjs
 test/a2a-thread-core.test.mjs
-test/a2a-thread-store.test.mjs
-test/a2a-thread-service.test.mjs
+test/a2a-thread-store.test.mjs @no-win=posix-signals
+test/a2a-thread-service.test.mjs @no-win=posix-shebang-fakes
 test/a2a-thread-cli.test.mjs
-test/a2a-thread-worker.test.mjs
+test/a2a-thread-worker.test.mjs @no-win=posix-shebang-fakes
 test/a2a-thread-prompt.test.mjs
-test/a2a-inbox-lock.test.mjs
-test/a2a-thread-races.test.mjs
-test/a2a-core-races.test.mjs
-test/a2a-daemon-races.test.mjs
+test/a2a-inbox-lock.test.mjs @no-win=posix-ipc
+test/a2a-thread-races.test.mjs @no-win=posix-ipc
+test/a2a-core-races.test.mjs @no-win=posix-signals
+test/a2a-daemon-races.test.mjs @no-win=posix-signals
 test/nostr-event-verify.test.mjs
 test/a2a-spool-retention.test.mjs
-RATE_ONLY=1. test/a2a-sustained-rate.test.mjs
-RATE_ONLY=3. test/a2a-sustained-rate.test.mjs
-RATE_ONLY=5. test/a2a-sustained-rate.test.mjs
-RATE_ONLY=2.,4.,6.,7.,8.,9. test/a2a-sustained-rate.test.mjs
-test/a2a-thread-snapshot.test.mjs
-test/a2a-outbound-guard.test.mjs
-test/a2a-thread-guard.test.mjs
-test/a2a-worker-drain.test.mjs
-test/a2a-scale.test.mjs
+RATE_ONLY=1. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
+RATE_ONLY=3. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
+RATE_ONLY=5. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
+RATE_ONLY=2.,4.,6.,7.,8.,9. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
+test/a2a-thread-snapshot.test.mjs @no-win=posix-shebang-fakes
+test/a2a-outbound-guard.test.mjs @no-win=posix-signals
+test/a2a-thread-guard.test.mjs @no-win=posix-shebang-fakes
+test/a2a-worker-drain.test.mjs @no-win=posix-shebang-fakes
+test/a2a-scale.test.mjs @no-win=posix-file-modes
 test/a2a-share-crypto.test.mjs
-test/a2a-share-manifest.test.mjs
+test/a2a-share-manifest.test.mjs @no-win=posix-file-modes
 test/a2a-share-ssrf.test.mjs
-test/a2a-share-backends.test.mjs
-test/a2a-share-fetch.test.mjs
-test/a2a-share-cli.test.mjs
+test/a2a-share-backends.test.mjs @no-win=posix-file-modes
+test/a2a-share-fetch.test.mjs @no-win=symlinks
+test/a2a-share-cli.test.mjs @no-win=posix-file-modes
 test/a2a-share-kubo-real.test.mjs
-test/a2a-relay-ack.test.mjs
-test/a2a-conversation-soak.test.mjs --n 60 @ci-only
+test/a2a-relay-ack.test.mjs @no-win=posix-signals
+test/a2a-conversation-soak.test.mjs --n 60 @ci-only @no-win=posix-shebang-fakes
 test/suites-list.test.mjs
-test/run-suites.test.mjs
+test/run-suites.test.mjs @no-win=symlinks
 test/a2a-share-upload-race.test.mjs
 test/sphere-helper-nametag.test.mjs
 test/setup-sdk-pin.test.sh
+test/line-endings.test.mjs
+test/windows-portability.test.mjs
+test/jq-shim.test.sh
+test/a2a-wake-stop-win.test.sh
+test/windows-real-smoke.test.mjs

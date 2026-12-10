@@ -3,9 +3,9 @@
 // (EPIPE, closed or ended stdout/stderr), and must NOT cut a slow reader off. Hermetic: spawns node with one-line scripts.
 import { spawn, spawnSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
-const MOD = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'exit-flush.mjs');
+const MOD = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'exit-flush.mjs')).href;   // a file:// URL: a bare D:\x path is not importable on Windows
 const IMP = `import { exitFlush } from ${JSON.stringify(MOD)};`;
 let fail = 0;
 const t = async (name, fn) => { try { await fn(); console.log(`  PASS ${name}`); } catch (e) { fail++; console.log(`  FAIL ${name}\n        ${e.message}`); } };
@@ -37,6 +37,7 @@ await t('EPIPE: a reader that closes early never changes the exit code and never
   assert.equal(r.sig, null, `killed: ${r.sig}`); assert.equal(r.code, 4, `exit ${r.code}: ${r.err.slice(0, 300)}`); assert.ok(!/Unhandled|ERR_STREAM|EPIPE/.test(r.err), r.err.slice(0, 300));
 });
 await t('closed stdout (>&-), closed stderr (2>&-) and both closed: the requested code survives', () => {
+  if (process.platform === 'win32') return;   // POSIX shell fd-closing redirections: not applicable to a native Windows spawn
   for (const [redir, what] of [['>&-', 'stdout'], ['2>&-', 'stderr'], ['>&- 2>&-', 'both']]) {
     const r = sh(`console.log('x'.repeat(1 << 20)); console.error('y'.repeat(1 << 20)); exitFlush(4);`, redir);
     assert.equal(r.status, 4, `${what} closed: exit ${r.status} ${String(r.stderr).slice(0, 200)}`);
@@ -58,9 +59,14 @@ await t('both streams flushed: stdout AND stderr tails arrive even when stdout i
   assert.equal(r.code, 3); assert.equal(r.bytes, (1 << 21) + 1); assert.equal(r.err.length, (1 << 21) + 1);
 });
 await t('slow reader: output is NOT cut off after a few seconds (no timeout); everything arrives, code kept', async () => {
-  const r = await driven(`console.log('x'.repeat(1 << 21)); exitFlush(5);`, (c, got) => {
-    c.stdout.pause(); setTimeout(() => { c.stdout.on('data', (d) => { got.bytes += d.length; }); c.stdout.resume(); }, 6500);
+  // The collector is attached BEFORE the pause: Node resume()s an unread child stdio stream when the child exits, and a stream with no 'data' listener would drain
+  // into nowhere (0 bytes: a harness artifact, not an exitFlush defect). 8 MiB cannot fit in any pipe buffer, so the child really is blocked by backpressure.
+  const N = 1 << 23;
+  const r = await driven(`console.log('x'.repeat(${N})); exitFlush(5);`, (c, got) => {
+    c.stdout.on('data', (d) => { got.bytes += d.length; }); c.stdout.pause(); setTimeout(() => { c.stdout.resume(); }, 6500);
   });
-  assert.equal(r.code, 5); assert.equal(r.bytes, (1 << 21) + 1, `got ${r.bytes}`); assert.ok(r.ms >= 6000, `finished in ${r.ms} ms: reader was not actually slow`);
+  assert.equal(r.code, 5); assert.equal(r.bytes, N + 1, `got ${r.bytes}`);
+  // the 'reader really was slow' check holds where a paused stream stops the pipe (POSIX); on native Windows libuv keeps reading, so only completeness is asserted there
+  if (process.platform !== 'win32') assert.ok(r.ms >= 6000, `finished in ${r.ms} ms: reader was not actually slow`);
 });
 console.log(fail ? `${fail} FAILED` : 'all passed'); process.exit(fail ? 1 : 0);

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# hooks/shim/jq — PATH shim for native Windows (Git Bash with a native jq.exe). The daemon and the worker put this directory first on PATH once at startup
+# (lib/a2a-platform.mjs installJqShim, win32 only), and a2a-wake.sh does the same under MSYS (a2a-wake-win.sh).
+# A native jq.exe writes CRLF under MSYS2/Git Bash unless it runs with --binary/-b (added in jq 1.7); the hooks compare jq output byte for byte, so this
+# shim runs the REAL jq (the next jq / jq.exe on PATH, never itself) with -b. A jq that rejects -b gets its stdout read line by line, removing ONLY
+# a carriage return directly before a line feed (the line terminator jq.exe added): a CR inside a value or at the end of an unterminated last line is preserved, but a
+# value whose last character is a CR followed by the line feed cannot be told apart from CRLF and loses it (use jq >= 1.7 and binary mode for byte-exact output).
+# stdin, stdout, stderr and the exit status are passed through (pipefail in the fallback).
+# A2A_JQ_SHIM_MODE=binary|strip skips the per-call -b check (an operator may set binary once the probe passed: one jq process per call instead of two).
+# A2A_JQ_SHIM_ACTIVE (exported to the real jq's process) is a ':'-joined list of EVERY shim copy that already ran in this ancestry. A further COPY of the shim on
+# PATH (another clone, an old window) is skipped like this copy itself and every earlier one: the search continues to the first real jq, so any number of
+# copies terminates (each copy joins the list before it searches) and never breaks the hooks.
+# bash 3.2 compatible: no arrays besides "$@", no subshell per PATH entry (forks are slow on Windows).
+active="${A2A_JQ_SHIM_ACTIVE:-}"
+A2A_JQ_SHIM_ACTIVE="${active:+$active:}$0"; export A2A_JQ_SHIM_ACTIVE
+real=""
+oldifs="$IFS"; IFS=:; set -f
+for d in $PATH; do
+  [ -n "$d" ] || continue
+  for c in "$d/jq" "$d/jq.exe"; do
+    if [ -f "$c" ] && [ -x "$c" ] && ! [ "$c" -ef "$0" ]; then
+      seen=""
+      for a in $active; do if [ "$c" -ef "$a" ]; then seen=1; break; fi; done
+      [ -z "$seen" ] || continue
+      real="$c"; break 2
+    fi
+  done
+done
+set +f; IFS="$oldifs"
+if [ -z "$real" ]; then
+  echo "jq shim: no real jq on PATH (install jq >= 1.7 for Windows: winget install --id jqlang.jq -e, then open a NEW Git Bash)" >&2
+  exit 127
+fi
+if [ "${A2A_JQ_SHIM_WHICH:-}" = 1 ]; then
+  echo "real=$real mode=${A2A_JQ_SHIM_MODE:-auto}"; exit 0   # diagnostics for the probe: which jq and which mode this shim would use
+fi
+mode="${A2A_JQ_SHIM_MODE:-}"
+if [ "$mode" != binary ] && [ "$mode" != strip ]; then
+  if "$real" -b -n 1 >/dev/null 2>&1; then mode=binary; else mode=strip; fi
+fi
+if [ "$mode" = binary ]; then exec "$real" -b "$@"; fi
+set -o pipefail
+CR=$'\r'   # not $(printf): MSYS command substitution strips a CR
+# ONLY a CR immediately before a line feed goes; an unterminated last line is passed through byte for byte (a data CR at the very end survives)
+"$real" "$@" | {
+  while IFS= read -r line; do printf '%s\n' "${line%"$CR"}"; done
+  [ -z "${line:-}" ] || printf '%s' "$line"
+}
