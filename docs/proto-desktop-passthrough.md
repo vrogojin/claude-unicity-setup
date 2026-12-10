@@ -1,9 +1,24 @@
 # PROTOTYPE: Claude -> Codex Desktop -> Claude A2A pass-through
 
-Status: **prototype, hermetically tested, never run against a real Codex Desktop, never run on native Windows.** Branch `proto/codex-desktop-passthrough` =
+Status: **prototype; one live testnet round trip passed on native Windows Codex Desktop on 2026-12-10.** Branch `proto/codex-desktop-passthrough` =
 PR #104 at `4c43f9a` (`feat/a2a-desktop-claim-receipt`, round-2 review fixes) + PR #112 at `807c4fb` (`feat/a2a-desktop-answer-consumer`; its import of
 `claimReceipt` is re-pointed to `a2a-desktop-state.mjs`, where #104 moved it) + the prototype wiring below. The proper track (PRs #87, #95, #104,
 #112, under review) replaces it; this branch is built so that switching is a checkout update, not a re-pairing (see "Swap to the proper stack").
+
+## Validation record: native Windows single-message canary
+
+**PASS (2026-12-10).** A signed testnet request from the disposable Claude identity automatically started a turn in the original native Codex Desktop thread. Codex called the project-local MCP read and reply tools once each and sent one matching `PONG`. The bridge automatically woke the same initiating Claude session, which read and acknowledged that one reply without manual polling. Nobody clicked or typed during the live exchange; there was no resend.
+
+| Check | Evidence |
+| --- | --- |
+| Tested revision | `d0037a1be9d181bc8604dc6e795eeee139c541ff` |
+| Build and scope | Native Windows Codex Desktop, bundled CLI `0.174.0-alpha.17`; isolated project, testnet and chat-only peer grant; no control proxy or production configuration changes |
+| Preflight | Windows `jq 1.8.2` with binary-output shim; user-wide A2A MCP absent; daemon and worker healthy; local MCP arm passed and its nonce was revoked before the canary |
+| Desktop | One claim receipt for the original thread and its new turn; inbound ledger reached `replied`, with one relay-accepted reply |
+| Claude | Same session woke and read the matching reply once; outbound stages include `reply_read_by_harness` and `reply_received` |
+| Timing | Sent at 14:37:51 UTC; Desktop claim at 14:38:45 UTC; Claude reply read at about 14:39:07 UTC, roughly 76 seconds end to end |
+
+The temporary listener and worker were stopped after confirmation. This result covers one message with Codex Desktop already open. Repeated delivery, a busy or closed Desktop thread, duplicate and gap recovery, other hosts, and production readiness remain unverified. Keep the single-canary evidence separate from the sequencing and busy checks in step 7.
 
 Goal: the claude-orchestrator session sends an A2A message to a DISPOSABLE Unicity identity whose wake harness is a Codex Desktop thread; the Desktop thread
 is woken by a queued pointer, reads the message through the a2a MCP server, answers once, and the answer travels back to the SAME Claude session as the
