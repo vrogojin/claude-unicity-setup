@@ -61,6 +61,7 @@ test/a2a-round30.test.mjs
 test/a2a-round31.test.mjs
 test/a2a-round32.test.mjs
 test/a2a-round33.test.mjs
+test/exit-flush.test.mjs
 test/a2a-doctor-headless-note.test.mjs
 test/a2a-thread-crypto.test.mjs
 test/a2a-thread-core.test.mjs

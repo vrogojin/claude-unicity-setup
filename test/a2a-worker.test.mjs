@@ -456,7 +456,8 @@ console.log('\n── workspace rules (config validation) ──');
     const P = mkProject(); const RB = realpathSync(P.base);   // resolved base: a symlinked TMPDIR (macOS /var -> /private/var) must not defeat the injected spellings
     const fakeHome = join(RB, 'Fakehome'); mkdirSync(fakeHome);
     const upper = join(RB, 'FAKEHOME');                       // does not exist on this (case-sensitive) fs
-    assert.equal(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: false }), '', 'case-sensitive: distinct paths');
+    // on a case-insensitive fs (macOS) FAKEHOME IS Fakehome and realpath folds it, so "distinct paths" can only be asserted where `upper` does not exist
+    if (!existsSync(upper)) assert.equal(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: false }), '', 'case-sensitive: distinct paths');
     assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, caseInsensitive: true }), /home directory/);
     assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, platform: 'darwin' }), /home directory/);
     const ws = join(RB, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });

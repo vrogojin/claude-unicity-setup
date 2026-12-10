@@ -36,6 +36,8 @@ if ! jq -e .npub "$SBX/proj/.claude/agent/identity.json" >/dev/null 2>&1; then
 fi
 
 # helpers
+# reference base64url encoder (padded, unwrapped): GNU basenc where present, else base64 (stock macOS has no basenc)
+b64url_ref() { if command -v basenc >/dev/null 2>&1; then basenc --base64url -w0; else base64 | tr -d '\n' | tr '+/' '-_'; fi; }
 new_peer() { helper create-identity > "$SBX/$1.json" 2>/dev/null; local n; n="$(jq -r .npub "$SBX/$1.json")"; local h; h="$(helper npub-to-hex "$n" 2>/dev/null | jq -r .hex)"; echo "$n $h"; }
 issue()    { bash "$TICKET" issue "$@" 2>/dev/null; }
 # v2 short tickets: the string IS the secret; tid derives from its hash.
@@ -70,7 +72,7 @@ WK=$(printf '%s' "$P" | helper ticket-sign --identity "$SBX/alice.json" | jq -c 
 [ "$(hverify "$WK" 2>/dev/null | jq -r '.reason')" = "wrong-kind" ] && ok "non-30777 kind rejected" || bad "wrong-kind not rejected"
 
 echo "== 1b. v2 crypto: sign→publish→fetch→verify + commitment/tamper rejections =="
-S2="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
+S2="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
 D2="$(printf '%s' "$S2" | sha256sum | awk '{print $1}')"
 P2=$(jq -nc --arg iss "$AN" --arg s "$S2" '{secret:$s,payload:{iss:$iss,issName:"a",relays:["wss://x"],caps:["consult"],grantBack:["consult"],exp:9999999999,bind:"",label:"v2c"}}')
 EV2=$(printf '%s' "$P2" | helper ticket2-sign --identity "$SBX/alice.json")
@@ -85,7 +87,7 @@ STORED="$SBX/relay/$(printf '%s' "$EV2" | jq -r .id).json"
 if [ -f "$STORED" ] && ! grep -qF "$S2" "$STORED" && ! grep -qF '"caps"' "$STORED"; then
   ok "published event leaks neither secret nor plaintext payload"; else bad "relay event leaks payload"; fi
 # wrong secret → no usable event (d-mismatch), fail closed
-SW="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
+SW="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
 VW=$(printf '%s' "$FE" | jq -c --arg s "$SW" '{secret:$s,events:.events}' | helper ticket2-verify 2>/dev/null; true)
 [ "$(printf '%s' "$VW" | jq -r .valid)" = "false" ] && ok "wrong secret rejected" || bad "wrong secret accepted!"
 # impersonation: a validly-signed event by a NON-iss key whose payload names alice as iss
@@ -102,7 +104,7 @@ VT2=$(jq -nc --arg s "$SW" --argjson e "[$TAMP2]" '{secret:$s,events:$e}' | help
 echo "== 2. issue stores hash-only, ticket is one short line =="
 T=$(issue --caps consult,claim-area --ttl 2h --name dev)
 [ "$(jq -r '.tickets[-1] | has("secret")' "$SBX/coord/tickets.json")" = "false" ] && ok "no raw secret at rest" || bad "secret leak"
-[ "$(printf '%s' "$T" | wc -l)" = "0" ] && [ -n "$T" ] && ok "ticket is one copy-pasteable line" || bad "ticket format"
+[ "$(printf '%s' "$T" | wc -l | tr -d " ")" = "0" ] && [ -n "$T" ] && ok "ticket is one copy-pasteable line" || bad "ticket format"
 [ "${#T}" -le 64 ] && ok "ticket string ≤ 64 chars (${#T})" || bad "ticket too long: ${#T} chars"
 printf '%s' "$T" | grep -Eq '^ut2_[A-Za-z0-9]{43}$' && ok "ut2_ + 43 alnum shape" || bad "unexpected v2 shape: $T"
 EID=$(jq -r '.tickets[-1].eventId' "$SBX/coord/tickets.json")
@@ -306,7 +308,7 @@ for NG in nogn nogn2; do
   # v1: the string must be byte-identical to a GNU basenc encoding of its own decoded event, and decode under GNU tools
   case "$TP1" in unicity-ticket:v1.*) ;; *) bad "[$NG] v1 ticket malformed: ${TP1:0:40}";; esac
   EVN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"
-  RE="unicity-ticket:v1.$(printf '%s' "$EVN" | jq -c . | basenc --base64url -w0)"
+  RE="unicity-ticket:v1.$(printf '%s' "$EVN" | jq -c . | b64url_ref)"
   [ -n "$EVN" ] && [ "$RE" = "$TP1" ] && ok "[$NG] v1 string byte-identical to GNU basenc encoding" || bad "[$NG] v1 encoding differs from GNU basenc"
   GN="$(bash "$TICKET" decode "$TP1" 2>/dev/null)"; NGD="$(PATH="$SBX/$NG" bash "$TICKET" decode "$TP1" 2>/dev/null)"
   [ -n "$NGD" ] && [ "$GN" = "$NGD" ] && ok "[$NG] v1 decode identical with and without basenc" || bad "[$NG] v1 decode differs without basenc"
@@ -387,7 +389,7 @@ TID17=$(tid_of "$T17")
 OUT=$(bash "$TICKET" redeem "ut2_tooshort" --yes 2>&1; true)
 echo "$OUT" | grep -q "malformed v2 ticket" && ok "mangled paste refused loudly" || bad "mangled ticket not refused"
 # unknown/bad secret (well-formed) → no event on the relay → refused before any send
-BADSEC="ut2_$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
+BADSEC="ut2_$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 43)"
 OUT=$(bash "$TICKET" redeem "$BADSEC" --yes 2>&1; true)
 echo "$OUT" | grep -q "no ticket event" && ok "unknown secret refused (no event)" || bad "bad secret not refused: $OUT"
 # expired ticket → redeemer-side expiry check refuses BEFORE any send
@@ -481,7 +483,7 @@ V22=$(bash "$TICKET" verify "$T22" --require-cap deck 2>/dev/null)
 # 20d. OLD-FORMAT ticket (a payload minted with NO scope field at all) still verifies under the
 # new code — hand-signed here exactly as pre-scope ticket.sh built it.
 POLD=$(jq -nc --arg iss "$AN" '{v:1,tid:"toldformat001",iss:$iss,issName:"a",relays:["wss://x"],secret:"s",caps:["deck"],grantBack:["deck"],exp:9999999999,bind:"",label:""}')
-TOLD="unicity-ticket:v1.$(hsign "$SBX/alice.json" "$POLD" | jq -c . | basenc --base64url -w0)"
+TOLD="unicity-ticket:v1.$(hsign "$SBX/alice.json" "$POLD" | jq -c . | b64url_ref)"
 VOLD=$(bash "$TICKET" verify "$TOLD" --require-cap deck 2>/dev/null)
 [ "$(printf '%s' "$VOLD" | jq -r '.ok')" = "true" ] && ok "old-format (pre-scope) ticket still verifies" || bad "old-format verify broke: $VOLD"
 [ "$(printf '%s' "$VOLD" | jq -r 'has("scope")')" = "false" ] && ok "old-format verdict carries no scope" || bad "scope invented for an old-format ticket"
@@ -490,13 +492,13 @@ VOLD=$(bash "$TICKET" verify "$TOLD" --require-cap deck 2>/dev/null)
 # invalidates the ticket rather than silently WIDENING the bearer's ceiling.
 EVS=$(hsign "$SBX/alice.json" "$(printf '%s' "$POLD" | jq -c --argjson s "$SC" '.scope=$s')")
 WIDE=$(printf '%s' "$EVS" | jq -c '.content=(.content|@base64d|fromjson|.scope.amc.view=["*"]|tojson|@base64)' | jq -c '.content=(.content|gsub("\\+";"-")|gsub("/";"_")|gsub("=";""))')
-TW="unicity-ticket:v1.$(printf '%s' "$WIDE" | jq -c . | basenc --base64url -w0)"
+TW="unicity-ticket:v1.$(printf '%s' "$WIDE" | jq -c . | b64url_ref)"
 VTW=$(bash "$TICKET" verify "$TW" --require-cap deck 2>/dev/null)
 printf '%s' "$VTW" | jq -e '.ok==false and .error=="signature-invalid"' >/dev/null \
   && ok "post-issue scope widening is rejected (signature-invalid)" || bad "a widened scope verified: $VTW"
 # Stripping the scope entirely is equally fatal (a downgrade attempt is not silent).
 STRIP=$(printf '%s' "$EVS" | jq -c '.content=(.content|@base64d|fromjson|del(.scope)|tojson|@base64)' | jq -c '.content=(.content|gsub("\\+";"-")|gsub("/";"_")|gsub("=";""))')
-TS="unicity-ticket:v1.$(printf '%s' "$STRIP" | jq -c . | basenc --base64url -w0)"
+TS="unicity-ticket:v1.$(printf '%s' "$STRIP" | jq -c . | b64url_ref)"
 VTS=$(bash "$TICKET" verify "$TS" --require-cap deck 2>/dev/null)
 printf '%s' "$VTS" | jq -e '.ok==false' >/dev/null \
   && ok "post-issue scope STRIPPING is rejected" || bad "a stripped scope verified: $VTS"

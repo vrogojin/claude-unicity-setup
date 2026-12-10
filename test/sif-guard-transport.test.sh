@@ -50,7 +50,7 @@ chk "normal run exit 0" '[ "$(cat $TMP/rc)" = 0 ]'
 chk "every file given to curl is 0600" '! grep "^mode " "$SHIM_LOG" | grep -vq "^mode 600 "'
 chk "request file was seen with mode 600" 'grep -q "^mode 600 .*req\|^mode 600 " "$SHIM_LOG" && grep -q "^req " "$SHIM_LOG"'
 chk "private dir is 0700" 'grep -q "^dirmode 700" "$SHIM_LOG"'
-chk "req and cfg share ONE private dir (no sibling paths)" '[ "$(grep -E "^(req|cfg|out) " "$SHIM_LOG" | awk "{print \$2}" | xargs -n1 dirname | sort -u | wc -l)" = 1 ]'
+chk "req and cfg share ONE private dir (no sibling paths)" '[ "$(grep -E "^(req|cfg|out) " "$SHIM_LOG" | awk "{print \$2}" | xargs -n1 dirname | sort -u | wc -l | tr -d "[:space:]")" = 1 ]'
 chk "token goes through the curl config file" 'grep -q auth-in-cfg "$SHIM_LOG"'
 chk "no temp files left after normal exit" '[ -z "$(ls -A "$TMP/tmp")" ]'
 ( umask 022; SIF_GUARD_TOKEN=t run flag >/dev/null )

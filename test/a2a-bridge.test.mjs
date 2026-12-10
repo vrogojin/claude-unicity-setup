@@ -27,7 +27,27 @@ const hex = (n) => createHash('sha256').update(`bridge-test|${n}`).digest('hex')
 const PEER = 'a'.repeat(64); const SELF = 'b'.repeat(64);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
-async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } }
+// Every started session/worker/bridge is stopped when its test ends, PASS OR FAIL (a failed assertion used to leave them running against
+// the shared in-process bridge, which cascaded into the next tests' courier/pointer counts). The fake logs are reset by the tests themselves (resetFakes()), because the happy-path cases share one message.
+const live = new Set(); let sharedBridge = null;
+const tracked = (x) => { live.add(x); return x; };
+// End-of-test cleanup, pass or fail: stop every actor, JOIN the session's delayed handlers (they check cancellation and never touch the
+// fixtures after this returns), give up on any delivery the shared bridge has not finished (a failed test's leftovers), and wait until the
+// bridge has no delivery in flight, so nothing from this test can write into the next test's freshly reset logs.
+async function cleanup() {
+  let leaked = 0, capped = false;
+  const had = [...live]; for (const a of had) { try { a.stop(); } catch {} } live.clear();
+  await Promise.allSettled(had.filter((a) => a.join).map((a) => a.join()));
+  if (sharedBridge) {
+    const st = new BridgeStore();
+    for (const d of st.listDeliveries((x) => x.state === 'pending' || x.state === 'sending')) { leaked++; try { st.updateDelivery(d.key, (r) => { r.state = 'failed'; r.lastError = 'test_cleanup'; return r; }); } catch {} }
+    const t0 = Date.now(); while (sharedBridge.active > 0 && Date.now() - t0 < 20000) await sleep(25);
+    capped = sharedBridge.active > 0;
+  }
+  if (had.length) await sleep(100);
+  return { leaked, capped };
+}
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const c = await cleanup(); if (c.leaked) console.log(`  WARN  ${c.leaked} unfinished delivery(ies) were abandoned by cleanup after "${name}" (a passing test should leave none)`); if (c.capped) console.log(`  WARN  the shared bridge still had a delivery in flight 20 s after "${name}"; the next test may be contaminated`); } }
 const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
@@ -40,6 +60,11 @@ const ctl = (o) => writeFileSync(FAKE_CTL, JSON.stringify(o));
 const courierLog = () => (existsSync(FAKE_LOG) ? readFileSync(FAKE_LOG, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.ev) : []);
 const pointers = () => (existsSync(FAKE_INBOX) ? readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const resetFakes = () => { for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
+// courier invocations / delivery record of ONE message (the logs are global; counting them per message tells a real double send from a leak)
+const courierFor = (id) => courierLog().filter((e) => String(e.stdin).includes(id.slice(0, 20)));
+const deliveryOf = (P, id) => { const st = new BridgeStore(); return st.getDelivery(st.keyFor(id, P.selfHex)); };
+const replies = (P) => P.sent().filter((m) => { try { return JSON.parse(m.body).kind === 'a2a.reply'; } catch { return false; } });
+const stages = (d, stage) => (d?.events || []).filter((e) => e.stage === stage).length;
 const putSession = (pid, name, sessionId = `sid-${pid}`) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: '/x', kind: 'interactive' }));
 const ME = process.pid; putSession(ME, 'fake-session');
 
@@ -72,7 +97,7 @@ const sockFor = (pid) => `/run/user/0/cc-socks/${pid}.sock`;
 const cli = (args, { input, as = ME } = {}) => spawnSync('node', [join(REPO, 'lib/a2a-session.mjs'), ...args], { input, encoding: 'utf-8', env: as ? { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: sockFor(as) } : (() => { const e = { ...process.env }; delete e.CLAUDE_CODE_MESSAGING_SOCKET; return e; })() });
 // Simulated interactive session: reacts to pointers like a woken Claude would — by running the real CLI.
 function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWER(${(prompt.match(/CHALLENGE:(\S+)/) || [])[1]})`, readOnly = false } = {}) {
-  let n = 0; let alive = true; const handled = []; const reads = [];
+  let n = 0; let alive = true; const handled = []; const reads = []; const inflight = new Set();
   (async () => {
     while (alive) {
       const ps = pointers();
@@ -80,20 +105,21 @@ function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWE
         const m = /\(id ([0-9a-f]{20}(?:\.[pb])?)\)/.exec(ps[n].message); n++;
         if (!m) continue;
         const id20 = m[1]; handled.push(id20);
-        (async () => { await sleep(delayMs); const r = cli(['read', id20]); reads.push(r); if (readOnly || r.status !== 0) return;
+        const h = (async () => { await sleep(delayMs); if (!alive) return; const r = cli(['read', id20]); reads.push(r); if (readOnly || r.status !== 0 || !alive) return;
           if (action === 'reply') cli(['reply', id20], { input: text(r.stdout) });
           else if (action === 'twice') { cli(['reply', id20], { input: text(r.stdout) }); handled.push(cli(['reply', id20], { input: 'second answer' }).status); }
           else if (action === 'ack') cli(['ack', id20]); })();
+        inflight.add(h); h.finally(() => inflight.delete(h));
       }
       await sleep(30);
     }
   })();
-  return { stop: () => { alive = false; }, handled, reads };
+  return tracked({ stop: () => { alive = false; }, join: () => Promise.allSettled([...inflight]), handled, reads });
 }
-async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); return b; }
+async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); sharedBridge = b; return b; }   // NOT tracked: the shared bridge lives across tests
 async function startWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
-  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return w;
+  const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return tracked(w);
 }
 const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) { await w.drain(); await w.pump(); const open = P.ib.list((r) => ['queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued'].includes(r.state) && r.verdict?.wake); const pend = P.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)); if (!open.length && !pend.length) return; if (Date.now() - t0 > ms) return; await sleep(50); } };
 
@@ -354,7 +380,8 @@ await t('a slow/absent session does NOT block the queue: later messages are poin
 });
 await t('in-flight cap: more than maxInFlight unanswered pointers wait durably queued (nothing lost)', async () => {
   resetFakes(); const P = mkProject({ wake: { bridge: { answerTimeoutSec: 20, deliveryTimeoutSec: 10, maxInFlight: 2 } } }); const ids = [70, 71, 72, 73].map((n) => queue(P, n, `CHALLENGE:c${n}`)); const s = startSession({ readOnly: true }); const w = await startWorker(P); w.drain();
-  await sleep(1500); assert.equal(pointers().length, 2, 'only 2 in flight'); assert.equal(ids.filter((id) => P.ib.get(id).state === 'queued').length, 2, 'the rest stay queued');
+  await waitFor(() => pointers().length >= 2, 20000); await sleep(1000);   // wait for the cap to be reached (a fixed 1.5 s was flaky on a loaded macOS runner), then confirm no third one follows
+  assert.equal(pointers().length, 2, 'only 2 in flight'); assert.equal(ids.filter((id) => P.ib.get(id).state === 'queued').length, 2, 'the rest stay queued');
   for (const id of ids.slice(0, 2)) cli(['reply', id.slice(0, 20)], { input: 'ok' });
   await waitFor(() => pointers().length === 4, 15000); for (const id of ids.slice(2)) cli(['reply', id.slice(0, 20)], { input: 'ok' });
   await settleAll(w, P, 20000); s.stop(); w.stop(); for (const id of ids) assert.equal(P.ib.get(id).state, 'replied');
@@ -363,6 +390,8 @@ await t('delivery the bridge GAVE UP on is retried by the worker (reset), not st
   resetFakes(); ctl({ mode: 'ok', failFirst: 3, failMode: 'refuse' }); const P = mkProject(); const id = queue(P, 80, 'CHALLENGE:reset');
   const s = startSession(); const w = await startWorker(P); await settleAll(w, P, 30000); s.stop(); w.stop();
   assert.equal(P.ib.get(id).state, 'replied', JSON.stringify(P.ib.get(id).events).slice(0, 600)); assert.equal(courierLog().length, 4);
+  assert.equal(courierFor(id).length, 4, 'all four courier runs belong to THIS message (none leaked from another test)');
+  const d = deliveryOf(P, id); assert.equal(stages(d, 'sending'), 4, JSON.stringify(d?.events).slice(0, 500)); assert.equal(d.state, 'delivered'); assert.equal(replies(P).length, 1, 'one reply relayed (receipts are separate messages)');
 });
 await t('worker restart while the delivery is still `sending`: resumes waiting (not ambiguous), pointer sent once, one reply', async () => {
   resetFakes(); const P = mkProject(); const id = queue(P, 81, 'CHALLENGE:sending');
@@ -372,6 +401,7 @@ await t('worker restart while the delivery is still `sending`: resumes waiting (
   const w = await startWorker(P);                                                    // recover(): sending → keep waiting
   assert.notEqual(P.ib.get(id).state, 'ambiguous'); const s = startSession({ text: () => 'answered' });
   await settleAll(w, P, 25000); s.stop(); w.stop(); assert.equal(P.ib.get(id).state, 'replied'); assert.equal(pointers().length, 1);
+  assert.equal(replies(P).length, 1, 'exactly one reply relayed to the peer'); assert.equal(P.sent().length, replies(P).length + P.sent().filter((m) => { try { return JSON.parse(m.body).kind === 'a2a.receipt'; } catch { return false; } }).length, 'nothing else was sent'); assert.equal(courierFor(id).length, 1, 'the pointer was sent by exactly one courier run');
 });
 await t('receiver-class learning: a BUSY session never triggers a fallback and the learned class does not flip', async () => {
   resetFakes(); bridgeCfg({ readGraceSec: 0.4 }); bridge.cfg = new BridgeStore().config(); ctl({});
