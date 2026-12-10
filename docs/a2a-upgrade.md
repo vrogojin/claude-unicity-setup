@@ -169,7 +169,8 @@ git -C "$CLONE" fetch --tags && git -C "$CLONE" checkout main && git -C "$CLONE"
 node -p "'framework ' + require('$CLONE/package.json').version"   # expect 1.1.0 or later (this document describes the 1.1.0 procedure); the release is also tagged v1.1.0
 git -C "$CLONE" status --short --ignored --untracked-files=all claude_conf      # still MUST print nothing
 git -C "$CLONE" log --oneline -1
-# dependencies: setup.sh installs the SDK only when it is missing, not when versions change
+# dependencies: setup.sh installs the SDK only when it is missing, not when versions change.
+# sphere-sdk 0.19.x needs Node >= 22 (check `node --version` first); package.json pins it exactly.
 git -C "$CLONE" diff --quiet <previous-revision> HEAD -- package.json package-lock.json || (cd "$CLONE" && npm install)
 ```
 Undo: `git -C "$CLONE" checkout <previous revision>` (this leaves HEAD detached; run `git checkout main` before the next upgrade or `pull --ff-only` fails).

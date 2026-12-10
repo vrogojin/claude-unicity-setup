@@ -204,11 +204,16 @@ ensure_sphere_sdk() {
   fi
 
   # Try to install in script's own directory
-  info "Installing @unicitylabs/sphere-sdk..."
+  # Install the version package.json pins (a bare name would take npm "latest", which can be a breaking flag day).
+  local sdk_spec="@unicitylabs/sphere-sdk"
+  local sdk_ver
+  sdk_ver="$(node -p "require('$SCRIPT_DIR/package.json').dependencies['@unicitylabs/sphere-sdk']||''" 2>/dev/null || true)"
+  case "$sdk_ver" in [0-9]*.[0-9]*.[0-9]*) sdk_spec="@unicitylabs/sphere-sdk@$sdk_ver";; esac
+  info "Installing $sdk_spec..."
   if [ "$DRY_RUN" = "true" ]; then
-    info "[dry-run] npm install --no-save @unicitylabs/sphere-sdk (in $SCRIPT_DIR)"
+    info "[dry-run] npm install --no-save @unicitylabs/sphere-sdk@<pinned in package.json> (in $SCRIPT_DIR)"
   else
-    if (cd "$SCRIPT_DIR" && npm install --no-save @unicitylabs/sphere-sdk 2>&1); then
+    if (cd "$SCRIPT_DIR" && npm install --no-save "$sdk_spec" 2>&1); then
       return 0
     fi
     echo ""
@@ -582,7 +587,7 @@ _jqv="$(jq --version 2>/dev/null | sed 's/^jq-//')"
 case "$_jqv" in 1.[0-5]|1.[0-5].*|0.*) die "jq $_jqv is too old: the hooks need jq >= 1.6 (--rawfile) — upgrade it and re-run";; esac
 if command -v node >/dev/null 2>&1; then
   _nv="$(node --version 2>/dev/null | sed 's/^v//; s/\..*//')"
-  case "$_nv" in ''|*[!0-9]*) ;; *) [ "$_nv" -ge 20 ] || warn "node v$_nv found; the daemon and worker need Node >= 20";; esac
+  case "$_nv" in ''|*[!0-9]*) ;; *) if [ "$_nv" -lt 20 ]; then warn "node v$_nv found; the daemon and worker need Node >= 20"; elif [ "$_nv" -lt 22 ]; then warn "node v$_nv found; @unicitylabs/sphere-sdk 0.19.x declares engines node >= 22 (the helper may still work, but it is unsupported - upgrade Node)"; fi;; esac
 else warn "node not found: the daemon, worker and helper need Node >= 20"; fi
 
 # Validate target is a git repo

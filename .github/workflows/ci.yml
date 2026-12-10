@@ -25,7 +25,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: "Install dependencies (the SDK must resolve - setup.sh's transport preflight, the helper and several suites need it)"
         run: npm ci --no-audit --no-fund

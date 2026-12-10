@@ -1,7 +1,7 @@
 # macOS CI emulation (approximation, runs on Linux)
 
 macOS cannot be run here, but the portability bugs that matter are bash 3.2 and BSD-userland differences. This image has the
-real bash 3.2, Node 20, jq, git, a busybox userland, and shims that make the GNU-only tools/flags macOS lacks FAIL
+real bash 3.2, Node (alpine current; CI uses 22), jq, git, a busybox userland, and shims that make the GNU-only tools/flags macOS lacks FAIL
 (removed outright: `sha1sum`, `sha256sum`, `timeout`, `flock`, `setsid`; flag-rejecting shims: `readlink -f`, `date -d`, `xargs -r`, bare `sed -i`, `stat -c`), with `TMPDIR`
 behind a symlink like macOS. It runs the same steps as `.github/workflows/ci.yml`.
 

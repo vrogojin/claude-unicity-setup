@@ -36,6 +36,13 @@ npx tsc --noEmit  # Type check only
 - **`TokenState`** — Current state of a token (owner predicate, data, proof chain).
 - **`InclusionProof`** — SMT proof from aggregator (L3).
 
+## Version 0.19.x notes (breaking vs 0.14.x)
+
+- Repo moved to `unicity-sphere/sphere-sdk` (npm scope stays `@unicitylabs`). Node `>=22`, peer `ws >=8`. Depends on `state-transition-sdk` exactly `3.0.1` (flag day vs 2.x) and `nostr-js-sdk ^0.6.1`.
+- **`walletApi` is required on every entry point** (`Sphere.init/load/import`, provider factories): a config object, or `'none'` for messaging-only wallets (no money, `sphere.payments` throws `PAYMENTS_NOT_COMPOSED`). Omitting it throws `INVALID_CONFIG`. `network` must be the same literal (e.g. `'testnet2'`) in the provider factory, the `walletApi` config and `Sphere.init`.
+- Token custody is server-side (wallet-api); local token storage providers and IPFS sync were removed. `StorageProvider.get()` rejects (not `null`) when the store is unreadable; providers expose `backingStoreId`.
+- This repo (`lib/sphere-helper.mjs`) only uses the pure helpers (`generateMnemonic`, `identityFromMnemonicSync`, `deriveKeyAtPath`, `DEFAULT_DERIVATION_PATH`, `getPublicKey`, `normalizeNametag`, `isValidNametag`, `hashNametag`) plus `nostr-js-sdk`; it never instantiates `Sphere`, so `walletApi` does not affect it. Any new code that calls `Sphere.init` must pass `walletApi: 'none'` for messaging.
+
 ## Dependencies
 
 - `state-transition-sdk` — State transition logic and predicate evaluation
