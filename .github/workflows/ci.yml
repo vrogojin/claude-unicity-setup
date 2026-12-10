@@ -73,7 +73,7 @@ jobs:
             test/a2a-daemon-lifecycle.test.sh \
             test/team-coordination.test.sh test/windows-hooks.test.sh test/rc-emit-hardening.test.sh \
             test/onboarding-ticket.test.sh \
-            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh test/proto-jq-shim.test.sh; do
+            test/a2a-share-hook.test.sh test/a2a-dm-exit-codes.test.sh test/proto-jq-shim.test.sh test/proto-runbook-1b.test.sh; do
             echo "== $t =="
             if bash "$t"; then echo "  PASS $t"; else echo "  FAIL $t"; rc=1; fi
           done

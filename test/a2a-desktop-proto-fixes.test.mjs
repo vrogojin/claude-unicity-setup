@@ -294,11 +294,19 @@ await t('a2a* MCP servers in a user config are found in every TOML form; user-mc
   const toml = '[mcp_servers.a2a]\n[mcp_servers."a2a x"]\n[mcp_servers.\'a2a_lit\']\nmcp_servers.a2a_dot = { command = "n" }\n[mcp_servers]\na2a_inline = { command = "x" }\nother = {}\n[profiles.p]\na2a_not = 1\n[mcp_servers.serena]\n';
   assert.deepEqual(a2aServersInToml(toml).sort(), ['a2a', 'a2a x', 'a2a_dot', 'a2a_inline', 'a2a_lit']);
   assert.deepEqual(a2aServersInToml('[mcp_servers.serena]\ncommand = "x"\n'), []);
+  assert.deepEqual(a2aServersInToml('mcp_servers = { a2a = { command = "n" }, other = { command = "x" } }\n').sort(), ['a2a'], 'top-level inline table');
+  assert.deepEqual(a2aServersInToml('[profiles.work.mcp_servers.a2a_p]\ncommand = "n"\n'), ['a2a_p'], 'profile-scoped table');
+  assert.deepEqual(a2aServersInToml('[mcp_servers.myname]\ncommand = "node"\nargs = ["C:/x/lib/a2a-mcp.mjs", "--project", "p"]\n[mcp_servers.serena]\nargs = ["s"]\n'), ['myname'], 'any server that runs a2a-mcp.mjs');
+  assert.deepEqual(a2aServersInToml('[mcp_servers]\nzz = { command = "node", args = ["/lib/a2a-mcp.mjs"] }\n'), ['zz'], 'inline entry running a2a-mcp.mjs');
   const ch = join(TMP, 'codexhome'); mkdirSync(ch); writeFileSync(join(ch, 'config.toml'), '[mcp_servers]\na2a = { command = "node" }\n');
   let r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: ch } });
   assert.equal(r.status, 1); assert.match(r.stdout, /STOP: .* a2a/);
   writeFileSync(join(ch, 'config.toml'), '[mcp_servers.serena]\n');
   r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: ch } }); assert.equal(r.status, 0);
+  const ch2 = join(TMP, 'codexhome-dir'); mkdirSync(join(ch2, 'config.toml'), { recursive: true });   // unreadable as a file (EISDIR)
+  r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: ch2 } });
+  assert.equal(r.status, 2, 'fail closed'); assert.match(r.stdout, /STOP: cannot read/);
+  r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: join(TMP, 'no-codex-home') } }); assert.equal(r.status, 0, 'no config file at all is fine');
 });
 
 await t('enable records --mcp-server-name (and refuses a bad one); a2a-wake.sh forwards it', async () => {
@@ -308,6 +316,8 @@ await t('enable records --mcp-server-name (and refuses a bad one); a2a-wake.sh f
   let r = run('--mcp-server-name', 'bad name'); assert.notEqual(r.status, 0); assert.match(r.stderr, /mcpServerName/);
   r = run('--mcp-server-name', 'a2a_proto_abcd1234'); assert.equal(r.status, 0, r.stderr);
   assert.equal(JSON.parse(readFileSync(join(project, '.claude/agent/a2a-wake.json'), 'utf-8')).codexDesktop.mcpServerName, 'a2a_proto_abcd1234');
+  r = run(); assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(readFileSync(join(project, '.claude/agent/a2a-wake.json'), 'utf-8')).codexDesktop.mcpServerName, 'a2a_proto_abcd1234', 're-running enable without the flag keeps the saved name');
   assert.match(readFileSync(join(REPO_DIR, 'claude_conf/hooks/a2a-wake.sh'), 'utf-8'), /--mcp-server-name\) MSN="\$2"/);
 });
 
