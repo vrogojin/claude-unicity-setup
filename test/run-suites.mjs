@@ -152,7 +152,7 @@ export function suiteEnv(base, tmp, home, passEnv = []) {
 
 function runOne(suite, o, root, attempt, trailingSlash) {
   const dir = join(root, `${suite.key.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 80)}.${attempt}`);
-  const home = join(dir, 'home'); const tmp = join(dir, 'tmp'); mkdirSync(home, { recursive: true }); mkdirSync(tmp, { recursive: true });
+  const home = join(dir, 'home'); const tmp = join(dir, 'tmp'); mkdirSync(dir, { recursive: true, mode: 0o700 }); mkdirSync(home, { recursive: true, mode: 0o700 }); mkdirSync(tmp, { recursive: true, mode: 0o700 });   // private whatever the caller's umask: suites that check directory trust (a2a-codex-rpc) need a TMPDIR nobody else can write
   // like macOS ($TMPDIR is a symlinked path ending in "/"): the per-suite TMPDIR keeps the parent's unresolved form and trailing slash
   const env = { ...suiteEnv(process.env, trailingSlash ? tmp + '/' : tmp, home, o.passEnv), ...suite.env };
   return new Promise((done) => {

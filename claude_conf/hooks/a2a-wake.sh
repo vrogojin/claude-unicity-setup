@@ -2,6 +2,8 @@
 # a2a-wake.sh — operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs).
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
+#   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH] [--peers hex,hex] [--no-services]
+#                                  wake the INTERACTIVE Codex thread (run inside it): same as a2a-bridge.sh register --harness codex (docs/a2a-codex-session.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
 #                                  let ONE more authorized peer wake this agent: adds its key to "peers" in a2a-wake.json
@@ -84,10 +86,23 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; PEERS_SET=0; SVC=1; TID=""; CSOCK=""
     while [ $# -gt 0 ]; do case "$1" in
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
-      --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+      --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
+      --peers) PEERS="$2"; PEERS_SET=1; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
+    if [ "$H" = codex-session ]; then
+      # Interactive Codex thread: the bridge owns registration + supervision. Every option is handed over UNPARSED; `--peers=VALUE` keeps "given but
+      # empty" distinct from "omitted", and the one parser (lib/a2a-peers.mjs, in the bridge) decides. Nothing is written here.
+      export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
+      set -- register --harness codex --project "$PROJECT"
+      [ -n "$TID" ] && set -- "$@" --thread-id "$TID"
+      [ -n "$CSOCK" ] && set -- "$@" --socket "$CSOCK"
+      [ "$PEERS_SET" = 1 ] && set -- "$@" "--peers=$PEERS"
+      [ "$SVC" = 0 ] && set -- "$@" --no-start   # this command does not START the bridge; one that already runs still reconciles the registration
+      exec "$NODE" "$LIB/a2a-bridge.mjs" "$@"
+    fi
+    [ -z "$TID$CSOCK" ] || { err "--thread-id and --socket apply to --harness codex-session only"; exit 2; }
     # The accepted harnesses come from ONE registry (lib/a2a-harnesses.mjs, asked through the worker's check-harness verb); a lib older than these hooks
     # does not know the verb, and an old worker treats any command as "run": never invoke a verb the lib does not name.
     grep -q "'check-harness'" "$LIB/a2a-worker.mjs" 2>/dev/null || { err "this lib does not support the harness check (a2a-worker.mjs is older than these hooks): update the claude-unicity-setup clone ($LIB) and retry"; exit 2; }
@@ -129,6 +144,8 @@ case "${1:-}" in
     [ -n "$WHO" ] || { err "usage: a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]"; exit 2; }
     shift; case "${1:-}" in --no-restart) RESTART=0;; "") : ;; *) err "unknown option $1"; exit 2;; esac
     [ -f "$CFG" ] || { err "no $CFG: enable wake first (a2a-wake.sh enable ...)"; exit 2; }
+    # an interactive Codex registration has ONE way to change its allowlist (docs/a2a-codex-session.md "--peers"): refused here before anything is written
+    if [ "$(jq -r '.harness // ""' "$CFG" 2>/dev/null)" = codex-session ]; then err "allow-peer does not apply to a codex-session registration: run a2a-bridge.sh unregister, then a2a-bridge.sh register --harness codex --peers <full list> (nothing was changed)"; exit 2; fi
     ENTRY=""
     # a hex-looking argument must be a COMPLETE key: the registry matches key PREFIXES, so a mistyped 63-char key would silently pick a peer
     if [[ "$WHO" =~ ^[0-9a-fA-F]+$ ]] && [ "${#WHO}" -ne 64 ]; then err "'$WHO' looks like a pubkey but has ${#WHO} characters (need 64): copy the full key from a2a.sh peers"; exit 2; fi
@@ -179,5 +196,5 @@ case "${1:-}" in
     ( while :; do "$NODE" "$LIB/sphere-daemon.mjs" start --project "$PROJECT" --live & echo $! > "$SUPDIR/daemon.pid"; wait $!; rm -f "$SUPDIR/daemon.pid"; sleep 3; done ) &
     ( while :; do "$NODE" "$LIB/a2a-worker.mjs" run --project "$PROJECT" & echo $! > "$SUPDIR/worker.pid"; wait $!; rc=$?; rm -f "$SUPDIR/worker.pid"; [ "$rc" -eq 3 ] && { echo "wake disabled — worker not restarted"; break; }; sleep 5; done ) &
     wait ;;
-  *) sed -n 2,14p "$0" ;;
+  *) sed -n 2,16p "$0" ;;
 esac

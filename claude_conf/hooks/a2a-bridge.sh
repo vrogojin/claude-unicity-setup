@@ -5,6 +5,8 @@
 #         Run INSIDE the interactive Claude Code session that should be woken by remote peers. Finds the host's
 #         bridge (starts one if none is running), registers this session under this project's Nostr identity,
 #         and switches this agent's wake config to the `session` harness. Grants/identity/relays are untouched.
+#   a2a-bridge.sh register --harness codex [--thread-id ID] [--socket PATH] [--peers hex,hex] [--replace] [--takeover] [--no-start]
+#         Run INSIDE the interactive Codex session: registers its loaded thread on the shared Codex App Server (docs/a2a-codex-session.md).
 #   a2a-bridge.sh unregister      roll this agent back to MANUAL processing (queued work becomes ordinary work items)
 #   a2a-bridge.sh status [--json] bridge + registered sessions + delivery queue (exit 0 ok / 4 degraded / 3 down)
 #   a2a-bridge.sh start | stop    start (detached, idempotent) / stop the host bridge

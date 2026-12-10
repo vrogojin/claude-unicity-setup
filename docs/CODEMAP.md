@@ -23,6 +23,14 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`
 
+### `lib/a2a-adapters/codex-session.mjs`
+
+worker adapter for an INTERACTIVE Codex thread on the shared Codex App Server (docs/a2a-codex-session.md).
+
+* exports: `CodexSessionAdapter`, `TESTED_VERSION`, `pointerText`, `validateConfig`
+* imports: `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-rpc.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
+* imported by: `a2a-harnesses.mjs`
+
 ### `lib/a2a-adapters/codex.mjs`
 
 Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
@@ -45,9 +53,9 @@ how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 
 worker adapter for an INTERACTIVE Claude Code session reached through the per-host bridge.
 
-* exports: `GUARD_RENEWAL_DUE`, `SessionAdapter`, `TESTED_VERSION`, `sessionDirs`, `validateConfig`
+* exports: `GUARD_RENEWAL_DUE`, `SessionAdapter`, `TESTED_VERSION`, `answerCycleOf`, `sessionDirs`, `validateConfig`
 * imports: `a2a-bridge-lib.mjs`
-* imported by: `a2a-harnesses.mjs`, `a2a-session.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-harnesses.mjs`, `a2a-session.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-binding.mjs`
@@ -56,32 +64,57 @@ the ONE reader/validator of an identity profile's `binding.json` (design: docs/a
 
 * exports: `CORRUPT`, `HEX64`, `NATIVE_REF`, `STATES`, `bindingCorruptHint`, `bindingDiagnosis`, `bindingFileOf`, `bindingOf`, `bindingProblem`, `hasBinding`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-thread-runtime.mjs`
 
 ### `lib/a2a-bridge-lib.mjs`
 
 shared state for the per-host A2A bridge: paths, session registry, session liveness, and the durable delivery queue.
 
-* exports: `BridgeStore`, `DEBRIS_ABS_MS`, `DEBRIS_FAIL_MAX`, `DEBRIS_LIST_MAX`, `DEBRIS_REFUSED_MAX`, `DEBRIS_TRACK_MAX`, `DEBRIS_TTL_FLOOR_MS`, `DebrisSweeper`, `HEX64`, `INBOX_CLOSED`, `LEGACY_BATCH`, `LEGACY_DELIVERY_TMP_RE`, `LEGACY_REGISTRY_TMP_RE`, `LEGACY_STALE_RE`, `LEGACY_TMP_RE`, `LegacyMigrator`, `MAX_REPLY`, `PRUNE_SCAN_MAX`, `PRUNE_UNAVAILABLE_WARN_MS`, `STAGING`, `_setDirSyncForTest`, `activeOwner`, `answerFileOf`, `answerKind`, `answerMovable`, `answerPublishable`, `answerRead`, `answerStampMatches`, `answerStatus`, `answerStatusRead`, `answerValidity`, `answerWindowClosed`, `bridgeRoot`, `cleanEnv`, `closeAnswerWindow`, `closedMarkerOf`, `consumedAnswerMatches`, `consumedEvidence`, `createOnceFile`, `createOnceFileEx`, `cycleStamp`, `debrisDirsOf`, `debrisTtlMs`, `deliveryOwnerEvidence`, `ensureInc`, `fenceOf`, `genOf`, `inboxOpen`, `iso`, `lastActivityMs`, `legacyPlanOf`, `linkStaged`, `liveSession`, `migrateLegacyDebris`, `newTok`, `openSafeDir`, `ownerMismatch`, `pidAlive`, `projectPresenceEx`, `promptFileOf`, `publishAnswerOnce`, `publishAnswerOnceEx`, `publishSessionAnswer`, `quarantineDirOf`, `quarantineStaleAnswer`, `readSessionFile`, `reopenAnswerWindow`, `restartCycle`, `safeDebrisDir`, `sameAttempt`, `sameCycle`, `sameGen`, `selfSession`, `sessionsDir`, `shellQuote`, `stageFile`, `stagingDirOf`, `staleOwnerAnswer`, `stampArrival`, `stampStale`, `windowNeedsHeal`, `windowVerdict`, `withAnswerLock`
+* exports: `BridgeStore`, `DEBRIS_ABS_MS`, `DEBRIS_FAIL_MAX`, `DEBRIS_LIST_MAX`, `DEBRIS_REFUSED_MAX`, `DEBRIS_TRACK_MAX`, `DEBRIS_TTL_FLOOR_MS`, `DebrisSweeper`, `HEX64`, `INBOX_CLOSED`, `LEGACY_BATCH`, `LEGACY_DELIVERY_TMP_RE`, `LEGACY_REGISTRY_TMP_RE`, `LEGACY_STALE_RE`, `LEGACY_TMP_RE`, `LegacyMigrator`, `MAX_REPLY`, `PRUNE_SCAN_MAX`, `PRUNE_UNAVAILABLE_WARN_MS`, `STAGING`, `_setDirSyncForTest`, `activeOwner`, `answerFileOf`, `answerKind`, `answerMovable`, `answerPublishable`, `answerRead`, `answerStampMatches`, `answerStatus`, `answerStatusRead`, `answerValidity`, `answerWindowClosed`, `bridgeRoot`, `cleanEnv`, `closeAnswerWindow`, `closedMarkerOf`, `consumedAnswerMatches`, `consumedEvidence`, `createOnceFile`, `createOnceFileEx`, `cycleStamp`, `debrisDirsOf`, `debrisTtlMs`, `deliveryOwnerEvidence`, `ensureInc`, `fenceOf`, `genOf`, `inboxOpen`, `iso`, `lastActivityMs`, `legacyPlanOf`, `linkStaged`, `liveSession`, `migrateLegacyDebris`, `nativeOf`, `newTok`, `openSafeDir`, `ownerMismatch`, `pidAlive`, `projectPresenceEx`, `promptFileOf`, `pubkeyOf`, `publishAnswerOnce`, `publishAnswerOnceEx`, `publishSessionAnswer`, `quarantineDirOf`, `quarantineStaleAnswer`, `readSessionFile`, `reopenAnswerWindow`, `restartCycle`, `safeDebrisDir`, `sameAttempt`, `sameCycle`, `sameGen`, `selfSession`, `sessionsDir`, `shellQuote`, `stageFile`, `stagingDirOf`, `staleOwnerAnswer`, `stampArrival`, `stampStale`, `windowNeedsHeal`, `windowVerdict`, `withAnswerLock`
 * imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-session.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp.mjs`, `a2a-session.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-bridge.mjs`
 
 one A2A bridge per host.
 
-* exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `waitWorkerGone`
-* imports: `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`, `exit-flush.mjs`
+* exports: `Bridge`, `bindingHold`, `courierSend`, `ensureBridgeRunning`, `parse`, `pointerText`, `registerClaudeTx`, `unregisterTx`, `waitWorkerGone`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-safe-dir.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`
+
+### `lib/a2a-codex-delivery.mjs`
+
+THE delivery-transition interface of the interactive Codex wake (docs/a2a-codex-session.md, "Delivery state / evidence transition table").
+
+* exports: `CODEX`, `EVENTS`, `READABLE`, `STATES`, `UNRESOLVED`, `applyCodexEvent`, `claimDelivery`, `codexPolicy`, `codexStep`, `cuidFor`, `isCodexDelivery`, `listOwnDeliveries`, `makeCtx`, `observeDelivery`, `ownerGate`, `readDelivery`, `registeredThread`, `retractAllQueued`, `retractQueued`, `sha256`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-rpc.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-doctor.mjs`, `a2a-mcp.mjs`
+
+### `lib/a2a-codex-register.mjs`
+
+bridge-CLI side of the interactive Codex wake (docs/a2a-codex-session.md): register a loaded Codex thread, report whether it is live, and take back its queued pointers on unregister.
+
+* exports: `codexLive`, `codexPin`, `readWakeCfg`, `registerCodex`, `registryProblem`, `replaceJson`, `retractOnUnregister`, `wakeFileOf`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-rpc.mjs`, `a2a-inbox.mjs`, `a2a-peers.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-bridge.mjs`
+
+### `lib/a2a-codex-rpc.mjs`
+
+transport to the shared Codex App Server for the interactive Codex wake (docs/a2a-codex-session.md).
+
+* exports: `ALLOWED_METHODS`, `CodexRpc`, `OUTCOMES`, `TESTED_VERSION`, `VERSION_RE`, `checkSocket`, `defaultSocket`, `findStarted`, `listQueued`, `probeThread`, `threadState`, `versionGate`, `versionOf`, `withRpc`
+* imports: `a2a-ws.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`
+* imported by tests: `a2a-codex-rpc.test.mjs`
 
 ### `lib/a2a-doctor.mjs`
 
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -89,7 +122,7 @@ READ-ONLY health/status for the A2A wake pipeline.
 the ONE registry of wake harnesses: names, adapter classes, config validation, config key and contract capabilities.
 
 * exports: `HARNESSES`, `contractView`, `createAdapter`, `enableableNames`, `harnessNameError`, `harnessNames`, `harnessOf`, `headlessHarnessNote`, `isHarness`, `validateHarnessConfig`
-* imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
+* imports: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-adapters/codex.mjs`, `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-harnesses.test.mjs`
 
@@ -108,7 +141,7 @@ durable inbound A2A spool + lifecycle ledger.
 
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockLeftoverReports`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
 * imports: `a2a-lock-core.mjs`
-* imported by: `a2a-adapter-contract.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/a2a-lock-core.mjs`
@@ -119,6 +152,14 @@ the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks 
 * imports: (none)
 * imported by: `a2a-inbox.mjs`
 
+### `lib/a2a-mcp.mjs`
+
+stdio MCP server through which a registered INTERACTIVE Codex thread reads and answers A2A messages (docs/a2a-codex-session.md).
+
+* exports: `TOOLS`, `authorizeCall`, `callTool`, `handle`, `readMessage`, `replyMessage`
+* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-inbox.mjs`
+* imported by: (entry point or run directly)
+
 ### `lib/a2a-outbound-guard.mjs`
 
 the ONE outbound content-guard (sif) check every A2A sender uses.
@@ -128,13 +169,21 @@ the ONE outbound content-guard (sif) check every A2A sender uses.
 * imported by: `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-outbound-guard.test.mjs`, `a2a-thread-guard.test.mjs`
 
+### `lib/a2a-peers.mjs`
+
+the ONE parser of a `--peers` value (docs/a2a-codex-session.md "--peers"): which authorized peers may wake an agent.
+
+* exports: `parsePeers`, `samePeers`
+* imports: (none)
+* imported by: `a2a-codex-register.mjs`
+
 ### `lib/a2a-safe-dir.mjs`
 
 THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread runtime) creates files in, moves files into, lists or deletes from by listing (debris directories: `.staging`, `.quarantine`, `threads/tm...
 
 * exports: `O_NOFOLLOW`, `_forceNoProcfsForTest`, `_resetUnsafeReportsForTest`, `canonicalDirRefusal`, `myUid`, `openSafeDir`, `reportUnsafeDir`, `resolveOperatorRoot`, `safeDebrisDir`, `setOperatorRootLogger`, `setUnsafeDirReporter`, `unsafeDirEvents`, `unsafeDirHint`
 * imports: (none)
-* imported by: `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
 
 ### `lib/a2a-send.mjs`
 
@@ -286,10 +335,19 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and returns a correlated reply.
 
-* exports: `Worker`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
+* exports: `Worker`, `checkWakeConfig`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
 * imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
-* imported by: `a2a-doctor.mjs`
+* imported by: `a2a-codex-register.mjs`, `a2a-doctor.mjs`
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
+
+### `lib/a2a-ws.mjs`
+
+minimal RFC 6455 WebSocket client over a UNIX socket, node built-ins only (no `ws` dependency).
+
+* exports: `MAX_FRAGMENTS`, `MAX_MESSAGE`, `wsConnect`
+* imports: (none)
+* imported by: `a2a-codex-rpc.mjs`
+* imported by tests: `a2a-codex-rpc.test.mjs`
 
 ### `lib/exit-flush.mjs`
 
