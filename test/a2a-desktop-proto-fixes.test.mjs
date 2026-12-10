@@ -15,7 +15,7 @@ import { desktopRead } from '../lib/a2a-desktop-receipt.mjs';
 import { defaultLedger } from '../lib/a2a-desktop-ledger.mjs';
 import { CodexDeliveries } from '../lib/a2a-codex-lib.mjs';
 import { DesktopAnswerConsumer } from '../lib/a2a-desktop-answer.mjs';
-import { DesktopHarness, desktopStatus, tomlStr, resolveDeliveryId, classifyReach } from '../lib/a2a-desktop-harness.mjs';
+import { DesktopHarness, desktopStatus, tomlStr, resolveDeliveryId, classifyReach, a2aServersInToml, validateDesktopHarnessConfig } from '../lib/a2a-desktop-harness.mjs';
 import { callTool } from '../lib/a2a-mcp.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-dpf-')));
@@ -250,6 +250,65 @@ await t('TOML strings: DEL is escaped, lone surrogates refused; mcp-config refus
   const ws = join(TMP, 'mcpl-ws'); mkdirSync(join(ws, '.git'), { recursive: true }); const target = join(TMP, 'elsewhere'); mkdirSync(target); execFileSync('ln', ['-s', target, join(ws, '.codex')]);
   const r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'mcp-config', '--project', project, '--workspace', ws, '--state-dir', join(TMP, 'x-state'), '--write'], { encoding: 'utf-8' });
   assert.notEqual(r.status, 0); assert.match(r.stderr, /symlink/); assert.ok(!existsSync(join(target, 'config.toml')));
+});
+
+await t('the pointer names the project-local MCP server when mcpServerName is set (generic wording otherwise); mcpServerName is validated', async () => {
+  const project = join(TMP, 'ptr'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const mkh = (extra) => { const stateDir = join(TMP, `ptr-state${++seq}`); mkdirSync(stateDir); writeFileSync(ARGV, ''); writeFileSync(MODE, 'ok'); return new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], ...extra }, { project, selfHex: SELF }); };
+  const lastMsg = () => { const q = readFileSync(ARGV, 'utf-8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((x) => x[0] === 'queue').pop(); return q[4]; };
+  await mkh({ mcpServerName: 'a2a_proto_1234abcd' }).runTurn({ msgId: hex('ptr1') });
+  assert.match(lastMsg(), /Read it with the MCP server a2a_proto_1234abcd tool a2a_read \{"id":"[0-9a-f]{20}","nonce":"[0-9a-f]{24}"\}/);
+  await mkh({}).runTurn({ msgId: hex('ptr2') }); assert.match(lastMsg(), /Read it with the a2a MCP tool a2a_read \{/);
+  const base = { transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir: TMP, bindings: { [SELF]: THREAD } };
+  for (const bad of ['', 'a b', 'x'.repeat(41), 'a;b']) assert.ok(validateDesktopHarnessConfig({ ...base, mcpServerName: bad }).some((e) => /mcpServerName/.test(e)), JSON.stringify(bad));
+  assert.ok(!validateDesktopHarnessConfig({ ...base, mcpServerName: 'a2a_proto_1234abcd' }).some((e) => /mcpServerName/.test(e)));
+});
+
+await t('close() during a hold: the wait ends as cancelled, nothing is released (record accepted, nonce live) and the id stays outstanding', async () => {
+  const project = join(TMP, 'hclose'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
+  const stateDir = join(TMP, 'hclose-state'); mkdirSync(stateDir); writeFileSync(MODE, 'ok');
+  const h = new DesktopHarness({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'], pollMs: 20 }, { project, selfHex: SELF });
+  const a = hex('hc-close'); await h.runTurn({ msgId: a }); let done = null; h.awaitAnswer({ msgId: a, timeoutMs: 50 }).then((r) => { done = r; });
+  await sleep(200); assert.equal(done, null); h.close({ reason: 'signal' }); for (let i = 0; i < 20 && !done; i++) await sleep(20);
+  assert.equal(done?.status, 'cancelled'); assert.equal(JSON.parse(readFileSync(join(stateDir, `cdx-${markerFor(SELF, a)}.json`), 'utf-8')).state, 'accepted');
+  assert.ok(readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'nonce live'); assert.ok(h.outstanding.has(a));
+});
+
+await t('arm-nonce refuses when a ledger record id starts with the arm id; --clear revokes even without a tracking hash; empty --server-name refused', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const project = join(TMP, 'arm2'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + SELF }));
+  const stateDir = join(TMP, 'arm2-state'); mkdirSync(stateDir);
+  writeFileSync(join(project, '.claude/agent/a2a-wake.json'), JSON.stringify({ harness: 'codex-desktop', codexDesktop: { stateDir, bindings: { [SELF]: THREAD } } }));
+  const run = (...x) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'arm-nonce', '--project', project, ...x], { encoding: 'utf-8' });
+  let r = run('--server-name', ''); assert.notEqual(r.status, 0); assert.match(r.stderr, /empty is refused/);
+  r = run(); assert.equal(r.status, 0, r.stderr);
+  writeFileSync(join(stateDir, 'proto-arm-nonce.json'), '{"v":1}');   // tracking file damaged: no hash
+  r = run('--clear'); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /revoked \(1\)/); assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')));
+  const ib = new Inbox(inboxRootFor(project)); const real = '00000000000000000000' + hex('real').slice(0, 44);
+  ib.put({ id: real, type: 'dm', from: hex('peer'), to: SELF, body: '{}' });
+  r = run(); assert.notEqual(r.status, 0); assert.match(r.stderr, /could match it/); assert.ok(!readdirSync(stateDir).some((n) => n.startsWith('cdx-nonce-')), 'no nonce issued');
+});
+
+await t('a2a* MCP servers in a user config are found in every TOML form; user-mcp-check exits 1 then', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const toml = '[mcp_servers.a2a]\n[mcp_servers."a2a x"]\n[mcp_servers.\'a2a_lit\']\nmcp_servers.a2a_dot = { command = "n" }\n[mcp_servers]\na2a_inline = { command = "x" }\nother = {}\n[profiles.p]\na2a_not = 1\n[mcp_servers.serena]\n';
+  assert.deepEqual(a2aServersInToml(toml).sort(), ['a2a', 'a2a x', 'a2a_dot', 'a2a_inline', 'a2a_lit']);
+  assert.deepEqual(a2aServersInToml('[mcp_servers.serena]\ncommand = "x"\n'), []);
+  const ch = join(TMP, 'codexhome'); mkdirSync(ch); writeFileSync(join(ch, 'config.toml'), '[mcp_servers]\na2a = { command = "node" }\n');
+  let r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: ch } });
+  assert.equal(r.status, 1); assert.match(r.stdout, /STOP: .* a2a/);
+  writeFileSync(join(ch, 'config.toml'), '[mcp_servers.serena]\n');
+  r = spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'user-mcp-check'], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: ch } }); assert.equal(r.status, 0);
+});
+
+await t('enable records --mcp-server-name (and refuses a bad one); a2a-wake.sh forwards it', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const project = join(TMP, 'en'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + SELF }));
+  const run = (...x) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-harness.mjs'), 'enable', '--project', project, '--thread-id', THREAD, '--codex-bin', CODEX, '--state-dir', join(TMP, 'en-state'), ...x], { encoding: 'utf-8' });
+  let r = run('--mcp-server-name', 'bad name'); assert.notEqual(r.status, 0); assert.match(r.stderr, /mcpServerName/);
+  r = run('--mcp-server-name', 'a2a_proto_abcd1234'); assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(readFileSync(join(project, '.claude/agent/a2a-wake.json'), 'utf-8')).codexDesktop.mcpServerName, 'a2a_proto_abcd1234');
+  assert.match(readFileSync(join(REPO_DIR, 'claude_conf/hooks/a2a-wake.sh'), 'utf-8'), /--mcp-server-name\) MSN="\$2"/);
 });
 
 await t('workspace check is platform-aware: win32 drive/UNC paths are absolute on win32, POSIX rule unchanged', async () => {

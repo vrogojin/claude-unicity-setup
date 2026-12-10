@@ -3,7 +3,7 @@
 #
 #   a2a-wake.sh enable  --harness claude|codex --workspace /abs/dir [--session NAME] [--peers hex,hex] [--no-services]
 #   a2a-wake.sh enable  --harness codex-session [--thread-id ID] [--socket PATH]   wake the INTERACTIVE Codex session (run inside it; docs/a2a-codex-session.md)
-#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--answer-timeout-sec S] [--no-services]
+#   a2a-wake.sh enable  --harness codex-desktop --thread-id UUID --codex-bin ABS --state-dir ABS [--accepted-version V] [--answer-timeout-sec S] [--mcp-server-name N] [--no-services]
 #                                  PROTOTYPE: wake one Codex Desktop thread (docs/proto-desktop-passthrough.md)
 #   a2a-wake.sh disable            rollback to MANUAL processing; queued work is preserved (never deleted)
 #   a2a-wake.sh allow-peer <64-hex|registry-name> [--no-restart]
@@ -117,10 +117,10 @@ stop_worker() {
 
 case "${1:-}" in
   enable)
-    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""; ATO=""
+    shift; H=""; WS=""; SESS="a2a-main"; PEERS=""; SVC=1; TID=""; CSOCK=""; CBIN=""; SDIR=""; AVER=""; ATO=""; MSN=""
     while [ $# -gt 0 ]; do case "$1" in
       --thread-id) TID="$2"; shift 2;; --socket) CSOCK="$2"; shift 2;;
-      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;; --answer-timeout-sec) ATO="$2"; shift 2;;
+      --codex-bin) CBIN="$2"; shift 2;; --state-dir) SDIR="$2"; shift 2;; --accepted-version) AVER="$2"; shift 2;; --answer-timeout-sec) ATO="$2"; shift 2;; --mcp-server-name) MSN="$2"; shift 2;;
       --harness) H="$2"; shift 2;; --workspace) WS="$2"; shift 2;; --session) SESS="$2"; shift 2;;
       --peers) PEERS="$2"; shift 2;; --no-services) SVC=0; shift;; *) err "unknown option $1"; exit 2;; esac; done
     if [ "$H" = codex-session ]; then
@@ -139,6 +139,7 @@ case "${1:-}" in
       [ -z "$WS" ] || { err "--workspace is not used by --harness codex-desktop (the Desktop thread is not spawned in a workspace)"; exit 2; }
       set -- enable --project "$PROJECT" --session "$SESS" --thread-id "$TID" --codex-bin "$CBIN" --state-dir "$SDIR" --accepted-version "$AVER"
       [ -n "$ATO" ] && set -- "$@" --answer-timeout-sec "$ATO"
+      [ -n "$MSN" ] && set -- "$@" --mcp-server-name "$MSN"
       "$NODE" "$LIB/a2a-desktop-harness.mjs" "$@" || exit 2
       if [ "$SVC" = 1 ]; then cmd_install_units || echo "services not installed automatically; start manually: a2a-wake.sh supervise   (or: node $LIB/sphere-daemon.mjs start --project $PROJECT --live &  node $LIB/a2a-worker.mjs run --project $PROJECT &)"; fi
       sleep 2; exec "$NODE" "$LIB/a2a-doctor.mjs" --project "$PROJECT"

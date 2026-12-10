@@ -49,6 +49,7 @@ What was missing between the combined #104 + #112 branch and a Desktop session t
 | G21 | Rollback on Git Bash | **fixed** | `stop_worker` no longer treats a failed MSYS `kill -0` as "stopped": on MINGW/MSYS/Cygwin only a SUCCESSFUL `tasklist /FO CSV` enumeration (path conversion off) that prints the `No tasks` line counts as gone; a pid line, a failed or garbled enumeration refuse (`cannot verify`); `A2A_WAKE_CONFIRM_STOPPED_PID=<pid>` is the explicit operator override; tested |
 | G24 | jq on Windows (a native jq.exe writes CRLF under Git Bash unless `-b`; UNIBRO-WIN now runs the official portable jq 1.8.2) | **built** | prerequisite: official jq >= 1.7 (`winget install --id jqlang.jq -e`; `-b` exists since 1.7). The hooks are not patched: `proto-shim/jq` (bash 3.2, resolves the next real jq on PATH, never itself; `exec jq -b "$@"`, or `| tr -d '\r'` with pipefail for a jq without `-b`) is put first on PATH by `env.sh`; a recursion guard (`A2A_JQ_SHIM_ACTIVE`) stops a second copy of the shim on PATH with exit 126; `A2A_JQ_SHIM_MODE=binary` (cached by step 1a) makes each call ONE jq process. The probe reports raw jq (present, version, CRLF with/without `-b`) and the shim path separately; tested with fake jq builds (`test/proto-jq-shim.test.sh`, `a2a-desktop-proto-fixes`) |
 | G25 | MCP server registration without touching the shared Desktop config | **built** | `mcp-config --workspace DIR --write` writes `DIR/.codex/config.toml` (project-local, trusted projects only, documented by Codex); `--target global` is a marked fallback that requires the coordinator's go; the arm check (3b) proves the load without a restart |
+| G27 | Pointer and arm checks must name the project-local server | **built** | `codexDesktop.mcpServerName` (enable `--mcp-server-name`, forwarded by `a2a-wake.sh`) makes the pointer say "the MCP server <name> tool a2a_read"; step 3a STOPs when `user-mcp-check` finds any a2a* server in the USER config (all TOML forms: tables, quoted names, dotted keys, inline entries) |
 | G26 | Ambiguous must stay held | **built** | defaults `releaseOnWindowEnd`/`releaseOnShutdown` = false: a window that ends with no claim keeps the delivery (ledger `dispatched`, nonce valid, gate held, `cdx-windowend-<marker>.json`), `status`/doctor list it HELD with full id, age and evidence; a late claim is served and its answer relayed; only an operator `release`/`clear-ambiguous` ends it (`ambiguous`); the old behaviour is opt-in; tested |
 | G23 | Outstanding pointers after a stop / rollback | **fixed** | a graceful worker shutdown releases every outstanding UNCLAIMED delivery (nonce revoked, tombstone), so a stale queued pointer cannot read or answer; a claimed one survives; a released delivery reconciles to `ambiguous` at the next start; `codexDesktop.releaseOnShutdown:false` opts out; tested (e2e + unit) |
 
@@ -248,11 +249,14 @@ export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"          # the pro
   [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || { echo "STOP: not inside a Claude Code session with cross-session messaging (register would fail)"; exit 1; }
   node "$ORCH_CLONE/lib/a2a-bridge.mjs" status >/dev/null 2>&1 || echo "(bridge status not readable yet: register will start the bridge)"
   ORCH_CFG="$PWD/.claude/agent/config.json"; [ -f "$ORCH_CFG" ] || { echo "STOP: run this from the orchestrator project root"; exit 1; }
+  HP="$(jq -r '.transport.helper_path // empty' "$ORCH_CFG")"
+  [ -z "$HP" ] || [ "$HP" = "$TEAM_SPHERE_HELPER" ] || echo "!!!!! WARNING: ORCH_CLONE ($TEAM_SPHERE_HELPER) differs from this project's transport.helper_path ($HP): the profile would run a DIFFERENT clone than the orchestrator; fix ORCH_CLONE unless that is intended !!!!!"
   [ ! -e "$HOME/a2a-proto-orch" ] || { echo "STOP: $HOME/a2a-proto-orch exists (left from an earlier run)"; exit 1; }
   ORCH_HEX="$(jq -r '.public_key' "$PWD/.claude/agent/identity.json" | sed 's/^0[23]//')"
   REG="${A2A_BRIDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/unicity-a2a-bridge}/registry.json"
   BEFORE="$(jq -cS --arg k "$ORCH_HEX" '.sessions[$k] // null' "$REG" 2>/dev/null || echo null)"
-  bash .claude/hooks/a2a-bridge.sh status > /tmp/a2a-proto-bridge-before.txt 2>&1 || true            # read-only; records whether a bridge already ran
+  BB="$(mktemp "${TMPDIR:-/tmp}/a2a-proto-bridge-before.XXXXXX")"; trap 'rm -f "$BB"' EXIT
+  bash .claude/hooks/a2a-bridge.sh status > "$BB" 2>&1 || true            # read-only; records whether a bridge already ran
   # (1) this session must own NO profile (create would refuse anyway; never release or reuse an existing one)
   if bash .claude/hooks/a2a.sh identity root >/dev/null 2>&1; then echo "STOP: this session already owns an active profile: use a fresh session"; exit 1; fi
   # (2) create WITHOUT --register
@@ -268,7 +272,7 @@ export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"          # the pro
   RELAY="$(jq -r '.group.relays[0] // .relays[0] // empty' "$ORCH_CFG")"; NETWORK="$(jq -r '.network // empty' "$ORCH_CFG")"
   PRELAY="$(jq -r '.group.relays[0] // .relays[0] // empty' "$PROFILE/.claude/agent/config.json")"
   [ -n "$RELAY" ] && [ "$RELAY" = "$PRELAY" ] || { echo "STOP: relay mismatch: orchestrator '$RELAY' vs profile '$PRELAY'"; exit 1; }
-  mkdir -m 700 "$HOME/a2a-proto-orch"; mv /tmp/a2a-proto-bridge-before.txt "$HOME/a2a-proto-orch/bridge-before.txt"
+  mkdir -m 700 "$HOME/a2a-proto-orch"; cp "$BB" "$HOME/a2a-proto-orch/bridge-before.txt"
   [ -n "$NETWORK" ] || echo "!!!!! WARNING: $ORCH_CFG has NO network key: using NETWORK=testnet. Confirm with the owner that the orchestrator is on testnet before handing it to the VM !!!!!"
   printf 'export PROFILE=%q PROTO_ID=%q PROTO_CLAUDE_HEX=%q RELAY=%q NETWORK=%q ORCH_CLONE=%q TEAM_SPHERE_HELPER=%q\n' "$PROFILE" "$PROTO_ID" "$PROTO_CLAUDE_HEX" "$RELAY" "${NETWORK:-testnet}" "$ORCH_CLONE" "$TEAM_SPHERE_HELPER" > "$HOME/a2a-proto-orch/env.sh"
   echo "proto-claude id $PROTO_ID hex $PROTO_CLAUDE_HEX relay $RELAY network ${NETWORK:-testnet (no network key in the orchestrator config)}" )
@@ -276,17 +280,25 @@ bash .claude/hooks/a2a-bridge.sh status                                 # read-o
 ( set -euo pipefail; . "$HOME/a2a-proto-orch/env.sh"
   CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/ticket.sh" issue --name proto-desktop --caps chat --grant-back chat --ttl 30m --relay "$RELAY" )
 ```
-**Failed 1b cleanup** (only if the block stopped AFTER `identity create`; set the two values it printed):
+**Failed 1b cleanup** (only if the block stopped AFTER `identity create`; paste the values it printed). Self-contained; it acts ONLY on a profile that proves to
+be proto-claude (binding id, key and location all agree), so it can never touch the orchestrator's own identity or registration:
 ```bash
-( set -euo pipefail; export PROTO_ID='PASTE' PROFILE='PASTE' TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"
-  [ -d "$PROFILE" ] || { echo "STOP: no such profile dir"; exit 1; }
-  PK="$(jq -r '.public_key[2:]' "$PROFILE/.claude/agent/identity.json")"
+( set -euo pipefail; ORCH_CLONE='PASTE'; PROTO_ID='PASTE'; PROFILE='PASTE'; export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"
+  [ -f "$TEAM_SPHERE_HELPER" ] || { echo "STOP: ORCH_CLONE is not a clone"; exit 1; }
+  [[ "$PROTO_ID" =~ ^[0-9a-f]{64}$ ]] || { echo "STOP: PROTO_ID is not 64 hex"; exit 1; }
+  IDROOT="$(cd "${A2A_IDENTITY_ROOT:-$HOME/.unicity-a2a/identities}" && pwd -P)"; PR="$(cd "$PROFILE" && pwd -P)"
+  case "$PR/" in "$IDROOT"/*/) ;; *) echo "STOP: $PROFILE is not under the identity store $IDROOT"; exit 1;; esac
+  [ "$(jq -r .id "$PROFILE/.claude/agent/binding.json")" = "$PROTO_ID" ] || { echo "STOP: the profile's binding is not $PROTO_ID"; exit 1; }
+  PK="$(jq -r '.public_key[2:]' "$PROFILE/.claude/agent/identity.json")"; [ "$PK" = "$PROTO_ID" ] || { echo "STOP: the profile's key is not $PROTO_ID"; exit 1; }
   REG="${A2A_BRIDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/unicity-a2a-bridge}/registry.json"
-  if jq -e --arg k "$PK" '.sessions[$k]' "$REG" >/dev/null 2>&1; then CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" unregister; fi
+  if [ -f "$REG" ] && jq -e --arg k "$PK" '.sessions[$k]' "$REG" >/dev/null 2>&1; then CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" unregister; fi
   bash .claude/hooks/a2a.sh identity revoke --id "$PROTO_ID"
-  jq -e --arg k "$PK" '.sessions[$k] | not' "$REG" >/dev/null 2>&1 || { echo "STOP: a bridge entry for the profile remains"; exit 1; }
-  echo "cleaned: profile $PROTO_ID revoked, no bridge entry" )
+  [ ! -f "$REG" ] || jq -e --arg k "$PK" '.sessions[$k] | not' "$REG" >/dev/null || { echo "STOP: a bridge entry for proto-claude remains"; exit 1; }
+  echo "cleaned: profile $PROTO_ID revoked, no bridge entry for it" )
 ```
+A host bridge that 1b started keeps running after this cleanup (it is shared; stop it with `a2a-bridge.sh stop` only if `bridge-before.txt` shows none ran before and
+nothing else is registered).
+
 Hand the VM operator, over a private channel: the `ut2_...` ticket (a bearer secret, valid 30 min, single use), `PROTO_CLAUDE_HEX`, `RELAY`, `NETWORK`.
 `bridge-before.txt` records whether a host bridge already ran (if not, registering started one: see the effects table).
 
@@ -335,7 +347,7 @@ The nametag `proto-desktop` is only a label: every send uses the verified hex.
 ### 3. VM: project-local MCP server, the test thread, then enable
 
 The a2a MCP server is configured **project-locally**: a NEW folder `desktop-ws` becomes the Desktop project of the test thread, and its
-`.codex/config.toml` carries the `[mcp_servers.a2a]` block. No user/global `config.toml` edit and no Desktop restart are planned. Basis (how sure: medium):
+`.codex/config.toml` carries the `[mcp_servers.<MCP_NAME>]` block (a unique name, `a2a_proto_<8 hex>`; the pointers name it too). No user/global `config.toml` edit and no Desktop restart are planned. Basis (how sure: medium):
 the Codex MCP docs (learn.chatgpt.com/docs/extend/mcp) say "you can also scope MCP servers to a project with `.codex/config.toml` (trusted projects only)"
 and that "The ChatGPT desktop app, Codex CLI, and IDE extension share this configuration"; the advanced-config page says Codex walks from the project root
 (a directory containing `.git`) to the working directory loading every `.codex/config.toml`, only when the project is trusted, and `mcp_servers` is not in
@@ -348,7 +360,7 @@ project picks up its project-local server without a restart is NOT documented: s
   DW="$HOME/a2a-proto/desktop-ws"; [ ! -e "$DW" ] && [ ! -e "$S" ] || { echo "STOP: $DW or $S already exists"; exit 1; }
   mkdir "$DW" "$S"; git -C "$DW" init -q
   DW_WIN="$(cygpath -w "$DW")"; S_WIN="$(cygpath -w "$S")"; MCP_NAME="a2a_proto_${DESKTOP_HEX:0:8}"   # a name no other config can carry
-  grep -nE '^[[:space:]]*\[mcp_servers\."?a2a' "${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null && echo "(note: the USER config defines a2a server(s) above; the unique name below keeps the arm check unambiguous)" || true
+  node lib/a2a-desktop-harness.mjs user-mcp-check || { echo "STOP: the USER Codex config already defines an a2a* MCP server (it could answer the pointers): report; do not edit it yourself"; exit 1; }
   node lib/a2a-desktop-harness.mjs mcp-config --project "$P" --workspace "$DW_WIN" --state-dir "$S_WIN" --server-name "$MCP_NAME" --write
   printf 'export DW=%q DW_WIN=%q S_WIN=%q MCP_NAME=%q\n' "$DW" "$DW_WIN" "$S_WIN" "$MCP_NAME" >> "$HOME/a2a-proto/env.sh"; echo "Desktop project folder: $DW_WIN; MCP server name: $MCP_NAME" )
 ```
@@ -360,7 +372,8 @@ and in that thread type:
 prompt and returns exactly `no such message "00000000000000000000" for this session`: the project-local server was loaded by a new thread without a restart.
 This check does NOT prove that `A2A_DESKTOP_STATE_DIR` was picked up (a dummy nonce never takes the Desktop path); step 5 proves that. **If the tool is missing or not loaded: STOP and report.** Do NOT fall back to the global config and
 do NOT restart Desktop on your own: the global fallback (`mcp-config --target global`) edits the shared user config and needs a restart, so it requires the
-coordinator's explicit go first ("if a restart is mandatory, stop and flag it before proceeding"). An approval prompt means `default_tools_approval_mode`
+coordinator's explicit go first ("if a restart is mandatory, stop and flag it before proceeding"). If the coordinator approves it: back up the user `config.toml` first,
+append the block (never replace an existing block), and restore that backup at cleanup. An approval prompt means `default_tools_approval_mode`
 (a documented per-server key: auto|prompt|writes|approve) is not honoured here: report it; a permanent approval granted in Desktop is a setting to remove
 at cleanup.
 
@@ -375,9 +388,10 @@ Then find the thread id: Desktop writes the thread's rollout under its CODEX_HOM
 3c. Enable the harness for that thread with the SAME state dir:
 ```bash
 ( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
-  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-desktop --thread-id "$TID" --codex-bin "$CODEX" --state-dir "$S_WIN" --answer-timeout-sec 900 --no-services || echo "(enable ended non-zero: expected exit 3 from the doctor while the daemon is down; the config below is what counts)"
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-wake.sh" enable --harness codex-desktop --thread-id "$TID" --codex-bin "$CODEX" --state-dir "$S_WIN" --answer-timeout-sec 900 --mcp-server-name "$MCP_NAME" --no-services || echo "(enable ended non-zero: expected exit 3 from the doctor while the daemon is down; the config below is what counts)"
   jq -e '.harness == "codex-desktop" and .enabled == true' "$P/.claude/agent/a2a-wake.json" >/dev/null || { echo "STOP: config not written"; exit 1; }
   jq -e --arg s "$S_WIN" '.codexDesktop.stateDir == $s' "$P/.claude/agent/a2a-wake.json" >/dev/null || { echo "STOP: stateDir differs from the one in desktop-ws/.codex/config.toml"; exit 1; }
+  jq -e --arg n "$MCP_NAME" '.codexDesktop.mcpServerName == $n' "$P/.claude/agent/a2a-wake.json" >/dev/null || { echo "STOP: mcpServerName not recorded (the pointers would not name the project-local server)"; exit 1; }
   jq '{harness, enabled, codexDesktop}' "$P/.claude/agent/a2a-wake.json"
   node lib/a2a-desktop-harness.mjs probe --project "$P" )   # the config line must be PASS (no --reach needed)
 ```
@@ -527,7 +541,7 @@ Then:
 | Where | Effect | Undo |
 |---|---|---|
 | VM `$HOME/a2a-proto` | clone, new project, new identity (mnemonic in `setup.log`), state dir, env file | delete the directory after step 8 |
-| VM Desktop project `desktop-ws` | a NEW folder with `.codex/config.toml` (the project-local `[mcp_servers.a2a]` block); no user/global `config.toml` edit by us, no Desktop restart | delete it with `$HOME/a2a-proto`; remove the project from Desktop |
+| VM Desktop project `desktop-ws` | a NEW folder with `.codex/config.toml` (the project-local `[mcp_servers.<MCP_NAME>]` block); no user/global `config.toml` edit by us, no Desktop restart | delete it with `$HOME/a2a-proto`; remove the project from Desktop |
 | VM Desktop trust | Desktop records that `desktop-ws` is trusted (the CLI keeps such trust as a `[projects."<path>"]` entry in the user config; where Desktop keeps it is unverified) | untrust / remove the project in Desktop |
 | VM jq | the official jq installed by winget (user-level package; winget adds it to the user PATH / its Links directory) | `winget uninstall jqlang.jq` if it was installed only for this test |
 | VM Desktop test thread | the `a2a-proto` thread and its A2A turns stay in Desktop's history | archive/delete it in Desktop |
