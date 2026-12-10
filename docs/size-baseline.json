@@ -66,7 +66,7 @@
   "lib/a2a-thread-store.mjs": 559,
   "lib/a2a-thread.mjs": 609,
   "lib/a2a-worker.mjs": 1141,
-  "lib/exit-flush.mjs": 25,
+  "lib/exit-flush.mjs": 23,
   "lib/gen-codemap.mjs": 103,
   "lib/size-lint.mjs": 69,
   "lib/sphere-daemon.mjs": 1098,

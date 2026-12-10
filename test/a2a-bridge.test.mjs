@@ -35,16 +35,19 @@ const tracked = (x) => { live.add(x); return x; };
 // fixtures after this returns), give up on any delivery the shared bridge has not finished (a failed test's leftovers), and wait until the
 // bridge has no delivery in flight, so nothing from this test can write into the next test's freshly reset logs.
 async function cleanup() {
+  let leaked = 0, capped = false;
   const had = [...live]; for (const a of had) { try { a.stop(); } catch {} } live.clear();
   await Promise.allSettled(had.filter((a) => a.join).map((a) => a.join()));
   if (sharedBridge) {
     const st = new BridgeStore();
-    for (const d of st.listDeliveries((x) => x.state === 'pending' || x.state === 'sending')) { try { st.updateDelivery(d.key, (r) => { r.state = 'failed'; r.lastError = 'test_cleanup'; return r; }); } catch {} }
+    for (const d of st.listDeliveries((x) => x.state === 'pending' || x.state === 'sending')) { leaked++; try { st.updateDelivery(d.key, (r) => { r.state = 'failed'; r.lastError = 'test_cleanup'; return r; }); } catch {} }
     const t0 = Date.now(); while (sharedBridge.active > 0 && Date.now() - t0 < 20000) await sleep(25);
+    capped = sharedBridge.active > 0;
   }
   if (had.length) await sleep(100);
+  return { leaked, capped };
 }
-async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { await cleanup(); } }
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const c = await cleanup(); if (c.leaked) console.log(`  WARN  ${c.leaked} unfinished delivery(ies) were abandoned by cleanup after "${name}" (a passing test should leave none)`); if (c.capped) console.log(`  WARN  the shared bridge still had a delivery in flight 20 s after "${name}"; the next test may be contaminated`); } }
 const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
