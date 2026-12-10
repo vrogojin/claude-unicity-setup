@@ -29,9 +29,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
 // Every started session/worker/bridge is stopped when its test ends, PASS OR FAIL (a failed assertion used to leave them running against
 // the shared in-process bridge, which cascaded into the next tests' courier/pointer counts). The fake logs are reset by the tests themselves (resetFakes()), because the happy-path cases share one message.
-const live = new Set();
+const live = new Set(); let sharedBridge = null;
 const tracked = (x) => { live.add(x); return x; };
-async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const had = live.size; for (const a of live) { try { a.stop(); } catch {} } live.clear(); if (had) await sleep(150); } }
+// End-of-test cleanup, pass or fail: stop every actor, JOIN the session's delayed handlers (they check cancellation and never touch the
+// fixtures after this returns), give up on any delivery the shared bridge has not finished (a failed test's leftovers), and wait until the
+// bridge has no delivery in flight, so nothing from this test can write into the next test's freshly reset logs.
+async function cleanup() {
+  const had = [...live]; for (const a of had) { try { a.stop(); } catch {} } live.clear();
+  await Promise.allSettled(had.filter((a) => a.join).map((a) => a.join()));
+  if (sharedBridge) {
+    const st = new BridgeStore();
+    for (const d of st.listDeliveries((x) => x.state === 'pending' || x.state === 'sending')) { try { st.updateDelivery(d.key, (r) => { r.state = 'failed'; r.lastError = 'test_cleanup'; return r; }); } catch {} }
+    const t0 = Date.now(); while (sharedBridge.active > 0 && Date.now() - t0 < 20000) await sleep(25);
+  }
+  if (had.length) await sleep(100);
+}
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { await cleanup(); } }
 const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
@@ -81,7 +94,7 @@ const sockFor = (pid) => `/run/user/0/cc-socks/${pid}.sock`;
 const cli = (args, { input, as = ME } = {}) => spawnSync('node', [join(REPO, 'lib/a2a-session.mjs'), ...args], { input, encoding: 'utf-8', env: as ? { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: sockFor(as) } : (() => { const e = { ...process.env }; delete e.CLAUDE_CODE_MESSAGING_SOCKET; return e; })() });
 // Simulated interactive session: reacts to pointers like a woken Claude would — by running the real CLI.
 function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWER(${(prompt.match(/CHALLENGE:(\S+)/) || [])[1]})`, readOnly = false } = {}) {
-  let n = 0; let alive = true; const handled = []; const reads = [];
+  let n = 0; let alive = true; const handled = []; const reads = []; const inflight = new Set();
   (async () => {
     while (alive) {
       const ps = pointers();
@@ -89,17 +102,18 @@ function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWE
         const m = /\(id ([0-9a-f]{20}(?:\.[pb])?)\)/.exec(ps[n].message); n++;
         if (!m) continue;
         const id20 = m[1]; handled.push(id20);
-        (async () => { await sleep(delayMs); const r = cli(['read', id20]); reads.push(r); if (readOnly || r.status !== 0) return;
+        const h = (async () => { await sleep(delayMs); if (!alive) return; const r = cli(['read', id20]); reads.push(r); if (readOnly || r.status !== 0 || !alive) return;
           if (action === 'reply') cli(['reply', id20], { input: text(r.stdout) });
           else if (action === 'twice') { cli(['reply', id20], { input: text(r.stdout) }); handled.push(cli(['reply', id20], { input: 'second answer' }).status); }
           else if (action === 'ack') cli(['ack', id20]); })();
+        inflight.add(h); h.finally(() => inflight.delete(h));
       }
       await sleep(30);
     }
   })();
-  return tracked({ stop: () => { alive = false; }, handled, reads });
+  return tracked({ stop: () => { alive = false; }, join: () => Promise.allSettled([...inflight]), handled, reads });
 }
-async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); return b; }   // NOT tracked: the shared bridge lives across tests
+async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); sharedBridge = b; return b; }   // NOT tracked: the shared bridge lives across tests
 async function startWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
   const w = new Worker({ project: P.project, cfg: lc.cfg, log: () => {} }); await w.start(); return tracked(w);
@@ -384,7 +398,7 @@ await t('worker restart while the delivery is still `sending`: resumes waiting (
   const w = await startWorker(P);                                                    // recover(): sending → keep waiting
   assert.notEqual(P.ib.get(id).state, 'ambiguous'); const s = startSession({ text: () => 'answered' });
   await settleAll(w, P, 25000); s.stop(); w.stop(); assert.equal(P.ib.get(id).state, 'replied'); assert.equal(pointers().length, 1);
-  assert.equal(replies(P).length, 1, 'exactly one reply relayed to the peer'); assert.equal(P.sent().length, replies(P).length + P.sent().filter((m) => JSON.parse(m.body).kind === 'a2a.receipt').length, 'nothing else was sent'); assert.equal(courierFor(id).length, 1, 'the pointer was sent by exactly one courier run');
+  assert.equal(replies(P).length, 1, 'exactly one reply relayed to the peer'); assert.equal(P.sent().length, replies(P).length + P.sent().filter((m) => { try { return JSON.parse(m.body).kind === 'a2a.receipt'; } catch { return false; } }).length, 'nothing else was sent'); assert.equal(courierFor(id).length, 1, 'the pointer was sent by exactly one courier run');
 });
 await t('receiver-class learning: a BUSY session never triggers a fallback and the learned class does not flip', async () => {
   resetFakes(); bridgeCfg({ readGraceSec: 0.4 }); bridge.cfg = new BridgeStore().config(); ctl({});

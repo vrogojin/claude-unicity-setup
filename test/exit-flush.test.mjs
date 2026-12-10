@@ -47,6 +47,12 @@ await t('after stdout.end() (and after stdout.destroy()): no throw, requested co
     const r = run(`${pre} await exitFlush(4);`); assert.equal(r.status, 4, `${pre} -> ${r.status} ${r.stderr.slice(0, 200)}`);
   }
 });
+await t('end() called on a stream with buffered data: the data is still delivered in full (writableEnded != flushed)', async () => {
+  const r = await driven(`process.stdout.write('x'.repeat(1 << 20)); process.stdout.end(); await exitFlush(4);`, (c, got) => { c.stdout.on('data', (d) => { got.bytes += d.length; }); });
+  assert.equal(r.code, 4, r.err.slice(0, 300)); assert.equal(r.bytes, 1 << 20, `got ${r.bytes}`);
+  const r2 = await driven(`process.stdout.write('x'.repeat(1 << 20)); process.stderr.write('e'.repeat(1 << 20)); process.stdout.end(); process.stderr.end(); await exitFlush(3);`, (c, got) => { c.stdout.on('data', (d) => { got.bytes += d.length; }); });
+  assert.equal(r2.code, 3, r2.err.slice(0, 200)); assert.equal(r2.bytes, 1 << 20); assert.equal(r2.err.length, 1 << 20, `stderr got ${r2.err.length}`);
+});
 await t('both streams flushed: stdout AND stderr tails arrive even when stdout is large and stderr follows', async () => {
   const r = await driven(`console.log('x'.repeat(1 << 21)); console.error('e'.repeat(1 << 21)); exitFlush(3);`, (c, got) => { c.stdout.on('data', (d) => { got.bytes += d.length; }); });
   assert.equal(r.code, 3); assert.equal(r.bytes, (1 << 21) + 1); assert.equal(r.err.length, (1 << 21) + 1);

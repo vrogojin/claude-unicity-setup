@@ -141,7 +141,7 @@ THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread 
 send a correlated A2A message and track what actually happened to it.
 
 * exports: (none; script)
-* imports: `a2a-inbox.mjs`, `a2a-thread-runtime.mjs`
+* imports: `a2a-inbox.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-session.mjs`
@@ -287,7 +287,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and returns a correlated reply.
 
 * exports: `Worker`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-doctor.mjs`
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
@@ -297,7 +297,7 @@ exitFlush([code]): the ONE "exit after stdout/stderr are flushed" helper (lib/sp
 
 * exports: `exitFlush`
 * imports: (none)
-* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-session.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`, `sphere-helper.mjs`
+* imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-share.mjs`, `a2a-thread-cli.mjs`, `a2a-worker.mjs`, `sphere-helper.mjs`
 
 ### `lib/gen-codemap.mjs`
 
