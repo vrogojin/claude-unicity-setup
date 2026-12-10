@@ -9,7 +9,10 @@
     "sphere-helper": "lib/sphere-helper.mjs"
   },
   "dependencies": {
-    "@unicitylabs/sphere-sdk": "0.14.3",
-    "@unicitylabs/nostr-js-sdk": "0.6.0"
+    "@unicitylabs/nostr-js-sdk": "0.6.1",
+    "@unicitylabs/sphere-sdk": "0.19.2"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

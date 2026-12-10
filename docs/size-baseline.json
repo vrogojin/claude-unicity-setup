@@ -18,7 +18,7 @@
   "claude_conf/hooks/notify.sh": 32,
   "claude_conf/hooks/on-dm.sh": 222,
   "claude_conf/hooks/on-group-message.sh": 215,
-  "claude_conf/hooks/onboard-teammate.sh": 114,
+  "claude_conf/hooks/onboard-teammate.sh": 119,
   "claude_conf/hooks/pflock.sh": 65,
   "claude_conf/hooks/pre-commit-check.sh": 160,
   "claude_conf/hooks/prefer-serena.sh": 61,
@@ -70,6 +70,6 @@
   "lib/gen-codemap.mjs": 103,
   "lib/size-lint.mjs": 69,
   "lib/sphere-daemon.mjs": 1098,
-  "lib/sphere-helper.mjs": 1305,
-  "setup.sh": 1536
+  "lib/sphere-helper.mjs": 1336,
+  "setup.sh": 1555
 }

@@ -204,22 +204,41 @@ ensure_sphere_sdk() {
   fi
 
   # Try to install in script's own directory
-  info "Installing @unicitylabs/sphere-sdk..."
-  if [ "$DRY_RUN" = "true" ]; then
-    info "[dry-run] npm install --no-save @unicitylabs/sphere-sdk (in $SCRIPT_DIR)"
+  # Install EXACTLY what the clone pins: `npm ci` from the lockfile (integrity-checked) when there is one, else the
+  # exact version from package.json. Never npm "latest" (a future flag day): if the pin cannot be read, the install FAILS.
+  # The path is passed as data (argv), never spliced into JS source.
+  local -a install_args=(); local sdk_ver=""
+  if [ -f "$SCRIPT_DIR/package-lock.json" ]; then
+    install_args=(ci)
   else
-    if (cd "$SCRIPT_DIR" && npm install --no-save @unicitylabs/sphere-sdk 2>&1); then
+    sdk_ver="$(node -e 'process.stdout.write(String(require(process.argv[1]).dependencies["@unicitylabs/sphere-sdk"]||""))' "$SCRIPT_DIR/package.json" 2>/dev/null || true)"
+    # anchored exact semver only (a glob would accept '0.19.2||0.20.0'); the spec is ONE argv element
+    # validate the WHOLE value (grep would match line by line and accept "0.19.2<newline>||0.20.0"); [[ =~ ]] with the regex in a variable is bash 3.2-safe
+    local sdk_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+    if [[ "$sdk_ver" =~ $sdk_re ]]; then
+      install_args=(install --no-save "@unicitylabs/sphere-sdk@$sdk_ver")
+    else
+      warn "cannot read the exact @unicitylabs/sphere-sdk pin from $SCRIPT_DIR/package.json - refusing to install an unpinned (latest) SDK"
+      SPHERE_SDK_AVAILABLE=false; return 1
+    fi
+  fi
+  info "Installing @unicitylabs/sphere-sdk (pinned: npm ${install_args[*]})..."
+  if [ "$DRY_RUN" = "true" ]; then
+    info "[dry-run] npm ${install_args[*]} (in $SCRIPT_DIR)"
+  else
+    if (cd "$SCRIPT_DIR" && npm "${install_args[@]}" --no-audit --no-fund 2>&1); then
       return 0
     fi
     echo ""
-    warn "@unicitylabs/sphere-sdk is not available on npm yet."
+    warn "Installing the pinned @unicitylabs/sphere-sdk failed (npm ${install_args[*]}). Likely causes: no network or registry unreachable;"
+    warn "Node < 22 with engine-strict=true; package-lock.json out of sync with package.json; the pinned version unavailable."
     warn "Identity creation and messaging require sphere-sdk."
     echo ""
     if [ "$NONINTERACTIVE" = "true" ]; then
       # Never prompt for a source path in non-interactive mode; report and let
       # the caller take the sdk-unavailable branch (no identity is minted).
       warn "Non-interactive mode — not prompting for a sphere-sdk source."
-      warn "Fix: (cd \"$SCRIPT_DIR\" && npm install) then re-run setup.sh"
+      warn "Fix: (cd \"$SCRIPT_DIR\" && npm ci) then re-run setup.sh"
       SPHERE_SDK_AVAILABLE=false
       return 1
     fi
@@ -575,15 +594,15 @@ fi
 # ============================================================
 info "Phase 1: Deploying configuration files..."
 
-# Tool preflight. The hooks use `jq --rawfile/--slurpfile` (jq >= 1.6) and the daemon/worker need Node >= 20: fail early and clearly instead of
+# Tool preflight. The hooks use `jq --rawfile/--slurpfile` (jq >= 1.6) and the daemon/worker need Node >= 22 (the SDK's declared engine): fail early and clearly instead of
 # failing per message later (every authorized work-item write would fail on jq 1.5).
 if ! command -v jq >/dev/null 2>&1; then die "jq is required (>= 1.6) — install it and re-run"; fi
 _jqv="$(jq --version 2>/dev/null | sed 's/^jq-//')"
 case "$_jqv" in 1.[0-5]|1.[0-5].*|0.*) die "jq $_jqv is too old: the hooks need jq >= 1.6 (--rawfile) — upgrade it and re-run";; esac
 if command -v node >/dev/null 2>&1; then
   _nv="$(node --version 2>/dev/null | sed 's/^v//; s/\..*//')"
-  case "$_nv" in ''|*[!0-9]*) ;; *) [ "$_nv" -ge 20 ] || warn "node v$_nv found; the daemon and worker need Node >= 20";; esac
-else warn "node not found: the daemon, worker and helper need Node >= 20"; fi
+  case "$_nv" in ''|*[!0-9]*) ;; *) [ "$_nv" -ge 22 ] || warn "node v$_nv found; the daemon, worker and helper need Node >= 22 (as declared by @unicitylabs/sphere-sdk; 20.x may work but is unsupported)";; esac
+else warn "node not found: the daemon, worker and helper need Node >= 22"; fi
 
 # Validate target is a git repo
 if [ ! -d "$TARGET_DIR/.git" ]; then
@@ -819,7 +838,7 @@ if [ "$IDENTITY_CREATED" = "true" ]; then
     elif [ "$NONINTERACTIVE" = "true" ]; then
       # No sdk and no prompts allowed: do NOT write a placeholder identity.
       warn "sphere-sdk not available — cannot mint an identity non-interactively."
-      warn "  Run: (cd \"$SCRIPT_DIR\" && npm install)  then re-run setup.sh"
+      warn "  Run: (cd \"$SCRIPT_DIR\" && npm ci)  then re-run setup.sh"
       AGENT_NPUB="(none)"
     else
       warn "sphere-sdk not available — falling back to manual import."
@@ -1441,7 +1460,7 @@ if [ "$DRY_RUN" != "true" ]; then
     if ( cd "$(dirname "$PF_HELPER")" && node -e "require.resolve('@unicitylabs/sphere-sdk')" ) >/dev/null 2>&1; then
       ok "  @unicitylabs/sphere-sdk resolves ok"
     else
-      warn "  @unicitylabs/sphere-sdk NOT resolvable from $(dirname "$PF_HELPER") — run: (cd \"$SCRIPT_DIR\" && npm install)"
+      warn "  @unicitylabs/sphere-sdk NOT resolvable from $(dirname "$PF_HELPER") — run: (cd \"$SCRIPT_DIR\" && npm ci)"
       PREFLIGHT_OK=false
     fi
   fi
@@ -1460,7 +1479,7 @@ if [ "$PREFLIGHT_OK" != "true" ]; then
   echo "  If you proceed, your outbound coordination messages will fail LOUDLY"
   echo "  (they will NOT silently vanish — that bug is fixed), but you cannot"
   echo "  coordinate until the item(s) flagged above are resolved."
-  echo "  Most common fix:  (cd \"$SCRIPT_DIR\" && npm install)   then re-run setup.sh"
+  echo "  Most common fix:  (cd \"$SCRIPT_DIR\" && npm ci)   then re-run setup.sh"
   echo ""
   exit 1
 fi
@@ -1503,7 +1522,7 @@ if [ "$DRY_RUN" != "true" ] && [ "${SETUP_SKIP_VERIFY:-}" != "1" ] && [ -x "$CLA
   else
     warn "A2A round-trip self-test did NOT pass (diagnosis above). The framework IS installed;"
     warn "re-check with:  bash $CLAUDE_DIR/hooks/a2a.sh verify"
-    warn "Most common causes: relay unreachable/flaky, or (cd \"$SCRIPT_DIR\" && npm install) not run."
+    warn "Most common causes: relay unreachable/flaky, or (cd \"$SCRIPT_DIR\" && npm ci) not run."
   fi
   echo ""
 elif [ "$DRY_RUN" != "true" ] && [ "${SETUP_SKIP_VERIFY:-}" = "1" ]; then

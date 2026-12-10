@@ -35,7 +35,7 @@ Concierge side, a build, or a redeploy, you **consult the coordinator** and it d
 ### Coordinator coordinates (fill these in — current values)
 | | |
 |---|---|
-| Coordinator **nametag** | `<coordinator-nametag>` — *preferred*: address it by name, resolved to the npub below via the Sphere SDK (global + authenticated) |
+| Coordinator **nametag** | `<coordinator-nametag>` — *preferred*: address it by name, resolved to the npub below by `sphere-helper resolve-nametag` (one completed relay query; a name claimed by several keys or an unanswered query resolves to nothing) |
 | Coordinator npub | `<coordinator-npub — shared privately with authorized peers>` — the fallback / first‑boot value the nametag resolves to |
 | Relay | `wss://nostr-relay.testnet.unicity.network` |
 | Framework repo | `git@github.com:vrogojin/claude-unicity-setup.git` |
@@ -55,11 +55,11 @@ Concierge side, a build, or a redeploy, you **consult the coordinator** and it d
 
 ## 1. Prerequisites
 
-- **git**, **Node.js ≥ 21** (the daemon uses the global `WebSocket`; check `node -e "console.log(typeof WebSocket)"` → `function`), **jq**, **curl**.
+- **git**, **Node.js ≥ 22** (the daemon uses the global `WebSocket`; check `node -e "console.log(typeof WebSocket)"` → `function`), **jq**, **curl**.
 - **Claude Code** (or an equivalent agent that can run shell + read these hooks/skills).
 - Network egress to the relay (`wss://nostr-relay.testnet.unicity.network`).
 - The framework installs the Sphere SDK for you; if you pin manually, use
-  **`@unicitylabs/sphere-sdk@0.14.3`** (older 0.11.x mints malformed npubs — do not use).
+  **the `@unicitylabs/sphere-sdk` version this clone's `package.json` pins (currently 0.19.2; `npm ci` installs it; older 0.11.x mints malformed npubs — do not use).**
 
 ---
 
@@ -294,7 +294,7 @@ bash $RC emit "$(bash $RC envelope <kind> --payload '…')" --to <coordinator-na
   `onboard-teammate.sh <your-npub>`. First‑contact messages are stashed and replayed on
   authorize, so re‑sending isn't needed once you're granted.
 - **"Expected 32 bytes, got 33" / malformed npub.** You're on an old sphere‑sdk. Reinstall
-  with `@unicitylabs/sphere-sdk@0.14.3` and re‑mint the identity via `setup.sh`.
+  with the pinned SDK (`npm ci` in the clone) and re‑mint the identity via `setup.sh`.
 - **Delivery feels slow.** Ensure `--live` (sub‑second) rather than the 5s polling fallback.
 - **A build/redeploy I asked for hasn't happened.** It's a coordinator commitment — check
   the consult thread; the coordinator applies destructive/outward steps with its owner in
