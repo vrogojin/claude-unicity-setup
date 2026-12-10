@@ -13,6 +13,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/rb1b.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
 # the two blocks, exactly as written in the runbook
 awk '/^Run inside the claude-orchestrator Claude Code session, from its project root:/{f=1;next} f&&/^```bash/{g=1;next} g&&/^```/{exit} g{print}' "$DOC" > "$TMP/block1b.sh"
 awk '/^\*\*Failed 1b cleanup\*\*/{f=1;next} f&&/^```bash/{g=1;next} g&&/^```/{exit} g{print}' "$DOC" > "$TMP/cleanup.sh"
+# every bash block of the runbook: no "!!" (history expansion in an interactive shell) and valid syntax
+awk '/^```bash/{f=1;next} f&&/^```/{f=0;print "#---";next} f{print}' "$DOC" > "$TMP/allblocks.sh"
+chk "no runbook bash block contains !! (interactive history expansion)"  '! grep -q "!!" "$TMP/allblocks.sh"'
+chk "every runbook bash block parses (bash -n)" 'ok=1; awk -v d="$TMP" '"'"'/^#---$/{n++;next}{print > (d "/blk" n ".sh")}'"'"' "$TMP/allblocks.sh"; for b in "$TMP"/blk*.sh; do sed "s/<hex>/X/g; s/<id or prefix>/X/g; s/<clone>/X/g" "$b" | bash -n 2>/dev/null || ok=0; done; [ "$ok" = 1 ]'
 chk "both blocks were found in the runbook" '[ -s "$TMP/block1b.sh" ] && [ -s "$TMP/cleanup.sh" ] && grep -q "identity create" "$TMP/block1b.sh" && grep -q "identity revoke" "$TMP/cleanup.sh"'
 
 setup_env() {   # $1 = scenario dir
@@ -70,10 +74,13 @@ OUT="$(cleanup "$PKP" "$VICT" 0)";     chk "a PROTO_ID that does not match the p
 OUT="$(cleanup "$PKP" "$TMP/nowhere" 0)"; chk "a bad PROFILE prints a STOP line (no raw cd error)" 'printf "%s" "$OUT" | grep -q "STOP: PROFILE .* is not a directory" && ! printf "%s" "$OUT" | grep -q "No such file"'
 mkdir -p "$TMP/outside/.claude/agent"; cp "$PROF/.claude/agent/"*.json "$TMP/outside/.claude/agent/"
 OUT="$(cleanup "$PKP" "$TMP/outside" 0)"; chk "a profile outside the identity store is refused" 'printf "%s" "$OUT" | grep -q "is not under the identity store" && [ ! -s "$D/bridge.log" ]'
+OUT="$(cleanup "$PKP" "$PROF" 3)";     chk "a refused revoke names the operator path" 'printf "%s" "$OUT" | grep -q -- "--operator"'
 OUT="$(cleanup "$PKP" "$PROF" 3)";     chk "a refused revoke aborts with NOTHING touched (no unregister)" 'printf "%s" "$OUT" | grep -q "STOP: revoke refused" && ! grep -q "unregister" "$D/bridge.log" && [ "$RSUM" = "$(cksum < "$REGF")" ]'
 : > "$D/bridge.log"
 OUT="$(cleanup "$PKP" "$PROF" 0)";     chk "the proto profile: revoke first, then unregister of ITS key only" '[ "$(head -1 "$D/bridge.log")" = "a2a.sh identity revoke --id $PKP" ] && grep -q "^bbbbbbbb unregister" "$D/bridge.log" && ! grep -q "^cccccccc" "$D/bridge.log"'
 chk "the final check refers to the proto key (entry still present in the stub registry -> STOP)" 'printf "%s" "$OUT" | grep -q "STOP: a bridge entry for proto-claude remains"'
+: > "$D/bridge.log"
+OUT="$(REGISTER_RC=4 cleanup "$PKP" "$PROF" 0)"; chk "a failing unregister prints the re-run STOP" 'printf "%s" "$OUT" | grep -q "STOP: unregister failed; re-run this cleanup"'
 jq --arg k "$PKP" 'del(.sessions[$k])' "$REGF" > "$REGF.t" && mv "$REGF.t" "$REGF"; : > "$D/bridge.log"
 OUT="$(cleanup "$PKP" "$PROF" 0)";     chk "with the entry gone it reports cleaned; the victim's entry is untouched" 'printf "%s" "$OUT" | grep -q "^cleaned: profile $PKP revoked" && jq -e --arg v "$PKV" ".sessions[\$v]" "$REGF" >/dev/null'
 rm -f "$REGF"; : > "$D/bridge.log"

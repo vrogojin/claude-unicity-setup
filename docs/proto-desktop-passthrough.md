@@ -250,13 +250,13 @@ export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"          # the pro
   node "$ORCH_CLONE/lib/a2a-bridge.mjs" status >/dev/null 2>&1 || echo "(bridge status not readable yet: register will start the bridge)"
   ORCH_CFG="$PWD/.claude/agent/config.json"; [ -f "$ORCH_CFG" ] || { echo "STOP: run this from the orchestrator project root"; exit 1; }
   HP="$(jq -r '.transport.helper_path // empty' "$ORCH_CFG")"
-  [ -z "$HP" ] || [ "$HP" = "$TEAM_SPHERE_HELPER" ] || echo "!!!!! WARNING: ORCH_CLONE ($TEAM_SPHERE_HELPER) differs from this project's transport.helper_path ($HP): the profile would run a DIFFERENT clone than the orchestrator; fix ORCH_CLONE unless that is intended !!!!!"
+  [ -z "$HP" ] || [ "$HP" = "$TEAM_SPHERE_HELPER" ] || echo "===== WARNING: ORCH_CLONE ($TEAM_SPHERE_HELPER) differs from this project's transport.helper_path ($HP): the profile would run a DIFFERENT clone than the orchestrator; fix ORCH_CLONE unless that is intended ====="
   [ ! -e "$HOME/a2a-proto-orch" ] || { echo "STOP: $HOME/a2a-proto-orch exists (left from an earlier run)"; exit 1; }
   ORCH_HEX="$(jq -r '.public_key' "$PWD/.claude/agent/identity.json" | sed 's/^0[23]//')"
   REG="${A2A_BRIDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/unicity-a2a-bridge}/registry.json"
   BEFORE="$(jq -cS --arg k "$ORCH_HEX" '.sessions[$k] // null' "$REG" 2>/dev/null || echo null)"
   BB="$(mktemp "${TMPDIR:-/tmp}/a2a-proto-bridge-before.XXXXXX")"; CREATED=0; DONE=0; PROTO_ID=''; PROFILE=''
-  on_exit() { rm -f "$BB"; if [ "$CREATED" = 1 ] && [ "$DONE" != 1 ]; then echo "!!!!! STOPPED AFTER identity create: PROTO_ID=${PROTO_ID:-unknown} PROFILE=${PROFILE:-unknown}. Run the failed-1b cleanup with these values (if unknown: bash .claude/hooks/a2a.sh identity show prints id and state_root) !!!!!"; fi; }
+  on_exit() { rm -f "$BB"; if [ "$CREATED" = 1 ] && [ "$DONE" != 1 ]; then echo "===== STOPPED AFTER identity create: PROTO_ID=${PROTO_ID:-unknown} PROFILE=${PROFILE:-unknown}. Run the failed-1b cleanup with these values (if unknown: bash .claude/hooks/a2a.sh identity show prints id and state_root) ====="; fi; }
   trap on_exit EXIT
   bash .claude/hooks/a2a-bridge.sh status > "$BB" 2>&1 || true            # read-only; records whether a bridge already ran
   # (1) this session must own NO profile (create would refuse anyway; never release or reuse an existing one)
@@ -276,7 +276,7 @@ export TEAM_SPHERE_HELPER="$ORCH_CLONE/lib/sphere-helper.mjs"          # the pro
   PRELAY="$(jq -r '.group.relays[0] // .relays[0] // empty' "$PROFILE/.claude/agent/config.json")"
   [ -n "$RELAY" ] && [ "$RELAY" = "$PRELAY" ] || { echo "STOP: relay mismatch: orchestrator '$RELAY' vs profile '$PRELAY'"; exit 1; }
   mkdir -m 700 "$HOME/a2a-proto-orch"; cp "$BB" "$HOME/a2a-proto-orch/bridge-before.txt"
-  [ -n "$NETWORK" ] || echo "!!!!! WARNING: $ORCH_CFG has NO network key: using NETWORK=testnet. Confirm with the owner that the orchestrator is on testnet before handing it to the VM !!!!!"
+  [ -n "$NETWORK" ] || echo "===== WARNING: $ORCH_CFG has NO network key: using NETWORK=testnet. Confirm with the owner that the orchestrator is on testnet before handing it to the VM ====="
   printf 'export PROFILE=%q PROTO_ID=%q PROTO_CLAUDE_HEX=%q RELAY=%q NETWORK=%q ORCH_CLONE=%q TEAM_SPHERE_HELPER=%q\n' "$PROFILE" "$PROTO_ID" "$PROTO_CLAUDE_HEX" "$RELAY" "${NETWORK:-testnet}" "$ORCH_CLONE" "$TEAM_SPHERE_HELPER" > "$HOME/a2a-proto-orch/env.sh"
   DONE=1; echo "proto-claude id $PROTO_ID hex $PROTO_CLAUDE_HEX relay $RELAY network ${NETWORK:-testnet (no network key in the orchestrator config)}" )
 bash .claude/hooks/a2a-bridge.sh status                                 # read-only: proto-claude listed, its daemon alive
@@ -299,9 +299,9 @@ runs both blocks verbatim against stubs:
   PK="$(jq -r '.public_key[2:] // empty' "$PROFILE/.claude/agent/identity.json" 2>/dev/null)"; [ "$PK" = "$PROTO_ID" ] || { echo "STOP: the profile's key is not $PROTO_ID"; exit 1; }
   [ "$(jq -r '.agent_nametag // empty' "$PROFILE/.claude/agent/config.json" 2>/dev/null)" = proto-claude ] || { echo "STOP: the profile is not named proto-claude"; exit 1; }
   # revoke FIRST: it succeeds only for a profile THIS session owns (binding.native_ref), so a refusal aborts with nothing touched
-  bash .claude/hooks/a2a.sh identity revoke --id "$PROTO_ID" || { echo "STOP: revoke refused (the profile is not owned by this session): nothing was changed"; exit 1; }
+  bash .claude/hooks/a2a.sh identity revoke --id "$PROTO_ID" || { echo "STOP: revoke refused (the profile is not owned by this session): nothing was changed. If the session that created it was restarted, an operator revokes it explicitly after checking the four values above: bash .claude/hooks/a2a.sh identity revoke --id $PROTO_ID --operator, then re-run this cleanup"; exit 1; }
   REG="${A2A_BRIDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/unicity-a2a-bridge}/registry.json"
-  if [ -f "$REG" ] && jq -e --arg k "$PK" '.sessions[$k]' "$REG" >/dev/null 2>&1; then CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" unregister; fi
+  if [ -f "$REG" ] && jq -e --arg k "$PK" '.sessions[$k]' "$REG" >/dev/null 2>&1; then CLAUDE_PROJECT_DIR="$PROFILE" bash "$PROFILE/.claude/hooks/a2a-bridge.sh" unregister || { echo "STOP: unregister failed; re-run this cleanup"; exit 1; }; fi
   [ ! -f "$REG" ] || jq -e --arg k "$PK" '.sessions[$k] | not' "$REG" >/dev/null || { echo "STOP: a bridge entry for proto-claude remains"; exit 1; }
   echo "cleaned: profile $PROTO_ID revoked, no bridge entry for it" )
 ```
