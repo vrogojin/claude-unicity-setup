@@ -70,6 +70,6 @@
   "lib/gen-codemap.mjs": 103,
   "lib/size-lint.mjs": 69,
   "lib/sphere-daemon.mjs": 1098,
-  "lib/sphere-helper.mjs": 1355,
-  "setup.sh": 1553
+  "lib/sphere-helper.mjs": 1339,
+  "setup.sh": 1555
 }

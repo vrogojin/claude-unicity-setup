@@ -104,7 +104,7 @@ await t('relay that accepts the socket and never answers (timeout): exit 2, npub
   try { const r = resolve(`ws://127.0.0.1:${srv.address().port}`); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); } finally { srv.close(); }
 });
 // A relay that serves some events and then stalls BEFORE EOSE (or never answers a REQ at all).
-async function stallRelay(events) {
+async function stallRelay(events, tail = null) {   // tail: null = just stall; 'close' = drop the socket; 'closed' = send CLOSED; 'otherEose' = EOSE for an UNRELATED id
   const srv = createHttp(); const socks = new Set();
   srv.on('upgrade', (req, sock) => {
     socks.add(sock); sock.on('error', () => {});
@@ -115,7 +115,12 @@ async function stallRelay(events) {
       try {
         const len = d[1] & 127; if (len > 125) return; const mask = d.subarray(2, 6);
         const m = JSON.parse(Buffer.from(d.subarray(6, 6 + len).map((x, i) => x ^ mask[i % 4])).toString());
-        if (Array.isArray(m) && m[0] === 'REQ') for (const e of events) send(['EVENT', m[1], e]);
+        if (Array.isArray(m) && m[0] === 'REQ') {
+          for (const e of events) send(['EVENT', m[1], e]);
+          if (tail === 'close') setTimeout(() => sock.destroy(), 50);
+          if (tail === 'closed') send(['CLOSED', m[1], 'error: shutting down']);
+          if (tail === 'otherEose') send(['EOSE', 'unrelated-sub']);
+        }
       } catch {}
     });
   });
@@ -125,6 +130,16 @@ async function stallRelay(events) {
 await t('relay answers ONE binding then stalls before EOSE: no owner is picked from the partial answer (exit 2, reason incomplete)', async () => {
   const st = await stallRelay([ev(km())]);
   try { const r = await runAsync(['resolve-nametag', 'alice', '--relay', st.url]); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); assert.equal(r.j.reason, 'incomplete'); } finally { st.stop(); }
+});
+for (const tail of ['close', 'closed', 'otherEose']) {
+  await t(`relay sends ONE binding then ${tail === 'close' ? 'drops the socket' : tail === 'closed' ? 'sends CLOSED' : 'sends EOSE for an unrelated subscription id'}: no owner from the partial answer (exit 2, reason incomplete)`, async () => {
+    const st = await stallRelay([ev(km())], tail);
+    try { const r = await runAsync(['resolve-nametag', 'alice', '--relay', st.url]); assert.equal(r.code, 2, r.out); assert.equal(r.j.npub, null); assert.equal(r.j.reason, 'incomplete'); } finally { st.stop(); }
+  });
+}
+await t('fetchEventsRaw: completion needs EOSE for EVERY expected subscription (EOSE of an unrelated id, or of one of two filters, is not completion)', async () => {
+  const st = await stallRelay([], 'otherEose'); const d1 = {};
+  try { await fetchEventsRaw(st.url, [{ kinds: [30078] }, { kinds: [1] }], 1500, d1); assert.equal(d1.eose, false); assert.equal(d1.timedOut, true); } finally { st.stop(); }
 });
 await t('register-nametag: a pre-check that gets nothing (stall, no EOSE) is NOT "free": refuses, nothing published', async () => {
   const st = await stallRelay([]); const me = ident();
@@ -142,8 +157,8 @@ await t('register-nametag when THIS key is one of two claimants: not refused as 
   const url = await relay(); const me = ident(); const myKm = nostr.NostrKeyManager.fromPrivateKeyHex(run(['signing-key', '--identity', me.f]).j.private_key_hex || run(['signing-key', '--identity', me.f]).j.private_key);
   await put(url, ev(myKm, { at: 1600000000 })); await put(url, ev(km()));
   const r = run(['register-nametag', 'alice', '--identity', me.f, '--relay', url]);
-  assert.ok(!/contested/.test(r.out), r.out);   // the helper no longer pre-refuses; whatever the SDK then decides (re-publish or refuse) is its call
-  assert.ok(r.code === 0 ? r.j.status === 'registered' : /claimed/.test(r.out), r.out);
+  assert.ok(!/refusing to register/.test(r.out), r.out);   // the helper no longer pre-refuses; whatever the SDK then decides (re-publish or refuse) is its call
+  assert.equal(r.code, 0, r.out); assert.equal(r.j.status, 'registered'); assert.equal(r.j.contested, true); assert.match(r.j.note, /still claimed/);   // exact outcome: published, and it says the name is still contested
 });
 await t('register-nametag ignores a wrong-`d` forgery (free name registers) and a repeat is already-registered', async () => {
   const url = await relay(); await put(url, ev(km(), { d: HEX('f'), at: 1600000000 }));

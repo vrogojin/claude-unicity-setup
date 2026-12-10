@@ -213,7 +213,9 @@ ensure_sphere_sdk() {
   else
     sdk_ver="$(node -e 'process.stdout.write(String(require(process.argv[1]).dependencies["@unicitylabs/sphere-sdk"]||""))' "$SCRIPT_DIR/package.json" 2>/dev/null || true)"
     # anchored exact semver only (a glob would accept '0.19.2||0.20.0'); the spec is ONE argv element
-    if printf '%s' "$sdk_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    # validate the WHOLE value (grep would match line by line and accept "0.19.2<newline>||0.20.0"); [[ =~ ]] with the regex in a variable is bash 3.2-safe
+    local sdk_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+    if [[ "$sdk_ver" =~ $sdk_re ]]; then
       install_args=(install --no-save "@unicitylabs/sphere-sdk@$sdk_ver")
     else
       warn "cannot read the exact @unicitylabs/sphere-sdk pin from $SCRIPT_DIR/package.json - refusing to install an unpinned (latest) SDK"

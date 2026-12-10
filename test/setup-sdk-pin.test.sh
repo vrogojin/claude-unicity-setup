@@ -35,7 +35,7 @@ D4="$T/range"; mk "$D4" '{"dependencies":{"@unicitylabs/sphere-sdk":"^0.19.2"}}'
 run "$D4"; rc=$?
 { [ $rc != 0 ] && [ ! -s "$T/npm.log" ]; } && ok "a range (not an exact pin): refused" || bad "range pin (rc=$rc, log: $(cat "$T/npm.log"))"
 
-for bad_pin in '0.19.2||0.20.0' '0.19.2 - 0.20.0' '>=0.19.2' '0.19.x' '0.19.2;touch' 'latest'; do
+for bad_pin in '0.19.2\n||0.20.0' '0.19.2\n0.20.0' '0.19.2||0.20.0' '0.19.2 - 0.20.0' '>=0.19.2' '0.19.x' '0.19.2;touch' 'latest'; do
   D5="$T/pin$RANDOM"; mk "$D5" "{\"dependencies\":{\"@unicitylabs/sphere-sdk\":\"$bad_pin\"}}"
   run "$D5"; rc=$?
   { [ $rc != 0 ] && [ ! -s "$T/npm.log" ]; } && ok "non-exact pin '$bad_pin': refused" || bad "pin '$bad_pin' (rc=$rc, log: $(cat "$T/npm.log"))"
