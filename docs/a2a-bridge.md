@@ -204,6 +204,7 @@ It lists every delivery record whose project directory is positively absent (`go
 # inside the interactive session that should be woken (also available as the /a2a-bridge skill)
 bash .claude/hooks/a2a-bridge.sh register              # finds/starts the bridge, registers THIS session for this project's identity
 bash .claude/hooks/a2a-bridge.sh register --receiver-class bypass   # pin the class (skips learning)
+bash .claude/hooks/a2a-bridge.sh register --harness codex          # an interactive CODEX thread instead: docs/a2a-codex-session.md
 bash .claude/hooks/a2a-bridge.sh status [--json]       # exit 0 ok / 4 degraded / 3 down; flags pointer_not_read, session_not_running
 bash .claude/hooks/a2a-bridge.sh install-unit          # systemd --user: start at boot/login (needs linger); `start` is the portable form
 bash .claude/hooks/a2a-bridge.sh unregister            # roll this agent back to manual processing (queue preserved)
