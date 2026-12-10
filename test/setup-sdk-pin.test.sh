@@ -35,4 +35,13 @@ D4="$T/range"; mk "$D4" '{"dependencies":{"@unicitylabs/sphere-sdk":"^0.19.2"}}'
 run "$D4"; rc=$?
 { [ $rc != 0 ] && [ ! -s "$T/npm.log" ]; } && ok "a range (not an exact pin): refused" || bad "range pin (rc=$rc, log: $(cat "$T/npm.log"))"
 
+for bad_pin in '0.19.2||0.20.0' '0.19.2 - 0.20.0' '>=0.19.2' '0.19.x' '0.19.2;touch' 'latest'; do
+  D5="$T/pin$RANDOM"; mk "$D5" "{\"dependencies\":{\"@unicitylabs/sphere-sdk\":\"$bad_pin\"}}"
+  run "$D5"; rc=$?
+  { [ $rc != 0 ] && [ ! -s "$T/npm.log" ]; } && ok "non-exact pin '$bad_pin': refused" || bad "pin '$bad_pin' (rc=$rc, log: $(cat "$T/npm.log"))"
+done
+D6="$T/pre"; mk "$D6" '{"dependencies":{"@unicitylabs/sphere-sdk":"0.20.0-rc.1"}}'
+run "$D6"; rc=$?
+{ [ $rc = 0 ] && [ "$(cat "$T/npm.log")" = "install --no-save @unicitylabs/sphere-sdk@0.20.0-rc.1 --no-audit --no-fund" ]; } && ok "exact prerelease pin accepted as ONE argv element" || bad "prerelease (rc=$rc, log: $(cat "$T/npm.log"))"
+
 echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

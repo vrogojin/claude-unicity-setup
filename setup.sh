@@ -207,27 +207,29 @@ ensure_sphere_sdk() {
   # Install EXACTLY what the clone pins: `npm ci` from the lockfile (integrity-checked) when there is one, else the
   # exact version from package.json. Never npm "latest" (a future flag day): if the pin cannot be read, the install FAILS.
   # The path is passed as data (argv), never spliced into JS source.
-  local install_cmd="" sdk_ver=""
+  local -a install_args=(); local sdk_ver=""
   if [ -f "$SCRIPT_DIR/package-lock.json" ]; then
-    install_cmd="ci"
+    install_args=(ci)
   else
     sdk_ver="$(node -e 'process.stdout.write(String(require(process.argv[1]).dependencies["@unicitylabs/sphere-sdk"]||""))' "$SCRIPT_DIR/package.json" 2>/dev/null || true)"
-    case "$sdk_ver" in
-      [0-9]*.[0-9]*.[0-9]*) install_cmd="install --no-save @unicitylabs/sphere-sdk@$sdk_ver";;
-      *) warn "cannot read the exact @unicitylabs/sphere-sdk pin from $SCRIPT_DIR/package.json - refusing to install an unpinned (latest) SDK"
-         SPHERE_SDK_AVAILABLE=false; return 1;;
-    esac
+    # anchored exact semver only (a glob would accept '0.19.2||0.20.0'); the spec is ONE argv element
+    if printf '%s' "$sdk_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+      install_args=(install --no-save "@unicitylabs/sphere-sdk@$sdk_ver")
+    else
+      warn "cannot read the exact @unicitylabs/sphere-sdk pin from $SCRIPT_DIR/package.json - refusing to install an unpinned (latest) SDK"
+      SPHERE_SDK_AVAILABLE=false; return 1
+    fi
   fi
-  info "Installing @unicitylabs/sphere-sdk (pinned: npm $install_cmd)..."
+  info "Installing @unicitylabs/sphere-sdk (pinned: npm ${install_args[*]})..."
   if [ "$DRY_RUN" = "true" ]; then
-    info "[dry-run] npm $install_cmd (in $SCRIPT_DIR)"
+    info "[dry-run] npm ${install_args[*]} (in $SCRIPT_DIR)"
   else
-    # shellcheck disable=SC2086
-    if (cd "$SCRIPT_DIR" && npm $install_cmd --no-audit --no-fund 2>&1); then
+    if (cd "$SCRIPT_DIR" && npm "${install_args[@]}" --no-audit --no-fund 2>&1); then
       return 0
     fi
     echo ""
-    warn "@unicitylabs/sphere-sdk is not available on npm yet."
+    warn "Installing the pinned @unicitylabs/sphere-sdk failed (npm ${install_args[*]}). Likely causes: no network or registry unreachable;"
+    warn "Node < 22 with engine-strict=true; package-lock.json out of sync with package.json; the pinned version unavailable."
     warn "Identity creation and messaging require sphere-sdk."
     echo ""
     if [ "$NONINTERACTIVE" = "true" ]; then

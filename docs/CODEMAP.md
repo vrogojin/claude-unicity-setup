@@ -328,12 +328,12 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
 
 ### `lib/sphere-helper.mjs`
 
-CLI helper wrapping @unicitylabs/sphere-sdk for agent operations.
+CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag ownership comes only from pickBindingOwner (exact `d` match, one claimant per key, several claimants = no owner) over a COMPLETED relay query.
 
 * exports: `GIFTWRAP_LOOKBACK_SECONDS`, `awaitPublishAck`, `fetchEventsRaw`, `giftwrapSince`, `pickBindingOwner`, `publishEventRaw`, `verifyNostrEvent`
 * imports: `a2a-thread-crypto.mjs`
 * imported by: (entry point or run directly)
-* imported by tests: `nostr-event-verify.test.mjs`, `poller-nip59.test.mjs`
+* imported by tests: `nostr-event-verify.test.mjs`, `poller-nip59.test.mjs`, `sphere-helper-nametag.test.mjs`
 
 ## claude_conf/hooks scripts
 

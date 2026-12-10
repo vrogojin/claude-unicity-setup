@@ -51,7 +51,7 @@ Subpath exports: `./impl/nodejs`, `./impl/browser` (provider factories `createNo
 ## Key Patterns
 
 - **Provider pattern**: Network access via injectable providers (transport, oracle, storage). Swap implementations for testing.
-- **Module pattern**: Functionality grouped into modules (`sphere.payments`, `sphere.tokens`). Each module is independently testable.
+- **Module pattern**: Functionality grouped into modules (`sphere.payments`, communications, group chat). Each module is independently testable.
 - **Identity-first**: All operations require an `Identity`. Created from mnemonic or raw keypair.
 - **Async-first**: All network operations return Promises. Use `await` throughout.
 

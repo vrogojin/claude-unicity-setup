@@ -50,7 +50,8 @@ if [ -z "$npub" ] && [ -n "$nametag" ]; then
   [ -n "$HELPER" ] || { echo "ERR: sphere-helper.mjs not found to resolve nametag '$nametag'" >&2; exit 1; }
   echo "== Resolving nametag '$nametag' -> npub via the Sphere SDK ..."
   # Fail closed: anything but a well-formed npub (unbound, contested/ambiguous, unreachable relay, helper error) aborts; nothing is authorized.
-  npub="$(node "$HELPER" resolve-nametag "$nametag" 2>/dev/null | jq -r '.npub // empty' 2>/dev/null)"
+  # the helper exits 2 for an unresolved/contested name: under `set -e` that must not end the script before the explanation below
+  npub="$(node "$HELPER" resolve-nametag "$nametag" 2>/dev/null | jq -r '.npub // empty' 2>/dev/null)" || npub=""
   case "$npub" in
     npub1[02-9ac-hj-np-z]*) ;;
     *) echo "ERR: nametag '$nametag' did not resolve to a single owner (unregistered, contested by several keys, relay unreachable, or sphere-helper not working) - nothing was authorized" >&2; exit 1;;
