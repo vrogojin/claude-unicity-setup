@@ -280,7 +280,7 @@ await t('spawn-window crash: the orphan is found by its tag and killed BEFORE th
   const stray = spawn('bash', ['-c', 'sleep 300; true', 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(stray.pid);
   const dead = spawnSync('true').pid;
   const file = join(dir, 'hook-' + require_sha1('rec-1') + '.hooklock');
-  writeFileSync(file, JSON.stringify({ pid: dead, ownerStart: null, execTag: tag, spawnAt: Date.now(), phase: 'spawning', pgid: null, pgidStart: null, t: Date.now(), token: 'old' }));
+  writeFileSync(file, JSON.stringify({ pid: dead, ownerStart: null, execTag: tag, spawnAt: Date.now(), phase: 'spawning', pgid: null, pgidStart: null, t: Date.now(), token: 'old' }), { mode: 0o600 });
   const ops = makeOps({});
   const got = await acquireHookLockAsync(dir, 'rec-1', { recover: (owner) => terminateExecution(execFromLockRecord(owner), { ops, settleMs: 100, maxAttempts: 2 }) });
   assert.ok(got.lock, JSON.stringify(got)); await sleep(150);
@@ -291,14 +291,14 @@ await t('an orphan that cannot be proven gone keeps its lock: held, and the reco
   const dir = lockDir(); const dead = spawnSync('true').pid;
   const grp = spawn('sleep', ['300'], { stdio: 'ignore', detached: true }); kids.push(grp.pid);   // a live process group: the run the dead daemon left behind
   const file = join(dir, 'hook-' + require_sha1('rec-2') + '.hooklock');
-  writeFileSync(file, JSON.stringify({ pid: dead, ownerStart: null, execTag: TAG, spawnAt: Date.now(), phase: 'running', pgid: grp.pid, pgidStart: 'lx:1', t: Date.now(), token: 'old' }));
+  writeFileSync(file, JSON.stringify({ pid: dead, ownerStart: null, execTag: TAG, spawnAt: Date.now(), phase: 'running', pgid: grp.pid, pgidStart: 'lx:1', t: Date.now(), token: 'old' }), { mode: 0o600 });
   const got = await acquireHookLockAsync(dir, 'rec-2', { recover: async () => ({ state: 'held', reason: 'state_unknown' }) });
   assert.equal(got.held, true); assert.ok(existsSync(file), 'the lock stays'); assert.equal(acquireHookLock(dir, 'rec-2'), null, 'and a plain acquire cannot take it');
   const g2 = await acquireHookLockAsync(dir, 'rec-2', { recover: async () => ({ state: 'gone' }) }); assert.ok(g2.lock, 'proven gone: taken over');
 });
 
 const recoverWith = (ops, extra = {}) => (owner) => terminateExecution(execFromLockRecord(owner), { ops, settleMs: 100, maxAttempts: 2, ...extra });
-const writeLock = (dir, id, rec) => { const file = join(dir, 'hook-' + require_sha1(id) + '.hooklock'); writeFileSync(file, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, execTag: null, ...rec })); return file; };
+const writeLock = (dir, id, rec) => { const file = join(dir, 'hook-' + require_sha1(id) + '.hooklock'); writeFileSync(file, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, execTag: null, ...rec }), { mode: 0o600 }); return file; };
 await t('spawn-window crash with an UNTAGGED child in the group: the CHILD dies too before the lock is handed over', async () => {
   const dir = lockDir(); const tag = newExecTag(); const pidf = join(TMP, 'child.pid');
   const stray = spawn('bash', ['-c', `sleep 300 & echo $! > ${pidf}; wait`, 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(stray.pid);

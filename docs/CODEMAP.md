@@ -203,7 +203,7 @@ run ONE daemon hook (on-dm.sh / on-group-message.sh) as a child process and repo
 
 the operator's explicit exit from a frozen intake, and the safe access to the hook-lock directory it needs.
 
-* exports: `hookHash`, `hookLockFileOf`, `hookRelease`, `lockEntryProblem`, `markerMatches`, `markerNameOf`, `readMarker`, `removeMarker`, `safeLocksDir`, `writeMarker`
+* exports: `entryProblemAt`, `hookHash`, `hookLockFileOf`, `hookRelease`, `lockEntryProblem`, `markerMatches`, `markerNameOf`, `readMarker`, `removeMarker`, `safeLocksDir`, `writeMarker`
 * imports: `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
 * imported by: `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-release.test.mjs`
