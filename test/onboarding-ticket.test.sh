@@ -325,7 +325,7 @@ WRAP="$(printf '%s' "$B64D" | fold -w 20)"
 for PV in default nogn3; do
   if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
   for FORM in plain nl wrapped wrapped-crlf; do
-    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | sed 's/$/\r/')";; esac
+    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | sed "s/\$/$(printf '\r')/")";; esac
     GOTD="$(PATH="$PP" bash "$TICKET" decode "$T" 2>/dev/null)"
     [ -n "$WANTD" ] && [ "$GOTD" = "$WANTD" ] && ok "[$PV] $FORM ticket decodes identically" || bad "[$PV] $FORM ticket decode differs/failed"
   done

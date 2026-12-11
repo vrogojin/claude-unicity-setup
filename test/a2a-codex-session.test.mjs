@@ -25,7 +25,7 @@ const { callTool, handle: mcpHandle } = await import('../lib/a2a-mcp.mjs');
 const { Worker, loadWakeConfig } = await import('../lib/a2a-worker.mjs');
 const { ALLOWED_METHODS } = await import('../lib/a2a-codex-rpc.mjs');
 const { contractView } = await import('../lib/a2a-harnesses.mjs');
-const { startFakeAppServer } = await import('./lib/fake-app-server.mjs');
+const { startFakeAppServer, shortSocketDir } = await import('./lib/fake-app-server.mjs'); const SOCKD = shortSocketDir('a2acs-');
 
 let failed = 0; let passed = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 6).join('\n        ')}`); } }
@@ -40,7 +40,7 @@ let seq = 0;
 // ---- fixtures ----
 function mkProject({ binding = false, threadId = THREAD, register = true, hooks = false, wake = {} } = {}) {
   const base = join(TMP, `p${++seq}`); const project = join(base, 'project'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
-  const selfHex = hex(`self-${seq}`); const socket = join(TMP, `s${seq}.sock`);
+  const selfHex = hex(`self-${seq}`); const socket = join(SOCKD, `s${seq}.sock`);
   writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + selfHex }));
   writeFileSync(join(project, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1'] } }));
   const P = { base, project, selfHex, socket, threadId, ib: new Inbox(inboxRootFor(project)), key: (id) => new BridgeStore().keyFor(id, selfHex) };
