@@ -94,8 +94,8 @@ _aw_win_no_worker() {
   [ "$(printf '%s\n' "$out" | head -n 1)" = "QUERYOK:LIST" ] || { echo "a2a-wake: no worker-status.json and the process listing was not recognised — NOT rolling back" >&2; return 1; }
   cands="$(printf '%s\n' "$out" | tail -n +2 | while IFS= read -r line; do
     [ -n "$line" ] || continue
-    lpid="${line%%"$tab"*}"; lproj=""; case "$line" in *"$tab"*) lproj="${line#*"$tab"}";; esac
-    case "$lproj" in [A-Za-z]:[\\/]*|\\\\*|/*) [ "$(_aw_canon "$lproj")" = "$here" ] || continue;; esac
+    lpid="${line%%"$tab"*}"; lproj=""; case "$line" in (*"$tab"*) lproj="${line#*"$tab"}";; esac   # "(" before each pattern: bash 3.2 (macOS) cannot parse a bare ")" of a case inside $( )
+    case "$lproj" in ([A-Za-z]:[\\/]*|\\\\*|/*) [ "$(_aw_canon "$lproj")" = "$here" ] || continue;; esac
     printf '%s\n' "$lpid"
   done)"
   if [ -n "$cands" ]; then

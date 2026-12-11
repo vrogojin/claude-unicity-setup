@@ -6,6 +6,8 @@
 # ({from:<hex>, body:<envelope-json>}) and fed to ingest-*.
 # Real schnorr + AES-GCM crypto IS exercised, so a resolvable node_modules is required.
 set -uo pipefail
+# every line gets a CR before its line feed (the last one too, even unterminated), built by printf: BSD sed reads \r as "r" and MSYS strips/mangles a raw CR
+crlf_lines() { local l; while IFS= read -r l || [ -n "$l" ]; do printf "%s\r\n" "$l"; done; }
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 HOOKS="$REPO/claude_conf/hooks"
@@ -325,7 +327,7 @@ WRAP="$(printf '%s' "$B64D" | fold -w 20)"
 for PV in default nogn3; do
   if [ "$PV" = default ]; then PP="$PATH"; else PP="$SBX/nogn3"; fi
   for FORM in plain nl wrapped wrapped-crlf; do
-    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | sed 's/$/\r/')";; esac
+    case "$FORM" in plain) T="$TP1D";; nl) T="$TP1D"$'\n';; wrapped) T="$PFX$WRAP"$'\n';; wrapped-crlf) T="$PFX$(printf '%s' "$WRAP" | crlf_lines)";; esac
     GOTD="$(PATH="$PP" bash "$TICKET" decode "$T" 2>/dev/null)"
     [ -n "$WANTD" ] && [ "$GOTD" = "$WANTD" ] && ok "[$PV] $FORM ticket decodes identically" || bad "[$PV] $FORM ticket decode differs/failed"
   done

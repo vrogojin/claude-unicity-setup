@@ -462,7 +462,7 @@ console.log('\n── workspace rules (config validation) ──');
     assert.match(workspaceRuleViolation(fakeHome, P.project, { home: upper, platform: 'darwin' }), /home directory/);
     const ws = join(RB, 'Wsx'); mkdirSync(join(ws, 'inner'), { recursive: true });
     assert.match(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: true }), /project directory or an ancestor/);
-    assert.equal(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: false }), '');
+    if (!existsSync(ws.toUpperCase())) assert.equal(workspaceRuleViolation(ws, join(ws.toUpperCase(), 'inner'), { caseInsensitive: false }), '');   // on a case-insensitive fs (macOS) the upper-case spelling IS ws, and realpath folds it
   });
   await t('a dedicated empty directory is still accepted', () => { const P = mkProject(); assert.equal(loadWakeConfig(P.project).ok, true); });
 }

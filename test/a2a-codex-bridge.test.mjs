@@ -26,7 +26,7 @@ const { IdentityStore } = await import('../lib/a2a-identity.mjs');
 const D = await import('../lib/a2a-codex-delivery.mjs');
 const { CodexRpc } = await import('../lib/a2a-codex-rpc.mjs');
 const { parsePeers, samePeers } = await import('../lib/a2a-peers.mjs');
-const { startFakeAppServer } = await import('./lib/fake-app-server.mjs');
+const { startFakeAppServer, shortSocketDir } = await import('./lib/fake-app-server.mjs'); const SOCKD = shortSocketDir('a2acb-');
 
 let failed = 0; let passed = 0; let seq = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { new BridgeStore().mutateRegistry((g) => { g.sessions = {}; }); await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 6).join('\n        ')}`); } }
@@ -38,7 +38,7 @@ const bridge = (...a) => run('node', [join(REPO, 'lib/a2a-bridge.mjs'), ...a]);
 function mkProject() {
   const base = join(TMP, `p${++seq}`); const project = join(base, 'project'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); const selfHex = hex(`self-${seq}`);
   writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + selfHex, private_key_hint: 'never-copied' }));
-  return { base, project, selfHex, socket: join(TMP, `s${seq}.sock`), cfgFile: join(project, '.claude/agent/a2a-wake.json'), ib: new Inbox(inboxRootFor(project)) };
+  return { base, project, selfHex, socket: join(SOCKD, `s${seq}.sock`), cfgFile: join(project, '.claude/agent/a2a-wake.json'), ib: new Inbox(inboxRootFor(project)) };
 }
 const server = (P, o = {}) => startFakeAppServer({ socket: P.socket, threads: { [T1]: {}, [T2]: {}, 'thread-ephemeral': { ephemeral: true } }, ...o });
 const setBinding = (P, b) => writeFileSync(join(P.project, '.claude/agent/binding.json'), JSON.stringify({ id: P.selfHex, state: 'active', epoch: 1, native_ref: T1, adapter: 'codex-cli', ...b }));

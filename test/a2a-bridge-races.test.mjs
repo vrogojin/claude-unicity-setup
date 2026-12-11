@@ -202,7 +202,8 @@ await t('R6-b: a crash AFTER the `sending` stamp (before the re-check) does not 
   // control: an ACTIVE binding keeps the count (the pointer may have gone out)
   const P2 = mkProject(); setBind(P2, {}); const id2 = hex(903); const put2 = st.putDelivery({ msgId: id2, pubkey: P2.selfHex, project: P2.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
   st.updateDelivery(put2.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
-  const b2 = await startBridge(); b2.kick(); await sleep(100); b2.stop(); assert.ok(st.getDelivery(put2.rec.key).attempts >= 1, 'an active binding keeps the counted attempt');
+  const b2 = await startBridge(); b2.kick(); await waitFor(() => { const r = st.getDelivery(put2.rec.key); return r && r.state !== 'sending' && (r.state !== 'pending' || r.events.some((e) => e.stage === 'recovered_from_sending')) && !b2.active; }, 15000); b2.stop();   // let the in-flight courier finish: stop() does not cancel it, and a late pointer would leak into the next test
+  assert.ok(st.getDelivery(put2.rec.key).attempts >= 1, 'an active binding keeps the counted attempt');
 });
 
 await t('R8-7: a CORRUPT binding is labelled binding_corrupt (never binding_undefined) and gives the counted attempt back like any non-active binding', async () => {
@@ -210,7 +211,7 @@ await t('R8-7: a CORRUPT binding is labelled binding_corrupt (never binding_unde
   const st = new BridgeStore(); const put = st.putDelivery({ msgId: hex(904), pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' });
   st.updateDelivery(put.rec.key, (r) => { r.state = 'sending'; r.attempts = 1; r.sendingAt = new Date(Date.now() - 100000).toISOString(); return r; });
   const b = await startBridge(); b.kick(); await sleep(100); b.stop();
-  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'given back'); assert.equal(d.waitingFor, 'binding_corrupt'); assert.equal(pointers().length, 0, 'nothing sent');
+  const d = st.getDelivery(put.rec.key); assert.equal(d.state, 'pending'); assert.equal(d.attempts, 0, 'given back'); assert.equal(d.waitingFor, 'binding_corrupt'); assert.equal(pointers().filter((x) => x.message.includes(hex(904).slice(0, 20))).length, 0, 'nothing sent for the corrupt binding');
   assert.ok(d.events.some((e) => e.stage === 'recovered_from_sending' && e.attemptReturned && e.binding === 'corrupt'));
 });
 
