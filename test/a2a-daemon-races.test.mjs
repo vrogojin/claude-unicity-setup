@@ -8,6 +8,7 @@ import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as D from '../lib/sphere-daemon.mjs';
+import { terminateExecution, makeOps, execFromLockRecord } from '../lib/a2a-hook-term.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON = join(HERE, '..', 'lib', 'sphere-daemon.mjs');
@@ -120,7 +121,10 @@ await t('hook lock: a live daemon running the hook blocks a replay; once that da
   assert.ok(D.acquireHookLock(dir, 'msg-2'), 'other records are independent');
   process.kill(A.pid, 'SIGKILL'); await sleep(300);                            // daemon A dies; its hook group is orphaned and still alive
   assert.ok(alive(hookPid), 'precondition: orphan survives its daemon');
-  const l2 = D.acquireHookLock(dir, 'msg-1'); assert.ok(l2, 'dead owner => lock taken over');
+  assert.equal(D.acquireHookLock(dir, 'msg-1'), null, 'the synchronous acquire never kills or removes an orphan');
+  assert.ok(alive(hookPid), 'the synchronous acquire left the orphan alone');
+  const g2 = await D.acquireHookLockAsync(dir, 'msg-1', { recover: (owner) => terminateExecution(execFromLockRecord(owner), { ops: makeOps({ startToken: D.processStartToken }), maxAttempts: 2 }) });
+  const l2 = g2.lock; assert.ok(l2, 'dead owner => the orphan is terminated and PROVEN gone, then the lock is taken over');
   await sleep(300); assert.ok(!alive(hookPid) || readFileSync(`/proc/${hookPid}/stat`, 'utf-8').includes(') Z'), 'the orphan was killed, not left to overlap the replay');
   const stale = { file: l2.file, token: 'someone-else' }; D.releaseHookLock(stale); assert.ok(existsSync(l2.file), "a non-owner's release must not delete the lock");
   D.releaseHookLock(l2); assert.ok(!existsSync(l2.file));

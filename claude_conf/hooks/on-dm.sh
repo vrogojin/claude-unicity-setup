@@ -11,7 +11,9 @@
 set -euo pipefail
 
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+A2A_EXEC_ARG=""; case "${1:-}" in --a2a-exec=*) [[ "$1" =~ ^--a2a-exec=[A-Za-z0-9._-]{8,128}$ ]] && A2A_EXEC_ARG="$1" ;; esac   # the daemon's execution tag, passed down as one validated word
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$HOOK_DIR/jq-real.sh" 2>/dev/null || :
 . "$HOOK_DIR/pflock.sh"
 . "$HOOK_DIR/state-overflow.sh"
 STATE_FILE="$STATE_DIR/agent-messages.json"
@@ -210,12 +212,15 @@ fi
 # Its failure now PROPAGATES (non-zero exit): the message stays `authz == null` in the state file
 # and the spool record stays `received`, so the daemon retries instead of recording progress.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
-  bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+  # --a2a-exec=<tag> (the daemon's execution identity) is handed down so every process of this run carries it on its command line.
+  bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
     rc=$?
     echo "on-dm.sh: classify-inbound.sh failed (exit $rc): $(head -c 300 "$STATE_DIR/classify.stderr.$$" | tr '\n' ' ')" >&2
     rm -f "$STATE_DIR/classify.stderr.$$"
     exit "$rc"
   }
+  # Timing lines (counts and ids only) go to the daemon's stderr; every other classifier diagnostic is dropped, as before.
+  grep '^A2A_TIMING ' "$STATE_DIR/classify.stderr.$$" >&2 || :
   rm -f "$STATE_DIR/classify.stderr.$$"
 fi
 

@@ -40,7 +40,7 @@ mk_project() {
   P="$TMP/$n/project"; L="$TMP/$n/lib"
   mkdir -p "$P/.claude/agent" "$L"
   cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
-  for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs; do cp "$REPO/lib/$_m" "$L/"; done
+  for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs a2a-hook-exec.mjs a2a-hook-term.mjs a2a-hook-run.mjs a2a-intake-sched.mjs a2a-thread.mjs a2a-thread-crypto.mjs; do cp "$REPO/lib/$_m" "$L/"; done
   # stub transport helper: `check-messages` prints $P/.claude/agent/stub-poll.json verbatim.
   cat > "$L/sphere-helper.mjs" <<'JS'
 import { readFileSync } from 'node:fs';
