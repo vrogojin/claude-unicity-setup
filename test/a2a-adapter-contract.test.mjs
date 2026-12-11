@@ -621,5 +621,19 @@ await t('R6-d: publishAnswerOnce runs its check INSIDE the answer lock, adjacent
   let sawLock = false; assert.equal(publishAnswerOnce(af, proj, '{"text":"x"}', () => { try { withAnswerLock(proj, af, () => {}); } catch (e) { sawLock = /lock/i.test(e.message); } return true; }), true); assert.equal(sawLock, true, 'the check ran while the answer lock was held');
 });
 
+console.log('== proactive send contract (docs/a2a-proactive-send.md section 7): any front end writes the same create-once intent ==');
+await t('a fake front end driven through submitIntent: one send per caller turn, create-once, budget under the lock, recipient and thread only from the policy', async () => {
+  const { submitIntent, readIntent, listIntents, sendIdOf, PROACTIVE_TOOLS } = await import('../lib/a2a-proactive.mjs');
+  const proj = join(TMP, 'proactive-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true });
+  const policy = { v: 1, policyId: 'ab'.repeat(8), enabled: true, self: 'a'.repeat(64), bindingId: null, peer: 'b'.repeat(64), tid: 'c'.repeat(64), caller: { harness: 'codex', threadId: 'thr-1' },
+    limits: { maxChars: 100, perHour: 2, perDay: 5, minIntervalSec: 0, maxUnanswered: 9 }, expiresAt: new Date(Date.now() + 1e6).toISOString(), createdAt: new Date().toISOString(), createdBy: 't' };
+  const front = (turnId, text) => submitIntent({ project: proj, policy, caller: { harness: 'codex', threadId: 'thr-1', turnId }, text, inboundMs: () => 0 });
+  const a = front('t1', 'hello'); assert.equal(a.ok, true); assert.equal(a.created, true); assert.equal(a.sendId, sendIdOf({ policyId: policy.policyId, threadId: 'thr-1', turnId: 't1' }));
+  assert.equal(front('t1', 'hello').created, false, 'same turn + same text: the existing intent'); assert.equal(front('t1', 'other').code, 4, 'same turn + other text: refused');
+  assert.equal(front('t2', 'second').ok, true); assert.equal(front('t3', 'third').code, 2, 'budget');
+  const i = readIntent(proj, a.sendId); assert.equal(i.peer, policy.peer); assert.equal(i.tid, policy.tid); assert.equal(i.state, 'intent'); assert.equal(listIntents(proj).length, 2);
+  assert.deepEqual(Object.keys(PROACTIVE_TOOLS.send.inputSchema.properties), ['text', 'reply_to'], 'the tool contract has no recipient or thread parameter');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

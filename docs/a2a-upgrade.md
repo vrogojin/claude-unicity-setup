@@ -405,3 +405,8 @@ covered by the emulation only); threads with a Codex harness; Codex or mixed Cla
 | CLI exit codes of `a2a-thread.sh` | 0 ok, 2 usage/refusal or resend left a recipient undelivered, 3 not found, 4 `verify` found problems | read the printed reason |
 
 Wake only ever fires for **authorized, opted-in direct messages** — never group chatter, never unknown or denied peers, never the destructive capabilities (`rebuild-reload-service`, `review-merge-pr`), which stay on the owner-confirmed path.
+
+
+## Optional file added later: proactive send
+
+`lib/a2a-proactive*.mjs`, `lib/a2a-mcp-send.mjs`, `claude_conf/hooks/a2a-proactive.sh` and the two `schemas/a2a-proactive-*.schema.json` are new, optional and OFF by default: nothing to migrate, nothing changes until the operator runs `a2a-proactive.sh allow` (see `docs/a2a-proactive-send.md`). A worker or MCP server of an older checkout simply has no `a2a_send`.

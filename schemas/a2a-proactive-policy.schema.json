@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "a2a-proactive-policy/1",
+  "title": "A2A proactive send policy (written only by the operator CLI: a2a-proactive.sh allow)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "policyId", "enabled", "self", "bindingId", "peer", "tid", "caller", "limits", "expiresAt", "createdAt", "createdBy"],
+  "properties": {
+    "v": { "const": 1 },
+    "policyId": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "enabled": { "type": "boolean" },
+    "self": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "bindingId": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9._-]{1,128}$" },
+    "peer": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "tid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "caller": { "type": "object", "required": ["harness", "threadId"], "properties": { "harness": { "enum": ["codex-desktop", "codex"] }, "threadId": { "type": "string", "pattern": "^[a-z0-9._-]{1,80}$" } } },
+    "limits": { "type": "object", "additionalProperties": false, "required": ["maxChars", "perHour", "perDay", "minIntervalSec", "maxUnanswered"], "properties": {
+      "maxChars": { "type": "integer", "minimum": 1, "maximum": 16000 }, "perHour": { "type": "integer", "minimum": 1, "maximum": 60 }, "perDay": { "type": "integer", "minimum": 1, "maximum": 240 },
+      "minIntervalSec": { "type": "integer", "minimum": 0, "maximum": 3600 }, "maxUnanswered": { "type": "integer", "minimum": 1, "maximum": 10 } } },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "createdBy": { "type": "string", "maxLength": 200 },
+    "budgetResetAt": { "type": "string", "format": "date-time" },
+    "revokedAt": { "type": "string", "format": "date-time" }
+  }
+}

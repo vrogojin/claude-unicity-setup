@@ -435,5 +435,24 @@ await t('helper paths from Git Bash: MSYS forms are converted for native Node, o
   assert.ok(!desktopDoctor({ stateDir }, { HOME: join(TMP, 'none'), TEAM_SPHERE_HELPER: '/c/x/h.mjs' }, 'linux').degraded.some((d) => d.code === 'codex_desktop_helper_path'));
 });
 
+await t('proactive send entry: mcp-config --with-send / --send-only emit a PROMPT-mode `<name>_send` block (--surface send), append once; user-mcp-check --workspace rejects a non-prompt *_send entry', async () => {
+  const { spawnSync } = await import('node:child_process'); const { sendEntryProblems } = await import('../lib/a2a-desktop-harness.mjs');
+  const project = join(TMP, 'sendp'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); const ws = join(TMP, 'send-ws'); mkdirSync(join(ws, '.git'), { recursive: true }); const sd = join(TMP, 'send-state'); mkdirSync(sd);
+  const cli = (...a) => spawnSync(process.execPath, [join(REPO_DIR, 'lib/a2a-desktop-cli.mjs'), ...a], { encoding: 'utf-8', env: { ...process.env, CODEX_HOME: join(TMP, 'send-codex-home') } });
+  let r = cli('mcp-config', '--project', project, '--state-dir', sd, '--server-name', 'a2a_proto_ab12cd34', '--with-send', '--target', 'global'); assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^\[mcp_servers\.a2a_proto_ab12cd34\]$/m); assert.match(r.stdout, /^\[mcp_servers\.a2a_proto_ab12cd34_send\]$/m); assert.match(r.stdout, /"--surface", "send"/);
+  assert.equal(sendEntryProblems(r.stdout).length, 0); assert.match(r.stdout.split('_send]')[0].split('[mcp_servers.a2a_proto_ab12cd34]')[1], /approve/, 'the answer entry stays auto-approve');
+  r = cli('mcp-config', '--project', project, '--workspace', ws, '--state-dir', sd, '--server-name', 'a2a_proto_ab12cd34', '--send-only', '--write'); assert.notEqual(r.status, 0); assert.match(r.stderr, /run step 3a first/);
+  assert.equal(cli('mcp-config', '--project', project, '--workspace', ws, '--state-dir', sd, '--server-name', 'a2a_proto_ab12cd34', '--write').status, 0);
+  r = cli('mcp-config', '--project', project, '--workspace', ws, '--state-dir', sd, '--server-name', 'a2a_proto_ab12cd34', '--send-only', '--write'); assert.equal(r.status, 0, r.stderr);
+  const f = join(ws, '.codex', 'config.toml'); const toml = readFileSync(f, 'utf-8'); assert.equal((toml.match(/\[mcp_servers\./g) || []).length, 2); assert.equal(sendEntryProblems(toml).length, 0);
+  r = cli('mcp-config', '--project', project, '--workspace', ws, '--state-dir', sd, '--server-name', 'a2a_proto_ab12cd34', '--send-only', '--write'); assert.notEqual(r.status, 0); assert.match(r.stderr, /refusing to add it twice/);
+  assert.equal(cli('mcp-config', '--project', project, '--state-dir', sd, '--server-name', 'x'.repeat(36), '--with-send', '--target', 'global').status, 2, 'the _send name must still fit the server-name rule');
+  r = cli('user-mcp-check', '--workspace', ws); assert.equal(r.status, 0, r.stdout); assert.match(r.stdout, /no non-prompt \*_send entry/);
+  writeFileSync(f, toml.replace(/default_tools_approval_mode = "prompt"/, 'default_tools_approval_mode = "approve"')); r = cli('user-mcp-check', '--workspace', ws); assert.equal(r.status, 1); assert.match(r.stdout, /must be a \[mcp_servers\.a2a_proto_ab12cd34_send\] table/);
+  for (const bad of ['[mcp_servers.a2a_x_send]\ncommand = "n"\n', 'mcp_servers.a2a_x_send = { command = "n", default_tools_approval_mode = "prompt" }\n', '[mcp_servers.a2a_x_send]\ndefault_tools_approval_mode = "writes"\n']) assert.equal(sendEntryProblems(bad).length, 1, bad);
+  assert.equal(sendEntryProblems('[mcp_servers.a2a_x_send]\ndefault_tools_approval_mode = "prompt"\n').length, 0);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
