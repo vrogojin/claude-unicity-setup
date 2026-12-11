@@ -138,6 +138,9 @@ function spawnVerdict(spy, platform) {
   for (const l of spy.split('\n').filter((x) => x.startsWith('spawn '))) {
     let e = null; try { e = JSON.parse(l.slice(6)); } catch {}
     const ok = e && platform === 'darwin' && e.api === 'execFileSync' && e.cmd === 'sysctl' && e.shell === false && Array.isArray(e.args) && e.args.length === 2 && e.args[0] === '-n' && e.args[1] === 'kern.boottime';
+    const ps = e && platform === 'win32' && e.api === 'spawnSync' && e.shell !== true && typeof e.cmd === 'string' && /^[A-Za-z]:\\[^\\/:*?"<>|]+\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i.test(e.cmd)
+      && Array.isArray(e.args) && e.args.length === 4 && e.args.slice(0, 3).join(' ') === '-NoProfile -NonInteractive -EncodedCommand';   // win32 ONLY: the absolute-path ACL query of lib/a2a-private-state.mjs (any number of times)
+    if (ps) continue;
     if (ok && ++probes === 1) continue;
     out.push(l);
   }
@@ -223,6 +226,11 @@ await t('spawn allow-list (mutants): only ONE `sysctl -n kern.boottime` execFile
     ['shell', sp({ shell: true }), 'darwin'], ['other api', sp({ api: 'spawnSync' }), 'darwin'], ['other command', sp({ cmd: 'ps' }), 'darwin'], ['twice', `${sp({})}\n${sp({})}`, 'darwin'],
     ['legacy unstructured line', 'spawn execFileSync sysctl', 'darwin'], ['bad json', 'spawn {', 'darwin']]) assert.equal(spawnVerdict(lines, plat).length >= 1, true, name);
   assert.equal(spawnVerdict(`${sp({})}\n${sp({})}`, 'darwin').length, 1);
+  const wp = (o) => `spawn ${JSON.stringify({ api: 'spawnSync', cmd: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', 'QQ=='], shell: false, ...o })}`;
+  assert.deepEqual(spawnVerdict(`${wp({})}\n${wp({})}`, 'win32'), [], 'win32: the absolute-path PowerShell ACL query is allowed');
+  for (const [name, line, plat] of [['linux', wp({}), 'linux'], ['darwin', wp({}), 'darwin'], ['bare name', wp({ cmd: 'powershell.exe' }), 'win32'], ['relative', wp({ cmd: '.\\powershell.exe' }), 'win32'], ['other dir', wp({ cmd: 'C:\\evil\\powershell.exe' }), 'win32'],
+    ['shell', wp({ shell: true }), 'win32'], ['other api', wp({ api: 'execFileSync' }), 'win32'], ['other flags', wp({ args: ['-Command', 'x', 'y', 'z'] }), 'win32'], ['extra arg', wp({ args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', 'QQ==', 'x'] }), 'win32'],
+    ['whoami', wp({ cmd: 'C:\\Windows\\System32\\whoami.exe' }), 'win32']]) assert.equal(spawnVerdict(line, plat).length, 1, name);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);
