@@ -12,20 +12,24 @@ SHIM="$(cygpath -u "$SHIM" 2>/dev/null || printf %s "$SHIM")"
 REALJQ="$(command -v jq)" || { echo "SKIP: no jq on this host"; exit 0; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/jqshim.XXXXXX")"; TMP="$(cd "$TMP" && pwd)"   # POSIX spelling: a Windows D:\\x path would be split at its colon inside PATH
 trap 'rm -rf "$TMP"' EXIT
-CR=$'\r'   # a literal CR in the fakes: BSD sed (macOS) does not read \r in a replacement
 B="$TMP/binary-capable"; O="$TMP/old"; E="$TMP/empty"; mkdir -p "$B" "$O" "$E"
+# CR is produced by printf inside the fakes (no literal CR in the generated script, no sed \r: BSD sed reads it as 'r', MSYS mangles a raw CR); an unterminated last line
+# keeps no line feed, like `sed 's/$/\r/'`
+CRLF_FN='crlf() { local l; while IFS= read -r l; do printf "%s\\r\\n" "$l"; done; [ -z "$l" ] || printf "%s\\r" "$l"; }'
 # jq >= 1.7 on Windows: CRLF output unless -b is given
 cat > "$B/jq" <<SH
 #!/bin/bash
+$CRLF_FN
 echo "\$*" >> "$TMP/calls.B"
 if [ "\${1:-}" = -b ]; then shift; exec "$REALJQ" -b "\$@"; fi
-"$REALJQ" -b "\$@" | sed 's/\$/$CR/'; exit \${PIPESTATUS[0]}
+"$REALJQ" -b "\$@" | crlf; exit \${PIPESTATUS[0]}
 SH
 # an older jq: rejects -b like jq 1.6 ("Unknown option"), always CRLF
 cat > "$O/jq" <<SH
 #!/bin/bash
+$CRLF_FN
 for a in "\$@"; do [ "\$a" = -b ] && { echo "jq: Unknown option: -b" >&2; exit 2; }; done
-"$REALJQ" -b "\$@" | sed 's/\$/$CR/'; exit \${PIPESTATUS[0]}
+"$REALJQ" -b "\$@" | crlf; exit \${PIPESTATUS[0]}
 SH
 chmod +x "$B/jq" "$O/jq"
 BASH_ABS="$(command -v bash)"   # the no-jq cases run `$BASH_ABS shim` with a PATH of the shim dir + an empty dir (copying bash.exe away from its DLLs breaks under MSYS)
