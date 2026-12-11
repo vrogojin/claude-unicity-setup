@@ -29,10 +29,11 @@ await t('a termination proven BEFORE the run returns blocked is not lost', async
   s.offer(id(1)); await s.idle(); await sleep(20); await s.idle();
   assert.deepEqual(order, [id(1), id(1)], 'it ran again'); assert.equal(s.has(id(1)), false);
 });
-await t('the bounded queue drops from MEMORY only and reports it (the record stays in the spool for replay)', async () => {
-  const over = []; const { s, hold } = mk({ maxQueue: 3, onOverflow: (i) => over.push(i) }); hold.set(id(0), { status: 'blocked' });
-  s.offer(id(0)); const r = [1, 2, 3, 4, 5].map((n) => s.offer(id(n)));
-  assert.deepEqual(r, ['queued', 'queued', 'queued', 'overflow', 'overflow']); assert.deepEqual(over, [id(4), id(5)]);
+await t('the bound counts EVERY entry (queued, running, BLOCKED); an overflow drops from MEMORY only (the record stays in the spool for replay)', async () => {
+  const over = []; const { s, hold } = mk({ maxQueue: 3, onOverflow: (i) => over.push(i) }); hold.set(id(0), { status: 'blocked' }); hold.set(id(1), { status: 'blocked' });
+  s.offer(id(0)); await s.idle(); s.offer(id(1)); await s.idle();   // two held runs occupy memory
+  const r = [2, 3, 4, 5].map((n) => s.offer(id(n)));
+  assert.deepEqual(r, ['queued', 'overflow', 'overflow', 'overflow'], 'blocked entries count against the bound'); assert.deepEqual(over, [id(3), id(4), id(5)]);
   assert.equal(s.has(id(4)), false, 'not tracked: a later replay offers it again'); assert.equal(s.offer(id(4)), 'overflow');
 });
 await t('close() refuses offers (shutdown) and starts nothing new', async () => {
@@ -59,6 +60,43 @@ await t('aging: an L entry that waited past the limit is picked even before the 
   s.offer(id(2), { cls: 'L' }); clock.t += 6000; s.offer(id(3), { cls: 'H' });
   for (let i = 0; i < 10; i++) { await s.idle(); await sleep(1); }
   assert.deepEqual(order, [id(1), id(2), id(3)]); assert.equal(s.stats.agedPicks, 1);
+});
+
+await t('40 s hooks (Windows): the measured duration feeds the aging limit, so a reply queued behind a running hook still runs BEFORE the receipt queued ahead of it', async () => {
+  const run = (feed) => {
+    const clock = { t: 1_000_000 }; const order = [];
+    const s = new IntakeScheduler({ now: () => clock.t, run: async (e) => { order.push(e.id); await null; clock.t += 40000; return feed ? { status: 'done', ranMs: 40000 } : { status: 'done' }; } });
+    s.offer(id(1), { cls: 'L' });   // receipt 1: runs at once
+    s.offer(id(2), { cls: 'L' }); s.offer(id(3), { cls: 'H' });   // receipt 2, then the reply
+    return s.idle().then(() => sleep(5)).then(() => s.idle()).then(() => ({ order, s }));
+  };
+  const fed = await run(true); assert.deepEqual(fed.order, [id(1), id(3), id(2)], 'reply before receipt 2'); assert.equal(fed.s.agingMs(), 80000);
+  const unfed = await run(false); assert.deepEqual(unfed.order, [id(1), id(2), id(3)], 'without the duration feed the 30 s floor ages receipt 2 first (the defect)');
+});
+await t('a hook that did not exit on its own (no ranMs) never feeds the aging limit', async () => {
+  const { s } = mk({ cost: 1000 }); s.offer(id(1)); await s.idle(); assert.equal(s.durations.length, 0);
+});
+await t('sustained backlog: an aged L entry never runs twice in a row while H waits, and every H entry still runs', async () => {
+  const clock = { t: 0 }; const order = [];
+  const s = new IntakeScheduler({ now: () => clock.t, run: async (e) => { order.push(e.id); await null; clock.t += 40000; return { status: 'done', ranMs: 40000 }; } });
+  s.offer(id(900), { cls: 'H' });   // runs at once
+  for (let n = 1; n <= 30; n++) s.offer(id(n), { cls: 'L' }); for (let n = 101; n <= 112; n++) s.offer(id(n), { cls: 'H' });
+  for (let i = 0; i < 80; i++) { await s.idle(); await sleep(1); }
+  assert.equal(order.length, 43);
+  let hLeft = 12; let lRun = 0; let maxLWhileH = 0;
+  for (const x of order.slice(1)) { const n = Number.parseInt(x.slice(-3), 16); const isH = n >= 0x65 && n <= 0x70; if (isH) { hLeft--; lRun = 0; } else if (hLeft > 0) { lRun++; maxLWhileH = Math.max(maxLWhileH, lRun); } }
+  assert.ok(maxLWhileH <= 1, `consecutive L picks while H waits: ${maxLWhileH}`); assert.equal(hLeft, 0);
+});
+await t('frozen: no hook starts while the predicate holds (offers are still admitted); poke() resumes', async () => {
+  let frozen = true; const order = []; const s = new IntakeScheduler({ frozen: () => frozen, run: async (e) => { order.push(e.id); return { status: 'done' }; } });
+  assert.equal(s.offer(id(1)), 'queued'); assert.equal(s.offer(id(2)), 'queued'); await sleep(50); assert.deepEqual(order, []);
+  frozen = false; s.poke(); await s.idle(); await sleep(5); await s.idle(); assert.deepEqual(order, [id(1), id(2)]);
+});
+await t('a retried entry ages from its re-queue, not from its first offer', async () => {
+  const clock = { t: 0 }; const order = []; let first = true;
+  const s = new IntakeScheduler({ now: () => clock.t, ageMs: 1000, run: async (e) => { order.push(e.id); clock.t += 10; if (e.id === id(1) && first) { first = false; return { status: 'retry', delayMs: 5000 }; } return { status: 'done' }; } });
+  s.offer(id(1), { cls: 'L' }); await s.idle(); clock.t += 4000; s.offer(id(2), { cls: 'H' }); clock.t += 1000; s.offer(id(3), { cls: 'L' });
+  assert.ok(s.entries.get(id(1)).enqueuedAt >= 5000, 'enqueuedAt moved to the re-queue time');
 });
 await t('the default aging limit is 2x the median hook duration, between 30 s and 300 s', () => {
   const { s } = mk(); assert.equal(s.agingMs(), 30000); for (let i = 0; i < 9; i++) s.noteDuration(40000); assert.equal(s.agingMs(), 80000); for (let i = 0; i < 20; i++) s.noteDuration(400000); assert.equal(s.agingMs(), 300000);
@@ -89,7 +127,7 @@ await t('verdictTime: the classifier event of THIS run, never the daemon\'s own 
   assert.equal(verdictTime({ events: [ev('failed', 3000, { reason: 'hook_failed:x' })] }, 0), null); assert.equal(verdictTime({ events: [ev('failed', 3000, { reason: 'classify_failed_repeatedly' })] }, 0), 3000);
 });
 await t('IntakeLog: one parseable line per run; a verdict on time with a late close is counted as a termination failure', () => {
-  const l = new IntakeLog(); l.start('ab'.repeat(32), { rx: 1000, spool: 1004, route: 'live', cls: 'H' }); l.set('ab'.repeat(32), { queued: 1005, spawn: 1100, verdict: 5000, close: 190000 });
+  const l = new IntakeLog(); l.start('ab'.repeat(32), { rx: 1000, spool: 1004, route: 'live', cls: 'H' }, { sample: true }); l.set('ab'.repeat(32), { queued: 1005, spawn: 1100, verdict: 5000, close: 190000 });
   const line = l.line('ab'.repeat(32), { term: 'released', rc: 'hook_timeout', attempts: 1, timeoutMs: 180000, timing: [{ src: 'cls', fields: { secs: '3', verdicts: 'x:queued' } }] });
   assert.match(line, /^intake id=abababab\w\w class=H route=live rx_ms=1000 spool_ms=1004 queued_ms=1005 hook_spawn_ms=1100 verdict_ms=5000 hook_close_ms=190000 rx_to_spool=4 queue=95 hook=188900 verdict_lat=3996 term=released hook_rc=hook_timeout attempts=1 verdict_on_time_close_late=1 cls_secs=3 cls_verdicts=x:queued$/);
   assert.equal(l.counts.verdictOnTimeCloseLate, 1); assert.equal(l.summary().rxToSpoolMs.n, 1);

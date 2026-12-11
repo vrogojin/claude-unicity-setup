@@ -65,6 +65,7 @@ function mkProject({ slow = null, env = {}, wake = true, live = true } = {}) {
     kids.push(d.pid); P.daemons.push(d); P.d = d; return d;
   };
   P.stop = async () => { const d = P.d; if (!d) return; try { process.kill(d.pid, 'SIGTERM'); } catch {} await until(() => d.exitCode !== null || d.signalCode !== null, 20000, 'daemon exit'); };
+  P.heartbeat = () => JSON.parse(readFileSync(join(stateDir, 'daemon-heartbeat.json'), 'utf-8'));
   P.log = () => (existsSync(P.logFile) ? readFileSync(P.logFile, 'utf-8') : '');
   P.intake = () => P.log().split('\n').filter((l) => /\sintake id=/.test(l)).map((l) => { const o = {}; for (const m of l.matchAll(/(\w+)=(\S+)/g)) o[m[1]] = m[2]; return o; });
   P.invokes = () => { try { return readFileSync(penv.FAKE_LOG, 'utf-8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.ev === 'init').length; } catch { return 0; } };
@@ -108,6 +109,7 @@ await t('burst: admission never waits on a hook; the reply runs before the secon
   assert.ok(Number(RP.hook_spawn_ms) - Number(R1.hook_close_ms) < 1500, 'the reply starts right after the running hook');
   assert.ok(Number(R2.verdict_ms) - Number(RP.hook_close_ms) <= 2 * (Hrep + 1000) + 2000, 'the second receipt is not starved');
   assert.ok(!/hook_timeout|hook failed|termination NOT proven/.test(P.log()), 'no timeout, no failure');
+  const hb = P.heartbeat().intake; assert.equal(hb.durationSamples, 3, 'every hook that exited on its own fed the aging limit'); assert.ok(hb.agingMs >= 30000 && hb.agingMs <= 300000);
   assert.match(RP.cls_verdicts || '', /:queued/, 'the classifier timing line reached the daemon log'); assert.equal(P.ib.get(hex(3)).state, 'queued'); assert.equal(P.ib.get(hex(1)).state, 'loop_suppressed'); assert.equal(P.ib.get(hex(2)).state, 'loop_suppressed');
   // the worker: one model turn, for the reply only
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, String(lc.errors));
@@ -118,7 +120,7 @@ await t('burst: admission never waits on a hook; the reply runs before the secon
   await P.stop();
 });
 
-await t('replay: a restart and re-offers (live, poll, re-wrapped envelope) add no record, no stage and no adapter call', async () => {
+await t('replay: a restart and re-offers (poll, re-wrapped envelope) add no record, no stage and no adapter call', async () => {
   const P = mkProject({ live: false });
   P.start(); await sleep(1500);
   const msgs = [dm(11, PEER, rcpt('received', 11)), dm(12, PEER, chat('one')), dm(13, STRANGER, 'hi')];
