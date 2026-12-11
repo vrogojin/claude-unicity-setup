@@ -163,4 +163,19 @@ await t('allow is REFUSED while the previous grant\'s Desktop config still holds
   writeFileSync(cfg, '[mcp_servers.a2a_x_send]\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n'); assert.equal(w.cli('allow', '--peer', PEER, '--thread', w.tid.slice(0, 12), '--expires', '2h', '--yes').code, 0);
 });
 
+await t('the approval is tied to the workspace recorded on the grant: mcp-config --unattended refuses another folder; unattended-on will not switch away from a workspace that still has problems', async () => {
+  const w = await world(); w.on('--expires', '2h'); const other = join(w.base, 'other ws'); mkdirSync(join(other, '.git'), { recursive: true });
+  const base = ['mcp-config', '--project', w.project, '--state-dir', w.stateDir, '--server-name', 'a2a_proto_ab12cd34', '--send-only', '--unattended', '--write'];
+  let r = w.mcp(...base, '--workspace', other); assert.notEqual(r.status, 0); assert.match(r.stderr, /ONLY into the workspace recorded/); assert.ok(!existsSync(join(other, '.codex')), 'nothing was written into the other folder');
+  assert.equal(w.mcp('mcp-config', '--project', w.project, '--workspace', w.ws, '--state-dir', w.stateDir, '--server-name', 'a2a_proto_ab12cd34', '--with-send', '--write').status, 0);
+  r = w.mcp(...base, '--workspace', w.ws); assert.equal(r.status, 0, r.stderr);
+  const sw = w.cli('unattended-on', '--yes', '--expires', '2h', '--workspace', other); assert.equal(sw.code, 2); assert.match(sw.err, /previously recorded workspace/); assert.equal(grantOf(w.project).workspace, w.ws, 'the recorded workspace did not move');
+});
+await t('the checker rejects a PARENT tools table and any other sub-table inside a send server', async () => {
+  const base = '[mcp_servers.a2a_x_send]\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n';
+  assert.equal(sendEntryProblems(`${base}\n[mcp_servers.a2a_x_send.tools]\n`).length, 1, 'parent tools table'); assert.equal(sendEntryProblems(`${base}\n[mcp_servers.a2a_x_send.env]\nX = "1"\n`).length, 1, 'any other sub-table');
+  assert.equal(sendEntryProblems(`${base}\n[[mcp_servers.a2a_x_send.tools.extra]]\n`).length >= 1, true, 'array tables');
+  assert.deepEqual(sendEntryProblems(`${base}\n[mcp_servers.a2a_x_send.tools.a2a_send]\napproval_mode = "prompt"\n`), []);
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

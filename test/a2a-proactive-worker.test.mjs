@@ -8,7 +8,7 @@ const TMP = tmpRoot(); process.env.XDG_STATE_HOME = join(TMP, 'xdg'); process.en
 const { proactiveWorld, meta, SELF, PEER, SELF_PRIV, REPO } = await import('./lib/proactive-fixture.mjs');
 const { callSend } = await import('../lib/a2a-mcp-send.mjs');
 const { ProactiveSendConsumer, secretInText, driveProactive, publishCheck } = await import('../lib/a2a-proactive-worker.mjs');
-const { listIntents, readIntent, writeIntent, deliveryStage, proactiveHealth, retainIntents, proactiveDirOf, readAudit, submitIntent } = await import('../lib/a2a-proactive-store.mjs');
+const { listIntents, readIntent, writeIntent, deliveryStage, proactiveHealth, retainIntents, proactiveDirOf, readAudit, submitIntent, scanIntents } = await import('../lib/a2a-proactive-store.mjs');
 const { runCli } = await import('../lib/a2a-proactive-cli.mjs');
 const { outboxIdFor } = await import('../lib/a2a-thread.mjs'); const { holdOutbox } = await import('../lib/a2a-thread-runtime.mjs');
 const { sha } = await import('../lib/a2a-proactive.mjs');
@@ -161,10 +161,10 @@ await t('FAIL CLOSED (crash point C, manifest persisted, message file not): neve
   assert.equal(runCli(['resolve', '--send-id', id, '--adopt', 'ab'.repeat(32), '--yes', '--project', w.project]).code, 2, 'a message that is not in the thread cannot be adopted');
   assert.equal(runCli(['resolve', '--send-id', id, '--adopt', mid, '--yes', '--project', w.project]).code, 0); const d = seesIntent(w, id); assert.equal(d.state, 'materialized'); assert.equal(d.mid, mid); assert.equal(spy.n, 0); assert.equal(ownMsgs(w).length, 2);
 });
-await t('FAIL CLOSED (crash point D, message and outbox persisted, intent not finished): not adopted automatically, adoptable by the operator, one message in all', async () => {
+await t('FAIL CLOSED (crash point D\', a message WITHOUT this intent\'s provenance): not adopted automatically and not adoptable (it is not this intent\'s message); nothing else is created', async () => {
   const w = await world(); const id = await submit(w, 'crash D'); writeIntent(w.project, { ...readIntent(w.project, id), state: 'materializing', materializeAt: new Date().toISOString() });
   const made = await w.rt.svc.createMessage({ tid: w.tid, to: [PEER], text: 'crash D', kind: 'a2a.message', receipts: true }); const spy = spyCreates(w); await consumer(w).tick(); assert.equal(seesIntent(w, id).state, 'materializing'); assert.equal(spy.n, 0);
-  assert.equal(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).code, 0); assert.equal(seesIntent(w, id).state, 'materialized'); assert.equal(ownMsgs(w).length, 2);
+  assert.equal(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).code, 2); assert.equal(seesIntent(w, id).state, 'materializing'); assert.equal(ownMsgs(w).length, 2); assert.equal(spy.n, 0);
 });
 await t('FAIL CLOSED (unreadable evidence): a corrupt manifest for a materializing intent changes nothing: it stays held, no createMessage', async () => {
   const w = await world(); const id = await submit(w, 'crash E'); const mid = 'ab'.repeat(32); writeIntent(w.project, { ...readIntent(w.project, id), state: 'materializing', mid });
@@ -204,14 +204,16 @@ await t('P1 crash window C (manifest persisted, message file not): the healed re
   assert.equal(runCli(['resolve', '--send-id', id, '--dismiss', '--yes', '--project', w.project]).code, 0); w.writePolicy(w.policy());
   const dismissed = publishCheck(w.project, proactiveRec(w)); assert.equal(dismissed.reason, 'proactive_intent_closed'); assert.equal(send.n, 0, 'a dismissed intent is never published, even with a live grant');
 });
-await t('P1 crash window D (message + outbox persisted, intent unfinished): held while unreconciled; adopted + live grant publishes ONCE; adopted + revoked is held', async () => {
-  const w = await world(); const id = await submit(w, 'crash D2'); writeIntent(w.project, { ...readIntent(w.project, id), state: 'materializing', materializeAt: new Date().toISOString() });
-  const made = await w.rt.svc.createMessage({ tid: w.tid, to: [PEER], text: 'crash D2', kind: 'a2a.message', receipts: true, provenance: { proactive: { sendId: id, grantId: w.policy().grantId } } });
-  const send = countingSend(); assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_unreconciled']); assert.equal(send.n, 0);
-  assert.equal(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).code, 0);
-  w.writePolicy(w.policy({ enabled: false })); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.state = 'pending'; x.lastError = undefined; return x; });   // operator re-armed the held record, then the grant was revoked
-  assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_policy_changed']); assert.equal(send.n, 0);
-  w.writePolicy(w.policy()); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.state = 'pending'; return x; }); const ok = await pumpAll(w, send.fn); assert.equal(ok[0].relayAccepted, true); assert.equal(send.n, 1);
+await t('P1 crash window D (message + outbox persisted, intent unfinished): HELD while unreconciled; the PUBLIC procedure (`resolve --adopt`) re-arms it and a live grant publishes ONCE; adopt then revoke is held; a mismatching record is not adopted', async () => {
+  const mk = async () => { const w = await world(); const id = await submit(w, 'crash D2'); writeIntent(w.project, { ...readIntent(w.project, id), state: 'materializing', materializeAt: new Date().toISOString() });
+    const made = await w.rt.svc.createMessage({ tid: w.tid, to: [PEER], text: 'crash D2', kind: 'a2a.message', receipts: true, provenance: { proactive: { sendId: id, grantId: w.policy().grantId } } }); return { w, id, made }; };
+  let { w, id, made } = await mk(); const send = countingSend(); assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_unreconciled']); assert.equal(send.n, 0); assert.equal(proactiveRec(w).state, 'held');
+  const out = runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]); assert.equal(out.code, 0, out.err); assert.match(out.out[0], /re-armed/); assert.equal(proactiveRec(w).state, 'pending', 'released by the public verb, no direct state edit');
+  const ok = await pumpAll(w, send.fn); assert.equal(ok[0].relayAccepted, true); assert.equal(send.n, 1, 'published exactly once');
+  ({ w, id, made } = await mk()); await pumpAll(w, countingSend().fn); assert.equal(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).code, 0); w.writePolicy(w.policy({ enabled: false }));
+  const s2 = countingSend(); assert.deepEqual(heldWhy(await pumpAll(w, s2.fn)), ['proactive_policy_changed']); assert.equal(s2.n, 0, 'adopted, but the grant was revoked: still held');
+  ({ w, id, made } = await mk()); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.provenance = { proactive: { sendId: 'ee'.repeat(16), grantId: x.provenance.proactive.grantId } }; return x; });
+  assert.match(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).err, /provenance of this intent/); assert.equal(readIntent(w.project, id).state, 'materializing');
 });
 await t('P1 an UNREADABLE or MISSING intent never fail-opens: a record with proactive provenance is HELD (corrupt intent file, missing intent directory)', async () => {
   const w = await world(); const id = await submit(w, 'unreadable'); await consumer(w).tick(); const f = join(proactiveDirOf(w.project), `p-${id}.json`); const good = readFileSync(f, 'utf-8');
@@ -234,6 +236,21 @@ await t('check and claim are ONE boundary: a revoke that lands after the pre-cla
   r = await mk({ binding: (w) => { if (!w.done) { w.done = true; runCli(['revoke', '--all', '--yes', '--project', w.project]); } } }); assert.equal(r.send.n, 0, 'revoke between the pre-claim check and the claim'); assert.equal(proactiveRec(r.w).state, 'held'); assert.equal(proactiveRec(r.w).lastError, 'proactive_policy_changed');
   r = await mk({ guard: (w) => { w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.attempts = 1; x.sendAttempts = [{ eventId: 'f'.repeat(64), outcome: 'unknown', relay: 'ws://x', ts: 1 }]; return x; }); } }); assert.equal(r.send.n, 0, 'an attempt that finished during the guard wait'); assert.equal(proactiveRec(r.w).lastError, 'proactive_outcome_unknown');
   r = await mk({ guard: (w) => { w.writePolicy(w.policy({ enabled: false })); } }); assert.equal(r.send.n, 0, 'revoke during the guard wait'); assert.equal(proactiveRec(r.w).state, 'held');
+});
+
+await t('a proactive record without a project cannot be judged: sendOutboxIds HOLDS it (never skips the check); a record with an unparsable intent timestamp makes the accounting incomplete', async () => {
+  const w = await world(); const id = await submit(w, 'no project'); await consumer(w).tick(); const send = countingSend(); const ids = recsOf(w).filter((o) => o.provenance).map((o) => o.id);
+  const r = await sendOutboxIds({ rt: { inbox: w.rt.inbox, store: w.rt.store }, ids, helper: w.stub, identityFile: 'x', relays: ['ws://x:1'], send: send.fn, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} });
+  assert.equal(r[0].error, 'proactive_no_project'); assert.equal(send.n, 0); assert.equal(proactiveRec(w).state, 'held');
+  writeIntent(w.project, { ...readIntent(w.project, id), at: 'garbage' }); assert.equal(scanIntents(w.project).unreadable, 1, 'a record with a bad timestamp is unreadable, not capacity');
+});
+await t('a proactive record gets ONE unknown attempt per claim: relaySend stops after an unknown outcome (no fallback relay); ordinary sends still fall back', async () => {
+  const { relaySend } = await import('../lib/a2a-thread-runtime.mjs'); const base = join(TMP, `rs${++seq}`); mkdirSync(base);
+  const run = async (single) => { const cf = join(base, `c${single}`); const r = await relaySend({ helper: join(REPO, 'test/lib/fake-helper.mjs'), identityFile: 'x', relays: ['ws://r1', 'ws://r2'], to: PEER, body: '{}', singleAttempt: single }); return { r, n: readFileSync(cf, 'utf-8') }; };
+  process.env.FAKE_HELPER_FAIL_FIRST = '9'; process.env.FAKE_HELPER_LOG = join(base, 'log'); const count = (f) => { try { return readFileSync(f, 'utf-8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
+  writeFileSync(process.env.FAKE_HELPER_LOG, ''); const one = await relaySend({ helper: join(REPO, 'test/lib/fake-helper.mjs'), identityFile: 'x', relays: ['ws://r1', 'ws://r2'], to: PEER, body: '{}', singleAttempt: true }); assert.equal(one.ok, false); assert.equal(count(process.env.FAKE_HELPER_LOG), 1, 'one attempt only');
+  writeFileSync(process.env.FAKE_HELPER_LOG, ''); const two = await relaySend({ helper: join(REPO, 'test/lib/fake-helper.mjs'), identityFile: 'x', relays: ['ws://r1', 'ws://r2'], to: PEER, body: '{}' }); assert.equal(two.ok, false); assert.equal(count(process.env.FAKE_HELPER_LOG), 2, 'ordinary traffic still falls back');
+  delete process.env.FAKE_HELPER_FAIL_FIRST; delete process.env.FAKE_HELPER_LOG; void run;
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);
