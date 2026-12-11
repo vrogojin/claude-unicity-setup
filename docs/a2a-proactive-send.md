@@ -16,6 +16,8 @@ model --a2a_send{route?, text, reply_to?}--> MCP server (surface "send", approva
                                     --> existing outbox pump                            publish-time grant check, guard, recipient check, binding gate, relay_accepted, receipts
 ```
 
+Key-free and network-free hold on every platform. The only child process the send surface may start is lock-core's cached, read-only `sysctl -n kern.boottime` boot-id probe, once, on macOS only (no `/proc` there); `test/a2a-proactive-mcp.test.mjs` pins exactly that command and nothing else.
+
 ## Modules
 
 | File | Role |

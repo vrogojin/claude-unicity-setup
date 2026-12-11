@@ -10,11 +10,11 @@ import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { CodexRpc, ALLOWED_METHODS, OUTCOMES, versionGate, versionOf, checkSocket, threadState, listQueued, findStarted, probeThread, withRpc } from '../lib/a2a-codex-rpc.mjs';
 import { wsConnect, MAX_MESSAGE } from '../lib/a2a-ws.mjs';
-import { startFakeAppServer } from './lib/fake-app-server.mjs';
+import { startFakeAppServer, shortSocketDir } from './lib/fake-app-server.mjs';
 
 // The socket trust check refuses a group/other-writable, non-sticky ancestor directory: run this with a TMPDIR whose ancestors are not (the parallel runner
 // creates its per-suite directories 0700; the system default /tmp is sticky).
-const TMP = mkdtempSync(join(tmpdir(), 'a2acr-')); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+const TMP = shortSocketDir('a2acr-');   // short path: see shortSocketDir
 let failed = 0; let passed = 0; let n = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 6).join('\n        ')}`); } }
 const sock = () => join(TMP, `s${++n}.sock`); const T = 'thread-0001';
@@ -66,6 +66,17 @@ await t('version pin: only the exact pinned version passes; strict:false relaxes
 await t('socket trust: relative, missing and non-socket paths, a dangling or over-long symlink chain, a group-writable target directory and a foreign owner are refused before any connect; the Codex 0.163.0 symlink layout is accepted', async () => {
   const srv = await up(); const priv = join(TMP, 'priv'); mkdirSync(priv, { mode: 0o700 });
   try {
+    {   // sun_path guard: boundary (macOS 103 bytes, elsewhere 107), bytes not characters, and the resolved target of a symlink (the Codex 0.163.0 layout) is what is measured
+      const MAX = process.platform === 'darwin' ? 103 : 107; const sock = (n, ch = 'd') => `/${ch.repeat(Math.ceil((n - '/c.sock'.length - 1) / Buffer.byteLength(ch)))}/c.sock`;
+      const mk = (links = {}) => ({ uid: () => 1, readlink: (q) => links[q], realpath: (q) => { let c = q; while (links[c]) c = links[c]; return c; },
+        lstat: (q) => ({ uid: 1, mode: 0o40700, isSymbolicLink: () => q in links, isSocket: () => q.endsWith('.sock') && !(q in links) }) });
+      const fit = '/' + 'd'.repeat(MAX - '/c.sock'.length - 1) + '/c.sock', over = fit.replace('/c.sock', 'd/c.sock');
+      assert.equal(Buffer.byteLength(fit), MAX); assert.equal(checkSocket(fit, mk()).ok, true); assert.match(checkSocket(over, mk()).reason, /^socket_path_too_long:/);
+      const mb = '/' + 'é'.repeat(Math.floor(MAX / 2)) + '/c.sock'; assert.ok(mb.length <= MAX && Buffer.byteLength(mb) > MAX); assert.match(checkSocket(mb, mk()).reason, /^socket_path_too_long:/);
+      assert.equal(checkSocket('/s/ctl.sock', mk({ '/s/ctl.sock': fit })).ok, true);   // a short link to a socket that fits: fine
+      assert.match(checkSocket('/s/ctl.sock', mk({ '/s/ctl.sock': over })).reason, /^socket_path_too_long:/);   // connect() dials the RESOLVED path
+      const longLink = sock(MAX + 20); assert.equal(checkSocket(longLink, mk({ [longLink]: '/s/real.sock' })).ok, true);   // a long link to a short target dials the short one
+    }
     assert.equal(checkSocket('rel/path').reason, 'socket_path_not_absolute'); assert.equal(checkSocket(join(TMP, 'nope.sock')).reason, 'ENOENT');
     const file = join(TMP, 'plain'); writeFileSync(file, ''); assert.equal(checkSocket(file).reason, 'not_a_socket');
     await assert.rejects(CodexRpc.connect(file), (e) => e.code === 'DAEMON_DOWN');

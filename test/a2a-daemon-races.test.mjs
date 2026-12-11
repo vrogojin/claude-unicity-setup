@@ -2,7 +2,7 @@
 //   pidfile exclusivity/identity/conditional cleanup, stop never signals an unverified pid, hook lock + shutdown drain,
 //   two-generation cursor/seen files, backfill `.taken` recovery. No network, no relay, no real daemon is started or signalled.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync, chmodSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { terminateExecution, makeOps, execFromLockRecord } from '../lib/a2a-hook
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON = join(HERE, '..', 'lib', 'sphere-daemon.mjs');
-const TMP = mkdtempSync(join(tmpdir(), 'a2a-daemon-races-'));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-daemon-races-')));   // resolved: macOS TMPDIR is /var -> /private/var
 const stateDirs = []; const kids = [];
 process.on('exit', () => {
   for (const p of kids) { try { process.kill(-p, 'SIGKILL'); } catch {} try { process.kill(p, 'SIGKILL'); } catch {} }
@@ -114,7 +114,7 @@ await t('hook lock: a live daemon running the hook blocks a replay; once that da
   const { sd } = project('lock1'); const dir = join(sd, 'locks'); mkdirSync(dir, { recursive: true });
   // "daemon A": a separate process that takes the lock and spawns a detached hook group (own pgid), then idles.
   const code = `const D=await import(${JSON.stringify(DAEMON)});const {spawn}=await import('node:child_process');
-    const l=D.acquireHookLock(${JSON.stringify(dir)},'msg-1',{selfInflight:()=>true});const h=spawn('sleep',['60'],{detached:true,stdio:'ignore'});l.setPgid(h.pid);console.log(h.pid);setTimeout(()=>{},60000);`;
+    const l=D.acquireHookLock(${JSON.stringify(dir)},'msg-1',{selfInflight:()=>true});const h=spawn('sleep',['60'],{detached:true,stdio:'ignore'});l.setPgid(h.pid);if(!l.rec.pgidStart)l.update({pgidStart:D.processStartToken(h.pid)});console.log(h.pid);setTimeout(()=>{},60000);`;
   const A = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] }); kids.push(A.pid);
   const hookPid = await new Promise((res) => A.stdout.once('data', (d) => res(parseInt(String(d), 10)))); kids.push(hookPid);
   assert.equal(D.acquireHookLock(dir, 'msg-1'), null, 'live owner daemon => busy: no overlapping run');
@@ -124,8 +124,8 @@ await t('hook lock: a live daemon running the hook blocks a replay; once that da
   assert.equal(D.acquireHookLock(dir, 'msg-1'), null, 'the synchronous acquire never kills or removes an orphan');
   assert.ok(alive(hookPid), 'the synchronous acquire left the orphan alone');
   const g2 = await D.acquireHookLockAsync(dir, 'msg-1', { recover: (owner) => terminateExecution(execFromLockRecord(owner), { ops: makeOps({ startToken: D.processStartToken }), maxAttempts: 2 }) });
-  const l2 = g2.lock; assert.ok(l2, 'dead owner => the orphan is terminated and PROVEN gone, then the lock is taken over');
-  await sleep(300); assert.ok(!alive(hookPid) || readFileSync(`/proc/${hookPid}/stat`, 'utf-8').includes(') Z'), 'the orphan was killed, not left to overlap the replay');
+  const l2 = g2.lock; assert.ok(l2, `dead owner => the orphan is terminated and PROVEN gone, then the lock is taken over: ${JSON.stringify({ ...g2, forget: undefined })}`);
+  await sleep(300); assert.ok(!alive(hookPid) || (existsSync(`/proc/${hookPid}/stat`) && readFileSync(`/proc/${hookPid}/stat`, 'utf-8').includes(') Z')), 'the orphan was killed, not left to overlap the replay');
   const stale = { file: l2.file, token: 'someone-else' }; D.releaseHookLock(stale); assert.ok(existsSync(l2.file), "a non-owner's release must not delete the lock");
   D.releaseHookLock(l2); assert.ok(!existsSync(l2.file));
 });

@@ -131,6 +131,18 @@ await t('UNCERTAIN: a failure after the intent link says so (code 6) and never "
   const again = await send(w, { text: 'x' }); assert.equal(again.ok, true, 'retrying the same call after UNCERTAIN returns the SAME intent (idempotent), never a second one'); assert.equal(listIntents(w.project).length, 1);
 });
 
+// the spy records one JSON line per spawn ({api, cmd, args, shell}). The ONE allowed child: lock-core's cached, read-only boot-id probe, EXACTLY `sysctl -n kern.boottime` via
+// execFileSync without a shell, at most once, and only on darwin (macOS has no /proc). Anything else, on any platform, is an offender; returns the offending lines.
+function spawnVerdict(spy, platform) {
+  const out = []; let probes = 0;
+  for (const l of spy.split('\n').filter((x) => x.startsWith('spawn '))) {
+    let e = null; try { e = JSON.parse(l.slice(6)); } catch {}
+    const ok = e && platform === 'darwin' && e.api === 'execFileSync' && e.cmd === 'sysctl' && e.shell === false && Array.isArray(e.args) && e.args.length === 2 && e.args[0] === '-n' && e.args[1] === 'kern.boottime';
+    if (ok && ++probes === 1) continue;
+    out.push(l);
+  }
+  return out;
+}
 await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server process (runtime spy on fs / net / child_process) serves list + call without touching the identity file, a socket or a child process', async () => {
   const w = await world(); unlinkSync(join(w.project, '.claude/agent/identity.json')); const logf = join(w.base, 'spy.log'); writeFileSync(logf, '');
   const child = spawn(process.execPath, ['--require', join(REPO, 'test/lib/runtime-spy.cjs'), join(REPO, 'lib/a2a-mcp.mjs'), '--project', w.project, '--surface', 'send'],
@@ -141,8 +153,8 @@ await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server
   child.stdin.end(); await new Promise((res) => child.on('close', res));
   const lines = out.trim().split('\n').map((l) => JSON.parse(l)); const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
   assert.deepEqual(byId[2].result.tools.map((x) => x.name), ['a2a_send']); assert.equal(byId[3].result.isError, false, JSON.stringify(byId[3])); assert.equal(byId[4].error.message, 'unknown tool');
-  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private[-_ ]?key/i.test(spy), `no identity or key file was touched:\n${spy}`);
-  assert.ok(!/^net /m.test(spy), 'no socket'); { const sp = spy.split('\n').filter((l) => /^spawn /.test(l)); if (process.platform === 'win32') assert.ok(sp.every((l) => /System32.*powershell\.exe/i.test(l)), `win32: the ONLY child process is the absolute-path PowerShell ACL query:\n${sp.join('\n')}`); else assert.equal(sp.length, 0, `no child process:\n${sp.join('\n')}`); }
+  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private[-_.]?key/i.test(spy), `no identity or key file was touched:\n${spy}`);
+  assert.ok(!/^net /m.test(spy), 'no socket'); const verdict = spawnVerdict(spy, process.platform); assert.deepEqual(verdict, [], `no child process:\n${verdict.join('\n')}`);
 });
 
 await t('isolated enforcement: attachments fence refused WITHIN the cap; perDay exhausted separately from perHour; ambiguous reply_to; caller thread named in the policy differs from the bound thread', async () => {
@@ -202,6 +214,15 @@ await t('route: the expected route succeeds, a WRONG / malformed / replayed rout
   for (const bad of ['ee'.repeat(8), route.split('').reverse().join(''), `${route}0`]) { const r = await send(w, { route: bad, text: 'x' }, `tw${seq++}`); assert.equal(r.ok, false); assert.ok(r.error === 'no such route for this session' || /opaque route/.test(r.error), r.error); }
   assert.equal((await send(w, { route: 5, text: 'x' }, 'tw-n')).code, 2); assert.equal(listIntents(w.project).length, 0);
   assert.equal((await send(w, { route, text: 'by route' }, 'tw-1')).ok, true); assert.equal((await send(w, { text: 'route omitted' }, 'tw-2')).ok, true); assert.equal(listIntents(w.project).length, 2);
+});
+
+await t('spawn allow-list (mutants): only ONE `sysctl -n kern.boottime` execFileSync on darwin passes; other args, a shell, a second call, another command or any platform but darwin is an offender', () => {
+  const sp = (o) => `spawn ${JSON.stringify({ api: 'execFileSync', cmd: 'sysctl', args: ['-n', 'kern.boottime'], shell: false, ...o })}`;
+  assert.deepEqual(spawnVerdict(sp({}), 'darwin'), []);
+  for (const [name, lines, plat] of [['linux', sp({}), 'linux'], ['win32', sp({}), 'win32'], ['other args', sp({ args: ['-n', 'hw.model'] }), 'darwin'], ['extra arg', sp({ args: ['-n', 'kern.boottime', '-x'] }), 'darwin'],
+    ['shell', sp({ shell: true }), 'darwin'], ['other api', sp({ api: 'spawnSync' }), 'darwin'], ['other command', sp({ cmd: 'ps' }), 'darwin'], ['twice', `${sp({})}\n${sp({})}`, 'darwin'],
+    ['legacy unstructured line', 'spawn execFileSync sysctl', 'darwin'], ['bad json', 'spawn {', 'darwin']]) assert.equal(spawnVerdict(lines, plat).length >= 1, true, name);
+  assert.equal(spawnVerdict(`${sp({})}\n${sp({})}`, 'darwin').length, 1);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

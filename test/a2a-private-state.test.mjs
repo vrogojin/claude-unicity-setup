@@ -6,14 +6,14 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { makePrivateWin } from './lib/win-private-dir.mjs';
-import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS } from '../lib/a2a-private-state.mjs';
+import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS, targetsEnv } from '../lib/a2a-private-state.mjs';
 import { proactiveAclReport, proactiveAclFinding, proactiveRuntimeProblem } from '../lib/a2a-proactive-acl.mjs';
 import { readPolicyFile, policyFileOf } from '../lib/a2a-proactive.mjs';
 import { proactiveDirOf } from '../lib/a2a-proactive-store.mjs';
 import { runCli } from '../lib/a2a-proactive-cli.mjs';
 
 let failed = 0;
-async function t(name, fn) { try { await fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n    ${String(e.stack || e).split('\n').slice(0, 5).join('\n    ')}`); } }
+async function t(name, fn) { try { const r = await fn(); console.log(typeof r === "string" && r.startsWith("SKIP") ? `  SKIP ${name} (${r})` : `  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n    ${String(e.stack || e).split('\n').slice(0, 5).join('\n    ')}`); } }
 
 const ME = 'S-1-5-21-1-2-3-1001'; const OTHER = 'S-1-5-21-1-2-3-1002'; const SY = 'S-1-5-18'; const BA = 'S-1-5-32-544'; const WORLD = 'S-1-1-0';
 const FULL = 0x1f01ff; const READ = 0x1200a9; const MODIFY = 0x1301bf;
@@ -72,6 +72,20 @@ await t('the OS tools are started by ABSOLUTE System32 path with that cwd, never
   const p = { platform: 'win32' }; assert.deepEqual(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P)]])) }), []);
   assert.equal(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P, OTHER)]])) }).length, 1, 'a replaced / loosened file is seen on the very next call');
 });
+await t('every write-class right is refused ONE BIT AT A TIME for a foreign principal (incl. WRITE_DAC 0x40000 and WRITE_OWNER); read-class rights are not', () => {
+  for (const [bit, name] of [[0x2, 'write data'], [0x4, 'append'], [0x10, 'write EA'], [0x40, 'delete child'], [0x100, 'write attributes'], [0x10000, 'DELETE'], [0x40000, 'WRITE_DAC'], [0x80000, 'WRITE_OWNER'], [0x40000000, 'generic write'], [0x10000000, 'generic all']]) {
+    assert.equal(probe(scanOut([[item(P, ME, [ace(ME), ace(OTHER, bit)])]])).length, 1, `${name} (0x${bit.toString(16)}) must be refused`);
+  }
+  for (const [bit, name] of [[0x1, 'read data'], [0x8, 'read EA'], [0x20, 'execute'], [0x80, 'read attributes'], [0x20000, 'READ_CONTROL'], [0x100000, 'SYNCHRONIZE'], [0x80000000, 'generic read'], [0x20000000, 'generic execute']]) {
+    assert.deepEqual(probe(scanOut([[item(P, ME, [ace(ME), ace(OTHER, bit)])]])), [], `${name} (0x${bit.toString(16)}) is read-class`);
+  }
+});
+await t('targetsEnv: one "R|F<TAB>path" line per target, NO trailing newline; a path with a tab, CR or LF is refused before any process starts', () => {
+  assert.equal(targetsEnv([{ path: 'C:\\a' }, { path: 'C:\\b', recurse: true }]), 'F\tC:\\a\nR\tC:\\b');
+  let called = 0; for (const bad of ['C:\\a\nb', 'C:\\a\rb', 'C:\\a\tb', 'C:\\a\n']) {
+    assert.match(privateStateProblem(bad, { platform: 'win32', run: () => { called++; return { status: 0, stdout: '', stderr: '' }; } })[0], /control character/, JSON.stringify(bad)); }
+  assert.equal(called, 0, 'the OS tool is never started for such a path');
+});
 await t('POSIX rules go through the same function: group/other write or another owner is refused; a missing path is "unreadable"', () => {
   const st = (mode, uid) => ({ mode, uid });
   assert.deepEqual(privateStateProblem('/x', { platform: 'linux', stat: st(0o100600, 1000), uid: 1000 }), []);
@@ -111,7 +125,7 @@ await t('proactive gate (win32, injected): report names the paths (incl. a child
   assert.equal(proactiveRuntimeProblem(project, { platform: 'linux' }), null, 'POSIX: readPolicyFile already covers the policy file');
 });
 await t('doctor-acl: exit 0 when private, EXACTLY 4 (with the verdict) when not; allow is refused with 4 too', () => {
-  if (process.platform === 'win32') return;   // the real-OS ACL query is the operator's Windows run: the injected cases above cover the logic
+  if (process.platform === 'win32') return 'SKIP: the real-OS ACL query is the Windows job; the injected cases above cover the logic';
   const r = runCli(['doctor-acl', '--project', project]); assert.equal(r.code, 0); assert.match(r.out.join('\n'), /private state: ok/);
   chmodSync(pol, 0o666); try {
     const d = runCli(['doctor-acl', '--project', project]); assert.equal(d.code, 4); assert.match(d.err, /NOT private/);
@@ -119,10 +133,13 @@ await t('doctor-acl: exit 0 when private, EXACTLY 4 (with the verdict) when not;
 });
 
 await t('REAL OS (native Windows only): a directory made private with the documented icacls command is ACCEPTED by the real PowerShell gate, children included; one that grants another SID Modify is refused', () => {
-  if (process.platform !== 'win32') return;   // the real query needs Windows; everything above is the injected logic
+  if (process.platform !== 'win32') return 'SKIP: the real query needs Windows (the windows CI job runs it)';
   const d = mkdtempSync(join(tmpdir(), 'a2a-real-acl-')); try {
     makePrivateWin(d); writeFileSync(join(d, 'child.json'), '{}'); mkdirSync(join(d, 'sub')); writeFileSync(join(d, 'sub', 'x'), '1');
     assert.deepEqual(privateStateProblems([{ path: d, recurse: true }, { path: join(d, 'child.json') }]), [], 'the real gate accepts the operator-style private dir and its children');
+    execFileSync(systemTools().icacls, [join(d, 'sub', 'x'), '/grant', '*S-1-5-32-545:M'], { stdio: 'pipe' });   // loosen ONLY a grandchild: proves the -Recurse walk reaches it
+    const deep = privateStateProblems([{ path: d, recurse: true }]); assert.equal(deep.length, 1); assert.match(deep[0].problems.join(), /sub\\x: .*S-1-5-32-545 holds write\/modify/, 'a loosened grandchild is seen');
+    assert.deepEqual(privateStateProblems([{ path: d, recurse: false }]), [], 'without recurse only the directory itself is checked');
     execFileSync(systemTools().icacls, [d, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { stdio: 'pipe' });   // BUILTIN\Users: Modify, a test-only loosening of OUR temp dir
     const bad = privateStateProblems([{ path: d, recurse: true }]); assert.equal(bad.length, 1); assert.match(bad[0].problems.join(), /S-1-5-32-545 holds write\/modify/);
   } finally { rmSync(d, { recursive: true, force: true }); }

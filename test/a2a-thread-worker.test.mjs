@@ -889,7 +889,7 @@ await t('R12-3. 30 queued records against a hanging guard do not freeze the even
     const t0 = Date.now(); let ok = false;
     while (Date.now() - t0 < 4000) { await w.drain(); if (P.ib.get(id).stages.finished) { ok = true; break; } await sleep(60); }
     assert.ok(ok, 'the second peer\'s message was woken and finished while the guard hung');
-    assert.ok(max < 500, `event loop stalled ${max} ms`);
+    assert.ok(max < 2000, `event loop stalled ${max} ms`);   // a blocking guard call stalls for the 9 s sleep; 500 ms flaked on a loaded 2-core runner (stalls of 600-700 ms)
   } finally { clearInterval(iv); w.stop(); if (pumpP) await pumpP.catch(() => {}); }
 });
 

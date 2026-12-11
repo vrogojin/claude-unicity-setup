@@ -17,7 +17,9 @@
 //   srv.setBusy(id) / srv.finishTurn(id) human turn; srv.approval(id) server request to every client; srv.dropAll(); srv.stop()
 import net from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { rmSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const ALLOWED = new Set(['initialize', 'thread/loaded/list', 'thread/read', 'thread/queue/add', 'thread/queue/list', 'thread/queue/delete']);
@@ -26,6 +28,14 @@ function frame(text) {
   const p = Buffer.from(text); const n = p.length;
   const h = n < 126 ? Buffer.from([0x81, n]) : n < 65536 ? Buffer.from([0x81, 126, n >> 8, n & 255]) : (() => { const b = Buffer.alloc(10); b[0] = 0x81; b[1] = 127; b.writeBigUInt64BE(BigInt(n), 2); return b; })();
   return Buffer.concat([h, p]);
+}
+
+// A directory for unix-socket paths, removed at exit. A socket path must fit sun_path (104 bytes on macOS, 108 on Linux): the runner's per-suite TMPDIR
+// (/var/folders/xx/yyyy/T/run-suites-X/<suite>.0/tmp/...) exceeds it on macOS and the kernel-side truncation makes distinct sockets collide (EADDRINUSE).
+export function shortSocketDir(prefix = 'a2as-') {
+  const d = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', prefix));
+  process.on('exit', () => { try { rmSync(d, { recursive: true, force: true }); } catch {} });
+  return d;
 }
 
 export async function startFakeAppServer({ socket, version = '0.163.0', threads = {}, onTurnStart = null, startDelayMs = 5, loadedPageSize = 0 } = {}) {
