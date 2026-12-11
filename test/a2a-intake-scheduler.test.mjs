@@ -10,9 +10,13 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, ex
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { bindingFileOf } from '../lib/a2a-binding.mjs';
 import { fileURLToPath } from 'node:url';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
+import { newExecTag as newTag } from '../lib/a2a-hook-exec.mjs';
+import { procStartToken as procTok } from '../lib/a2a-platform.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-intake-sched-'));
@@ -67,7 +71,12 @@ function mkProject({ slow = null, env = {}, wake = true, live = true } = {}) {
   P.stop = async () => { const d = P.d; if (!d) return; try { process.kill(d.pid, 'SIGTERM'); } catch {} await until(() => d.exitCode !== null || d.signalCode !== null, 20000, 'daemon exit'); };
   P.heartbeat = () => JSON.parse(readFileSync(join(stateDir, 'daemon-heartbeat.json'), 'utf-8'));
   P.log = () => (existsSync(P.logFile) ? readFileSync(P.logFile, 'utf-8') : '');
-  P.intake = () => P.log().split('\n').filter((l) => /\sintake id=/.test(l)).map((l) => { const o = {}; for (const m of l.matchAll(/(\w+)=(\S+)/g)) o[m[1]] = m[2]; return o; });
+  P.intake = () => P.log().split('\n').filter((l) => /\sintake id=/.test(l)).map((l) => { const o = { t: Date.parse(/^\[([^\]]+)\]/.exec(l)?.[1]) }; for (const m of l.matchAll(/(\w+)=(\S+)/g)) o[m[1]] = m[2]; return o; });
+  P.lockDir = () => P.ib.dirs.locks;
+  P.lockOf = (id) => join(P.lockDir(), `hook-${createHash('sha1').update(id).digest('hex').slice(0, 24)}.hooklock`);
+  P.locks = () => readdirSync(P.lockDir()).filter((f) => f.endsWith('.hooklock'));
+  P.putRecord = (m) => P.ib.put(m, { route: 'live', to: SELF });
+  P.mkLock = (id, rec) => { const f = join(P.lockDir(), `hook-${createHash('sha1').update(id).digest('hex').slice(0, 24)}.hooklock`); writeFileSync(f, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, execTag: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, phase: 'running', ...rec })); return f; };
   P.invokes = () => { try { return readFileSync(penv.FAKE_LOG, 'utf-8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.ev === 'init').length; } catch { return 0; } };
   return P;
 }
@@ -142,17 +151,26 @@ await t('termination: a hung hook is killed as a group, its lock stays until tha
   const once = join(TMP, 'hang-once'); writeFileSync(once, '1'); const pidFile = join(TMP, 'hang.pid');
   const P = mkProject({ slow: { pre: 0, post: 0 }, live: false, env: { A2A_HOOK_TIMEOUT_MS: '2500', A2A_TEST_HANG_ONCE: once, A2A_TEST_HANG_PIDFILE: pidFile } });
   P.start(); await sleep(1500);
-  writeFileSync(P.poll, JSON.stringify({ messages: [dm(21, STRANGER, 'hi')], complete: true }));
+  writeFileSync(P.poll, JSON.stringify({ messages: [dm(21, STRANGER, 'hi'), dm(22, STRANGER, 'second')], complete: true }));
   await until(() => existsSync(pidFile), 15000, 'hung hook started'); const gpid = Number(readFileSync(pidFile, 'utf-8'));
   assert.ok(pidAlive(gpid), 'the hook left a running grandchild');
   const locks = () => readdirSync(join(inboxRootFor(P.project), 'locks')).filter((f) => f.endsWith('.hooklock'));
   assert.equal(locks().length, 1, 'the per-record lock exists while the hook runs');
+  const lockRec = JSON.parse(readFileSync(join(P.lockDir(), locks()[0]), 'utf-8'));
+  assert.match(lockRec.execTag, /^[0-9a-f]{16}$/, 'the execution tag is in the lock written before the spawn'); assert.equal(lockRec.phase, 'running');
+  await until(() => { try { return JSON.parse(readFileSync(join(P.lockDir(), locks()[0]), 'utf-8')).pgidStart; } catch { return null; } }, 3000, 'creation identity recorded');
+  assert.ok(spawnSync('ps', ['-A', '-o', 'args='], { encoding: 'utf-8' }).stdout.includes(`--a2a-exec=${lockRec.execTag}`), 'the running hook carries the same tag on its command line');
   await until(() => /hook failed for .*hook_timeout/.test(P.log()), 20000, 'timeout handled');
   assert.ok(!pidAlive(gpid), 'the grandchild is dead when the lock was released (group kill proven)');
-  assert.equal(locks().length, 0, 'the lock is gone once termination is proven');
+  assert.ok(!existsSync(P.lockOf(hex(21))), 'the lock of A is gone once termination is proven');
   await until(() => P.ib.get(hex(21))?.state === 'review', 30000, 're-run classified the record');
   assert.equal(P.ib.get(hex(21)).attempts.hook, 2, 'exactly one re-run after the proven termination');
   assert.match(P.log(), /hook_rc=hook_timeout/);
+  // the freeze (daemon wiring): record B was admitted while A's hook hung; its hook must NOT start before A's termination was proven
+  await until(() => P.ib.get(hex(22))?.state === 'review', 30000, 'B classified');
+  const lines = P.intake(); const aReleased = lines.find((o) => o.id === hex(21).slice(0, 10) && o.term === 'released' && o.hook_rc === 'hook_timeout'); const bRun = lines.find((o) => o.id === hex(22).slice(0, 10));
+  assert.ok(aReleased && bRun, 'both lines'); assert.ok(Number(bRun.hook_spawn_ms) >= aReleased.t - 5, `B started ${aReleased.t - Number(bRun.hook_spawn_ms)} ms BEFORE A was proven gone`);
+  assert.ok(lines.some((o) => o.id === hex(21).slice(0, 10) && o.term === 'terminating'), 'the timeout leaves its own line at once');
   await P.stop();
 });
 
@@ -166,6 +184,71 @@ await t('overflow: a full queue drops from memory only; every record is classifi
   assert.ok(ms.every((m) => P.ib.get(m.id).attempts.hook === 1), 'each record ran exactly once');
   await P.stop();
 });
+
+
+await t('release poke: when the timed-out record FAILS for good (attempt budget 1) nothing unblocks it, yet the queued record resumes the moment the termination is proven', async () => {
+  const once = join(TMP, 'hang-once-2'); writeFileSync(once, '1'); const pidFile = join(TMP, 'hang2.pid');
+  const P = mkProject({ slow: { pre: 0, post: 0 }, live: false, env: { A2A_HOOK_TIMEOUT_MS: '1500', A2A_MAX_HOOK_ATTEMPTS: '1', A2A_TEST_HANG_ONCE: once, A2A_TEST_HANG_PIDFILE: pidFile } });
+  P.start(); await sleep(1500);
+  writeFileSync(P.poll, JSON.stringify({ messages: [dm(61, STRANGER, 'A'), dm(62, STRANGER, 'B')], complete: true }));
+  await until(() => P.ib.get(hex(62))?.state === 'review', 30000, 'B classified'); assert.equal(P.ib.get(hex(61)).state, 'failed', 'A hit its attempt budget');
+  await P.stop();
+});
+
+await t('startup barrier + bounded freeze + orphan release: an outstanding lock freezes ALL hooks until recovered or the bound lifts it; its record is then released and classified', async () => {
+  const P = mkProject({ live: false, wake: false, env: { A2A_HOOK_TIMEOUT_MS: '1500', A2A_HELD_REPROBE_MS: '300' } });
+  const A = dm(41, STRANGER, 'record A'); const C = dm(42, STRANGER, 'record C');
+  P.putRecord(A); P.putRecord(C);
+  const grp = spawn('bash', ['-c', 'sleep 300 & wait'], { stdio: 'ignore', detached: true }); kids.push(grp.pid);   // an untagged survivor of a dead daemon's run
+  const lockFile = P.mkLock(A.id, { pgid: grp.pid });
+  const t0 = Date.now(); P.start();
+  await until(() => P.ib.get(C.id)?.state === 'review', 40000, 'C classified after the freeze');
+  const c = await until(() => P.intake().find((o) => o.id === C.id.slice(0, 10)), 5000, 'C intake line');
+  assert.ok(Number(c.hook_spawn_ms) - t0 >= 3000, `C's hook started ${Number(c.hook_spawn_ms) - t0} ms after the start: the outstanding lock must freeze every hook (bound: 3 x 1.5 s)`);
+  assert.ok(Number(c.hook_spawn_ms) - t0 < 25000, 'and the freeze is bounded');
+  assert.match(JSON.stringify(P.heartbeat().degraded), /hook_freeze_lifted/, 'the lifted freeze is a distinct degraded flag');
+  assert.ok(existsSync(lockFile), 'the unproven lock stays'); assert.equal(P.ib.get(A.id).state, 'received', 'A is blocked, never re-run');
+  assert.equal(P.ib.get(A.id).attempts.hook, 0);
+  process.kill(-grp.pid, 'SIGKILL');   // the operator resolves it: the daemon notices on its next probe
+  await until(() => P.ib.get(A.id)?.state === 'review', 40000, 'A released and classified');
+  await until(() => !existsSync(lockFile), 10000, 'the lock is gone once proven'); assert.equal(P.ib.get(A.id).attempts.hook, 1);
+  assert.ok(!/hook_termination_unproven|hook_freeze_lifted/.test(JSON.stringify(P.heartbeat().degraded)), 'flags cleared');
+  await P.stop();
+});
+
+await t('startup barrier: an outstanding lock of a dead daemon whose group is killable is recovered BEFORE any new hook starts, whatever its record\'s stage', async () => {
+  const P = mkProject({ live: false, wake: false });
+  const A = dm(43, STRANGER, 'A'); const C = dm(44, STRANGER, 'C'); P.putRecord(A); P.putRecord(C);
+  P.ib.stage(A.id, 'classified');   // staged by a classifier that may still be alive (its stamp not applied): NOT received, so no replay would touch its lock
+  const tag = newTag(); const pidf = join(TMP, 'barrier.pid');
+  const live = spawn('bash', ['-c', `sleep 300 & echo $! > ${pidf}; wait`, 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(live.pid);
+  await until(() => existsSync(pidf) && readFileSync(pidf, 'utf-8').trim(), 5000, 'child'); const child = Number(readFileSync(pidf, 'utf-8').trim());
+  const lockFile = P.mkLock(A.id, { pgid: live.pid, execTag: tag, pgidStart: procTok(live.pid) });
+  P.start();
+  await until(() => P.ib.get(C.id)?.state === 'review', 40000, 'C classified');
+  assert.ok(!pidAlive(child) && !pidAlive(live.pid), 'the old run (and its untagged child) was killed before any new hook');
+  assert.ok(!existsSync(lockFile), 'its lock was removed after the proof');
+  const c = await until(() => P.intake().find((o) => o.id === C.id.slice(0, 10)), 5000, 'C intake line'); assert.ok(Number(c.hook_spawn_ms) > 0);
+  await P.stop();
+});
+
+for (const gate of ['state', 'binding']) {
+  await t(`spawn-time gate (${gate}): flipped DURING a slow orphan recovery, no hook is spawned for the record`, async () => {
+    const P = mkProject({ live: true, wake: false });
+    P.start(); await until(() => /Starting live relay watcher/.test(P.log()), 15000, 'daemon up'); await sleep(300);
+    const A = dm(gate === 'state' ? 51 : 52, STRANGER, 'gate test');
+    const sl = spawn('bash', ['-c', 'sleep 1.2; true'], { stdio: 'ignore', detached: true }); kids.push(sl.pid);   // an untagged group that ends by itself: the recovery waits for it (about 2 s)
+    const lockFile = P.mkLock(A.id, { pgid: sl.pid });
+    feed(P, A);
+    await until(() => P.ib.get(A.id), 5000, 'A spooled'); await sleep(500);   // the recovery is under way
+    if (gate === 'state') P.ib.stage(A.id, 'classified'); else writeFileSync(bindingFileOf(P.project), '{ not a binding');
+    await until(() => !existsSync(lockFile), 20000, 'recovery finished (the group ended: proven gone)'); await sleep(800);
+    assert.equal(P.ib.get(A.id).attempts.hook, 0, 'no hook was spawned'); assert.ok(!P.intake().some((o) => o.id === A.id.slice(0, 10)), 'no intake line');
+    assert.equal(P.locks().length, 0, 'the lock was released again');
+    if (gate === 'binding') assert.match(P.log(), /HOLD: binding_corrupt/);
+    await P.stop();
+  });
+}
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);

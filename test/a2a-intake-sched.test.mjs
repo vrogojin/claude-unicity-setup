@@ -98,6 +98,21 @@ await t('a retried entry ages from its re-queue, not from its first offer', asyn
   s.offer(id(1), { cls: 'L' }); await s.idle(); clock.t += 4000; s.offer(id(2), { cls: 'H' }); clock.t += 1000; s.offer(id(3), { cls: 'L' });
   assert.ok(s.entries.get(id(1)).enqueuedAt >= 5000, 'enqueuedAt moved to the re-queue time');
 });
+await t('an UNBLOCKED entry (after a termination) ages from the unblock, not from its first offer', async () => {
+  const clock = { t: 0 }; const order = []; let gate; const gated = new Promise((r) => { gate = r; });
+  const s = new IntakeScheduler({ now: () => clock.t, ageMs: 1000, run: async (e) => { order.push(e.id); if (e.id === id(1) && order.length === 1) return { status: 'blocked' }; if (e.id === id(3)) await gated; return { status: 'done' }; } });
+  s.offer(id(1), { cls: 'L' }); await s.idle();                      // L1 runs and is blocked since t=0
+  s.offer(id(3), { cls: 'H' });                                      // a long H run occupies the slot
+  clock.t = 50000; s.unblock(id(1)); s.offer(id(2), { cls: 'H' });    // L1 comes back (50 s after its first offer), H2 queues
+  assert.equal(s.entries.get(id(1)).enqueuedAt, 50000, 'enqueuedAt = the unblock time');
+  gate(); await s.idle(); await sleep(5); await s.idle(); assert.deepEqual(order, [id(1), id(3), id(2), id(1)], 'H2 is not jumped by a long-blocked L record');
+});
+await t('IntakeLog: a timed-out run\'s duration (the termination close) enters the hook statistics once', () => {
+  const l = new IntakeLog(); const i = 'cd'.repeat(32); l.start(i, { rx: 1, spool: 2, cls: 'H' }); l.set(i, { queued: 3, spawn: 100 });
+  l.line(i, { term: 'terminating', rc: 'hook_timeout', timeoutMs: 500 }); assert.equal(l.win.hook.length, 0, 'no close yet');
+  l.set(i, { close: 700 }); l.line(i, { term: 'released', rc: 'hook_timeout', count: false }); l.line(i, { term: 'released', rc: 'hook_timeout', count: false });
+  assert.deepEqual(l.win.hook, [600]); assert.equal(l.counts.timeouts, 1, 'counted once');
+});
 await t('the default aging limit is 2x the median hook duration, between 30 s and 300 s', () => {
   const { s } = mk(); assert.equal(s.agingMs(), 30000); for (let i = 0; i < 9; i++) s.noteDuration(40000); assert.equal(s.agingMs(), 80000); for (let i = 0; i < 20; i++) s.noteDuration(400000); assert.equal(s.agingMs(), 300000);
 });

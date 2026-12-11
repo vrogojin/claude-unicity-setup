@@ -11,7 +11,7 @@ import { processStateAsync, killVerifiedAsync, processCreationTicksAsync, findTa
 import { makeOps, terminateExecution, watchHeld, execFromLockRecord } from '../lib/a2a-hook-term.mjs';
 import { HookRunner } from '../lib/a2a-hook-run.mjs';
 import { IntakeScheduler } from '../lib/a2a-intake-sched.mjs';
-import { runHook, drainHooks, hookTimeoutMs, parseTimingLine } from '../lib/a2a-hook-exec.mjs';
+import { runHook, drainHooks, hookTimeoutMs, parseTimingLine, newExecTag } from '../lib/a2a-hook-exec.mjs';
 import { acquireHookLock, acquireHookLockAsync, hookLockState, releaseHookLock } from '../lib/sphere-daemon.mjs';
 
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-hook-term-'));
@@ -60,7 +60,7 @@ function winSim(list) {
   return sim;
 }
 const winOps = (sim) => makeOps({ platform: 'win32', run: sim.run });
-const TAG = '0123456789abcdef';
+const TAG = newExecTag();   // random per run: tags select processes to KILL, so concurrent runs of this suite (CI shards, a developer next to an agent) must never share one
 const execOf = (p, extra = {}) => ({ pid: p.pid, pgid: p.pid, pidStart: `win:${p.ticks}`, execTag: TAG, startedAtMs: p.startMs, childOpen: () => false, ...extra });
 
 console.log('==============================================================');
@@ -84,11 +84,12 @@ await t('a query that fails is UNKNOWN: held, never gone', async () => {
   assert.equal(r.state, 'held');
 });
 await t('an UNREADABLE creation identity is unknown: nothing is killed, nothing is released (not "gone")', async () => {
-  const sim = winSim([{ pid: 100, cmd: `bash on-dm.sh --a2a-exec=${TAG}` }]);
+  const sim = winSim([{ pid: 100, cmd: 'bash on-dm.sh' }]);   // no tag: only the identity path can reach it
   const real = sim.run; sim.run = async (c, a, e) => (a[a.length - 1].includes('QUERYOK:TICKS') ? { status: 2, stdout: '' } : real(c, a, e)); const ops = winOps(sim);
   assert.equal(await ops.identity(execOf(sim.procs.get(100))), 'unknown');
   const r = await terminateExecution(execOf(sim.procs.get(100)), { ops, ...FAST });
   assert.deepEqual([r.state, r.reason], ['held', 'identity_unknown']); assert.deepEqual(sim.killLog, []); assert.equal(sim.procs.get(100).alive, true);
+  assert.ok(r.attempts > 1, 'a transient identity failure gets the attempt budget before it holds'); assert.equal(r.tagged, 0, 'nothing tag-bearing remains: the caller may bound its freeze');
   assert.equal(await makeOps({ platform: 'win32', run: async () => ({ status: 0, stdout: 'QUERYOK:NONE\n' }) }).identity(execOf(sim.procs.get(100))), 'gone', 'an explicit "no such process" is a different answer');
 });
 await t('a process that cannot be killed ends in held after the attempts (never gone)', async () => {
@@ -105,7 +106,7 @@ await t('identity mismatch (a reused pid): the pid is NOT killed; a tag-bearing 
   assert.equal(r.state, 'gone', 'the stranger is not part of the run: its root start time is outside the tolerance');
 });
 await t('check-to-kill race: the pid is reused AFTER the identity query; the kill script sees other ticks and touches nothing', async () => {
-  const sim = winSim([{ pid: 100, cmd: `bash on-dm.sh --a2a-exec=${TAG}` }]); const p = sim.procs.get(100);
+  const sim = winSim([{ pid: 100, cmd: 'bash on-dm.sh' }]); const p = sim.procs.get(100);
   sim.afterTicksQuery = () => { p.ticks = '999999999999999999'; p.cmd = 'notepad.exe'; };   // the process died and a stranger took the pid right after the check
   const exec = execOf(p, { startedAtMs: 1e12 - 60000 });
   await terminateExecution(exec, { ops: winOps(sim), ...FAST, maxAttempts: 1 });
@@ -142,11 +143,56 @@ await t('async parsers: ticks (found / none / unknown), kill outcomes, find-tagg
   assert.equal(await killVerifiedAsync(5, 'abc', { run: ok('QUERYOK:KILLED:1') }), 'unknown', 'a malformed identity is never sent'); assert.equal(await killVerifiedAsync(1, '638000000000000000', { run: ok('QUERYOK:KILLED:1') }), 'unknown');
   assert.deepEqual(await findTaggedAsync(TAG, { platform: 'win32', run: ok('QUERYOK:PIDS:12@638000000000000001,34@638000000000000002\n') }), [{ pid: 12, id: 'win:638000000000000001' }, { pid: 34, id: 'win:638000000000000002' }]);
   assert.deepEqual(await findTaggedAsync(TAG, { platform: 'win32', run: ok('QUERYOK:PIDS:\n') }), []);
-  assert.equal(await findTaggedAsync(TAG, { platform: 'win32', run: ok('QUERYOK:PIDS:12\n') }), null, 'a pid without its identity is not accepted');
+  assert.equal(await findTaggedAsync(TAG, { platform: 'win32', run: ok('QUERYOK:PIDS:12\n') }), null, 'a pid without its identity marker is not accepted');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'win32', run: ok('QUERYOK:PIDS:12@?,34@638000000000000002\n') }), [{ pid: 12, id: null }, { pid: 34, id: 'win:638000000000000002' }], 'an unreadable identity is kept (alive, UNKNOWN), never dropped');
+  assert.equal(await processCreationTicksAsync(5, { run: ok('QUERYOK:DENIED\n') }), 'denied');
   assert.equal(await findTaggedAsync(TAG, { platform: 'win32', run: async () => ({ status: 2, stdout: '' }) }), null);
   assert.equal(await findTaggedAsync('short', { platform: 'linux', run: ok('') }), null, 'a malformed tag is never searched for');
-  const psRun = async (cmd, args) => (args[0] === '-A' ? { status: 0, stdout: `  99999991 99999990 bash x --a2a-exec=${TAG}\n  99999992 99999992 sleep 5\n` } : { status: 0, stdout: 'Thu Dec 11 11:35:41 2026 99999990\n' });
-  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', run: psRun }), [{ pid: 99999991, pgid: 99999990, id: 'ps:Thu Dec 11 11:35:41 2026' }], 'pid, process group and creation identity');
+  const psRun = (cmdline = `bash x --a2a-exec=${TAG}`, starts = ['Thu Dec 11 11:35:41 2026']) => { let n = 0; return async (cmd, args) => (args[0] === '-A' ? { status: 0, stdout: `  99999991 99999990 bash x --a2a-exec=${TAG}\n  99999992 99999992 sleep 5\n` } : args[1] === 'args=' ? { status: 0, stdout: `${cmdline}\n` } : { status: 0, stdout: `${starts[Math.min(n++, starts.length - 1)]} 99999990\n` }); };
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', run: psRun() }), [{ pid: 99999991, pgid: 99999990, id: 'ps:Thu Dec 11 11:35:41 2026' }], 'pid, process group and creation identity');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', run: psRun(undefined, ['Thu Dec 11 11:35:41 2026', 'Thu Dec 11 11:40:00 2026']) }), [], 'the pid was REPLACED between the listing and the identity read: the observed tagged process is gone, the replacement is not bound to the tag');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', run: psRun('sleep 5') }), [], 'the process now reads another command line: it does not carry the tag');
+});
+await t('POSIX discovery: an alive-but-unreadable process is kept (id null), a vanished one is omitted, a REPLACED pid is not bound to the tag', async () => {
+  const list = async () => ({ status: 0, stdout: `  ${process.ppid} ${process.ppid} bash x --a2a-exec=${TAG}\n` });   // a live, signalable pid
+  const mk = (ids, cmd) => { let n = 0; return { run: list, identityOf: async () => ids[Math.min(n++, ids.length - 1)], cmdlineOf: async () => cmd }; };
+  const A = { token: 'lx:1', pgid: 7 };
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', ...mk([null]) }), [{ pid: process.ppid, pgid: process.ppid, id: null }], 'unreadable identity of a live process: UNKNOWN-alive, never absent');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', ...mk([A, A], null) }), [{ pid: process.ppid, pgid: process.ppid, id: null }], 'unreadable command line: the same');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', ...mk([A, { token: 'lx:2', pgid: 7 }], `bash x --a2a-exec=${TAG}`) }), [], 'token changed between the reads: the observed process is gone');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', ...mk([A, A], 'sleep 9') }), [], 'the observed command line does not carry the tag');
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', ...mk([A, A], `bash x --a2a-exec=${TAG}`) }), [{ pid: process.ppid, pgid: 7, id: 'lx:1' }], 'bound: stable token and the tag on the observed command line');
+  const gone = async () => ({ status: 0, stdout: `  99999991 99999991 bash x --a2a-exec=${TAG}\n` });
+  assert.deepEqual(await findTaggedAsync(TAG, { platform: 'linux', run: gone, identityOf: async () => null, cmdlineOf: async () => null }), [], 'proven disappearance (no such pid) may be omitted');
+});
+await t('the find script binds the identity to the process observed carrying the tag (handle first, CIM row must match the held process)', () => {
+  assert.ok(PS_FIND_SCRIPT.includes('[void]$g.Handle') && /Abs\(\$p\.CreationDate\.ToUniversalTime\(\)\.Ticks - \$t\) -le 10000/.test(PS_FIND_SCRIPT), 'the CIM creation time must equal the held process start time');
+  assert.ok(PS_FIND_SCRIPT.includes("'@?'") || PS_FIND_SCRIPT.includes("+ '@?'"), 'an unreadable identity is emitted, not swallowed');
+});
+await t('Windows reused root pid WITH children: the stranger and its children are not ours; only the tag proves (no endless hold)', async () => {
+  const sim = winSim([{ pid: 100, cmd: 'devenv.exe', ticks: 111111111111111111, startMs: 1e12 + 5000 }, { pid: 101, ppid: 100, cmd: 'conhost.exe', startMs: 1e12 + 6000 }]);
+  const exec = execOf(sim.procs.get(100), { pidStart: 'win:999999999999999999', startedAtMs: 1e12 });   // recorded identity differs: the pid was reused
+  const r = await terminateExecution(exec, { ops: winOps(sim), ...FAST });
+  assert.equal(r.state, 'gone'); assert.deepEqual(sim.killLog, []); assert.equal(sim.procs.get(101).alive, true);
+});
+await t('Windows reused pid that cannot be opened (access denied): a stranger, not "unknown"; unreadable by failure stays unknown', async () => {
+  const sim = winSim([{ pid: 100, cmd: 'svchost.exe', ticks: 111111111111111111, startMs: 1e12 + 5000 }, { pid: 101, ppid: 100, cmd: 'x.exe', startMs: 1e12 + 6000 }]);
+  const real = sim.run; sim.run = async (c, a, e) => (a[a.length - 1].includes('QUERYOK:TICKS') ? { status: 0, stdout: 'QUERYOK:DENIED\n' } : real(c, a, e));
+  const exec = execOf(sim.procs.get(100), { startedAtMs: 1e12 });
+  assert.equal(await winOps(sim).identity(exec), 'different');
+  assert.equal((await terminateExecution(exec, { ops: winOps(sim), ...FAST })).state, 'gone');
+});
+await t('verified tag-bearing processes are recovered EVEN WHEN the root identity cannot be established (tag first)', async () => {
+  const sim = winSim([{ pid: 100, cmd: 'bash on-dm.sh' }, { pid: 101, ppid: 100, cmd: `bash classify-inbound.sh --a2a-exec=${TAG}` }]);
+  const real = sim.run; sim.run = async (c, a, e) => (a[a.length - 1].includes('QUERYOK:TICKS') && /-Id 100 /.test(a[a.length - 1]) ? { status: 2, stdout: '' } : real(c, a, e));
+  const r = await terminateExecution(execOf(sim.procs.get(100)), { ops: winOps(sim), ...FAST });
+  assert.ok(sim.killLog.includes(101), 'the tagged classifier was killed although the root identity was unknown'); assert.equal(r.state, 'held');
+});
+await t('an unreadable tag-bearing process (id null) is never silently absent: not killed, not gone', async () => {
+  const sim = winSim([{ pid: 300, cmd: `bash on-dm.sh --a2a-exec=${TAG}`, ppid: 7 }]);
+  const real = sim.run; sim.run = async (c, a, e) => (a[a.length - 1] === PS_FIND_SCRIPT ? { status: 0, stdout: 'QUERYOK:PIDS:300@?\n' } : real(c, a, e));
+  const r = await terminateExecution(execFromLockRecord({ phase: 'spawning', pgid: null, execTag: TAG, spawnAt: 1e12, t: 1e12 }), { ops: winOps(sim), ...FAST, maxAttempts: 2 });
+  assert.equal(r.state, 'held'); assert.equal(r.tagged, 1); assert.deepEqual(sim.killLog, []); assert.equal(sim.procs.get(300).alive, true);
 });
 await t('the kill script takes its input only from the environment and the expected ticks must be exactly equal', () => {
   assert.ok(PS_KILL_SCRIPT.includes('$env:A2A_KILL_PID') && PS_KILL_SCRIPT.includes('$env:A2A_KILL_TICKS') && PS_KILL_SCRIPT.includes('$ticks -ne $want'));
@@ -227,7 +273,7 @@ await t('a lock whose run is in phase held/terminating is never stale or aged ou
   assert.equal(hookLockState({ pid: dead, phase: 'running', pgid: 4242, t: Date.now() }, { platform: 'win32' }), 'orphan', 'no process groups on win32: only the protocol can tell');
 });
 await t('spawn-window crash: the orphan is found by its tag and killed BEFORE the record is re-run', async () => {
-  const dir = lockDir(); const tag = 'feedc0de12345678';
+  const dir = lockDir(); const tag = newExecTag();
   const stray = spawn('bash', ['-c', 'sleep 300; true', 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(stray.pid);
   const dead = spawnSync('true').pid;
   const file = join(dir, 'hook-' + require_sha1('rec-1') + '.hooklock');
@@ -251,7 +297,7 @@ await t('an orphan that cannot be proven gone keeps its lock: held, and the reco
 const recoverWith = (ops, extra = {}) => (owner) => terminateExecution(execFromLockRecord(owner), { ops, settleMs: 100, maxAttempts: 2, ...extra });
 const writeLock = (dir, id, rec) => { const file = join(dir, 'hook-' + require_sha1(id) + '.hooklock'); writeFileSync(file, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, execTag: null, ...rec })); return file; };
 await t('spawn-window crash with an UNTAGGED child in the group: the CHILD dies too before the lock is handed over', async () => {
-  const dir = lockDir(); const tag = 'feedc0de12345679'; const pidf = join(TMP, 'child.pid');
+  const dir = lockDir(); const tag = newExecTag(); const pidf = join(TMP, 'child.pid');
   const stray = spawn('bash', ['-c', `sleep 300 & echo $! > ${pidf}; wait`, 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(stray.pid);
   const child = Number(await until(() => existsSync(pidf) && readFileSync2(pidf, 'utf-8').trim(), 5000, 'child pid'));
   assert.ok(alive(child) && alive(stray.pid), 'precondition: shell and untagged child run');
@@ -268,7 +314,7 @@ await t('a recorded group WITHOUT a start token is still probed: untagged member
   assert.equal(got.held, true, 'never handed out while the group lives'); assert.ok(existsSync(file)); assert.ok(alive(grp.pid), 'and nothing was signalled without an identity');
 });
 await t('tag-discovered POSIX processes are re-verified right before the kill: a changed identity is never signalled', async () => {
-  const tag = 'feedc0de1234567a'; const pr = spawn('bash', ['-c', 'sleep 300; true', 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(pr.pid);
+  const tag = newExecTag(); const pr = spawn('bash', ['-c', 'sleep 300; true', 'x', `--a2a-exec=${tag}`], { stdio: 'ignore', detached: true }); kids.push(pr.pid);
   const ops = makeOps({}); const recs = await until(async () => { const r = await ops.findTagged(tag); return r?.length ? r : null; }, 5000, 'tagged process');
   assert.ok(recs.every((r) => Number.isInteger(r.pgid) && typeof r.id === 'string'), 'discovery returns the group and the creation identity');
   await ops.killTagged(recs.map((r) => ({ ...r, id: 'lx:1' }))); await sleep(100); assert.ok(alive(pr.pid), 'a recycled pid (other identity) survives');
@@ -349,6 +395,49 @@ await t('while a termination is unproven NO new hook starts (global freeze); adm
   await sleep(200); assert.deepEqual(started, ['A'], 'B does not start while A may still be running (A could be classified concurrently otherwise)');
   state = 'gone'; await until(() => started.includes('B'), 3000, 'B after the proof');
   assert.ok(!f.runner.unsettled.has('A'), 'resumed only after A was proven gone');
+});
+
+await t('the freeze is BOUNDED: unproven for liftAfterMs with no tag-bearing process left, it stops counting (the record and its lock stay); a later proof clears everything', async () => {
+  const ops = { identity: async () => 'different', killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [], state: async () => 'unknown' };
+  const f = fakeRunner({ results: [{ ok: false, reason: 'hook_timeout' }] }); f.runner.ops = ops; f.runner.liftAfterMs = 60;
+  const released = []; await f.runner.run('rec-l', { hookPath: 'h', message: {}, onReleased: (i) => released.push(i) });
+  await sleep(30); assert.equal(f.runner.frozen, true, 'frozen at first');
+  await sleep(150); assert.equal(f.runner.frozen, false, 'lifted after the bound'); assert.ok(f.events.includes('freeze_lifted:rec-l')); assert.ok(f.locks.has('rec-l'), 'the lock stays'); assert.equal(f.runner.held.has('rec-l'), true, 'the record stays blocked');
+  assert.equal((await f.runner.run('rec-l', { hookPath: 'h', message: {} })).kind, 'busy', 'and is still never re-run');
+  ops.state = async () => 'gone'; await sleep(100);
+  assert.equal(released.length, 1); assert.equal(f.runner.lifted.size, 0); assert.equal(f.runner.unsettled.size, 0);
+});
+await t('the freeze is NOT lifted while a tag-bearing process still exists (the operator can kill it)', async () => {
+  const ops = { identity: async () => 'same', killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [{ pid: 9, id: 'x' }], state: async () => 'alive' };
+  const f = fakeRunner({ results: [{ ok: false, reason: 'hook_timeout' }] }); f.runner.ops = ops; f.runner.liftAfterMs = 30;
+  await f.runner.run('rec-m', { hookPath: 'h', message: {} }); await sleep(200); assert.equal(f.runner.frozen, true);
+});
+await t('a transient identity failure is retried within the attempt budget instead of holding at once', async () => {
+  let n = 0; const ops = { identity: async () => (++n < 3 ? 'unknown' : 'same'), killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [], state: async () => 'gone' };
+  const r = await terminateExecution({ pid: 5, execTag: TAG }, { ops, ...FAST }); assert.deepEqual([r.state, r.attempts], ['gone', 3]);
+});
+await t('Windows: the creation ticks are recorded in the lock after the spawn, with one retry after a failed probe', async () => {
+  const updates = []; let calls = 0;
+  const acquire = async (id) => ({ lock: { id, rec: {}, setPgid() {}, setPhase() {}, update(p) { updates.push(p); this.rec = { ...this.rec, ...p }; } } });
+  const runner = new HookRunner({ acquire, release() {}, ops: {}, projectDir: '/x', platform: 'win32', ticksRetryMs: 10, ticksProbe: async () => (++calls === 1 ? null : '638000000000000123'),
+    runHook: async (h, m, p, opts) => { opts.onSpawn(4321); await sleep(80); return { ok: true, spawnAt: 1 }; } });
+  await runner.run('rec-w', { hookPath: 'h', message: {} });
+  assert.deepEqual(updates, [{ pgidStart: 'win:638000000000000123' }]); assert.equal(calls, 2);
+});
+await t('the lock written before the spawn carries the execution tag, and the hook receives the same tag on its command line', async () => {
+  let seen = null;
+  const acquire = async (id, o) => ({ lock: { id, rec: { execTag: o.execTag }, setPgid() {}, setPhase() {}, update() {} } });
+  const runner = new HookRunner({ acquire, release() {}, ops: {}, projectDir: '/x', runHook: async (h, m, p, opts) => { seen = opts.execTag; return { ok: true, spawnAt: 1 }; } });
+  let tagAtAcquire = null; runner.acquireLock = async (id, o) => { tagAtAcquire = o.execTag; return acquire(id, o); };
+  await runner.run('rec-t', { hookPath: 'h', message: {} });
+  assert.match(tagAtAcquire, /^[0-9a-f]{16}$/); assert.equal(seen, tagAtAcquire);
+});
+await t('childOpen is false as soon as the child is REAPED (exit), not only when its stderr closed', async () => {
+  const p = join(TMP, 'proj-exit'); mkdirSync(join(p, 'h'), { recursive: true });
+  writeFileSync(join(p, 'h/hook.sh'), '#!/bin/bash\ncat >/dev/null\nsleep 5 &\nexit 0\n'); chmodSync(join(p, 'h/hook.sh'), 0o755);   // exits at once; the background sleep keeps stderr open
+  let open = null; let pid = null;
+  const r = await runHook('h/hook.sh', { a: 1 }, p, { timeoutMs: 600, execTag: newExecTag(), onSpawn: (x) => { pid = x; kids.push(x); }, terminate: async (e) => { open = e.childOpen(); return { state: 'gone' }; } });
+  assert.equal(r.reason, 'hook_timeout', 'close is held up by the background process, so the timeout fires'); assert.equal(open, false, 'but the child itself was reaped long ago: its pid may be reused');
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
