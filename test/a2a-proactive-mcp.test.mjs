@@ -10,7 +10,8 @@ const TMP = tmpRoot(); process.env.XDG_STATE_HOME = join(TMP, 'xdg'); process.en
 const { proactiveWorld, meta, SELF, PEER, DESKTOP_THREAD, REPO } = await import('./lib/proactive-fixture.mjs');
 const { handle, loadSendPath, TOOLS } = await import('../lib/a2a-mcp.mjs');
 const { callSend, callStatus } = await import('../lib/a2a-mcp-send.mjs');
-const { policyFileOf, listIntents, submitIntent, readIntent, writeIntent, proactiveDirOf, PROACTIVE_TOOLS } = await import('../lib/a2a-proactive.mjs');
+const { policyFileOf, PROACTIVE_TOOLS } = await import('../lib/a2a-proactive.mjs');
+const { listIntents, submitIntent, readIntent, writeIntent, proactiveDirOf } = await import('../lib/a2a-proactive-store.mjs');
 const { writeReceipt } = await import('../lib/a2a-desktop-state.mjs');
 await loadSendPath();
 if (process.argv[2] === '--child') {   // one caller process of the concurrency test
@@ -34,7 +35,7 @@ await t('tools/list per surface: answer = read/reply/ack (+ read-only status onl
   w.writePolicy(w.policy()); assert.deepEqual(names(await rpc(w, 'answer', 'tools/list')), [...TOOLS.map((x) => x.name), 'a2a_send_status']);
   const s = (await rpc(w, 'send', 'tools/list')).result.tools; assert.deepEqual(s.map((x) => x.name), ['a2a_send']);
   assert.equal(s[0].annotations.idempotentHint, false); assert.equal(s[0].annotations.readOnlyHint, false); assert.equal(s[0].annotations.openWorldHint, true);
-  assert.deepEqual(Object.keys(s[0].inputSchema.properties), ['text', 'reply_to'], 'recipient and thread are not parameters');
+  assert.deepEqual(Object.keys(s[0].inputSchema.properties), ['route', 'text', 'reply_to'], 'recipient and thread are not parameters, only an opaque route');
   assert.equal(PROACTIVE_TOOLS.status.annotations.readOnlyHint, true);
 });
 
@@ -92,7 +93,7 @@ await t('one send per turn: the same text is idempotent (one intent), a differen
 
 await t('content: over the cap is REFUSED not truncated; empty, control characters and an attachments manifest are refused; no intent is written', async () => {
   const w = await world({}, { limits: { maxChars: 20, perHour: 6, perDay: 24, minIntervalSec: 0, maxUnanswered: 5 } });
-  for (const text of ['x'.repeat(21), '   ', 'a\u0000b', 'a\u001bb', 'see\n```a2a-attachments\n{}\n```\n', 5, undefined]) { const r = await send(w, { text }, `t-${seq++}`); assert.equal(r.ok, false, String(text).slice(0, 12)); }
+  for (const text of ['x'.repeat(21), '   ', 'a\u0000b', 'a\u001bb', 5, undefined]) { const r = await send(w, { text }, `t-${seq++}`); assert.equal(r.ok, false, String(text).slice(0, 12)); }
   assert.equal(listIntents(w.project).length, 0); assert.equal((await send(w, { text: 'x'.repeat(20) }, 'ok')).ok, true); assert.equal(listIntents(w.project)[0].text.length, 20);
 });
 
@@ -109,7 +110,7 @@ await t('budget: perHour, perDay, minInterval and maxUnanswered (a peer message 
   w.writePolicy(w.policy({ limits: { maxChars: 4000, perHour: 6, perDay: 24, minIntervalSec: 600, maxUnanswered: 5 }, budgetResetAt: undefined })); assert.match((await send(w, { text: 'm4' }, 't4')).error, /too soon/);
   w = await world({}, { limits: { maxChars: 4000, perHour: 6, perDay: 24, minIntervalSec: 0, maxUnanswered: 1 } });
   assert.equal((await send(w, { text: 'a' }, 't1')).ok, true); assert.match((await send(w, { text: 'b' }, 't2')).error, /unanswered/);
-  const pol = JSON.parse(readFileSync(policyFileOf(w.project), 'utf-8')); const open = submitIntent({ project: w.project, policy: pol, caller: { harness: 'codex-desktop', threadId: DESKTOP_THREAD, turnId: 'zz' }, text: 'c', inboundMs: () => Date.now() + 5000 });
+  const pol = JSON.parse(readFileSync(policyFileOf(w.project), 'utf-8')).grants[0]; const open = submitIntent({ project: w.project, grant: pol, caller: { harness: 'codex-desktop', threadId: DESKTOP_THREAD, turnId: 'zz' }, text: 'c', inboundMs: () => Date.now() + 5000 });
   assert.equal(open.ok, true, 'a newer inbound peer message resets the unanswered counter');
   w.writePolicy(w.policy({ enabled: false })); assert.equal((await send(w, { text: 'd' }, 't9')).code, 3);
   w.writePolicy(w.policy({ expiresAt: new Date(Date.now() - 1000).toISOString() })); assert.equal((await send(w, { text: 'd' }, 't9')).code, 3);
@@ -125,17 +126,67 @@ await t('concurrency: 10 callers in separate PROCESSES against perHour=4 create 
 });
 
 await t('UNCERTAIN: a failure after the intent link says so (code 6) and never "nothing recorded"; the intent stays', async () => {
-  const w = await world(); let n = 0; const now = () => { if (++n >= 3) throw new Error('boom'); return Date.now(); };
+  const w = await world(); let n = 0; const now = () => { if (++n >= 5) throw new Error('boom'); return Date.now(); };
   const r = await callSend({ project: w.project, args: { text: 'x' }, meta: meta(), stateDir: w.stateDir, waitMs: 5000, now }); assert.equal(r.code, 6); assert.match(r.error, /UNCERTAIN/); assert.equal(listIntents(w.project).length, 1);
   const again = await send(w, { text: 'x' }); assert.equal(again.ok, true, 'retrying the same call after UNCERTAIN returns the SAME intent (idempotent), never a second one'); assert.equal(listIntents(w.project).length, 1);
 });
 
-await t('key-free and network-free: never opens identity.json (works with it absent), and its import graph holds no sender, worker, daemon or helper', async () => {
-  const w = await world(); unlinkSync(join(w.project, '.claude/agent/identity.json')); assert.equal((await send(w, { text: 'no identity file needed' })).ok, true);
-  for (const f of ['lib/a2a-mcp-send.mjs', 'lib/a2a-proactive.mjs']) assert.ok(!readFileSync(join(REPO, f), 'utf-8').includes('identity.json'), `${f} must not name identity.json`);
-  const seen = new Set(); const walk = (f) => { f = resolve(f); if (seen.has(f)) return; seen.add(f); const s = readFileSync(f, 'utf-8'); for (const m of s.matchAll(/(?:from|import\()\s*'(\.[^']+\.mjs)'/g)) walk(join(dirname(f), m[1])); };
-  walk(join(REPO, 'lib/a2a-mcp-send.mjs')); const names = [...seen].map((f) => f.split('/').pop());
-  for (const banned of ['sphere-helper.mjs', 'a2a-send.mjs', 'a2a-worker.mjs', 'a2a-proactive-worker.mjs', 'sphere-daemon.mjs', 'a2a-proactive-cli.mjs']) assert.ok(!names.includes(banned), `${banned} is in the send surface import graph`);
+await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server process (runtime spy on fs / net / child_process) serves list + call without touching the identity file, a socket or a child process', async () => {
+  const w = await world(); unlinkSync(join(w.project, '.claude/agent/identity.json')); const logf = join(w.base, 'spy.log'); writeFileSync(logf, '');
+  const child = spawn(process.execPath, ['--require', join(REPO, 'test/lib/runtime-spy.cjs'), join(REPO, 'lib/a2a-mcp.mjs'), '--project', w.project, '--surface', 'send'],
+    { env: { ...process.env, ...w.env, A2A_SPY_LOG: logf, A2A_DESKTOP_STATE_DIR: w.stateDir, A2A_PROACTIVE_WAIT_MS: '0' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = ''; child.stdout.on('data', (d) => { out += d; });
+  const rpcLine = (id, method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  rpcLine(1, 'initialize', {}); rpcLine(2, 'tools/list', {}); rpcLine(3, 'tools/call', { name: 'a2a_send', arguments: { text: 'spied call' }, _meta: meta('turn-spy') }); rpcLine(4, 'tools/call', { name: 'a2a_reply', arguments: {}, _meta: meta('turn-spy') });
+  child.stdin.end(); await new Promise((res) => child.on('close', res));
+  const lines = out.trim().split('\n').map((l) => JSON.parse(l)); const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
+  assert.deepEqual(byId[2].result.tools.map((x) => x.name), ['a2a_send']); assert.equal(byId[3].result.isError, false, JSON.stringify(byId[3])); assert.equal(byId[4].error.message, 'unknown tool');
+  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private/i.test(spy), `no identity or key file was touched:\n${spy}`);
+  assert.ok(!/^net /m.test(spy), 'no socket'); assert.ok(!/^spawn /m.test(spy), 'no child process');
+});
+
+await t('isolated enforcement: attachments fence refused WITHIN the cap; perDay exhausted separately from perHour; ambiguous reply_to; caller thread named in the policy differs from the bound thread', async () => {
+  let w = await world();
+  const att = await send(w, { text: 'see\n```a2a-attachments\n{}\n```\n' }, 'ta'); assert.equal(att.ok, false); assert.match(att.error, /attachments/);
+  w = await world({}, { limits: { maxChars: 4000, perHour: 6, perDay: 2, minIntervalSec: 0, maxUnanswered: 10 } });
+  for (const k of [1, 2]) assert.equal((await send(w, { text: `d${k}` }, `td${k}`)).ok, true); const day = await send(w, { text: 'd3' }, 'td3'); assert.equal(day.ok, false); assert.match(day.error, /per day/);
+  w = await world(); const mk = (mid) => ({ tid: w.tid, mid, author: PEER, ts: 5, kind: 'a2a.message', parents: [], text: 'x' });
+  for (const mid of ['abcd1234' + '0'.repeat(56), 'abcd1234' + '1'.repeat(56)]) w.rt.store.putMessage(mk(mid), '{}', {});
+  const amb = await send(w, { text: 'x', reply_to: 'abcd1234' }, 'ta1'); assert.equal(amb.ok, false); assert.match(amb.error, /exactly one/); assert.equal((await send(w, { text: 'x', reply_to: `abcd12341` }, 'ta2')).ok, true);
+  w = await world({}, { caller: { harness: 'codex-desktop', threadId: 'another-thread' } }); assert.equal((await send(w, { text: 'x' })).error, GENERIC, 'the policy names another caller thread than the bound one');
+});
+
+await t('status is scoped to the caller policy: an intent of another policy is "no such send"', async () => {
+  const w = await world(); const j = JSON.parse((await send(w, { text: 'mine' })).text); writeIntent(w.project, { ...readIntent(w.project, j.send_id), grantId: 'cd'.repeat(8) });
+  assert.equal(callStatus({ project: w.project, args: { send_id: j.send_id }, meta: meta('t-x') }).ok, false);
+});
+
+await t('turn rule beyond the turn that read: an UNREAD pointer in the thread (adapter-started turn) or an unreadable record closes a2a_send; after the pointer is read it opens again', async () => {
+  const w = await world(); const marker = 'a'.repeat(24); const recf = join(w.stateDir, `cdx-${marker}.json`);
+  writeFileSync(recf, JSON.stringify({ state: 'accepted', dref: 'b'.repeat(64), nonceHash: 'c'.repeat(64), queuedAt: new Date().toISOString() }));
+  const r = await send(w, { text: 'x' }, 'turn-adapter'); assert.equal(r.ok, false); assert.match(r.error, /a2a_reply/); assert.equal(listIntents(w.project).length, 0);
+  writeReceipt(w.stateDir, { v: 1, marker, threadId: DESKTOP_THREAD, turnId: 'turn-other', mid: 'd'.repeat(64), claimedAt: new Date().toISOString(), duplicate: true });
+  assert.equal((await send(w, { text: 'x' }, 'turn-operator')).ok, true, 'the pointer was read by another turn: this turn is not it');
+  writeFileSync(join(w.stateDir, `cdx-${'e'.repeat(24)}.json`), '{corrupt'); assert.match((await send(w, { text: 'y' }, 'turn-operator-2')).error, /a2a_reply/, 'an unreadable record fails closed');
+});
+
+await t('accounting: an unreadable intent file is NOT absence (admission refused, status and doctor say so); the budget helper is the one place the numbers come from', async () => {
+  const w = await world(); const j = JSON.parse((await send(w, { text: 'first' })).text); const f = join(proactiveDirOf(w.project), `p-${j.send_id}.json`); writeFileSync(f, '{broken');
+  const r = await send(w, { text: 'second' }, 'turn-2'); assert.equal(r.ok, false); assert.match(r.error, /accounting is incomplete/);
+  const { proactiveHealth } = await import('../lib/a2a-proactive-store.mjs'); assert.ok(proactiveHealth(w.project).degraded.some((d) => d.code === 'proactive_intent_unreadable'));
+  const cli = (await import('../lib/a2a-proactive-cli.mjs')).runCli(['status', '--project', w.project]); assert.match(cli.out.join('\n'), /accounting is incomplete/);
+});
+
+await t('maxUnanswered uses LOCAL delivery evidence: a future-dated peer claim or an undelivered peer message does not reset it, a delivered one does', async () => {
+  const w = await world({}, { limits: { maxChars: 4000, perHour: 6, perDay: 24, minIntervalSec: 0, maxUnanswered: 1 } }); const { buildMessage } = await import('../lib/a2a-thread.mjs'); const { sha256hex } = await import('../lib/a2a-thread-crypto.mjs');
+  assert.equal((await send(w, { text: 'a' }, 't1')).ok, true);
+  const gen = w.rt.store.listMessages(w.tid)[0].msg.mid; const peerMsg = buildMessage({ privHex: '22'.repeat(32), kind: 'a2a.message', tid: w.tid, parents: [gen], to: [SELF], ts: Date.now() + 10 * 86400000, text: 'from the future' });
+  const v = (await import('../lib/a2a-thread.mjs')).validateEnvelope(peerMsg.json, { transportSender: PEER }); assert.equal(v.ok, true);
+  w.rt.store.putMessage(v.msg, peerMsg.json, { route: 'live', carrier: PEER, receivedAt: Date.now(), recordId: null, direct: false });
+  assert.match((await send(w, { text: 'b' }, 't2')).error, /unanswered/, 'stored with a future ts but never delivered here: no reset');
+  const id = sha256hex('wrap-peer'); w.rt.inbox.put({ id, type: 'dm', from: PEER, to: SELF, content: peerMsg.json, wrap_created_at: 1 }, { route: 'live', to: SELF });
+  w.rt.inbox.stage(id, 'classified'); w.rt.inbox.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); w.rt.inbox.stage(id, 'dispatched');
+  await new Promise((r) => setTimeout(r, 15)); assert.equal((await send(w, { text: 'c' }, 't3')).ok, true, 'delivered locally AFTER our intent: the counter resets (and the claimed ts is irrelevant)');
 });
 
 await t('status: only the caller thread, only its own policy, stages without text; a held or refused intent reports its reason', async () => {

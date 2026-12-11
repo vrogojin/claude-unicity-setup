@@ -1,6 +1,6 @@
 // Shared fixture of the proactive-send suites: a temp project (identity public key only, copied hooks, authorized peer, Desktop wake config with a bound thread, signing stub),
 // a real thread runtime with ONE two-party thread, and helpers to write a policy (as the operator would) and to build harness `_meta`. Hermetic: no network, no relay.
-import { mkdirSync, writeFileSync, cpSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { mkdirSync, writeFileSync, cpSync, mkdtempSync, rmSync, realpathSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,8 @@ export const tmpRoot = () => realpathSync(mkdtempSync(join(tmpdir(), 'a2a-proact
 export const cleanup = (dir) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } };
 
 // -> { base, project, stateDir, env, stub, rt, tid, policy(over), writePolicy(p), reg, openRt() }
-export async function proactiveWorld(base, { thread = { enabled: true }, authorize = [PEER], harness = 'codex-desktop', withThread = true, bind = true } = {}) {
+export async function proactiveWorld(base, { thread = { enabled: true }, authorize = [PEER], harness = 'codex-desktop', withThread = true, bind = true, priv = SELF_PRIV, deskThread = DESKTOP_THREAD } = {}) {
+  const SELF = pubkeyXOnly(priv); const SELF_PRIV = priv; const DESKTOP_THREAD = deskThread;   // a world may be ANOTHER session: its own identity key and its own Desktop thread
   const project = join(base, 'project'); const stateDir = join(base, 'desktop-state'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); mkdirSync(stateDir, { recursive: true });
   cpSync(join(REPO, 'claude_conf', 'hooks'), join(project, '.claude', 'hooks'), { recursive: true });
   writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: `02${SELF}` }));
@@ -36,11 +37,13 @@ export async function proactiveWorld(base, { thread = { enabled: true }, authori
     Object.assign(process.env, env); rt = await openRt();
     tid = (await rt.svc.createMessage({ topic: 'proactive', participants: [SELF, PEER], to: [PEER], text: 'genesis' })).tid;
   }
-  const policy = (over = {}) => {
+  const policy = (over = {}) => {   // ONE GRANT (the name is historic: tests say policy())
     const t = Date.now();
-    return { v: 1, policyId: 'ab'.repeat(8), enabled: true, self: SELF, bindingId: null, peer: PEER, tid, caller: { harness, threadId: DESKTOP_THREAD },
+    return { grantId: 'ab'.repeat(8), route: 'cd'.repeat(8), label: 'dream', enabled: true, self: SELF, bindingId: null, peer: PEER, tid, caller: { harness, threadId: DESKTOP_THREAD },
       limits: { maxChars: 4000, perHour: 6, perDay: 24, minIntervalSec: 0, maxUnanswered: 5 }, expiresAt: new Date(t + 86400000).toISOString(), createdAt: new Date(t).toISOString(), createdBy: 'test', ...over };
   };
-  const writePolicy = (p) => writeFileSync(policyFileOf(project), JSON.stringify(p), { mode: 0o600 });
-  return { base, project, stateDir, env, stub, rt, tid, policy, writePolicy, reg, authorizePeer, openRt };
+  const writeFile = (file) => { writeFileSync(policyFileOf(project), JSON.stringify(file), { mode: 0o600 }); chmodSync(policyFileOf(project), 0o600); };
+  const writeGrants = (grants) => writeFile({ v: 2, grants });
+  const writePolicy = (g) => writeGrants([g]);
+  return { self: SELF, deskThread: DESKTOP_THREAD, priv, base, project, stateDir, env, stub, rt, tid, policy, writePolicy, writeGrants, writeFile, reg, authorizePeer, openRt };
 }
