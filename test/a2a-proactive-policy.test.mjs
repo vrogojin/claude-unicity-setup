@@ -35,8 +35,15 @@ await t('reading the file: absent / invalid / disabled / expired; a corrupt, sym
   w.writePolicy(w.policy({ enabled: false })); assert.equal(reasonOf(w.project), 'disabled');
   w.writePolicy(w.policy({ expiresAt: new Date(Date.now() - 1000).toISOString() })); assert.equal(reasonOf(w.project), 'expired');
   w.writePolicy(w.policy()); assert.equal(reasonOf(w.project), 'ok');
-  chmodSync(policyFileOf(w.project), 0o666); assert.equal(readPolicyFile(w.project).kind, 'corrupt'); chmodSync(policyFileOf(w.project), 0o600);
-  const real = join(w.base, 'real.json'); writeFileSync(real, JSON.stringify({ v: 2, grants: [w.policy()] })); unlinkSync(policyFileOf(w.project)); symlinkSync(real, policyFileOf(w.project)); assert.equal(readPolicyFile(w.project).kind, 'corrupt', 'a symlink is refused');
+  if (process.platform === 'win32') {   // no POSIX modes: the injected-ACL case of the same rule (full ACL logic in a2a-private-state.test.mjs)
+    const acl = (extra) => ({ platform: 'win32', run: (cmd) => (cmd === 'powershell.exe' ? { status: 0, stdout: `S-1-5-21-1-2-3-1001\nO:S-1-5-21-1-2-3-1001G:SYD:PAI(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)(A;OICIID;FA;;;SY)${extra}\n`, stderr: '' } : { status: 1, stdout: '', stderr: '' }) });
+    assert.equal(readPolicyFile(w.project, acl('(A;OICIID;0x1301bf;;;S-1-5-21-1-2-3-1002)')).kind, 'corrupt'); assert.equal(readPolicyFile(w.project, acl('')).kind, 'ok');
+  } else {
+    chmodSync(policyFileOf(w.project), 0o666); assert.equal(readPolicyFile(w.project).kind, 'corrupt'); assert.equal(cli(w, ...ALLOW(w)).code, 4, 'allow is refused while the private-state check fails'); assert.match(cli(w, 'doctor-acl').err || cli(w, 'doctor-acl').out.join(), /NOT private/); chmodSync(policyFileOf(w.project), 0o600);
+  }
+  const real = join(w.base, 'real.json'); writeFileSync(real, JSON.stringify({ v: 2, grants: [w.policy()] })); unlinkSync(policyFileOf(w.project));
+  let linked = true; try { symlinkSync(real, policyFileOf(w.project)); } catch (e) { if (e.code !== 'EPERM') throw e; linked = false; console.log('    (file symlink skipped: creating one needs a privilege on this Windows account)'); }
+  if (linked) assert.equal(readPolicyFile(w.project).kind, 'corrupt', 'a symlink is refused');
 });
 
 await t('allow adds THE grant (0600, own id and opaque route), prints the route and the prompt-mode block, refuses without --yes, without --expires, beyond 8h, and a second live grant', async () => {

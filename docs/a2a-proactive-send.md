@@ -110,6 +110,21 @@ node lib/a2a-desktop-cli.mjs user-mcp-check --project "$P" --workspace "$DW"    
 ```
 `--grant` takes the grant id or a unique prefix and is optional while one grant exists (`revoke` always names what it ends).
 
+## Private state on Windows (the ACL gate)
+
+"Private state" means the policy file and the directories holding intents, audit and the Desktop state are writable only by the operator. On POSIX that is mode/owner (`mode & 0o022`, uid). On native Windows a checkout under the user home usually INHERITS Modify for other groups (a sandbox group, another SID), so the mode rule says nothing there; `lib/a2a-private-state.mjs` (`privateStateProblem`, the ONE implementation for both) reads the ACL instead and refuses unless every principal holding write / modify / full / delete / change-permission rights (inherited included) is the current user, SYSTEM (`S-1-5-18`) or Administrators (`S-1-5-32-544`), and the owner is one of those. The ACL is read as SDDL through PowerShell `Get-Acl` (SIDs and right bits only, nothing localized); if PowerShell fails, `icacls <path>` is parsed (right flags are language independent; principal names are trusted only when equal to the `whoami` name, `SYSTEM`, or a known spelling of Administrators: an unknown name is refused, not guessed, and `icacls` does not show the owner, so that fallback cannot check it). Any query error, an unparsable ACL, a missing DACL or an unknown right is a refusal. DENY entries are ignored (they never widen access). Results from the real OS are cached for 15 s (PowerShell start-up is slow; injected checks are not).
+
+Where it applies: `readPolicyFile` (a failing ACL makes the policy "corrupt": `a2a_send` is refused, fail closed), `allow` and `unattended-on` (refused with exit 4), `a2a-desktop-cli mcp-config --unattended` (no approve-mode block is emitted), and the doctor finding `proactive_private_state`. On Windows the checked paths are the agent dir, the policy file, the inbox root, `proactive/` and the Desktop `stateDir`; on POSIX only the policy file.
+
+```bash
+bash .claude/hooks/a2a-proactive.sh doctor-acl     # read-only; exit 0 = private; exit 4 + the command to run when not
+```
+We NEVER change an ACL or an OS setting: the verb only PRINTS the command, which the operator runs themselves in a Windows terminal (SIDs, so it works in any language):
+```
+icacls "<dir>" /inheritance:r /grant:r "*<YOUR-USER-SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+(`/inheritance:r` removes the inherited Modify of the sandbox group; the three grants leave you, SYSTEM and Administrators with full control. Your SID: `whoami /user`.) Verify with `doctor-acl` again, and `icacls "<dir>"` should list only those three. Caveat: a Desktop sandbox that runs as another account then cannot write the directory; give it access deliberately outside this directory, never inside it.
+
 ## Doctor
 
-A `proactive_grant` note (status, peer, thread, expiry, unattended window) and the findings `proactive_policy_expired`, `proactive_policy_invalid`, `proactive_unattended_expired`, `proactive_unattended_entry`, `proactive_intent_unreadable`, `proactive_intent_waiting` (unconsumed for 5 min), `proactive_intent_manual_reconcile` (any intent left `materializing`), `proactive_send_held`.
+A `proactive_grant` note (status, peer, thread, expiry, unattended window) and the findings `proactive_policy_expired`, `proactive_policy_invalid`, `proactive_unattended_expired`, `proactive_unattended_entry`, `proactive_intent_unreadable`, `proactive_intent_waiting` (unconsumed for 5 min), `proactive_intent_manual_reconcile` (any intent left `materializing`), `proactive_send_held`, `proactive_private_state` (the ACL / mode gate above).

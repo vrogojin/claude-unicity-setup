@@ -585,6 +585,10 @@ Then:
 | Grants | `chat` between proto-claude and proto-desktop only | revoking the profile and deleting the VM project ends both |
 
 
+## Windows: private-state ACL check (before step 3a / 6b / 6c on a native Windows host)
+
+On native Windows the `.claude/agent` and state directories under your user home inherit Modify for other groups, so "private to the operator" is NOT true until you fix it. Run `bash .claude/hooks/a2a-proactive.sh doctor-acl`. If it prints the problem list, copy the printed `icacls "<dir>" /inheritance:r /grant:r ...` command and run it yourself in a Windows terminal (the tooling never changes an ACL), then run `doctor-acl` again until it says `private state: ok`. `allow`, `unattended-on` and `mcp-config --unattended` are refused while it fails, and the doctor reports `proactive_private_state`. Details and limits of the check: `docs/a2a-proactive-send.md`, "Private state on Windows".
+
 ## Known limits (accepted for the experimental opt-in)
 
 | Limit | Risk | Mitigation |

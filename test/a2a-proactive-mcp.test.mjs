@@ -141,7 +141,7 @@ await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server
   child.stdin.end(); await new Promise((res) => child.on('close', res));
   const lines = out.trim().split('\n').map((l) => JSON.parse(l)); const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
   assert.deepEqual(byId[2].result.tools.map((x) => x.name), ['a2a_send']); assert.equal(byId[3].result.isError, false, JSON.stringify(byId[3])); assert.equal(byId[4].error.message, 'unknown tool');
-  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private/i.test(spy), `no identity or key file was touched:\n${spy}`);
+  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private[-_ ]?key/i.test(spy), `no identity or key file was touched:\n${spy}`);
   assert.ok(!/^net /m.test(spy), 'no socket'); assert.ok(!/^spawn /m.test(spy), 'no child process');
 });
 
