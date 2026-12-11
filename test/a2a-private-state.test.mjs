@@ -120,6 +120,7 @@ await t('proactive gate (win32, injected): report names the paths (incl. a child
   const bad = proactiveAclReport(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env });
   assert.ok(bad.problems.some((x) => x.problems.some((m) => /^p-x\.json: /.test(m)))); assert.ok(bad.fixes.length >= 1 && bad.fixes[0].join('\n').includes('/inheritance:r'));
   const f = proactiveAclFinding(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env }); assert.equal(f.code, 'proactive_private_state'); assert.match(f.fix, /doctor-acl/);
+  assert.equal(proactiveRuntimeProblem(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env }), 'the proactive state is not private to this user', 'FIXED model-facing text: no file name, no tool output');
   assert.match(proactiveRuntimeProblem(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env }), /not private/);
   assert.equal(proactiveRuntimeProblem(project, { platform: 'win32', run: world(), env }), null); assert.equal(proactiveAclReport(project, { platform: 'win32', run: world(), env }).problems.length, 0);
   assert.equal(proactiveRuntimeProblem(project, { platform: 'linux' }), null, 'POSIX: readPolicyFile already covers the policy file');
@@ -142,6 +143,17 @@ await t('REAL OS (native Windows only): a directory made private with the docume
     assert.deepEqual(privateStateProblems([{ path: d, recurse: false }]), [], 'without recurse only the directory itself is checked');
     execFileSync(systemTools().icacls, [d, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { stdio: 'pipe' });   // BUILTIN\Users: Modify, a test-only loosening of OUR temp dir
     const bad = privateStateProblems([{ path: d, recurse: true }]); assert.equal(bad.length, 1); assert.match(bad[0].problems.join(), /S-1-5-32-545 holds write\/modify/);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+await t('REAL OS (native Windows only): a PRIVATE root with an unsafe DESCENDANT whose Modify is INHERITED from a subdirectory is refused, naming the descendant; the R (recurse) flag matters', () => {
+  if (process.platform !== 'win32') return 'SKIP: the real query needs Windows (the windows CI job runs it)';
+  const d = mkdtempSync(join(tmpdir(), 'a2a-real-acl2-')); try {
+    makePrivateWin(d); mkdirSync(join(d, 'sub2')); writeFileSync(join(d, 'sub2', 'y.json'), '{}');
+    assert.deepEqual(privateStateProblems([{ path: d, recurse: true }]), [], 'the private root with its children is accepted');
+    execFileSync(systemTools().icacls, [join(d, 'sub2'), '/grant', '*S-1-5-32-545:(OI)(CI)M'], { stdio: 'pipe' });   // Users Modify on sub2 only: y.json INHERITS it
+    const r = privateStateProblems([{ path: d, recurse: true }]); assert.equal(r.length, 1, 'refused'); assert.match(r[0].problems.join('\n'), /sub2\\y\.json: .*S-1-5-32-545 holds write\/modify/, 'names the inheriting descendant');
+    assert.deepEqual(privateStateProblems([{ path: d, recurse: false }]), [], 'the same root WITHOUT recurse is accepted: the R flag is what finds the descendant');
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 

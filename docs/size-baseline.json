@@ -73,7 +73,7 @@
   "lib/a2a-peers.mjs": 27,
   "lib/a2a-platform.mjs": 247,
   "lib/a2a-private-state.mjs": 125,
-  "lib/a2a-proactive-acl.mjs": 43,
+  "lib/a2a-proactive-acl.mjs": 45,
   "lib/a2a-proactive-cli.mjs": 239,
   "lib/a2a-proactive-gate.mjs": 36,
   "lib/a2a-proactive-store.mjs": 183,
