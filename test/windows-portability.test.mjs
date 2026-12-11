@@ -206,7 +206,7 @@ t('processCreationTicks: UTC ticks only from a successful query; unsafe pid or f
   assert.equal(processCreationTicks(4242, { run: () => ({ status: 0, stdout: 'QUERYOK:TICKS:638000000000000123\r\n' }) }), '638000000000000123');
   for (const out of [{ status: 0, stdout: '' }, { status: 2, stdout: 'QUERYOK:TICKS:638000000000000123' }, { status: 0, stdout: 'QUERYOK:TICKS:12' }, { status: 0, stdout: 'TICKS:638000000000000123' }]) assert.equal(processCreationTicks(4242, { run: () => out }), null);
   assert.equal(processCreationTicks('4242; calc', { run: () => ({ status: 0, stdout: 'QUERYOK:TICKS:638000000000000123' }) }), null);
-  const sc = PS_TICKS_SCRIPT(4242); assert.match(sc, /ErrorActionPreference = 'Stop'/); assert.match(sc, /catch \{ exit 2 \}/); assert.match(sc, /ToUniversalTime\(\)\.Ticks/);
+  const sc = PS_TICKS_SCRIPT(4242); assert.match(sc, /ErrorActionPreference = 'Stop'/); assert.match(sc, /catch \{ exit 2 \}/); assert.match(sc, /QUERYOK:DENIED.*exit 0/); assert.match(sc, /QUERYOK:NONE.*exit 0/); assert.match(sc, /ToUniversalTime\(\)\.Ticks/);
 });
 t('the worker records its OWN creation identity (win32 only) and drops the unused cwd; the runner drops a child from the kill set when it exits', () => {
   const w = readFileSync(join(REPO, 'lib', 'a2a-worker.mjs'), 'utf-8');

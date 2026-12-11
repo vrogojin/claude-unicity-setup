@@ -28,7 +28,7 @@ MERGER="$(printf 'd%.0s' $(seq 1 64))"
 P="$TMP/project"; L="$TMP/lib"
 mkdir -p "$P/.claude/agent" "$L"
 cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
-for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs; do cp "$REPO/lib/$_m" "$L/"; done
+for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs a2a-hook-exec.mjs a2a-hook-term.mjs a2a-hook-run.mjs a2a-hook-release.mjs a2a-intake-sched.mjs a2a-thread.mjs a2a-thread-crypto.mjs; do cp "$REPO/lib/$_m" "$L/"; done
 echo "// stub" > "$L/sphere-helper.mjs"
 printf '{"public_key":"02%s"}' "$SELF" > "$P/.claude/agent/identity.json"
 printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
