@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "a2a-proactive-intent/1",
+  "title": "A2A proactive send intent (create-once by a front end; the worker advances `state`)",
+  "type": "object",
+  "required": ["v", "sendId", "grantId", "tid", "peer", "re", "text", "textSha", "callerThread", "turnId", "harness", "pin", "at", "state"],
+  "properties": {
+    "v": { "const": 2 },
+    "sendId": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "sha256(proactive|grantId|callerThread|turnId)[:32]: one send per turn per grant" },
+    "grantId": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "tid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "peer": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "re": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "text": { "type": "string" },
+    "textSha": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "callerThread": { "type": "string" },
+    "turnId": { "type": "string" },
+    "harness": { "enum": ["codex-desktop"] },
+    "pin": { "type": ["object", "null"], "description": "{id, epoch, native_ref} of the identity binding at submit time" },
+    "at": { "type": "string", "format": "date-time" },
+    "state": { "enum": ["intent", "materializing", "materialized", "held", "refused"] },
+    "reason": { "type": "string" },
+    "mid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "outboxIds": { "type": "array", "items": { "type": "string" } },
+    "materializeAt": { "type": "number" },
+    "heldReason": { "type": "string" },
+    "retryAt": { "type": "number" }
+  }
+}

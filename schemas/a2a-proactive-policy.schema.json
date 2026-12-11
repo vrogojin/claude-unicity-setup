@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "a2a-proactive-policy/2",
+  "title": "A2A proactive send grants (written only by the operator CLI: a2a-proactive.sh)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "grants"
+  ],
+  "properties": {
+    "v": {
+      "const": 2
+    },
+    "grants": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "$ref": "#/$defs/grant"
+      },
+      "description": "an operator-managed SET of independent grants; grantId and route are unique"
+    }
+  },
+  "$defs": {
+    "grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "route",
+        "label",
+        "enabled",
+        "self",
+        "bindingId",
+        "peer",
+        "tid",
+        "caller",
+        "limits",
+        "expiresAt",
+        "createdAt",
+        "createdBy"
+      ],
+      "properties": {
+        "grantId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "route": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12,32}$",
+          "description": "opaque route id the operator hands to the caller session; resolves only for that caller"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._ -]{1,40}$"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "self": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bindingId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "peer": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "tid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "caller": {
+          "type": "object",
+          "required": [
+            "harness",
+            "threadId"
+          ],
+          "properties": {
+            "harness": {
+              "enum": [
+                "codex-desktop"
+              ]
+            },
+            "threadId": {
+              "type": "string",
+              "pattern": "^[a-z0-9._-]{1,80}$"
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxChars",
+            "perHour",
+            "perDay",
+            "minIntervalSec",
+            "maxUnanswered"
+          ],
+          "properties": {
+            "maxChars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16000
+            },
+            "perHour": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            },
+            "perDay": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 240
+            },
+            "minIntervalSec": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600
+            },
+            "maxUnanswered": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            }
+          }
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "budgetResetAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revokedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "unattended": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "createdAt",
+            "expiresAt",
+            "limits",
+            "logText"
+          ],
+          "description": "opt-in window in which ONLY a2a_send on the dedicated _send entry may run without a click: expiry at most 8h after createdAt and not after the policy expiry; tighter caps",
+          "properties": {
+            "createdAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "logText": {
+              "type": "boolean"
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "maxChars",
+                "perHour",
+                "perDay",
+                "maxUnanswered"
+              ],
+              "properties": {
+                "maxChars": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2000
+                },
+                "perHour": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 6
+                },
+                "perDay": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 12
+                },
+                "maxUnanswered": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2
+                }
+              }
+            }
+          }
+        },
+        "workspace": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "the Desktop project folder whose .codex/config.toml may hold the per-tool approve entry; recorded by unattended-on and KEPT after the window ends so the doctor and unattended-off keep checking it"
+        }
+      }
+    }
+  }
+}

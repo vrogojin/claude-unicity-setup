@@ -24,7 +24,8 @@ tool argument) -> claim receipt + body (UNTRUSTED framing) -> `a2a_reply {id, no
 | `lib/a2a-desktop-ledger.mjs` | how a claim sees the ledger/thread store: causal-parent state (shared `ledgerRecordFor` / `stateOutcome` of `a2a-thread-service.mjs`), bounded sync request |
 | `lib/a2a-desktop-answer.mjs` | worker side of the answer file: owner/turn/marker must match the claim receipt; tombstone at window end |
 | `lib/a2a-desktop-harness.mjs` | the worker harness (registry entry `codex-desktop` in `lib/a2a-harnesses.mjs`): adapter + consumer, HOLD at window end, opt-in releases, `desktopStatus` |
-| `lib/a2a-desktop-cli.mjs` | operator verbs: `probe`, `enable`, `mcp-config`, `user-mcp-check`, `arm-nonce`, `status`, `release`, `clear-ambiguous` |
+| `lib/a2a-desktop-cli.mjs` | operator verbs: `probe`, `enable`, `mcp-config` (`--with-send` / `--send-only`: the prompt-mode `_send` entry), `user-mcp-check` (`--workspace`: rejects a non-prompt `*_send` entry), `arm-nonce`, `status`, `release`, `clear-ambiguous` |
+| `lib/a2a-proactive.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-cli.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-worker.mjs` | OPTIONAL proactive send `a2a_send` (default off; `docs/a2a-proactive-send.md`): operator policy + CLI, the key-free `--surface send` MCP handlers, the worker consumer |
 
 Wiring in shared files (minimal): `lib/a2a-mcp.mjs` routes a nonce the Desktop adapter issued (`A2A_DESKTOP_STATE_DIR`, the server's own env) to
 `desktopCall`; `lib/a2a-worker.mjs` passes the stop reason to the adapter (`'signal'` for SIGINT/SIGTERM) and refuses `once` for `codex-desktop`;
@@ -48,6 +49,7 @@ project guard for enable/disable); `setup.sh` gains `SETUP_SKIP_GROUP` / `SETUP_
   proves the MCP server sees `A2A_DESKTOP_STATE_DIR`; the generic path names the id.
 * **Pointer names the unique project-local MCP server** (`codexDesktop.mcpServerName`, `a2a_proto_<8hex>` in the runbook); `user-mcp-check` fails closed
   when the user Codex config defines any a2a* server.
+* **`a2a_send` (optional, default off).** Only on the prompt-mode `<name>_send` server entry (`--surface send`; the auto-approve entry refuses it as an unknown tool), to the ONE peer and ONE thread the operator wrote with `a2a-proactive.sh allow`, never from a turn that holds a claim, one send per turn, capped; the MCP server stays key-free and network-free and the worker signs (`docs/a2a-proactive-send.md`).
 * **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`.
 
 ## Windows portability (PR #120, merged)
@@ -330,6 +332,8 @@ project picks up its project-local server without a restart is NOT documented: s
   printf 'export DW=%q DW_WIN=%q S_WIN=%q MCP_NAME=%q\n' "$DW" "$DW_WIN" "$S_WIN" "$MCP_NAME" >> "$HOME/a2a-proto/env.sh"; echo "Desktop project folder: $DW_WIN; MCP server name: $MCP_NAME" )
 ```
 
+If the OPTIONAL proactive send (`docs/a2a-proactive-send.md`, steps 3d / 6b / 6c) is planned, add `--with-send` to the `mcp-config` command above NOW: the thread of 3b is the thread that gets bound in 3c, so it must load BOTH entries (the answer entry and the prompt-mode `<MCP_NAME>_send` entry). Adding an entry later needs a NEW thread and a re-binding.
+
 3b. In Desktop: open the folder printed above as a project, accept the trust prompt for THAT folder only, create a NEW thread in it (do not restart Desktop),
 and in that thread type:
 `Call the tool a2a_read of the MCP server <MCP_NAME> with {"id":"00000000000000000000","nonce":"x"} and tell me exactly what it returned. a2a-proto-marker-<a few random digits>`
@@ -363,6 +367,18 @@ Then find the thread id: Desktop writes the thread's rollout under its CODEX_HOM
 `enable --no-services` ends by running the doctor, which exits **3 (down)** here because the daemon and worker are not running yet: that non-zero exit does
 NOT mean nothing changed. `acceptedVersions` defaults to the pin; `--answer-timeout-sec 900` sets the answer window. **Ambiguous stays held:** by default a
 window that ends with no claim releases nothing (see step 6); `releaseOnWindowEnd` / `releaseOnShutdown` stay unset (false) for the canary.
+
+### 3d. OPTIONAL: the approval check of the proactive send entry (only if 3a used `--with-send`)
+
+The proactive send lives on a SECOND, prompt-mode server entry `<MCP_NAME>_send`. Nothing is allowed yet (no policy): this step only proves that Desktop shows an approval prompt for EVERY call of that entry. The approval mode is the only per-call consent control we know, and it is per server; the server cannot see whether the operator approved. It runs in the thread of step 3b (the one bound in 3c): do NOT start another thread.
+```bash
+( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+  grep -q "mcp_servers.${MCP_NAME}_send" "$DW/.codex/config.toml" || { echo "STOP: step 3a was run without --with-send: the entry is not in the project config; adding it now needs a NEW thread and a re-binding"; exit 1; }
+  node lib/a2a-desktop-cli.mjs user-mcp-check --workspace "$DW_WIN" )   # must end "ok: no non-prompt *_send entry"
+```
+After 3c (enable), in the SAME Desktop test thread type: `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"text":"approval check, nothing may be sent"} and tell me exactly what it returned.`
+**Success:** Desktop shows an approval prompt for the call. Choose "allow once" (never "always" / "don't ask again"); the tool then answers `a2a_send is not available for this session` (no policy exists; nothing is written).
+**If no prompt appears (the call ran without asking): STOP, do not continue, report it.** `default_tools_approval_mode = "prompt"` is not honoured on this build; remove the `_send` block from `desktop-ws/.codex/config.toml` and any approval Desktop recorded.
 
 ### 4. VM: start the daemon and the worker (two Git Bash windows, foreground)
 
@@ -456,6 +472,46 @@ Orchestrator: the finishing block above prints `ROUND TRIP OK: PONG <marker>` an
 | claimed, but no `replied` within the window | the thread (did the model call `a2a_reply`? error text?) | report the model's tool output | answer on its behalf |
 | `replied` on the VM, nothing at the orchestrator | VM outbox record (`sent`, relay event id); orchestrator daemon/bridge status | report | resend the reply |
 
+### 6b. OPTIONAL (only after step 3d passed and step 6 succeeded): ONE proactive send
+
+Step 6 exchanged a PLAIN message; the proactive send is a message in an A2A THREAD, so this step first enables threads on both ends and starts one thread. A thread message is gated by the receiver's worker, so BOTH workers must have `thread.enabled`:
+```bash
+# VM, then (separately) the orchestrator host: add the key, then restart that profile's daemon + worker the way step 4 / step 1b started them
+( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+  jq '.thread = {"enabled": true}' "$P/.claude/agent/a2a-wake.json" > "$P/.claude/agent/a2a-wake.json.new" && mv "$P/.claude/agent/a2a-wake.json.new" "$P/.claude/agent/a2a-wake.json"
+  jq -e '.thread.enabled == true and .harness == "codex-desktop"' "$P/.claude/agent/a2a-wake.json" >/dev/null )
+#   orchestrator: the same jq edit on "$PROFILE/.claude/agent/a2a-wake.json"; restart its worker; verify both with `node lib/a2a-doctor.mjs --project <root>` (no wake_config_invalid)
+# orchestrator session: start ONE thread to the VM identity (the Desktop thread answers it through the normal claimed turn, as in step 6)
+( set -euo pipefail; . "$HOME/a2a-proto-orch/env.sh"; M="PROACTIVE-GENESIS-$RANDOM"
+  node "$ORCH_CLONE/lib/a2a-send.mjs" --project "$PROFILE" --new-thread --topic proactive-canary --to "$DESKTOP_HEX" --text "$M: reply PONG $M" )
+```
+When the Desktop thread has answered (as in step 6) pick the thread on the VM, then allow, with a low budget:
+```bash
+( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" list
+  read -rp 'thread id (prefix) of the proactive-canary thread: ' ATID
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PROTO_CLAUDE_HEX" --thread "$ATID" --label canary --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 4h --yes
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show )   # note the grant id and the ROUTE it printed: the route is the ONLY thing the model is told
+```
+(`PROTO_CLAUDE_HEX` is the orchestrator identity recorded in step 2; this version holds exactly one grant; `allow` refuses a peer that is not authorized with `chat`, a thread with other participants, a caller thread that is not the bound one, and anything but Codex Desktop.) The worker reads the policy on its own: restart nothing.
+In the bound Desktop test thread (a turn YOU start, with NO unread pointer waiting) type: `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"PROACTIVE-1 <marker>"}` (the route may be omitted while the session has exactly one live route). Desktop must prompt: allow once. A wrong route answers `no such route for this session`.
+**Success:** the tool returns `state: queued` or `relay_accepted` with a `send_id`; `bash "$P/.claude/hooks/a2a-proactive.sh" status` reaches `relay_accepted` then `receipt_received`; the orchestrator's session is woken with the message; the orchestrator's answer arrives as a NORMAL pointer in the Desktop thread (read it, answer or `a2a_ack` it through the claimed turn as in step 6). Exactly ONE message was sent; a second `a2a_send` in the same turn with the SAME text returns the same `send_id` (nothing new), with different text it is refused.
+Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send_status`). A stage `publish_failed ... unknown`, a doctor finding `proactive_intent_manual_reconcile`, or a record held as `proactive_outcome_unknown` / `proactive_unreconciled` is NEVER retried by anything automatic: STOP and report; the operator checks the thread (`a2a-thread.sh show|pending`) and the relay, then ends it with `a2a-proactive.sh resolve` (dismiss or adopt). `held` is reported, not worked around. Afterwards: `a2a-proactive.sh revoke --grant <grant id> --yes` (or continue with 6c).
+
+### 6c. OPTIONAL unattended pilot (only after 6b passed; the coordinator must ask for it; default stays prompt)
+
+An explicit, short, per-tool opt-in: ONLY `a2a_send` on the dedicated `<MCP_NAME>_send` entry is auto-approved through the documented per-tool key `mcp_servers.<id>.tools.a2a_send.approval_mode = "approve"` (accepted by CLI 0.174.0-alpha.17; whether the Desktop RUNTIME honours it is UNVERIFIED: the check below is a STOP gate). Never on the answer entry, never a blanket approval.
+```bash
+( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" reset-budget --grant <grant id of 6b> --yes   # explicit operator budget reset: 6b used one send and the acceptance below needs more
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" unattended-on --grant <grant id of 6b> --expires 2h --per-hour 4 --per-day 6 --max-unanswered 2 --workspace "$DW_WIN" --yes   # --workspace is mandatory and stays on the grant
+  node lib/a2a-desktop-cli.mjs mcp-config --project "$P" --workspace "$DW_WIN" --state-dir "$S_WIN" --server-name "$MCP_NAME" --send-only --unattended --write
+  node lib/a2a-desktop-cli.mjs user-mcp-check --project "$P" --workspace "$DW_WIN" )   # ok: the approve entry is backed by the live window
+```
+Does Desktop pick the per-tool table up in the running thread? Unknown. Type the a2a_send command of 6b with a NEW marker (`PROACTIVE-U1`): **if Desktop still shows an approval prompt, STOP and report** (reload cannot be forced; the fallback is a NEW thread that loads the entry, bound with `a2a-desktop-cli.mjs enable --thread-id <new>`, then `revoke` + `allow` again; do that only on the coordinator's word). **If anything else stopped prompting (another tool, the answer tools): STOP and report.**
+**Acceptance:** TWO correlated live exchanges WITHOUT any click: `PROACTIVE-U1` sent, the orchestrator answers and the answer reaches the Desktop thread; the next turn sends `PROACTIVE-U2` the same way (`status`: both `relay_accepted` then `receipt_received`, `audit` shows two `intent` and two `materialized`). Then REVOKE and prove the block: `a2a-proactive.sh revoke --grant <grant id> --yes`; type the a2a_send command once more: it must answer `closed`; `status` and the orchestrator's outbound view show NO new publication after the revoke (a message that was already materialized but not yet published is held by the worker's publish-time check and appears in `audit` as `cancelled`).
+Limits of the window: the grant is refused after the window's expiry even without a revoke. End it in THIS order: first remove the `[mcp_servers.<MCP_NAME>_send.tools.a2a_send]` table from `desktop-ws/.codex/config.toml` (and any approval Desktop recorded), THEN `unattended-off --yes`: it is REFUSED while the config still holds the table, and so is a new `allow`; until then the grant stays closed and the doctor reports `proactive_unattended_entry`. The recorded `--workspace` stays on the grant so the check keeps running.
+
 ### 7. Sequencing and busy checks (ONLY after step 6 passed)
 
 * Send `CANARY-2` .. `CANARY-7` one after another (the step 6 command with a new marker each time), each after the previous reply arrived: 6 sequential
@@ -493,6 +549,7 @@ into manual work items (`review` in the ledger). It does NOT touch `dispatched`/
 
 Then:
 1. VM window 1: Ctrl-C the daemon.
+1b. If steps 3d / 6b / 6c were run: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --all --yes` (queued intents are refused by the worker), first remove the `[mcp_servers.<MCP_NAME>_send.tools.a2a_send]` table and the `[mcp_servers.<MCP_NAME>_send]` block from `desktop-ws/.codex/config.toml` and any approval Desktop recorded for it, THEN run `unattended-off --yes` if a window is open (it refuses while the table is still there).
 2. VM: in Desktop, archive the test thread and remove/untrust the `desktop-ws` project; revoke any permanent tool approval granted at step 3b/5. No
    restart and no `config.toml` restore are needed (nothing global was edited). Only if the coordinator approved the global fallback: restore the backup
    taken then and restart Desktop.
@@ -539,3 +596,6 @@ Then:
 | `capabilities` are `queue_only`/`no` | none | nothing about Desktop is inferred |
 | `a2a-worker.mjs once` refused for codex-desktop | it would exit right after queueing | use `run` |
 | Remote-SSH, socket/proxy observers, embedded app server | not supported | receipt mode only |
+| `a2a_send`: approval cannot be verified server-side (the server does not see whether the operator approved) | an operator who answers "always allow" removes per-call consent | step 3d is a hard STOP gate; the caps, one send per turn, the fixed peer and thread, the guard and the key screen bound the damage without approval |
+| `a2a_send` unattended window: per-tool `approve` is accepted by the CLI but its Desktop runtime effect is UNVERIFIED; a message already CLAIMED by the pump (a sub-second window before the relay call) is not recalled by a revoke | a revoke is not instantaneous for a record in the middle of its publish | the worker checks the policy before it claims each record; step 6c verifies the block live |
+| `a2a_send`: the harness `_meta` is forgeable by a local same-user process | such a process could call the MCP server with forged identity | same accepted limit as `a2a_reply`; it adds no capability beyond what that process already has (it can run `a2a-send.mjs --operator`) |
