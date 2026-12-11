@@ -16,6 +16,16 @@ This file lists known gaps that the owner decided to defer. Each entry says what
 - **Worker-owned state inside the session-writable tree.** The structural fix for everything above is to move what only the worker and bridge write (locks, debris directories, delivery-side answer state, `worker-status.json`) out of `.claude/agent/a2a` into a directory the sandbox cannot write, such as the bridge root or an XDG state dir. That requires reworking the reply-CLI handoff, because today the session publishes its answer into `session-answers/`.
 - **Fallback window on macOS and Windows.** Without `/proc/self/fd`, `same()` is re-verified right before each rename or unlink. A swap can still land in the microseconds between the check and the operation. The fix is the same handle-anchored walk.
 
+## Windows private-state check follow-ups (PR #127 review, round 1)
+
+- `.claude/hooks/*.sh` (and any lib copy) live inside the workspace: a principal that can write the checkout can rewrite the hook the operator runs. The check covers only the proactive state, not the hooks.
+- Inherit-only ACEs are counted as if they applied to the object itself (conservative: may refuse a clean directory). Read access is not checked (the doctor says "writable"); intents can hold outbound text.
+- `FileSystemRights` is compared with a fixed write-bit mask; an unmodelled right is not seen. A deny ACE is ignored, never evaluated (an explicit deny does not rescue a foreign allow).
+- `whoami` SID lookup (`currentUserSid`) is a separate call from the PowerShell scan that already returns the same SID; the remediation could take it from the scan.
+- The check is synchronous (`spawnSync`) on the worker and MCP event loops; a hung PowerShell blocks them up to the 10 s timeout per check.
+- Mutation coverage of `a2a-private-state.mjs` is partial (an earlier probe left 16 of 28 mutants alive); the parser still needs a captured real-Windows output fixture.
+- Removed with the SDDL/icacls parsers: nothing else uses `icacls` output; the remediation still prints `icacls` commands for the operator.
+
 ## Sphere SDK 0.19.2 follow-ups (PR #121 review)
 
 - **`NIP17.unwrap` does not recompute the seal id.** nostr-js-sdk verifies the seal signature against the id the seal supplies without recomputing that id from the seal fields (upstream sphere-sdk issue #836 covers the unverified gift-wrap outer id and the dedupe keyed on it). Our helper verifies the outer wrap id and signature and the spool keys on the relay event id, so the residual is a wrong seal id inside a validly wrapped DM. Deferred to an upstream fix or a local seal-id recompute in the helper.

@@ -220,7 +220,7 @@ the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks 
 the tool handlers of the proactive send front end (`a2a_send`, `a2a_send_status`; docs/a2a-proactive-send.md).
 
 * exports: `callSend`, `callStatus`, `waitMsOf`
-* imports: `a2a-codex-delivery.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-store.mjs`
+* imports: `a2a-codex-delivery.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-store.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-mcp.mjs`
@@ -260,20 +260,20 @@ the few platform differences the durable layer must know about (native Windows: 
 
 ### `lib/a2a-private-state.mjs`
 
-"is this path private to the current user?": the ONE implementation of the private-state check (docs/a2a-proactive-send.md, "Windows").
+"is this path private to the current user?": the ONE implementation of the private-state check (docs/a2a-proactive-send.md, "Private state on Windows").
 
-* exports: `aclRemediation`, `currentUserSid`, `parseIcacls`, `parseSddl`, `privateStateProblem`, `privateStateReport`
+* exports: `MAX_ITEMS`, `SYSTEM_SID`, `aclRemediation`, `currentUserSid`, `parseScan`, `privateStateProblem`, `privateStateProblems`, `systemRoot`, `systemTools`
 * imports: (none)
 * imported by: `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`
 * imported by tests: `a2a-private-state.test.mjs`
 
 ### `lib/a2a-proactive-acl.mjs`
 
-the private-state GATE of the proactive send (docs/a2a-proactive-send.md, "Windows"): which paths hold the policy and the intents, are they private to the current user (lib/a2a-private-state.mjs, the one implementatio...
+the private-state GATE of the proactive send (docs/a2a-proactive-send.md, "Private state on Windows"): which paths hold the policy and the intents, are they (and, for the state directories, EVERY existing child) priva...
 
-* exports: `aclReportLines`, `proactiveAclFinding`, `proactiveAclReport`, `proactivePrivatePaths`
+* exports: `aclReportLines`, `proactiveAclFinding`, `proactiveAclReport`, `proactiveRuntimeProblem`, `proactiveTargets`
 * imports: `a2a-inbox.mjs`, `a2a-private-state.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`
-* imported by: `a2a-desktop-cli.mjs`, `a2a-doctor.mjs`, `a2a-proactive-cli.mjs`
+* imported by: `a2a-desktop-cli.mjs`, `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-worker.mjs`
 * imported by tests: `a2a-private-state.test.mjs`
 
 ### `lib/a2a-proactive-cli.mjs`
@@ -290,7 +290,7 @@ the OPERATOR's verbs for the proactive send GRANTS (docs/a2a-proactive-send.md).
 the PUBLISH-TIME authorization of the proactive send (docs/a2a-proactive-send.md).
 
 * exports: `grantProblemFor`, `publishCheck`
-* imports: `a2a-identity.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`
+* imports: `a2a-identity.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`
 * imported by: `a2a-proactive-worker.mjs`
 
 ### `lib/a2a-proactive-store.mjs`
@@ -300,14 +300,14 @@ the INTENT store, budget, audit log and health of the proactive send (docs/a2a-p
 * exports: `INTENT_STATES`, `appendAudit`, `auditFields`, `auditIntent`, `budgetState`, `deliveryStage`, `intentFileOf`, `lastInboundMs`, `listIntents`, `proactiveDirOf`, `proactiveHealth`, `readAudit`, `readIntent`, `retainIntents`, `scanIntents`, `sendIdOf`, `submitIntent`, `withIntentLock`, `writeIntent`
 * imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-worker.mjs`
-* imported by tests: `a2a-proactive-policy.test.mjs`
+* imported by tests: `a2a-private-state.test.mjs`, `a2a-proactive-policy.test.mjs`
 
 ### `lib/a2a-proactive-worker.mjs`
 
 the WORKER side of the proactive send (docs/a2a-proactive-send.md): turns a create-once INTENT (lib/a2a-proactive-store.mjs) into ONE signed thread message through the ordinary thread path (`svc.createMessage`, the ca...
 
 * exports: `ProactiveSendConsumer`, `driveProactive`, `grantProblemFor`, `publishCheck`, `secretInText`
-* imports: `a2a-identity.mjs`, `a2a-outbound-guard.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`
+* imports: `a2a-identity.mjs`, `a2a-outbound-guard.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`
 * imported by: `a2a-worker.mjs`
 
 ### `lib/a2a-proactive.mjs`

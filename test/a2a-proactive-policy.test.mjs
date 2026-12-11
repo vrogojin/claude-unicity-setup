@@ -36,8 +36,8 @@ await t('reading the file: absent / invalid / disabled / expired; a corrupt, sym
   w.writePolicy(w.policy({ expiresAt: new Date(Date.now() - 1000).toISOString() })); assert.equal(reasonOf(w.project), 'expired');
   w.writePolicy(w.policy()); assert.equal(reasonOf(w.project), 'ok');
   if (process.platform === 'win32') {   // no POSIX modes: the injected-ACL case of the same rule (full ACL logic in a2a-private-state.test.mjs)
-    const acl = (extra) => ({ platform: 'win32', run: (cmd) => (cmd === 'powershell.exe' ? { status: 0, stdout: `S-1-5-21-1-2-3-1001\nO:S-1-5-21-1-2-3-1001G:SYD:PAI(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)(A;OICIID;FA;;;SY)${extra}\n`, stderr: '' } : { status: 1, stdout: '', stderr: '' }) });
-    assert.equal(readPolicyFile(w.project, acl('(A;OICIID;0x1301bf;;;S-1-5-21-1-2-3-1002)')).kind, 'corrupt'); assert.equal(readPolicyFile(w.project, acl('')).kind, 'ok');
+    const acl = (extra) => ({ platform: 'win32', run: () => ({ status: 0, stderr: '', stdout: `ME\tS-1-5-21-1-2-3-1001\nTARGET\t0\nITEM\t${policyFileOf(w.project).replace(/\t/g, '?')}\tS-1-5-21-1-2-3-1001\tAllow;2032127;S-1-5-21-1-2-3-1001|Allow;2032127;S-1-5-18${extra}\nEND\n` }) });
+    assert.equal(readPolicyFile(w.project, acl('|Allow;1245631;S-1-5-21-1-2-3-1002')).kind, 'corrupt'); assert.equal(readPolicyFile(w.project, acl('')).kind, 'ok');
   } else {
     chmodSync(policyFileOf(w.project), 0o666); assert.equal(readPolicyFile(w.project).kind, 'corrupt'); assert.equal(cli(w, ...ALLOW(w)).code, 4, 'allow is refused while the private-state check fails'); assert.match(cli(w, 'doctor-acl').err || cli(w, 'doctor-acl').out.join(), /NOT private/); chmodSync(policyFileOf(w.project), 0o600);
   }

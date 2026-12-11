@@ -1,110 +1,117 @@
 // a2a-private-state.test.mjs — the private-state check (lib/a2a-private-state.mjs) and its proactive gate (lib/a2a-proactive-acl.mjs, verb `doctor-acl`).
-// Hermetic and OS-independent: the Windows branch runs on every platform with INJECTED PowerShell / whoami / icacls output (English, German, Finnish captures).   node test/a2a-private-state.test.mjs
+// Hermetic and OS-independent: the Windows branch runs on every platform with INJECTED PowerShell output (full-SID lines); no OS tool is started.   node test/a2a-private-state.test.mjs
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { privateStateProblem, parseSddl, parseIcacls, aclRemediation } from '../lib/a2a-private-state.mjs';
-import { proactiveAclReport, proactiveAclFinding } from '../lib/a2a-proactive-acl.mjs';
+import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS } from '../lib/a2a-private-state.mjs';
+import { proactiveAclReport, proactiveAclFinding, proactiveRuntimeProblem } from '../lib/a2a-proactive-acl.mjs';
 import { readPolicyFile, policyFileOf } from '../lib/a2a-proactive.mjs';
+import { proactiveDirOf } from '../lib/a2a-proactive-store.mjs';
 import { runCli } from '../lib/a2a-proactive-cli.mjs';
 
 let failed = 0;
 async function t(name, fn) { try { await fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n    ${String(e.stack || e).split('\n').slice(0, 5).join('\n    ')}`); } }
 
-const ME = 'S-1-5-21-1-2-3-1001'; const OTHER = 'S-1-5-21-1-2-3-1002';
-const sddl = (owner, aces) => `O:${owner}G:S-1-5-21-1-2-3-513D:PAI${aces.join('')}`;
-const GOOD = sddl(ME, [`(A;OICIID;FA;;;${ME})`, '(A;OICIID;FA;;;SY)', '(A;OICIID;FA;;;BA)', '(A;OICIID;0x1200a9;;;BU)', `(D;;FW;;;${OTHER})`]);
-const SANDBOX_MODIFY = sddl(ME, [`(A;OICIID;FA;;;${ME})`, '(A;OICIID;FA;;;SY)', '(A;OICIID;FA;;;BA)', `(A;OICIID;0x1301bf;;;${OTHER})`]);
-const psOut = (s) => ({ status: 0, stdout: `${ME}\r\n${s}\r\n`, stderr: '' });
-const WHOAMI = { status: 0, stdout: `"DESKTOP\\vrogojin","${ME}"\r\n`, stderr: '' };
-const fake = ({ ps, icacls }) => (cmd) => {
-  if (cmd === 'powershell.exe') { if (ps === undefined) throw new Error('ENOENT'); return ps; }
-  if (cmd === 'whoami') return WHOAMI;
-  if (cmd === 'icacls') { if (icacls === undefined) throw new Error('ENOENT'); return icacls; }
-  throw new Error(`unexpected ${cmd}`);
-};
+const ME = 'S-1-5-21-1-2-3-1001'; const OTHER = 'S-1-5-21-1-2-3-1002'; const SY = 'S-1-5-18'; const BA = 'S-1-5-32-544'; const WORLD = 'S-1-1-0';
+const FULL = 0x1f01ff; const READ = 0x1200a9; const MODIFY = 0x1301bf;
+const ace = (sid, mask = FULL, type = 'Allow') => `${type};${mask | 0};${sid}`;   // `| 0`: PowerShell prints the enum as a signed int
+const GOOD_ACES = [ace(ME), ace(SY), ace(BA), ace('S-1-5-32-545', READ)];
+const item = (path, owner = ME, aces = GOOD_ACES) => `ITEM\t${path}\t${owner}\t${aces.join('|')}`;
+const scanOut = (targets, me = ME, end = true) => [`ME\t${me}`, ...targets.flatMap((items, k) => [`TARGET\t${k}`, ...items]), ...(end ? ['END'] : [])].join('\r\n');
 const P = 'C:\\Users\\vrogojin\\proj\\.claude\\agent\\a2a-proactive.json';
-const probe = (run) => privateStateProblem(P, { platform: 'win32', run });
+const runOf = (stdout, status = 0) => () => ({ status, stdout, stderr: '' });
+const probe = (stdout, o = {}) => privateStateProblem(P, { platform: 'win32', run: runOf(stdout), ...o });
 
-const ICACLS_EN = `${P} DESKTOP\\vrogojin:(I)(F)
-                                              NT AUTHORITY\\SYSTEM:(I)(F)
-                                              BUILTIN\\Administrators:(I)(F)
-                                              BUILTIN\\Users:(I)(RX)
-
-Successfully processed 1 files; Failed processing 0 files
-`;
-const ICACLS_DE = `${P} DESKTOP\\vrogojin:(I)(F)
-                                              NT-AUTORITÄT\\SYSTEM:(I)(F)
-                                              VORDEFINIERT\\Administratoren:(I)(F)
-                                              VORDEFINIERT\\Benutzer:(I)(RX)
-
-1 Dateien erfolgreich verarbeitet; bei 0 Dateien ist ein Verarbeitungsfehler aufgetreten.
-`;
-const ICACLS_FI = `${P} DESKTOP\\vrogojin:(I)(F)
-                                              NT AUTHORITY\\SYSTEM:(I)(F)
-                                              BUILTIN\\Järjestelmänvalvojat:(I)(F)
-                                              BUILTIN\\Users:(I)(RX)
-
-Käsiteltiin onnistuneesti 1 tiedostoa; 0 tiedoston käsittelyssä tapahtui virhe
-`;
-const ICACLS_SANDBOX = ICACLS_EN.replace('BUILTIN\\Users:(I)(RX)', 'BUILTIN\\Users:(I)(RX)\n                                              CodexSandbox\\Users:(I)(M)');
-const ICACLS_SID = ICACLS_EN.replace('BUILTIN\\Users:(I)(RX)', `*${OTHER}:(I)(OI)(CI)(W,D)`);
-const ICACLS_DENY = ICACLS_EN.replace('BUILTIN\\Users:(I)(RX)', 'CodexSandbox\\Users:(DENY)(W)');
-
-await t('SDDL parsing: owner, ACEs, aliases; an unparsable string is reported, never accepted', () => {
-  const a = parseSddl(GOOD); assert.equal(a.owner, ME); assert.equal(a.dacl.length, 5); assert.deepEqual(a.dacl.map((x) => x.trustee), [ME, 'S-1-5-18', 'S-1-5-32-544', 'BU', OTHER]);
-  assert.ok(parseSddl('X:nonsense').unsupported.length); assert.equal(parseSddl(`O:${ME}G:${ME}`).dacl, null, 'no D: section = no DACL');
+await t('good ACLs pass: you / SYSTEM / Administrators write, Users read-only, DENY ignored; the built-in Administrator (RID 500, SDDL alias LA) and a domain user owned by BA are plain SIDs', () => {
+  assert.deepEqual(probe(scanOut([[item(P, ME, [...GOOD_ACES, ace(OTHER, FULL, 'Deny')])]])), []);
+  const ADMIN = 'S-1-5-21-1-2-3-500'; assert.deepEqual(probe(scanOut([[item(P, ADMIN, [ace(ADMIN), ace(SY), ace(BA)])]], ADMIN)), [], 'runner built-in Administrator');
+  const DOM = 'S-1-5-21-9-8-7-1105'; assert.deepEqual(probe(scanOut([[item(P, BA, [ace(DOM), ace(SY), ace(BA)])]], DOM)), [], 'domain user, file owned by Administrators');
+  assert.deepEqual(probe(scanOut([[item(P, ME, [ace(ME), ace('S-1-5-32-545', -2147483648)])]])), [], 'GenericRead (negative signed int) is read only');
 });
-await t('PowerShell SDDL: only the current user, SYSTEM and Administrators may write; read-only Users and a DENY are fine', () => {
-  assert.deepEqual(probe(fake({ ps: psOut(GOOD) })), []);
+await t('refused: a sandbox group with Modify, Everyone, generic write, a foreign owner, no rules at all, a rule of only DENY', () => {
+  const bad = probe(scanOut([[item(P, ME, [...GOOD_ACES, ace(OTHER, MODIFY)])]])); assert.equal(bad.length, 1); assert.match(bad[0], new RegExp(OTHER)); assert.match(bad[0], /write\/modify/);
+  assert.equal(probe(scanOut([[item(P, ME, [ace(ME), ace(WORLD, FULL)])]])).length, 1);
+  assert.equal(probe(scanOut([[item(P, ME, [ace(ME), ace(OTHER, 0x40000000)])]])).length, 1, 'generic write');
+  assert.match(probe(scanOut([[item(P, OTHER, GOOD_ACES)]]))[0], /owned by/);
+  assert.match(probe(scanOut([[item(P, ME, [])]]))[0], /no access rules/);
+  assert.match(probe(scanOut([[item(P, ME, [ace(ME, FULL, 'Deny')])]]))[0], /no access rules/);
 });
-await t('PowerShell SDDL: a sandbox group with Modify (inherited) is refused and named; so are Everyone, a foreign owner, no DACL, unknown rights, a failing query', () => {
-  const bad = probe(fake({ ps: psOut(SANDBOX_MODIFY) })); assert.equal(bad.length, 1); assert.match(bad[0], new RegExp(OTHER)); assert.match(bad[0], /write\/modify/);
-  assert.equal(probe(fake({ ps: psOut(sddl(ME, [`(A;;FA;;;${ME})`, '(A;;FA;;;WD)'])) })).length, 1, 'Everyone full control');
-  assert.match(probe(fake({ ps: psOut(sddl(OTHER, [`(A;;FA;;;${ME})`])) }))[0], /owned by/);
-  assert.match(probe(fake({ ps: psOut(`O:${ME}G:${ME}`) }))[0], /no DACL/);
-  assert.match(probe(fake({ ps: psOut(sddl(ME, [`(A;;ZZ;;;${OTHER})`])) }))[0], /unknown rights/);
-  assert.match(probe(fake({ ps: { status: 1, stdout: '', stderr: 'x' }, icacls: { status: 5, stdout: 'Access is denied.', stderr: '' } }))[0], /unknown is refused/, 'both queries failing = refused');
-  assert.match(probe(fake({}))[0], /unknown is refused/, 'no tool at all = refused');
+await t('fail closed: a failing / missing / truncated / alias-bearing / garbled query is "not private"; there is NO icacls or name fallback', () => {
+  const calls = []; const spy = (cmd) => { calls.push(cmd); return { status: 1, stdout: '', stderr: 'x' }; };
+  assert.match(privateStateProblem(P, { platform: 'win32', run: spy })[0], /unknown is refused/); assert.equal(calls.length, 1, 'one query only: nothing else is consulted');
+  assert.match(privateStateProblem(P, { platform: 'win32', run: () => { throw new Error('ENOENT'); } })[0], /unknown is refused/);
+  assert.match(probe(scanOut([[item(P)]], ME, false))[0], /truncated/);
+  assert.match(probe(scanOut([[item(P, ME, ['Allow;2032127;LA'])]]))[0], /unparsable access rule/, 'an SDDL alias is never accepted: full SIDs only');
+  assert.match(probe(scanOut([[item(P, 'BA')]]))[0], /unexpected output/, 'an alias owner');
+  assert.match(probe('hello')[0], /unknown is refused/); assert.match(probe(scanOut([]))[0], /unknown is refused|truncated/);
+  assert.match(probe(scanOut([[item(P, ME, ['Allow;x;S-1-5-18'])]]))[0], /unparsable/);
 });
-await t('icacls fallback (PowerShell unavailable): English, German and Finnish captures with only the three trusted principals pass', () => {
-  for (const out of [ICACLS_EN, ICACLS_DE, ICACLS_FI]) assert.deepEqual(probe(fake({ icacls: { status: 0, stdout: out, stderr: '' } })), [], out.slice(0, 80));
+await t('children: a recursive target checks every existing child (foreign owner, explicit foreign grant); too many entries is refused; the report names the child', () => {
+  const D = 'C:\\proj\\a2a\\proactive'; const kid = (n, o = ME, a = GOOD_ACES) => item(`${D}\\${n}`, o, a);
+  const run = (items) => privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(scanOut([items])) });
+  assert.deepEqual(run([item(D), kid('p-1.json'), kid('audit.jsonl')]), []);
+  const a = run([item(D), kid('p-1.json'), kid('p-2.json', OTHER)]); assert.equal(a.length, 1); assert.match(a[0].problems[0], /^p-2\.json: owned by/);
+  const b = run([item(D), kid('audit.jsonl', ME, [ace(ME), ace(OTHER, MODIFY)])]); assert.match(b[0].problems[0], /^audit\.jsonl: .*write\/modify/);
+  const many = [item(D)]; for (let n = 0; n < MAX_ITEMS; n++) many.push(kid(`p-${n}.json`)); assert.match(run(many)[0].problems[0], /too many to verify/);
+  const req = []; privateStateProblems([{ path: D, recurse: true }, { path: P }], { platform: 'win32', run: (c, a, e) => { req.push(JSON.parse(e.A2A_ACL_TARGETS)); return { status: 0, stdout: scanOut([[item(D)], [item(P)]]), stderr: '' }; } });
+  assert.deepEqual(req, [[{ path: D, recurse: true }, { path: P, recurse: false }]], 'ONE invocation for all targets, recursion per target');
 });
-await t('icacls fallback: Modify for a sandbox group, a foreign SID (*S-1-..) with W,D are refused; read rights and DENY are not', () => {
-  const run = (o) => probe(fake({ icacls: { status: 0, stdout: o, stderr: '' } }));
-  assert.match(run(ICACLS_SANDBOX)[0], /CodexSandbox.*\(I,M\)|CodexSandbox.*M/); assert.match(run(ICACLS_SID)[0], new RegExp(OTHER)); assert.deepEqual(run(ICACLS_DENY), []);
-  assert.equal(run('Successfully processed 0 files').length, 1, 'no ACE printed = refused');
-  assert.ok(parseIcacls(ICACLS_DE, P).every((a) => a.rights.includes('I')));
+await t('the OS tools are started by ABSOLUTE System32 path with that cwd, never by a bare name; SystemRoot is validated; no success is cached', () => {
+  const seen = []; const rec = (cmd, args, env, cwd) => { seen.push({ cmd, args, cwd }); return { status: 0, stdout: scanOut([[item(P)]]), stderr: '' }; };
+  privateStateProblem(P, { platform: 'win32', run: rec, env: { SystemRoot: 'C:\\Windows' } });
+  assert.equal(seen[0].cmd, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'); assert.equal(seen[0].cwd, 'C:\\Windows\\System32'); assert.ok(/^[A-Za-z]:\\/.test(seen[0].cmd));
+  assert.deepEqual(seen[0].args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-EncodedCommand']); const script = Buffer.from(seen[0].args[3], 'base64').toString('utf16le');
+  assert.match(script, /GetAccessRules\(\$true,\$true,\[Security\.Principal\.SecurityIdentifier\]\)/); assert.match(script, /GetOwner\(\[Security\.Principal\.SecurityIdentifier\]\)/);
+  assert.equal(systemTools({ windir: 'D:\\WINNT' }).icacls, 'D:\\WINNT\\System32\\icacls.exe'); assert.equal(systemRoot({ SystemRoot: '..\\evil' }), 'C:\\Windows'); assert.equal(systemRoot({ SystemRoot: 'C:\\a\\b' }), 'C:\\Windows'); assert.equal(systemRoot({}), 'C:\\Windows');
+  const who = []; assert.equal(currentUserSid((c, a, e, cwd) => { who.push({ c, cwd }); return { status: 0, stdout: `"DESKTOP\\v","${ME}"\r\n`, stderr: '' }; }, { SystemRoot: 'C:\\Windows' }), ME); assert.equal(who[0].c, 'C:\\Windows\\System32\\whoami.exe');
+  const p = { platform: 'win32' }; assert.deepEqual(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P)]])) }), []);
+  assert.equal(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P, OTHER)]])) }).length, 1, 'a replaced / loosened file is seen on the very next call');
 });
-await t('POSIX rules go through the same function: group/other write or another owner is refused', () => {
+await t('POSIX rules go through the same function: group/other write or another owner is refused; a missing path is "unreadable"', () => {
   const st = (mode, uid) => ({ mode, uid });
   assert.deepEqual(privateStateProblem('/x', { platform: 'linux', stat: st(0o100600, 1000), uid: 1000 }), []);
   assert.equal(privateStateProblem('/x', { platform: 'linux', stat: st(0o100666, 1000), uid: 1000 }).length, 1);
   assert.equal(privateStateProblem('/x', { platform: 'linux', stat: st(0o100600, 0), uid: 1000 }).length, 1);
   assert.match(privateStateProblem('/definitely/missing', { platform: 'linux' })[0], /unreadable/);
 });
-await t('remediation: icacls command with SIDs (language independent), printed only on win32', () => {
-  assert.equal(aclRemediation('C:\\d', { platform: 'win32', userSid: ME }), `icacls "C:\\d" /inheritance:r /grant:r "*${ME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`);
-  assert.equal(aclRemediation('/d', { platform: 'linux' }), null);
+await t('remediation: two variants named for their shell, LITERAL quoting for a hostile path, SIDs, save/undo, the warnings; printed only on win32', () => {
+  const dir = "C:\\Users\\Zoë $(calc) `x` it's &^ ‘q’\\proj\\.claude\\agent\\";
+  const txt = aclRemediation(dir, { platform: 'win32', userSid: ME, env: { SystemRoot: 'C:\\Windows' } }).join('\n');
+  const ps = txt.split('\n').filter((l) => /PowerShell:/.test(l)); assert.ok(ps.length >= 3, 'save, fix and undo in PowerShell');
+  const fixPs = ps.find((l) => l.includes('/inheritance:r')); assert.ok(fixPs.includes("'C:\\Users\\Zoë $(calc) `x` it''s &^ ‘‘q’’\\proj\\.claude\\agent'"), fixPs); assert.ok(fixPs.startsWith("   PowerShell:   & 'C:\\Windows\\System32\\icacls.exe' "));
+  assert.ok(fixPs.includes(`'*${ME}:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'`)); assert.ok(!/"C:\\Users[^"]*\$\(calc\)/.test(fixPs), 'never a double-quoted interpolation in PowerShell');
+  const fixCmd = txt.split('\n').find((l) => /cmd\.exe:/.test(l) && l.includes('/inheritance:r')); assert.ok(fixCmd.includes('"C:\\Users\\Zoë $(calc) `x` it\'s &^ ‘q’\\proj\\.claude\\agent"') && fixCmd.includes('"*S-1-5-18:(OI)(CI)F"'), fixCmd);
+  assert.match(txt, /\/save .*\/t/); assert.match(txt, /\/restore/); assert.match(txt, /READ/); assert.match(txt, /not repaired|NOT repaired/); assert.match(txt, /\.claude\/hooks/);
+  const pct = aclRemediation('C:\\100%\\x', { platform: 'win32', userSid: ME }).join('\n'); assert.match(pct, /not offered: the path contains %/); assert.ok(!/cmd\.exe:\s+"[^\n]*100%/.test(pct)); assert.match(pct, /'C:\\100%\\x'/);
+  assert.equal(aclRemediation('/d', { platform: 'linux' }), null); assert.match(aclRemediation('C:\\d', { platform: 'win32' }).join('\n'), /<DOMAIN\\USER>/);
 });
 
 const tmp = mkdtempSync(join(tmpdir(), 'a2a-private-state-')); process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
 const project = join(tmp, 'proj'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
 const pol = policyFileOf(project); writeFileSync(pol, JSON.stringify({ v: 2, grants: [] }), { mode: 0o600 }); if (process.platform !== 'win32') chmodSync(pol, 0o600);
-await t('readPolicyFile refuses a policy whose (injected) win32 ACL gives another principal Modify; accepts a clean one', () => {
-  const r = readPolicyFile(project, { platform: 'win32', run: fake({ ps: psOut(SANDBOX_MODIFY) }) }); assert.equal(r.kind, 'corrupt'); assert.match(r.problems.join(), /write\/modify/);
-  assert.doesNotMatch((readPolicyFile(project, { platform: 'win32', run: fake({ ps: psOut(GOOD) }) }).problems || []).join(), /write\/modify|unknown is refused/, 'the (empty) fixture policy may be invalid, but not for its ACL');
+mkdirSync(proactiveDirOf(project), { recursive: true }); writeFileSync(join(proactiveDirOf(project), 'p-x.json'), '{}');
+// a fake PowerShell that answers every requested target; `loose(path)` returns the extra ACEs of a path
+const world = (loose = () => []) => (cmd, args, env) => ({ status: 0, stderr: '', stdout: scanOut(JSON.parse(env.A2A_ACL_TARGETS).map((tg) => [item(tg.path, ME, [...GOOD_ACES, ...loose(tg.path)]), ...(tg.recurse ? [item(join(tg.path, 'p-x.json'), ME, [...GOOD_ACES, ...loose(join(tg.path, 'p-x.json'))])] : [])])) });
+await t('readPolicyFile refuses a policy whose (injected) win32 ACL gives another principal Modify; a clean ACL is not refused for its ACL', () => {
+  const r = readPolicyFile(project, { platform: 'win32', run: world((p) => (p === pol ? [ace(OTHER, MODIFY)] : [])) }); assert.equal(r.kind, 'corrupt'); assert.match(r.problems.join(), /write\/modify/);
+  assert.doesNotMatch((readPolicyFile(project, { platform: 'win32', run: world() }).problems || []).join(), /write\/modify|unknown is refused/);
 });
-await t('proactive gate (win32, injected): report names the paths and the icacls command; the finding is a doctor degraded entry; clean ACL = no finding', () => {
-  const bad = proactiveAclReport(project, { platform: 'win32', run: fake({ ps: psOut(SANDBOX_MODIFY) }) });
-  assert.ok(bad.problems.length >= 2, 'agent dir and policy file'); assert.ok(bad.fixes.length >= 1); assert.match(bad.fixes[0], /^icacls ".*" \/inheritance:r \/grant:r "\*S-1-5-21-1-2-3-1001:\(OI\)\(CI\)F" "\*S-1-5-18:\(OI\)\(CI\)F" "\*S-1-5-32-544:\(OI\)\(CI\)F"$/);
-  const f = proactiveAclFinding(project, { platform: 'win32', run: fake({ ps: psOut(SANDBOX_MODIFY) }) }); assert.equal(f.code, 'proactive_private_state'); assert.match(f.fix, /icacls/);
-  assert.equal(proactiveAclReport(project, { platform: 'win32', run: fake({ ps: psOut(GOOD) }) }).problems.length, 0);
+await t('proactive gate (win32, injected): report names the paths (incl. a child) and prints the commands; the finding is a doctor entry; the RUNTIME scope checks proactive/ and its children; clean = nothing', () => {
+  const env = { SystemRoot: 'C:\\Windows' }; const kid = join(proactiveDirOf(project), 'p-x.json');
+  const bad = proactiveAclReport(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env });
+  assert.ok(bad.problems.some((x) => x.problems.some((m) => /^p-x\.json: /.test(m)))); assert.ok(bad.fixes.length >= 1 && bad.fixes[0].join('\n').includes('/inheritance:r'));
+  const f = proactiveAclFinding(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env }); assert.equal(f.code, 'proactive_private_state'); assert.match(f.fix, /doctor-acl/);
+  assert.match(proactiveRuntimeProblem(project, { platform: 'win32', run: world((p) => (p === kid ? [ace(OTHER, MODIFY)] : [])), env }), /not private/);
+  assert.equal(proactiveRuntimeProblem(project, { platform: 'win32', run: world(), env }), null); assert.equal(proactiveAclReport(project, { platform: 'win32', run: world(), env }).problems.length, 0);
+  assert.equal(proactiveRuntimeProblem(project, { platform: 'linux' }), null, 'POSIX: readPolicyFile already covers the policy file');
 });
-await t('doctor-acl verb is read-only and reports ok on a private POSIX state; the allow gate is covered in a2a-proactive-policy.test.mjs', () => {
-  if (process.platform === 'win32') return;   // the real-OS ACL query is the operator's Windows run (docs): the injected cases above cover the logic
+await t('doctor-acl: exit 0 when private, EXACTLY 4 (with the verdict) when not; allow is refused with 4 too', () => {
+  if (process.platform === 'win32') return;   // the real-OS ACL query is the operator's Windows run: the injected cases above cover the logic
   const r = runCli(['doctor-acl', '--project', project]); assert.equal(r.code, 0); assert.match(r.out.join('\n'), /private state: ok/);
+  chmodSync(pol, 0o666); try {
+    const d = runCli(['doctor-acl', '--project', project]); assert.equal(d.code, 4); assert.match(d.err, /NOT private/);
+    const b = runCli(['allow', '--project', project, '--peer', 'x', '--thread', 'y', '--expires', '1h', '--yes']); assert.equal(b.code, 2, 'argument errors come first'); } finally { chmodSync(pol, 0o600); }
 });
 
 if (failed) { console.log(`${failed} FAILED`); process.exit(1); }

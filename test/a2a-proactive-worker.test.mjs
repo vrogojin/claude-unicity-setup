@@ -110,6 +110,11 @@ await t('intent rewrites go through the directory-safety primitive: a symlinked 
   assert.throws(() => writeIntent(w.project, { ...i, state: 'refused', reason: 'x' })); assert.deepEqual(readdirSync(elsewhere), [], 'nothing was written through the link');
 });
 
+await t('private state (win32 ACL gate): a not-private proactive state HOLDS the intent transiently before anything is signed; it proceeds once the check passes', async () => {
+  const w = await world(); const id = await submit(w, 'acl'); const n = ownMsgs(w).length;
+  await consumer(w, { acl: () => 'the proactive state is not private to this user (x)' }).tick(); const i = readIntent(w.project, id); assert.equal(i.state, 'intent'); assert.equal(i.heldReason, 'private_state'); assert.ok(i.retryAt); assert.equal(ownMsgs(w).length, n, 'no message created');
+  writeIntent(w.project, { ...i, retryAt: 0 }); await consumer(w, { acl: () => null }).tick(); assert.equal(readIntent(w.project, id).state, 'materialized');
+});
 await t('binding / recipient / signing: binding_held and recipient_not_authorized are terminal holds, registry or signing outage waits; nothing is signed', async () => {
   let w = await world(); let id = await submit(w, 'x'); await consumer(w, { gate: () => ({ ok: false, reason: 'binding_revoked' }) }).tick(); assert.equal(readIntent(w.project, id).reason, 'binding_revoked'); assert.equal(ownMsgs(w).length, 1);
   w = await world(); id = await submit(w, 'x'); await consumer(w, { canSendTo: { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) } }).tick(); assert.equal(readIntent(w.project, id).state, 'held');
