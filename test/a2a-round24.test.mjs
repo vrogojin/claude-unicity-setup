@@ -115,11 +115,12 @@ await t('R24-3c: a traversal that alone exhausts the budget still advances (slow
 console.log('== (4) prune: busy-lock retries cannot exhaust a pass ==');
 await t('R24-4: 20 slow busy records retried every pass do not prevent fresh records from being pruned (half of each pass is reserved)', () => {
   const P = mkWorkerProject(); const root = join(TMP, `br-busy-${++seq}`); const busy = new Set(writeRecords(root, P, 20).map((k) => `d-${k}`)); const st = new BridgeStore(root);
-  const orig = st.ib.withLock.bind(st.ib);
-  st.ib.withLock = (name, fn, opts) => { if (busy.has(name)) { const e = Date.now() + 30; while (Date.now() < e) { /* contended */ } throw new Error(`lock timeout: ${name}`); } return orig(name, fn, opts); };
+  const orig = st.ib.withLock.bind(st.ib); let spin = 30;
+  st.ib.withLock = (name, fn, opts) => { if (busy.has(name)) { const e = Date.now() + spin; while (Date.now() < e) { /* contended */ } throw new Error(`lock timeout: ${name}`); } return orig(name, fn, opts); };
   assert.equal(st.prune(7, { budgetMs: 5000 }), 0); assert.equal(st.pruneInfo.busy, 20);
   writeRecords(root, P, 10);
-  const n = st.prune(7, { budgetMs: 300 });
+  spin = 150;   // 20 x 150 ms of busy retries exceed the 1500 ms budget by 2x; the reserved half (750 ms, 5x the old 150 ms) keeps the test off a slow runner's wall clock
+  const n = st.prune(7, { budgetMs: 1500 });
   assert.equal(n, 10, `pruned ${n} fresh records while 20 busy ones were being retried`);
 });
 

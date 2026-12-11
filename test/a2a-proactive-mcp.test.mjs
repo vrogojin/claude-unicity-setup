@@ -142,7 +142,8 @@ await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server
   const lines = out.trim().split('\n').map((l) => JSON.parse(l)); const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
   assert.deepEqual(byId[2].result.tools.map((x) => x.name), ['a2a_send']); assert.equal(byId[3].result.isError, false, JSON.stringify(byId[3])); assert.equal(byId[4].error.message, 'unknown tool');
   const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json'), 'the spy sees reads (sanity)'); assert.ok(!/identity\.json|signing|private[-_.]?key/i.test(spy), `no identity or key file was touched:\n${spy}`);
-  assert.ok(!/^net /m.test(spy), 'no socket'); assert.ok(!/^spawn /m.test(spy), 'no child process');
+  assert.ok(!/^net /m.test(spy), 'no socket'); const spawned = spy.split('\n').filter((l) => /^spawn /.test(l) && l !== 'spawn execFileSync sysctl');   // the ONE allowed child: lock-core's read-only `sysctl -n kern.boottime` boot id (macOS has no /proc)
+  assert.deepEqual(spawned, [], `no child process:\n${spawned.join('\n')}`);
 });
 
 await t('isolated enforcement: attachments fence refused WITHIN the cap; perDay exhausted separately from perHour; ambiguous reply_to; caller thread named in the policy differs from the bound thread', async () => {
