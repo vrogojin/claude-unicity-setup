@@ -120,3 +120,8 @@ test/windows-portability.test.mjs
 test/jq-shim.test.sh
 test/a2a-wake-stop-win.test.sh
 test/windows-real-smoke.test.mjs
+test/a2a-intake-sched.test.mjs
+test/a2a-hook-term.test.mjs @no-win=posix-signals
+test/a2a-intake-scheduler.test.mjs @no-win=posix-signals
+test/a2a-jq-real.test.sh @no-win=posix-shebang-fakes
+test/a2a-hook-release.test.mjs @no-win=posix-signals
