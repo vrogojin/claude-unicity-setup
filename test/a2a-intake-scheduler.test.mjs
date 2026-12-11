@@ -6,7 +6,7 @@
 //   4. overflow: a full queue drops from memory only; every record is classified through the replay scan
 // Run: node test/a2a-intake-scheduler.test.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, cpSync, rmSync, readdirSync, openSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, cpSync, rmSync, readdirSync, openSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
@@ -76,7 +76,8 @@ function mkProject({ slow = null, env = {}, wake = true, live = true } = {}) {
   P.lockOf = (id) => join(P.lockDir(), `hook-${createHash('sha1').update(id).digest('hex').slice(0, 24)}.hooklock`);
   P.locks = () => readdirSync(P.lockDir()).filter((f) => f.endsWith('.hooklock'));
   P.putRecord = (m) => P.ib.put(m, { route: 'live', to: SELF });
-  P.mkLock = (id, rec) => { const f = join(P.lockDir(), `hook-${createHash('sha1').update(id).digest('hex').slice(0, 24)}.hooklock`); writeFileSync(f, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, execTag: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, phase: 'running', ...rec })); return f; };
+  P.mkLock = (id, rec) => { const f = join(P.lockDir(), `hook-${createHash('sha1').update(id).digest('hex').slice(0, 24)}.hooklock`); writeFileSync(f, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, execTag: null, spawnAt: Date.now(), t: Date.now(), token: 'old', pgid: null, pgidStart: null, phase: 'running', ...rec }), { mode: 0o600 }); return f; };
+  P.mkMarker = (id, gen = {}) => { const hash = createHash('sha1').update(id).digest('hex').slice(0, 24); const f = join(P.lockDir(), `hook-${hash}.release`); writeFileSync(f, JSON.stringify({ v: 1, hash, token: 'old', execTag: null, at: Date.now(), ...gen }), { mode: 0o600 }); return f; };
   P.invokes = () => { try { return readFileSync(penv.FAKE_LOG, 'utf-8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.ev === 'init').length; } catch { return 0; } };
   return P;
 }
@@ -118,7 +119,7 @@ await t('burst: admission never waits on a hook; the reply runs before the secon
   assert.ok(Number(RP.hook_spawn_ms) - Number(R1.hook_close_ms) < 1500, 'the reply starts right after the running hook');
   assert.ok(Number(R2.verdict_ms) - Number(RP.hook_close_ms) <= 2 * (Hrep + 1000) + 2000, 'the second receipt is not starved');
   assert.ok(!/hook_timeout|hook failed|termination NOT proven/.test(P.log()), 'no timeout, no failure');
-  const hb = P.heartbeat().intake; assert.equal(hb.durationSamples, 3, 'every hook that exited on its own fed the aging limit'); assert.ok(hb.agingMs >= 30000 && hb.agingMs <= 300000);
+  await until(() => P.heartbeat().intake?.durationSamples === 3, 3000, 'every hook that exited on its own fed the aging limit').catch(() => {}); const hb = P.heartbeat().intake; assert.equal(hb.durationSamples, 3, 'every hook that exited on its own fed the aging limit'); assert.ok(hb.agingMs >= 30000 && hb.agingMs <= 300000);
   assert.match(RP.cls_verdicts || '', /:queued/, 'the classifier timing line reached the daemon log'); assert.equal(P.ib.get(hex(3)).state, 'queued'); assert.equal(P.ib.get(hex(1)).state, 'loop_suppressed'); assert.equal(P.ib.get(hex(2)).state, 'loop_suppressed');
   // the worker: one model turn, for the reply only
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, String(lc.errors));
@@ -203,12 +204,22 @@ await t('an unproven lock FREEZES every hook with no automatic exit (prolonged i
   const lockFile = P.mkLock(A.id, { pgid: grp.pid }); const hash10 = createHash('sha1').update(A.id).digest('hex').slice(0, 10);
   P.start();
   await until(() => JSON.stringify(P.heartbeat().degraded || []).includes(`hook_freeze_prolonged:${hash10}`), 40000, 'the prolonged finding (3 x 1.5 s)');
-  await sleep(1500);
+  await sleep(4500);   // 3 x the timeout again: a lift (at the report or at the next probe) would have classified C by now
   assert.equal(P.ib.get(C.id).state, 'received', 'STILL frozen after the 3x milestone: no hook ran, nothing was classified'); assert.equal(P.ib.get(C.id).attempts.hook, 0);
   assert.ok(existsSync(lockFile)); assert.match(JSON.stringify(P.heartbeat().degraded), new RegExp(`hook_termination_unproven:${hash10}`));
   // the doctor names the lock file and the verb
   const doc = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: P.project } });
   assert.match(doc.stdout, new RegExp(`hook-${hash10}\\*\\.hooklock`)); assert.match(doc.stdout, new RegExp(`hook-release --project \\. --id ${hash10} --yes`));
+  // the intake is an OUTAGE even though the heartbeat is fresh: `status --probe` says so
+  const probe = spawnSync(process.execPath, [join(P.lib, 'sphere-daemon.mjs'), 'status', '--probe', '--project', P.project], { encoding: 'utf-8', env: P.penv });
+  assert.equal(probe.status, 4, probe.stdout); assert.match(probe.stdout, /DEGRADED.*hook_termination_unproven/);
+  // a STALE marker (another execution's token) never releases this one, and is discarded
+  const stale = P.mkMarker(A.id, { token: 'someone-else' }); await sleep(1500);
+  assert.ok(!existsSync(stale), 'the stale marker was discarded'); assert.ok(existsSync(lockFile), 'and nothing was released'); assert.equal(P.ib.get(C.id).state, 'received');
+  // the verb through a differently spelled path to the same project: refused (the daemon is recorded under one spelling only)
+  const viaLink = join(TMP, `link-${seq}`); symlinkSync(P.project, viaLink);
+  const lr = spawnSync(process.execPath, [join(P.lib, 'sphere-daemon.mjs'), 'hook-release', '--project', viaLink, '--id', hash10, '--yes'], { encoding: 'utf-8', env: P.penv });
+  assert.equal(lr.status, 1, lr.stdout + lr.stderr); assert.match(lr.stderr, /exact --project path/); assert.ok(existsSync(lockFile));
   // the verb: refuses without --yes, refuses an unknown id, then releases
   const cli = (...a) => spawnSync(process.execPath, [join(P.lib, 'sphere-daemon.mjs'), 'hook-release', '--project', P.project, ...a], { encoding: 'utf-8', env: P.penv });
   assert.equal(cli('--id', hash10).status, 2); assert.match(cli('--id', hash10).stderr, /WARNING.*NO process of that run is alive/); assert.ok(existsSync(lockFile), 'nothing released without --yes');
@@ -240,7 +251,7 @@ await t('hook-release while the daemon is DOWN: the release marker is honoured b
   const P = mkProject({ live: false, wake: false });
   const A = dm(48, STRANGER, 'A'); const C = dm(49, STRANGER, 'C'); P.putRecord(A); P.putRecord(C);
   const grp = spawn('bash', ['-c', 'sleep 300 & wait'], { stdio: 'ignore', detached: true }); kids.push(grp.pid);
-  const lockFile = P.mkLock(A.id, { pgid: grp.pid }); writeFileSync(lockFile.replace(/\.hooklock$/, '.release'), 'x\n');
+  const lockFile = P.mkLock(A.id, { pgid: grp.pid }); P.mkMarker(A.id);
   P.start(); await until(() => P.ib.get(A.id)?.state === 'review' && P.ib.get(C.id)?.state === 'review', 40000, 'released at startup: A and C classified');
   assert.ok(!existsSync(lockFile)); assert.ok(pidAlive(grp.pid), 'the operator said it is gone: nothing was signalled'); assert.ok(!existsSync(lockFile.replace(/\.hooklock$/, '.release')), 'marker consumed');
   await P.stop(); process.kill(-grp.pid, 'SIGKILL');
@@ -278,6 +289,41 @@ for (const gate of ['state', 'binding']) {
     await P.stop();
   });
 }
+
+await t('an EVIDENCE-FREE lock (no pid, no group, no tag: pre-upgrade or damaged) is never "gone": it freezes intake as hook_lock_no_evidence until the operator releases it', async () => {
+  const P = mkProject({ live: false, wake: false, env: { A2A_HELD_REPROBE_MS: '300' } });
+  const A = dm(71, STRANGER, 'A'); const C = dm(72, STRANGER, 'C'); P.putRecord(A); P.putRecord(C);
+  const lockFile = P.mkLock(A.id, { pid: spawnSync('true').pid });   // pgid null, execTag null: the format of a lock whose publication failed or that predates the tag
+  const hash10 = createHash('sha1').update(A.id).digest('hex').slice(0, 10);
+  P.start(); await until(() => JSON.stringify(P.heartbeat().degraded || []).includes(`hook_lock_no_evidence:${hash10}`), 30000, 'no-evidence finding'); await sleep(2000);
+  assert.equal(P.ib.get(C.id).state, 'received', 'nothing runs while a lock proves nothing'); assert.ok(existsSync(lockFile));
+  const doc = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', P.project, '--json'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: P.project } });
+  assert.match(doc.stdout, /hook_lock_no_evidence/);
+  const rel = spawnSync(process.execPath, [join(P.lib, 'sphere-daemon.mjs'), 'hook-release', '--project', P.project, '--id', hash10, '--yes'], { encoding: 'utf-8', env: P.penv }); assert.equal(rel.status, 0, rel.stderr);
+  await until(() => P.ib.get(A.id)?.state === 'review' && P.ib.get(C.id)?.state === 'review', 40000, 'released');
+  await P.stop();
+});
+await t('a DAMAGED published lock (unparsable, old) is evidence-free too: never discarded after 2 s without proof', async () => {
+  const P = mkProject({ live: false, wake: false, env: { A2A_HELD_REPROBE_MS: '300' } });
+  const A = dm(73, STRANGER, 'A'); const C = dm(74, STRANGER, 'C'); P.putRecord(A); P.putRecord(C);
+  const lockFile = P.lockOf(A.id); writeFileSync(lockFile, '{"pid": 12', { mode: 0o600 }); const old = new Date(Date.now() - 60000); utimesSync(lockFile, old, old);
+  P.start(); await sleep(4000);
+  assert.ok(existsSync(lockFile), 'the damaged lock is still there'); assert.equal(P.ib.get(C.id).state, 'received'); assert.match(JSON.stringify(P.heartbeat().degraded), /hook_lock_no_evidence/);
+  await P.stop();
+});
+await t('the locks directory goes through the safe-directory gate: a SYMLINKED locks directory is never followed (no sweep into another project, nothing killed), intake stays frozen and reports it', async () => {
+  const P = mkProject({ live: false, wake: false, env: { A2A_HELD_REPROBE_MS: '300' } });
+  const other = join(TMP, `other-state-${seq}`); mkdirSync(other, { mode: 0o700 });
+  const victim = spawn('bash', ['-c', 'sleep 300 & wait'], { stdio: 'ignore', detached: true }); kids.push(victim.pid);   // ANOTHER project's orphaned run
+  const A = dm(75, STRANGER, 'A'); const C = dm(76, STRANGER, 'C'); P.putRecord(A); P.putRecord(C);
+  const foreign = join(other, `hook-${createHash('sha1').update(A.id).digest('hex').slice(0, 24)}.hooklock`);
+  writeFileSync(foreign, JSON.stringify({ pid: spawnSync('true').pid, ownerStart: null, execTag: null, spawnAt: Date.now(), t: Date.now(), token: 't', pgid: victim.pid, pgidStart: null, phase: 'running' }), { mode: 0o600 });
+  rmSync(P.lockDir(), { recursive: true, force: true }); symlinkSync(other, P.lockDir());
+  P.start(); await sleep(4000);
+  assert.ok(pidAlive(victim.pid), 'the other project\'s process was not touched'); assert.ok(existsSync(foreign), 'nor its lock');
+  assert.equal(P.ib.get(C.id).state, 'received', 'intake is frozen'); assert.match(JSON.stringify(P.heartbeat().degraded), /hook_lock_unresolved:dir/);
+  await P.stop(); process.kill(-victim.pid, 'SIGKILL');
+});
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);
