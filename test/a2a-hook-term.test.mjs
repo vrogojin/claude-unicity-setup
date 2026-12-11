@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync as readFileSync2, r
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { processStateAsync, killVerifiedAsync, processCreationTicksAsync, findTaggedAsync, defaultRunAsync, findRealJq, installJqReal, JQ_PROBE_EXPECT, PS_FIND_SCRIPT, PS_KILL_SCRIPT } from '../lib/a2a-platform.mjs';
+import { processStateAsync, killVerifiedAsync, processCreationTicksAsync, findTaggedAsync, defaultRunAsync, findRealJq, installJqReal, JQ_PROBE_EXPECT, PS_FIND_SCRIPT, PS_KILL_SCRIPT, PS_TICKS_SCRIPT } from '../lib/a2a-platform.mjs';
 import { makeOps, terminateExecution, watchHeld, execFromLockRecord } from '../lib/a2a-hook-term.mjs';
 import { HookRunner } from '../lib/a2a-hook-run.mjs';
 import { IntakeScheduler } from '../lib/a2a-intake-sched.mjs';
@@ -193,6 +193,9 @@ await t('an unreadable tag-bearing process (id null) is never silently absent: n
   const real = sim.run; sim.run = async (c, a, e) => (a[a.length - 1] === PS_FIND_SCRIPT ? { status: 0, stdout: 'QUERYOK:PIDS:300@?\n' } : real(c, a, e));
   const r = await terminateExecution(execFromLockRecord({ phase: 'spawning', pgid: null, execTag: TAG, spawnAt: 1e12, t: 1e12 }), { ops: winOps(sim), ...FAST, maxAttempts: 2 });
   assert.equal(r.state, 'held'); assert.equal(r.tagged, 1); assert.deepEqual(sim.killLog, []); assert.equal(sim.procs.get(300).alive, true);
+});
+await t('QUERYOK:DENIED only for ACCESS DENIED while opening an existing process; every other failure stays unknown', () => {
+  const sc = PS_TICKS_SCRIPT(4242); assert.ok(sc.includes('UnauthorizedAccessException') && sc.includes('NativeErrorCode -eq 5') && /NativeErrorCode -eq 5\)[^]*else \{ throw \} \} \} catch \{ exit 2 \}$/.test(sc), 'a generic exception is rethrown (exit 2), not DENIED');
 });
 await t('the kill script takes its input only from the environment and the expected ticks must be exactly equal', () => {
   assert.ok(PS_KILL_SCRIPT.includes('$env:A2A_KILL_PID') && PS_KILL_SCRIPT.includes('$env:A2A_KILL_TICKS') && PS_KILL_SCRIPT.includes('$ticks -ne $want'));
@@ -397,32 +400,45 @@ await t('while a termination is unproven NO new hook starts (global freeze); adm
   assert.ok(!f.runner.unsettled.has('A'), 'resumed only after A was proven gone');
 });
 
-await t('the freeze is BOUNDED: unproven for liftAfterMs with no tag-bearing process left, it stops counting (the record and its lock stay); a later proof clears everything', async () => {
+await t('the freeze has NO automatic exit: an unproven run is only REPORTED as prolonged; the operator release (explicit) ends it and clears everything', async () => {
   const ops = { identity: async () => 'different', killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [], state: async () => 'unknown' };
-  const f = fakeRunner({ results: [{ ok: false, reason: 'hook_timeout' }] }); f.runner.ops = ops; f.runner.liftAfterMs = 60;
-  const released = []; await f.runner.run('rec-l', { hookPath: 'h', message: {}, onReleased: (i) => released.push(i) });
-  await sleep(30); assert.equal(f.runner.frozen, true, 'frozen at first');
-  await sleep(150); assert.equal(f.runner.frozen, false, 'lifted after the bound'); assert.ok(f.events.includes('freeze_lifted:rec-l')); assert.ok(f.locks.has('rec-l'), 'the lock stays'); assert.equal(f.runner.held.has('rec-l'), true, 'the record stays blocked');
-  assert.equal((await f.runner.run('rec-l', { hookPath: 'h', message: {} })).kind, 'busy', 'and is still never re-run');
-  ops.state = async () => 'gone'; await sleep(100);
-  assert.equal(released.length, 1); assert.equal(f.runner.lifted.size, 0); assert.equal(f.runner.unsettled.size, 0);
+  let released = false; const f = fakeRunner({ results: [{ ok: false, reason: 'hook_timeout' }] }); f.runner.ops = ops; f.runner.prolongedAfterMs = 60; f.runner.operatorReleased = () => released;
+  const rel = []; await f.runner.run('rec-l', { hookPath: 'h', message: {}, onReleased: (i) => rel.push(i) });
+  await sleep(250); assert.equal(f.runner.frozen, true, 'STILL frozen long after the 3x milestone: no tag-bearing process is no proof that the run is gone');
+  assert.equal(f.events.filter((e) => e === 'freeze_prolonged:rec-l').length, 1, 'reported once, loudly'); assert.ok(f.locks.has('rec-l'), 'the lock stays');
+  assert.equal((await f.runner.run('rec-l', { hookPath: 'h', message: {} })).kind, 'busy', 'and the record is never re-run');
+  released = true; await sleep(120);   // the operator ran hook-release after verifying that nothing of the run is alive
+  assert.equal(rel.length, 1); assert.equal(f.runner.frozen, false); assert.equal(f.runner.prolonged.size, 0); assert.ok(!f.locks.has('rec-l'));
 });
-await t('the freeze is NOT lifted while a tag-bearing process still exists (the operator can kill it)', async () => {
-  const ops = { identity: async () => 'same', killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [{ pid: 9, id: 'x' }], state: async () => 'alive' };
-  const f = fakeRunner({ results: [{ ok: false, reason: 'hook_timeout' }] }); f.runner.ops = ops; f.runner.liftAfterMs = 30;
-  await f.runner.run('rec-m', { hookPath: 'h', message: {} }); await sleep(200); assert.equal(f.runner.frozen, true);
+await t('the discovered process groups are kept across the re-probes of a held run (an untagged member of a group found earlier is still checked)', async () => {
+  const seen = []; const ops = { identity: async () => 'unrecorded', killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [], state: async (e, i, ctx) => { seen.push([...(ctx.groups || [])]); return 'alive'; } };
+  const r = await terminateExecution({ pid: null, pgid: null, execTag: TAG }, { ops, ...FAST, maxAttempts: 1, groups: new Set([4242]) });
+  assert.equal(r.state, 'held'); assert.deepEqual(r.groups, [4242]); assert.deepEqual(seen[0], [4242]);
+});
+await t('identity acquisition is bound to THE child incarnation: reaped before or after the read, or not carrying the tag = NO identity recorded', async () => {
+  const mk = async (tagged, opens) => {
+    const updates = []; let i = 0; const open = () => opens[Math.min(i++, opens.length - 1)];
+    const acquire = async (id) => ({ lock: { id, rec: {}, setPgid() {}, setPhase() {}, update(p) { updates.push(p); } } });
+    const runner = new HookRunner({ acquire, release() {}, ops: { findTagged: async () => tagged }, projectDir: '/x', platform: 'win32', identityRetryMs: 5,
+      runHook: async (h, m, p, o) => { o.onSpawn(4321, { childOpen: open }); await sleep(120); return { ok: true, spawnAt: 1 }; } });
+    await runner.run('r', { hookPath: 'h', message: {} }); return updates;
+  };
+  assert.deepEqual(await mk([{ pid: 4321, id: 'win:638000000000000123' }], [true, true, true]), [{ pgidStart: 'win:638000000000000123' }], 'bound: unreaped before and after, listed carrying the tag');
+  assert.deepEqual(await mk([{ pid: 4321, id: 'win:638000000000000123' }], [true, false]), [], 'reaped while the probe ran: the pid may belong to a stranger now');
+  assert.deepEqual(await mk([{ pid: 4321, id: 'win:638000000000000123' }], [false]), [], 'already reaped');
+  assert.deepEqual(await mk([{ pid: 999, id: 'win:638000000000000999' }], [true]), [], 'a process that does not carry OUR tag is never recorded');
+  assert.deepEqual(await mk([{ pid: 4321, id: null }], [true]), [], 'an unreadable identity is not recorded');
+});
+await t('Windows root kill never falls back to a live ticks read: without a RECORDED identity only the tag path kills', async () => {
+  const sim = winSim([{ pid: 100, cmd: `bash on-dm.sh --a2a-exec=${TAG}` }]);
+  const exec = { pid: 100, pgid: 100, pidStart: null, execTag: TAG, startedAtMs: 1e12, childOpen: () => true };
+  const ops = winOps(sim); const calls0 = sim.calls.length; await ops.killRoot(exec, 'same');
+  assert.equal(sim.calls.length, calls0, 'no query and no kill from killRoot'); assert.equal(sim.procs.get(100).alive, true);
+  const r = await terminateExecution(exec, { ops, ...FAST }); assert.equal(r.state, 'gone', 'the tag path found and killed it (verified)');
 });
 await t('a transient identity failure is retried within the attempt budget instead of holding at once', async () => {
   let n = 0; const ops = { identity: async () => (++n < 3 ? 'unknown' : 'same'), killRoot: async () => {}, killTagged: async () => {}, findTagged: async () => [], state: async () => 'gone' };
   const r = await terminateExecution({ pid: 5, execTag: TAG }, { ops, ...FAST }); assert.deepEqual([r.state, r.attempts], ['gone', 3]);
-});
-await t('Windows: the creation ticks are recorded in the lock after the spawn, with one retry after a failed probe', async () => {
-  const updates = []; let calls = 0;
-  const acquire = async (id) => ({ lock: { id, rec: {}, setPgid() {}, setPhase() {}, update(p) { updates.push(p); this.rec = { ...this.rec, ...p }; } } });
-  const runner = new HookRunner({ acquire, release() {}, ops: {}, projectDir: '/x', platform: 'win32', ticksRetryMs: 10, ticksProbe: async () => (++calls === 1 ? null : '638000000000000123'),
-    runHook: async (h, m, p, opts) => { opts.onSpawn(4321); await sleep(80); return { ok: true, spawnAt: 1 }; } });
-  await runner.run('rec-w', { hookPath: 'h', message: {} });
-  assert.deepEqual(updates, [{ pgidStart: 'win:638000000000000123' }]); assert.equal(calls, 2);
 });
 await t('the lock written before the spawn carries the execution tag, and the hook receives the same tag on its command line', async () => {
   let seen = null;
