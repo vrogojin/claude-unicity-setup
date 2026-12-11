@@ -262,7 +262,7 @@ the few platform differences the durable layer must know about (native Windows: 
 
 "is this path private to the current user?": the ONE implementation of the private-state check (docs/a2a-proactive-send.md, "Private state on Windows").
 
-* exports: `MAX_ITEMS`, `SYSTEM_SID`, `aclRemediation`, `currentUserSid`, `parseScan`, `privateStateProblem`, `privateStateProblems`, `systemRoot`, `systemTools`
+* exports: `MAX_ITEMS`, `SYSTEM_SID`, `aclRemediation`, `currentUserSid`, `parseScan`, `privateStateProblem`, `privateStateProblems`, `systemRoot`, `systemTools`, `targetsEnv`
 * imports: (none)
 * imported by: `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`
 * imported by tests: `a2a-private-state.test.mjs`

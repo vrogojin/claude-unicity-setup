@@ -3,7 +3,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { makePrivateWin } from './lib/win-private-dir.mjs';
 import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS } from '../lib/a2a-private-state.mjs';
 import { proactiveAclReport, proactiveAclFinding, proactiveRuntimeProblem } from '../lib/a2a-proactive-acl.mjs';
 import { readPolicyFile, policyFileOf } from '../lib/a2a-proactive.mjs';
@@ -19,6 +21,8 @@ const ace = (sid, mask = FULL, type = 'Allow') => `${type};${mask | 0};${sid}`; 
 const GOOD_ACES = [ace(ME), ace(SY), ace(BA), ace('S-1-5-32-545', READ)];
 const item = (path, owner = ME, aces = GOOD_ACES) => `ITEM\t${path}\t${owner}\t${aces.join('|')}`;
 const scanOut = (targets, me = ME, end = true) => [`ME\t${me}`, ...targets.flatMap((items, k) => [`TARGET\t${k}`, ...items]), ...(end ? ['END'] : [])].join('\r\n');
+// the targets as the script receives them ("R|F<TAB>path" lines)
+const targetsOf = (env) => env.A2A_ACL_TARGETS.split('\n').map((l) => ({ recurse: l[0] === 'R', path: l.slice(2) }));
 const P = 'C:\\Users\\vrogojin\\proj\\.claude\\agent\\a2a-proactive.json';
 const runOf = (stdout, status = 0) => () => ({ status, stdout, stderr: '' });
 const probe = (stdout, o = {}) => privateStateProblem(P, { platform: 'win32', run: runOf(stdout), ...o });
@@ -54,7 +58,7 @@ await t('children: a recursive target checks every existing child (foreign owner
   const a = run([item(D), kid('p-1.json'), kid('p-2.json', OTHER)]); assert.equal(a.length, 1); assert.match(a[0].problems[0], /^p-2\.json: owned by/);
   const b = run([item(D), kid('audit.jsonl', ME, [ace(ME), ace(OTHER, MODIFY)])]); assert.match(b[0].problems[0], /^audit\.jsonl: .*write\/modify/);
   const many = [item(D)]; for (let n = 0; n < MAX_ITEMS; n++) many.push(kid(`p-${n}.json`)); assert.match(run(many)[0].problems[0], /too many to verify/);
-  const req = []; privateStateProblems([{ path: D, recurse: true }, { path: P }], { platform: 'win32', run: (c, a, e) => { req.push(JSON.parse(e.A2A_ACL_TARGETS)); return { status: 0, stdout: scanOut([[item(D)], [item(P)]]), stderr: '' }; } });
+  const req = []; privateStateProblems([{ path: D, recurse: true }, { path: P }], { platform: 'win32', run: (c, a, e) => { req.push(targetsOf(e)); return { status: 0, stdout: scanOut([[item(D)], [item(P)]]), stderr: '' }; } });
   assert.deepEqual(req, [[{ path: D, recurse: true }, { path: P, recurse: false }]], 'ONE invocation for all targets, recursion per target');
 });
 await t('the OS tools are started by ABSOLUTE System32 path with that cwd, never by a bare name; SystemRoot is validated; no success is cached', () => {
@@ -92,7 +96,7 @@ const project = join(tmp, 'proj'); mkdirSync(join(project, '.claude', 'agent'), 
 const pol = policyFileOf(project); writeFileSync(pol, JSON.stringify({ v: 2, grants: [] }), { mode: 0o600 }); if (process.platform !== 'win32') chmodSync(pol, 0o600);
 mkdirSync(proactiveDirOf(project), { recursive: true }); writeFileSync(join(proactiveDirOf(project), 'p-x.json'), '{}');
 // a fake PowerShell that answers every requested target; `loose(path)` returns the extra ACEs of a path
-const world = (loose = () => []) => (cmd, args, env) => ({ status: 0, stderr: '', stdout: scanOut(JSON.parse(env.A2A_ACL_TARGETS).map((tg) => [item(tg.path, ME, [...GOOD_ACES, ...loose(tg.path)]), ...(tg.recurse ? [item(join(tg.path, 'p-x.json'), ME, [...GOOD_ACES, ...loose(join(tg.path, 'p-x.json'))])] : [])])) });
+const world = (loose = () => []) => (cmd, args, env) => ({ status: 0, stderr: '', stdout: scanOut(targetsOf(env).map((tg) => [item(tg.path, ME, [...GOOD_ACES, ...loose(tg.path)]), ...(tg.recurse ? [item(join(tg.path, 'p-x.json'), ME, [...GOOD_ACES, ...loose(join(tg.path, 'p-x.json'))])] : [])])) });
 await t('readPolicyFile refuses a policy whose (injected) win32 ACL gives another principal Modify; a clean ACL is not refused for its ACL', () => {
   const r = readPolicyFile(project, { platform: 'win32', run: world((p) => (p === pol ? [ace(OTHER, MODIFY)] : [])) }); assert.equal(r.kind, 'corrupt'); assert.match(r.problems.join(), /write\/modify/);
   assert.doesNotMatch((readPolicyFile(project, { platform: 'win32', run: world() }).problems || []).join(), /write\/modify|unknown is refused/);
@@ -112,6 +116,16 @@ await t('doctor-acl: exit 0 when private, EXACTLY 4 (with the verdict) when not;
   chmodSync(pol, 0o666); try {
     const d = runCli(['doctor-acl', '--project', project]); assert.equal(d.code, 4); assert.match(d.err, /NOT private/);
     const b = runCli(['allow', '--project', project, '--peer', 'x', '--thread', 'y', '--expires', '1h', '--yes']); assert.equal(b.code, 2, 'argument errors come first'); } finally { chmodSync(pol, 0o600); }
+});
+
+await t('REAL OS (native Windows only): a directory made private with the documented icacls command is ACCEPTED by the real PowerShell gate, children included; one that grants another SID Modify is refused', () => {
+  if (process.platform !== 'win32') return;   // the real query needs Windows; everything above is the injected logic
+  const d = mkdtempSync(join(tmpdir(), 'a2a-real-acl-')); try {
+    makePrivateWin(d); writeFileSync(join(d, 'child.json'), '{}'); mkdirSync(join(d, 'sub')); writeFileSync(join(d, 'sub', 'x'), '1');
+    assert.deepEqual(privateStateProblems([{ path: d, recurse: true }, { path: join(d, 'child.json') }]), [], 'the real gate accepts the operator-style private dir and its children');
+    execFileSync(systemTools().icacls, [d, '/grant', '*S-1-5-32-545:(OI)(CI)M'], { stdio: 'pipe' });   // BUILTIN\Users: Modify, a test-only loosening of OUR temp dir
+    const bad = privateStateProblems([{ path: d, recurse: true }]); assert.equal(bad.length, 1); assert.match(bad[0].problems.join(), /S-1-5-32-545 holds write\/modify/);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 if (failed) { console.log(`${failed} FAILED`); process.exit(1); }
