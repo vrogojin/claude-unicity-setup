@@ -1,7 +1,7 @@
 // a2a-hook-release.test.mjs - the operator's release marker (bound to ONE execution), the safe locks directory, evidence-free locks, the loud publication
 // failure and the Windows owner identity. Hermetic: no daemon, no network. Run: node test/a2a-hook-release.test.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync, linkSync, chmodSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync, linkSync, chmodSync, utimesSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { newExecTag } from '../lib/a2a-hook-exec.mjs';
 import { acquireHookLockAsync, acquireHookLock, initOwnStart, winOwnerGone, createExclusive, removeLockIfUnchanged } from '../lib/sphere-daemon.mjs';
 import { installJqReal, PS_FIND_SCRIPT } from '../lib/a2a-platform.mjs';
 
-const TMP = mkdtempSync(join(tmpdir(), 'a2a-hook-release-')); const kids = [];
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-hook-release-'))); const kids = [];   // resolved: the verb canonicalizes the project, and macOS TMPDIR is /var -> /private/var const kids = [];
 process.on('exit', () => { for (const p of kids) { try { process.kill(-p, 'SIGKILL'); } catch {} try { process.kill(p, 'SIGKILL'); } catch {} } try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;

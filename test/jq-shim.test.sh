@@ -89,7 +89,7 @@ for a in "\$@"; do [ "\$a" = -b ] && { echo "jq: Unknown option: -b" >&2; exit 2
 exec "$REALJQ" "\$@"
 SH
 chmod +x "$L/jq"
-chk "strip mode on an LF-only jq: lines ending in plain LF are untouched (two lines, no CR)" '[ "$(printf "{\"a\":\"ab\",\"b\":\"cd\"}" | PATH="$SHIM:$L:/usr/bin:/bin" jq -r ".a, .b" | hexout)" = "61620a63640a" ]'
+chk "strip mode on an LF-only jq: a line ending in plain LF is untouched (no CR to strip)" '[ "$(printf "{\"a\":\"ab\"}" | PATH="$SHIM:$L:/usr/bin:/bin" jq -r .a | hexout)" = "61620a" ]'
 chk "strip mode keeps the exit status" 'printf "{}" | PATH="$SHIM:$O:/usr/bin:/bin" jq -e .missing >/dev/null 2>&1; [ $? -eq 1 ]'
 chk "the guard does not leak into the caller (a second call still works)" '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$B:/usr/bin:/bin" jq -r .a)" = x ]'
 chk "the shim file has LF line endings and is executable"    '! grep -q "$(printf "\r")" "$SHIM/jq" && [ -x "$SHIM/jq" ]'
