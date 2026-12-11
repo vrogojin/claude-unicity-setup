@@ -93,11 +93,15 @@ await t('publish-time check: a policy revoked / expired / rebound between materi
   const r = await pump(w, relayOk); assert.equal(r[0].relayAccepted, false, 'a held record is not published'); assert.ok(readAudit(w.project).some((e) => e.ev === 'cancelled' && e.sendId === id));
   const wsrc = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.ok(wsrc.indexOf('publishCheck(this.project, o1)') > 0 && wsrc.indexOf('publishCheck(this.project, o1)') < wsrc.indexOf("claimOutbox(this.ib, o1.id, { states: ['pending']"), 'the pump asks BEFORE it claims');
 });
-await t('retention: the text of an old finished intent is redacted (skeleton kept for the budget windows), then the skeleton goes; unfinished intents are never touched', async () => {
-  const w = await world(); const id = await submit(w, 'old text'); await consumer(w).tick(); const i = readIntent(w.project, id); const id2 = await submit(w, 'pending text', 't-p2');
-  writeIntent(w.project, { ...i, at: new Date(Date.now() - 40 * 86400000).toISOString() }); const r = retainIntents(w.project, { days: 30 }); assert.equal(r.redacted, 1);
-  const red = readIntent(w.project, id); assert.equal(red.text, ''); assert.equal(red.redacted, true); assert.equal(red.textSha, i.textSha); assert.equal(readIntent(w.project, id2).text, 'pending text');
-  writeIntent(w.project, { ...red, at: new Date(Date.now() - 70 * 86400000).toISOString() }); assert.equal(retainIntents(w.project, { days: 30 }).removed, 1); assert.equal(readIntent(w.project, id), null);
+await t('retention: only FINISHED intents are touched (published or closed); text is redacted, then the skeleton goes; an unpublished materialized intent keeps its association; a symlinked proactive/ is refused', async () => {
+  const w = await world(); const id = await submit(w, 'old text'); await consumer(w).tick(); const i = readIntent(w.project, id); const old = (d) => new Date(Date.now() - d * 86400000).toISOString();
+  writeIntent(w.project, { ...i, at: old(40) }); assert.equal(retainIntents(w.project, { days: 30 }).redacted, 0, 'materialized but NOT published: untouched'); assert.equal(readIntent(w.project, id).text, 'old text');
+  await pump(w, relayOk); const r = retainIntents(w.project, { days: 30 }); assert.equal(r.redacted, 1, 'published: finished');
+  const red = readIntent(w.project, id); assert.equal(red.text, ''); assert.equal(red.redacted, true); assert.equal(red.textSha, i.textSha);
+  const id2 = await submit(w, 'pending text', 't-p2'); assert.equal(readIntent(w.project, id2).text, 'pending text');
+  writeIntent(w.project, { ...red, at: old(70) }); assert.equal(retainIntents(w.project, { days: 30 }).removed, 1); assert.equal(readIntent(w.project, id), null);
+  const dir = proactiveDirOf(w.project); const elsewhere = join(w.base, 'elsewhere-r'); mkdirSync(elsewhere); writeFileSync(join(elsewhere, `p-${'a'.repeat(32)}.json`), '{}');
+  renameSync(dir, `${dir}.real`); symlinkSync(elsewhere, dir); assert.throws(() => retainIntents(w.project, { days: 30 })); assert.deepEqual(readdirSync(elsewhere), [`p-${'a'.repeat(32)}.json`], 'nothing deleted through the link');
 });
 await t('intent rewrites go through the directory-safety primitive: a symlinked proactive/ directory is refused and nothing is written outside', async () => {
   const w = await world(); const id = await submit(w, 'safe dir'); const dir = proactiveDirOf(w.project); const elsewhere = join(w.base, 'elsewhere'); mkdirSync(elsewhere);
@@ -132,7 +136,7 @@ await t('each worker check is isolated: participants alone, reply target alone, 
   assert.equal(readIntent(w.project, id).reason, 'thread_changed', 'participants only'); assert.equal(ownMsgs(w).length, 1);
   w = await world(); id = await submit(w, 'x'); writeIntent(w.project, { ...readIntent(w.project, id), re: 'ff'.repeat(32) }); await consumer(w).tick();
   assert.equal(readIntent(w.project, id).reason, 'thread_changed', 'reply target only'); assert.equal(ownMsgs(w).length, 1);
-  for (const mutate of [(x) => x.writePolicy(x.policy({ enabled: false })), (x) => x.writePolicy(x.policy({ expiresAt: new Date(Date.now() - 1000).toISOString() })), (x) => x.writePolicy(x.policy({ tid: 'ab'.repeat(32) }))]) {
+  for (const mutate of [(x) => x.writePolicy(x.policy({ enabled: false })), (x) => x.writePolicy(x.policy({ expiresAt: new Date(Date.now() - 1000).toISOString() })), (x) => x.writePolicy(x.policy({ tid: 'ab'.repeat(32) })), (x) => x.writePolicy(x.policy({ caller: { harness: 'codex-desktop', threadId: 'some-other-thread' } }))]) {
     w = await world(); id = await submit(w, 'x'); await consumer(w, { guard: async () => { mutate(w); return { allow: true }; } }).tick();
     assert.equal(readIntent(w.project, id).state, 'refused'); assert.equal(readIntent(w.project, id).reason, 'policy_changed'); assert.equal(ownMsgs(w).length, 1, 'nothing signed after the change');
   }
@@ -183,6 +187,53 @@ await t('fail-closed is enforced at EVERY entry: the intent is `materializing` o
   const w = await world(); const id = await submit(w, 'stamp first'); const seen = {}; failOnce(w.rt.store, 'putOutManifest', () => { seen.state = readIntent(w.project, id).state; });
   await consumer(w).tick(); assert.equal(seen.state, 'materializing', 'stamped durably BEFORE the first persistence step'); assert.equal(readIntent(w.project, id).state, 'materializing');
   const spy = spyCreates(w); const c = consumer(w); assert.equal(await c.process(id), false); assert.equal(c.materialize(id), false); assert.equal(await later(w, 99000).tick(), 0); assert.equal(spy.n, 0);
+});
+
+// ---- the crash window and every publish path (round 2): provenance travels with the recoverable record, the gate fails closed
+const countingSend = () => { const c = { n: 0, fn: async () => { c.n++; return { ok: true, eventId: 'e'.repeat(64), relay: 'ws://x', evidence: 'ok', attempts: [] }; } }; return c; };
+const recsOf = (w) => w.rt.inbox.outboxList((o) => o.kind === 'thread-msg' && o.convId === w.tid && o.to === PEER);
+const proactiveRec = (w) => recsOf(w).find((o) => o.provenance && o.provenance.proactive);
+const pumpAll = async (w, send) => { const ids = recsOf(w).filter((o) => o.provenance).map((o) => o.id); return sendOutboxIds({ rt: w.rt, ids, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://x:1'], send, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} }); };
+const heldWhy = (r) => r.map((x) => x.error);
+
+await t('P1 crash window C (manifest persisted, message file not): the healed record CARRIES provenance and is HELD (never published) while the intent is unreconciled, after revoke, after dismiss; only adopt + a live grant releases it', async () => {
+  const w = await world(); const id = await submit(w, 'crash C2'); failOnce(w.rt.store, 'putMessage'); await consumer(w).tick(); assert.equal(readIntent(w.project, id).state, 'materializing');
+  w.rt.svc.heal(); const rec = proactiveRec(w); assert.ok(rec, 'heal restored the outbox record'); assert.equal(rec.provenance.proactive.sendId, id); assert.equal(rec.provenance.proactive.grantId, w.policy().grantId);
+  const send = countingSend(); w.writePolicy(w.policy({ enabled: false }));   // revoked before the healed record is pumped
+  assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_unreconciled']); assert.equal(send.n, 0); assert.equal(publishCheck(w.project, proactiveRec(w)).ok, false);
+  assert.equal(runCli(['resolve', '--send-id', id, '--dismiss', '--yes', '--project', w.project]).code, 0); w.writePolicy(w.policy());
+  const dismissed = publishCheck(w.project, proactiveRec(w)); assert.equal(dismissed.reason, 'proactive_intent_closed'); assert.equal(send.n, 0, 'a dismissed intent is never published, even with a live grant');
+});
+await t('P1 crash window D (message + outbox persisted, intent unfinished): held while unreconciled; adopted + live grant publishes ONCE; adopted + revoked is held', async () => {
+  const w = await world(); const id = await submit(w, 'crash D2'); writeIntent(w.project, { ...readIntent(w.project, id), state: 'materializing', materializeAt: new Date().toISOString() });
+  const made = await w.rt.svc.createMessage({ tid: w.tid, to: [PEER], text: 'crash D2', kind: 'a2a.message', receipts: true, provenance: { proactive: { sendId: id, grantId: w.policy().grantId } } });
+  const send = countingSend(); assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_unreconciled']); assert.equal(send.n, 0);
+  assert.equal(runCli(['resolve', '--send-id', id, '--adopt', made.mid, '--yes', '--project', w.project]).code, 0);
+  w.writePolicy(w.policy({ enabled: false })); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.state = 'pending'; x.lastError = undefined; return x; });   // operator re-armed the held record, then the grant was revoked
+  assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_policy_changed']); assert.equal(send.n, 0);
+  w.writePolicy(w.policy()); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.state = 'pending'; return x; }); const ok = await pumpAll(w, send.fn); assert.equal(ok[0].relayAccepted, true); assert.equal(send.n, 1);
+});
+await t('P1 an UNREADABLE or MISSING intent never fail-opens: a record with proactive provenance is HELD (corrupt intent file, missing intent directory)', async () => {
+  const w = await world(); const id = await submit(w, 'unreadable'); await consumer(w).tick(); const f = join(proactiveDirOf(w.project), `p-${id}.json`); const good = readFileSync(f, 'utf-8');
+  writeFileSync(f, '{corrupt'); const send = countingSend(); assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_intent_unreadable']); assert.equal(send.n, 0);
+  writeFileSync(f, good); w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.state = 'pending'; return x; }); unlinkSync(f); assert.deepEqual(heldWhy(await pumpAll(w, send.fn)), ['proactive_intent_unknown']); assert.equal(send.n, 0);
+});
+await t('every publish path checks: `a2a-thread.sh resend` (sendOutboxIds) of a revoked grant publishes NOTHING; an intact record still publishes', async () => {
+  const w = await world(); const id = await submit(w, 'resend path'); await consumer(w).tick(); const send = countingSend();
+  w.cli = (...a) => runCli([...a, '--project', w.project]); assert.equal(w.cli('revoke', '--all', '--yes').code, 0);
+  const r = await pumpAll(w, send.fn); assert.equal(r[0].held, true); assert.equal(r[0].error, 'proactive_policy_changed'); assert.equal(send.n, 0); assert.equal(proactiveRec(w).state, 'held');
+  const w2 = await world(); await submit(w2, 'intact'); await consumer(w2).tick(); const s2 = countingSend(); assert.equal((await pumpAll(w2, s2.fn))[0].relayAccepted, true); assert.equal(s2.n, 1);
+  void id;
+});
+await t('check and claim are ONE boundary: a revoke that lands after the pre-claim check, or an earlier attempt finished by another sender during the guard wait, is caught by the post-claim check; the pump itself calls the check (drives Worker._pumpRecords)', async () => {
+  const { Worker } = await import('../lib/a2a-worker.mjs');
+  const mk = async (hook) => { const w = await world(); await submit(w, 'boundary'); await consumer(w).tick(); const send = countingSend();
+    const st = { stopped: false, project: w.project, ib: w.rt.inbox, threadStore: w.rt.store, log: () => {}, send: send.fn, obGet: (id) => w.rt.inbox.outboxGet(id), sifVerdict: async () => { hook.guard && hook.guard(w); return { allow: true }; }, renewNow: () => true, chatCheck: () => ({ ok: true }), bindingOk: () => { hook.binding && hook.binding(w); return true; } };
+    const list = [proactiveRec(w)]; await Worker.prototype._pumpRecords.call(st, list, (o) => o.state === 'pending', new Set()); return { w, send }; };
+  let r = await mk({}); assert.equal(r.send.n, 1, 'intact: published once through the real pump');
+  r = await mk({ binding: (w) => { if (!w.done) { w.done = true; runCli(['revoke', '--all', '--yes', '--project', w.project]); } } }); assert.equal(r.send.n, 0, 'revoke between the pre-claim check and the claim'); assert.equal(proactiveRec(r.w).state, 'held'); assert.equal(proactiveRec(r.w).lastError, 'proactive_policy_changed');
+  r = await mk({ guard: (w) => { w.rt.inbox.outboxUpdate(proactiveRec(w).id, (x) => { x.attempts = 1; x.sendAttempts = [{ eventId: 'f'.repeat(64), outcome: 'unknown', relay: 'ws://x', ts: 1 }]; return x; }); } }); assert.equal(r.send.n, 0, 'an attempt that finished during the guard wait'); assert.equal(proactiveRec(r.w).lastError, 'proactive_outcome_unknown');
+  r = await mk({ guard: (w) => { w.writePolicy(w.policy({ enabled: false })); } }); assert.equal(r.send.n, 0, 'revoke during the guard wait'); assert.equal(proactiveRec(r.w).state, 'held');
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

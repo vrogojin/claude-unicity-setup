@@ -9,7 +9,7 @@
 #   a2a-proactive.sh audit [--grant G] [--json]                   the append-only audit log (hashes and lengths, never text unless an unattended window opted in)
 #   a2a-proactive.sh reset-budget --grant G --yes     that grant's rate counters count from now
 #   a2a-proactive.sh resolve --send-id X (--dismiss | --adopt <mid>) --yes   MANUAL end of an intent left `materializing` (never retried automatically)
-#   a2a-proactive.sh unattended-on --grant G --expires <=8h [--per-hour N] [--per-day N] [--max-unanswered N] [--max-chars N] [--log-text] [--workspace DIR] --yes
+#   a2a-proactive.sh unattended-on --grant G --expires <=8h [--per-hour N] [--per-day N] [--max-unanswered N] [--max-chars N] [--log-text] --workspace DIR --yes
 #                                                     opt in to a short unattended window (ONLY a2a_send, tighter caps); `unattended-off --grant G --yes` ends it
 # Default OFF: nothing changes until `allow` is run. Only the operator writes the policy; the model-facing tool cannot. Exit: 0 ok / 2 refusal or usage / 3 setup problem / 4 policy file unusable.
 set -uo pipefail

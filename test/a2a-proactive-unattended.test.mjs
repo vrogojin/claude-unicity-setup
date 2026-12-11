@@ -40,7 +40,7 @@ await t('unattended-on needs --yes, a MANDATORY --expires of at most 8h, bounded
   assert.equal(runCli(['unattended-on', '--expires', '2h', '--project', w.project]).code, 2, '--yes');
   assert.match(w.on().err, /--expires is mandatory/); assert.match(w.on('--expires', '9h').err, /at most 8h/); assert.match(w.on('--expires', '0h').err, /greater than 0/);
   assert.match(w.on('--expires', '2h', '--per-hour', '7').err, /--per-hour must be/); assert.match(w.on('--expires', '2h', '--max-unanswered', '3').err, /--max-unanswered must be/); assert.match(w.on('--expires', '2h', '--min-interval-sec', '5').err, /does not apply/);
-  assert.match(w.cli('unattended-on', '--yes', '--expires', '2h', '--workspace', 'relative/dir').err, /absolute path/);
+  assert.match(w.cli('unattended-on', '--yes', '--expires', '2h', '--workspace', 'relative/dir').err, /mandatory/); assert.match(w.cli('unattended-on', '--yes', '--expires', '2h').err, /mandatory/, '--workspace is required');
   assert.equal(grantOf(w.project).unattended, undefined, 'no refusal changed the grant');
   const short = await world(['--expires', '1h', '--min-interval-sec', '0']); assert.match(short.on('--expires', '2h').err, /outlive the grant/);
   const dead = await world(); dead.cli('revoke', '--all', '--yes'); assert.match(dead.on('--expires', '2h').err, /grant is disabled/);
@@ -49,7 +49,7 @@ await t('unattended-on needs --yes, a MANDATORY --expires of at most 8h, bounded
 
 await t('unattended-on writes a validated section (defaults are the tight ones), audits it without text, and `show` reports it; unattended-off removes it', async () => {
   const w = await world(); const r = w.on('--expires', '4h'); assert.equal(r.code, 0, r.err); const p = grantOf(w.project);
-  assert.deepEqual(policyProblems(readPolicyFile(w.project).policy), []); assert.equal(unattendedState(p), 'live'); assert.ok(Date.parse(p.unattended.expiresAt) - Date.parse(p.unattended.createdAt) <= MAX_UNATTENDED_MS); assert.equal(p.unattended.logText, false); assert.equal(p.unattended.workspace, w.ws);
+  assert.deepEqual(policyProblems(readPolicyFile(w.project).policy), []); assert.equal(unattendedState(p), 'live'); assert.ok(Date.parse(p.unattended.expiresAt) - Date.parse(p.unattended.createdAt) <= MAX_UNATTENDED_MS); assert.equal(p.unattended.logText, false); assert.equal(p.workspace, w.ws);
   assert.deepEqual(effectiveLimits(p), { ...p.limits, maxChars: 1000, perHour: 3, perDay: 8, maxUnanswered: 1 });
   assert.equal(JSON.parse(w.cli('show', '--json').out[0]).grants[0].unattended.state, 'live'); assert.deepEqual(readAudit(w.project).map((e) => e.ev), ['allow', 'unattended_on']);
   assert.equal(w.cli('unattended-off').code, 2); assert.equal(w.cli('unattended-off', '--yes').code, 0); assert.equal(grantOf(w.project).unattended, undefined); assert.equal(w.cli('unattended-off', '--yes').out[0], 'no unattended window is open on this grant');
@@ -61,7 +61,7 @@ await t('tighter caps are ENFORCED while the window is open: per hour, text leng
   assert.equal((await w.send({ text: 'x'.repeat(51) })).ok, false); for (const k of [1, 2]) assert.equal((await w.send({ text: `m${k}` })).ok, true);
   const third = await w.send({ text: 'm3' }); assert.equal(third.ok, false); assert.match(third.error, /per hour/);
   w = await world(); w.on('--expires', '4h'); assert.equal((await w.send({ text: 'a' })).ok, true); assert.match((await w.send({ text: 'b' })).error, /unanswered/);
-  w.cli('unattended-off', '--yes'); assert.equal((await w.send({ text: 'c' })).ok, true, 'the base caps (maxUnanswered 10 here) apply again');
+  w.cli('unattended-off', '--yes'); assert.equal((await w.send({ text: 'c' })).ok, true, 'the base caps apply again');
 });
 
 await t('expired window: a2a_send is CLOSED (code 3) although the base policy lives, a pending intent is refused, the doctor says so, unattended-off reopens the prompt-mode path', async () => {
@@ -117,7 +117,14 @@ await t('mcp-config --unattended: needs --send-only and a LIVE window, never for
   assert.ok(!/\[mcp_servers\.a2a_proto_ab12cd34\.tools/.test(after), 'never a per-tool block on the answer entry');
   r = w.mcp(...base, '--send-only', '--unattended', '--write'); assert.notEqual(r.status, 0); assert.match(r.stderr, /refusing to add it twice/);
   assert.equal(w.mcp('user-mcp-check', '--project', w.project, '--workspace', w.ws).status, 0, 'a live window backs the approve-mode entry');
-  w.cli('unattended-off', '--yes'); r = w.mcp('user-mcp-check', '--project', w.project, '--workspace', w.ws); assert.equal(r.status, 1); assert.match(r.stdout, /approve needs a live unattended policy/);
+  const off = w.cli('unattended-off', '--yes'); assert.equal(off.code, 2, 'refused while the approve table is still in the Desktop config'); assert.match(off.err, /FIRST/); assert.ok(grantOf(w.project).unattended, 'the window and the workspace reference are kept; the grant stays as it was');
+  w.setUnattended({ createdAt: new Date(Date.now() - 7200000).toISOString(), expiresAt: new Date(Date.now() - 1000).toISOString() });   // the window ran out with the table still installed
+  r = w.mcp('user-mcp-check', '--project', w.project, '--workspace', w.ws); assert.equal(r.status, 1); assert.match(r.stdout, /approve needs a live unattended policy/);
+  assert.ok(unattendedEntryFindings(w.project).some((f) => f.code === 'proactive_unattended_entry'), 'the doctor keeps looking at the recorded workspace');
+  assert.equal((await w.send({ text: 'closed meanwhile' })).code, 3, 'the expired window keeps the grant closed');
+  const cfg2 = join(w.ws, '.codex', 'config.toml'); writeFileSync(cfg2, readFileSync(cfg2, 'utf-8').replace(/\n?\[mcp_servers\.a2a_proto_ab12cd34_send\.tools\.a2a_send\]\napproval_mode = "approve"\n?/, '\n'));   // the operator removes the per-tool table
+  assert.equal(w.cli('unattended-off', '--yes').code, 0); assert.ok(grantOf(w.project).workspace, 'the workspace reference outlives the window'); assert.equal(grantOf(w.project).unattended, undefined);
+  assert.equal(w.mcp('user-mcp-check', '--project', w.project, '--workspace', w.ws).status, 0);
   const findings = unattendedEntryFindings(w.project); assert.deepEqual(findings, [], 'no window section, no workspace recorded: nothing to check');
 });
 
@@ -139,6 +146,21 @@ await t('sendEntryProblems: approve only for a2a_send and only with a live windo
   assert.deepEqual(sendEntryProblems(entry(tool('a2a_send', 'prompt'))), []);
   assert.equal(sendEntryProblems(entry('', 'notnamed')).length, 1, '--surface send under a name that does not end in _send'); assert.equal(sendEntryProblems(entry('', 'a2a_x_send', 'approve')).length, 1, 'default approve');
   assert.equal(sendEntryProblems('mcp_servers.a2a_x_send = { command = "n", default_tools_approval_mode = "prompt" }\n').length, 1, 'inline form is unrecognizable: fail closed');
+});
+
+await t('the config checker REJECTS forms it cannot read: dotted / inline tool keys, root-level dotted overrides, multi-line send args under another name', async () => {
+  const base = '[mcp_servers.a2a_x_send]\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n';
+  assert.deepEqual(sendEntryProblems(base), []);
+  assert.equal(sendEntryProblems(`${base}tools.a2a_send.approval_mode = "approve"\n`).length, 1, 'dotted key inside the table');
+  assert.equal(sendEntryProblems(`${base}tools = { a2a_send = { approval_mode = "approve" } }\n`).length, 1, 'inline tools table');
+  assert.equal(sendEntryProblems(`mcp_servers.a2a_x_send.tools.a2a_send.approval_mode = "approve"\n${base}`).length, 1, 'root-level dotted override');
+  assert.ok(sendEntryProblems('[mcp_servers.helper]\ncommand = "node"\nargs = [\n  "m.mjs",\n  "--surface",\n  "send",\n]\ndefault_tools_approval_mode = "approve"\n').length >= 1, 'multi-line args running the send surface under a name not ending in _send');
+});
+await t('allow is REFUSED while the previous grant\'s Desktop config still holds an approve table; a fresh allow after the table is gone works', async () => {
+  const w = await world(); w.on('--expires', '2h'); mkdirSync(join(w.ws, '.codex'), { recursive: true }); const cfg = join(w.ws, '.codex', 'config.toml');
+  writeFileSync(cfg, '[mcp_servers.a2a_x_send]\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n\n[mcp_servers.a2a_x_send.tools.a2a_send]\napproval_mode = "approve"\n');
+  w.cli('revoke', '--all', '--yes'); const again = w.cli('allow', '--peer', PEER, '--thread', w.tid.slice(0, 12), '--expires', '2h', '--yes'); assert.equal(again.code, 2); assert.match(again.err, /still holds a send entry/);
+  writeFileSync(cfg, '[mcp_servers.a2a_x_send]\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n'); assert.equal(w.cli('allow', '--peer', PEER, '--thread', w.tid.slice(0, 12), '--expires', '2h', '--yes').code, 0);
 });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed'); process.exit(failed ? 1 : 0);

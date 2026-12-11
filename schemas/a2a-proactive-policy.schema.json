@@ -159,8 +159,7 @@
             "createdAt",
             "expiresAt",
             "limits",
-            "logText",
-            "workspace"
+            "logText"
           ],
           "description": "opt-in window in which ONLY a2a_send on the dedicated _send entry may run without a click: expiry at most 8h after createdAt and not after the policy expiry; tighter caps",
           "properties": {
@@ -174,12 +173,6 @@
             },
             "logText": {
               "type": "boolean"
-            },
-            "workspace": {
-              "type": [
-                "string",
-                "null"
-              ]
             },
             "limits": {
               "type": "object",
@@ -214,6 +207,11 @@
               }
             }
           }
+        },
+        "workspace": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "the Desktop project folder whose .codex/config.toml may hold the per-tool approve entry; recorded by unattended-on and KEPT after the window ends so the doctor and unattended-off keep checking it"
         }
       }
     }

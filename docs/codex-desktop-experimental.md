@@ -490,26 +490,27 @@ When the Desktop thread has answered (as in step 6) pick the thread on the VM, t
 ( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
   CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" list
   read -rp 'thread id (prefix) of the proactive-canary thread: ' ATID
-  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PROTO_CLAUDE_HEX" --thread "$ATID" --label canary --per-hour 2 --per-day 4 --expires 4h --yes
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PROTO_CLAUDE_HEX" --thread "$ATID" --label canary --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 4h --yes
   CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show )   # note the grant id and the ROUTE it printed: the route is the ONLY thing the model is told
 ```
 (`PROTO_CLAUDE_HEX` is the orchestrator identity recorded in step 2; this version holds exactly one grant; `allow` refuses a peer that is not authorized with `chat`, a thread with other participants, a caller thread that is not the bound one, and anything but Codex Desktop.) The worker reads the policy on its own: restart nothing.
 In the bound Desktop test thread (a turn YOU start, with NO unread pointer waiting) type: `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"PROACTIVE-1 <marker>"}` (the route may be omitted while the session has exactly one live route). Desktop must prompt: allow once. A wrong route answers `no such route for this session`.
 **Success:** the tool returns `state: queued` or `relay_accepted` with a `send_id`; `bash "$P/.claude/hooks/a2a-proactive.sh" status` reaches `relay_accepted` then `receipt_received`; the orchestrator's session is woken with the message; the orchestrator's answer arrives as a NORMAL pointer in the Desktop thread (read it, answer or `a2a_ack` it through the claimed turn as in step 6). Exactly ONE message was sent; a second `a2a_send` in the same turn with the SAME text returns the same `send_id` (nothing new), with different text it is refused.
-Failure rules: a tool result `UNCERTAIN` or a stage `publish_failed ... unknown` is NEVER retried by hand (the worker retries the same signed message; ask `status`); `held` is reported, not worked around. Afterwards: `a2a-proactive.sh revoke --grant <grant id> --yes` (or continue with 6c).
+Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send_status`). A stage `publish_failed ... unknown`, a doctor finding `proactive_intent_manual_reconcile`, or a record held as `proactive_outcome_unknown` / `proactive_unreconciled` is NEVER retried by anything automatic: STOP and report; the operator checks the thread (`a2a-thread.sh show|pending`) and the relay, then ends it with `a2a-proactive.sh resolve` (dismiss or adopt). `held` is reported, not worked around. Afterwards: `a2a-proactive.sh revoke --grant <grant id> --yes` (or continue with 6c).
 
 ### 6c. OPTIONAL unattended pilot (only after 6b passed; the coordinator must ask for it; default stays prompt)
 
 An explicit, short, per-tool opt-in: ONLY `a2a_send` on the dedicated `<MCP_NAME>_send` entry is auto-approved through the documented per-tool key `mcp_servers.<id>.tools.a2a_send.approval_mode = "approve"` (accepted by CLI 0.174.0-alpha.17; whether the Desktop RUNTIME honours it is UNVERIFIED: the check below is a STOP gate). Never on the answer entry, never a blanket approval.
 ```bash
 ( set -euo pipefail; . "$HOME/a2a-proto/env.sh"; cd "$CLONE"
-  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" unattended-on --grant <grant id of 6b> --expires 2h --per-hour 2 --per-day 4 --workspace "$DW_WIN" --yes
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" reset-budget --grant <grant id of 6b> --yes   # explicit operator budget reset: 6b used one send and the acceptance below needs more
+  CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" unattended-on --grant <grant id of 6b> --expires 2h --per-hour 4 --per-day 6 --max-unanswered 2 --workspace "$DW_WIN" --yes   # --workspace is mandatory and stays on the grant
   node lib/a2a-desktop-cli.mjs mcp-config --project "$P" --workspace "$DW_WIN" --state-dir "$S_WIN" --server-name "$MCP_NAME" --send-only --unattended --write
   node lib/a2a-desktop-cli.mjs user-mcp-check --project "$P" --workspace "$DW_WIN" )   # ok: the approve entry is backed by the live window
 ```
 Does Desktop pick the per-tool table up in the running thread? Unknown. Type the a2a_send command of 6b with a NEW marker (`PROACTIVE-U1`): **if Desktop still shows an approval prompt, STOP and report** (reload cannot be forced; the fallback is a NEW thread that loads the entry, bound with `a2a-desktop-cli.mjs enable --thread-id <new>`, then `revoke` + `allow` again; do that only on the coordinator's word). **If anything else stopped prompting (another tool, the answer tools): STOP and report.**
 **Acceptance:** TWO correlated live exchanges WITHOUT any click: `PROACTIVE-U1` sent, the orchestrator answers and the answer reaches the Desktop thread; the next turn sends `PROACTIVE-U2` the same way (`status`: both `relay_accepted` then `receipt_received`, `audit` shows two `intent` and two `materialized`). Then REVOKE and prove the block: `a2a-proactive.sh revoke --grant <grant id> --yes`; type the a2a_send command once more: it must answer `closed`; `status` and the orchestrator's outbound view show NO new publication after the revoke (a message that was already materialized but not yet published is held by the worker's publish-time check and appears in `audit` as `cancelled`).
-Limits of the window: the grant is refused after the window's expiry even without a revoke; end it with `unattended-off --yes` and remove the per-tool table (step 8).
+Limits of the window: the grant is refused after the window's expiry even without a revoke. End it in THIS order: first remove the `[mcp_servers.<MCP_NAME>_send.tools.a2a_send]` table from `desktop-ws/.codex/config.toml` (and any approval Desktop recorded), THEN `unattended-off --yes`: it is REFUSED while the config still holds the table, and so is a new `allow`; until then the grant stays closed and the doctor reports `proactive_unattended_entry`. The recorded `--workspace` stays on the grant so the check keeps running.
 
 ### 7. Sequencing and busy checks (ONLY after step 6 passed)
 
@@ -548,7 +549,7 @@ into manual work items (`review` in the ledger). It does NOT touch `dispatched`/
 
 Then:
 1. VM window 1: Ctrl-C the daemon.
-1b. If steps 3d / 6b / 6c were run: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --all --yes` (queued intents are refused by the worker), run `unattended-off --grant <id> --yes` if a window is open, then remove the `[mcp_servers.<MCP_NAME>_send.tools.a2a_send]` table and the `[mcp_servers.<MCP_NAME>_send]` block from `desktop-ws/.codex/config.toml` and any approval Desktop recorded for it.
+1b. If steps 3d / 6b / 6c were run: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --all --yes` (queued intents are refused by the worker), first remove the `[mcp_servers.<MCP_NAME>_send.tools.a2a_send]` table and the `[mcp_servers.<MCP_NAME>_send]` block from `desktop-ws/.codex/config.toml` and any approval Desktop recorded for it, THEN run `unattended-off --yes` if a window is open (it refuses while the table is still there).
 2. VM: in Desktop, archive the test thread and remove/untrust the `desktop-ws` project; revoke any permanent tool approval granted at step 3b/5. No
    restart and no `config.toml` restore are needed (nothing global was edited). Only if the coordinator approved the global fallback: restore the backup
    taken then and restart Desktop.
