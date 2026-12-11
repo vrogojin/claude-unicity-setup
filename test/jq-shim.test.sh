@@ -82,6 +82,14 @@ echo "-- CRs that are data survive --"
 chk "strip mode removes only the CR before the line feed (embedded CR kept)" '[ "$(printf "{\"a\":\"one\\\\rtwo\"}" | PATH="$SHIM:$O:/usr/bin:/bin" jq -r .a | hexout)" = "6f6e650d74776f0a" ]'
 chk "binary mode keeps an embedded CR too"                    '[ "$(printf "{\"a\":\"one\\\\rtwo\"}" | PATH="$SHIM:$B:/usr/bin:/bin" jq -r .a | hexout)" = "6f6e650d74776f0a" ]'
 chk "strip mode passes an UNTERMINATED last line byte for byte (a data CR at the very end survives)" '[ "$(printf "{\"a\":\"x\\\\r\"}" | PATH="$SHIM:$O:/usr/bin:/bin" jq -j .a | od -An -tx1 | tr -d " ")" = "$(printf "{\"a\":\"x\\\\r\"}" | "$O/jq" -j .a | od -An -tx1 | tr -d " ")" ]'
+# an old jq (rejects -b) that already writes plain LF: no CR to strip, every byte must survive (a shim that always drops the last char of a line would not)
+L="$TMP/lf-only"; mkdir -p "$L"; cat > "$L/jq" <<SH
+#!/bin/bash
+for a in "\$@"; do [ "\$a" = -b ] && { echo "jq: Unknown option: -b" >&2; exit 2; }; done
+exec "$REALJQ" "\$@"
+SH
+chmod +x "$L/jq"
+chk "strip mode on an LF-only jq: lines ending in plain LF are untouched (two lines, no CR)" '[ "$(printf "{\"a\":\"ab\",\"b\":\"cd\"}" | PATH="$SHIM:$L:/usr/bin:/bin" jq -r ".a, .b" | hexout)" = "61620a63640a" ]'
 chk "strip mode keeps the exit status" 'printf "{}" | PATH="$SHIM:$O:/usr/bin:/bin" jq -e .missing >/dev/null 2>&1; [ $? -eq 1 ]'
 chk "the guard does not leak into the caller (a second call still works)" '[ "$(printf "{\"a\":\"x\"}" | PATH="$SHIM:$B:/usr/bin:/bin" jq -r .a)" = x ]'
 chk "the shim file has LF line endings and is executable"    '! grep -q "$(printf "\r")" "$SHIM/jq" && [ -x "$SHIM/jq" ]'
