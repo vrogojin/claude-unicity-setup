@@ -60,7 +60,7 @@
   "lib/a2a-doctor.mjs": 348,
   "lib/a2a-harnesses.mjs": 86,
   "lib/a2a-hook-exec.mjs": 98,
-  "lib/a2a-hook-release.mjs": 98,
+  "lib/a2a-hook-release.mjs": 102,
   "lib/a2a-hook-run.mjs": 129,
   "lib/a2a-hook-term.mjs": 147,
   "lib/a2a-identity.mjs": 442,
@@ -100,7 +100,7 @@
   "lib/exit-flush.mjs": 23,
   "lib/gen-codemap.mjs": 103,
   "lib/size-lint.mjs": 69,
-  "lib/sphere-daemon.mjs": 1220,
+  "lib/sphere-daemon.mjs": 1222,
   "lib/sphere-helper.mjs": 1336,
   "setup.sh": 1560
 }

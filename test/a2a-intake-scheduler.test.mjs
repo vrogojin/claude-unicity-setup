@@ -373,5 +373,24 @@ await t('a held run + a BRIEF unsafe locks directory: the condition is reported,
   await P.stop();
 });
 
+await t('a held run of THIS daemon (record-keyed hold, found at acquire time) meeting a re-sweep keeps ONE watcher: the sweep skips it', async () => {
+  const P = mkProject({ live: true, wake: false, env: { A2A_HELD_REPROBE_MS: '300' } });
+  P.start(); await until(() => /Starting live relay watcher/.test(P.log()), 15000, 'daemon up'); await sleep(800);
+  const A = dm(91, STRANGER, 'A'); const hash10 = createHash('sha1').update(A.id).digest('hex').slice(0, 10);
+  const lockPath = P.lockOf(A.id); writeFileSync(lockPath, JSON.stringify({ pid: spawnSync('true').pid, phase: 'running', t: 1, token: 't' }), { mode: 0o600 });   // evidence-free: held at acquire time under the RECORD id
+  feed(P, A); await until(() => JSON.stringify(P.heartbeat().degraded || []).includes(`hook_lock_no_evidence:${hash10}`), 20000, 'held');
+  chmodSync(P.lockDir(), 0o770); await until(() => JSON.stringify(P.heartbeat().degraded || []).includes('hook_lock_unresolved:dir'), 10000, 'unsafe dir reported (a re-sweep is now scheduled)');
+  chmodSync(P.lockDir(), 0o700); await until(() => !JSON.stringify(P.heartbeat().degraded || []).includes('hook_lock_unresolved:dir'), 15000, 're-sweep cleared it'); await sleep(800);
+  assert.equal((P.log().match(/an earlier run could not be proven gone/g) || []).length, 1, 'exactly one hold: the re-sweep did not start a second one for the same lock');
+  assert.ok(existsSync(lockPath)); await P.stop();
+});
+await t('an unsafe locks directory is REPORTED AT ONCE (not only after a re-sweep): the acquire path publishes the flag itself', async () => {
+  const P = mkProject({ live: true, wake: false, env: { A2A_HELD_REPROBE_MS: '60000' } });   // the re-sweep would take a minute: only the immediate flag can pass
+  P.start(); await until(() => /Starting live relay watcher/.test(P.log()), 15000, 'daemon up'); await sleep(800);
+  chmodSync(P.lockDir(), 0o770); feed(P, dm(92, STRANGER, 'A'));
+  await until(() => JSON.stringify(P.heartbeat().degraded || []).includes('hook_lock_unresolved:dir'), 5000, 'flag published immediately');
+  chmodSync(P.lockDir(), 0o700); await P.stop();
+});
+
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);

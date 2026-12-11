@@ -81,13 +81,33 @@ await t('hook-release (no daemon): compare-and-set on the INSPECTED lock; a lock
     const rep = hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true }); assert.equal(rep.rc, 0, rep.msg); assert.doesNotMatch(rep.msg, /already requested/);
     const h2 = safeLocksDir(join(root, 'locks')); assert.deepEqual([readMarker(h2, H).marker.token, readMarker(h2, H).marker.execTag], ['T1', 'E1'], 'replaced by the current generation'); h2.close();
     assert.match(hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true }).msg, /already requested for this execution/); }
+  // REVERSE spelling: the daemon was started through a symlink, the operator types the physical path: no pidfile/heartbeat is found under it, but the lock's own
+  // owner is alive. The ACTIVE run's lock is never removed directly (refused); a held lock takes the marker route, never the removal.
+  { const hh = safeLocksDir(join(root, 'locks')); removeMarker(hh, H); hh.close();
+    writeFileSync(file, JSON.stringify({ pid: 4242, phase: 'running', execTag: 'E1', token: 'T1', pgid: 4242 }), { mode: 0o600 });
+    const rev = hookRelease(proj, H.slice(0, 10), true, { ...deps, ownerAlive: () => true }); assert.equal(rev.rc, 1, rev.msg); assert.ok(existsSync(file), 'an ACTIVE run\'s lock survives');
+    writeFileSync(file, JSON.stringify({ pid: 4242, phase: 'held', execTag: 'E1', token: 'T1' }), { mode: 0o600 });
+    const rev2 = hookRelease(proj, H.slice(0, 10), true, { ...deps, ownerAlive: () => true }); assert.equal(rev2.rc, 0, rev2.msg); assert.match(rev2.msg, /release requested/); assert.ok(existsSync(file), 'marker route, not removal');
+    const h3 = safeLocksDir(join(root, 'locks')); removeMarker(h3, H); h3.close();
+    writeFileSync(file, JSON.stringify({ pid: 1, phase: 'held', execTag: 'E1', token: 'T1' }), { mode: 0o600 }); }
   // while a daemon runs only a lock IT reports can be released: an active run's lock (phase running, evidence, not flagged) is refused
   { const hh = safeLocksDir(join(root, 'locks')); removeMarker(hh, H); hh.close(); writeFileSync(file, JSON.stringify({ pid: 1, phase: 'running', execTag: 'E1', token: 'T1', pgid: 4242 }), { mode: 0o600 });
     assert.equal(hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true }).rc, 1);
+    assert.equal(hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true, degradedFlags: () => ['hook_lock_unresolved:0123456789'] }).rc, 1, 'a flag for ANOTHER lock admits nothing');
+    writeFileSync(file, JSON.stringify({ pid: 1, phase: 'running', t: 1, token: 'T9' }), { mode: 0o600 });
+    assert.equal(hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true }).rc, 0, 'an evidence-free lock is releasable under a running daemon');
+    { const hq = safeLocksDir(join(root, 'locks')); removeMarker(hq, H); hq.close(); }
+    writeFileSync(file, JSON.stringify({ pid: 1, phase: 'running', execTag: 'E1', token: 'T1', pgid: 4242 }), { mode: 0o600 });
     assert.equal(hookRelease(proj, H.slice(0, 10), true, { ...deps, pidAlive: () => true, degradedFlags: () => [`hook_lock_unresolved:${H.slice(0, 10)}`] }).rc, 0, 'flagged by the daemon: releasable');
     const hh2 = safeLocksDir(join(root, 'locks')); removeMarker(hh2, H); hh2.close(); writeFileSync(file, JSON.stringify({ pid: 1, phase: 'held', execTag: 'E1', token: 'T1' }), { mode: 0o600 }); }
   // an unsafe locks directory: nothing touched
   chmodSync(d, 0o777); assert.equal(hookRelease(proj, H.slice(0, 10), true, deps).rc, 1); chmodSync(d, 0o700);
+});
+await t('a damaged lock holding JSON null / an array / a scalar is the empty (evidence-free) generation: the verb does not throw', () => {
+  const proj = mkdtempSync(join(TMP, 'projn-')); const root = join(proj, '.claude/agent/a2a'); for (const x of ['inbox', 'tmp', 'locks', 'aliases', 'outbox']) mkdirSync(join(root, x), { recursive: true, mode: 0o700 });
+  chmodSync(join(root, 'locks'), 0o700); const file = join(root, 'locks', `hook-${H}.hooklock`);
+  const deps = { pidAlive: () => false, heartbeatFresh: () => false, degradedFlags: () => [], removeIfUnchanged: removeLockIfUnchanged, createExclusive };
+  for (const body of ['null', '[1]', '42', '"x"']) { writeFileSync(file, body, { mode: 0o600 }); const r = hookRelease(proj, H.slice(0, 10), false, deps); assert.equal(r.rc, 2, `${body}: ${r.msg}`); assert.match(r.msg, /execTag=none/); }
 });
 await t('EVIDENCE-FREE: no pid, no group, no tag is never proven gone (held no_evidence), on both platforms\' machines', async () => {
   const r = await terminateExecution({ pid: null, pgid: null, execTag: null }, { ops: makeOps(), settleMs: 0 }); assert.deepEqual([r.state, r.reason], ['held', 'no_evidence']);

@@ -176,6 +176,10 @@ Spec and limitations: `docs/a2a-proactive-send.md`. Everything below is deferred
 - **The hook's stdin is written after a termination has started** when the publication failure path kills the child immediately (the write error is swallowed).
 - **No desktop/push notification for a prolonged freeze**: only the log line and the `hook_freeze_prolonged` finding (and `status --probe` exit 4).
 - **A marker dropped on `released` (`dropMarker`) has no dedicated test** (the path exists for a marker that appears in the race between a probe and the proof).
+- **The Windows startup sweep awaits owner-identity queries between entries**; a run that starts in that gap is not skipped by the sweep (the sweep runs under the freeze, so in practice none starts: in-flight runs should still be skipped explicitly).
+- **`createExclusive` can leave a 2-link lock** (the hard-link crash window between `link()` and the unlink of the temporary): the entry rules report it as `unsafe_entry:hardlinked` and the operator removes the `.tmp.*` leftover by hand.
+- **Stale flags from another spelling's old heartbeat**: the release verb reads degraded flags from the heartbeat under each spelling; an old heartbeat of a previous daemon under the other spelling can show stale flags (the phase/owner rules still apply).
+- **TOCTOU between the entry check and the use of a lock entry** (same-user only; the safe-directory residual of `a2a-safe-dir.mjs`).
 - **Operator tag searches match themselves**: the documented `ps`/`Get-CimInstance` search carries the tag on its own command line.
 - **The `hook_freeze_prolonged` clock is in memory**: a crash-looping daemon restarts it (the doctor shows the crash loop).
 - **POSIX dead leader with only untagged group members is never killed by group** (its identity is unreadable, so the root kill is skipped even though a group with members keeps its id out of reuse); the untagged survivors usually end by themselves, otherwise the operator step applies. Same for the Windows untagged-descendant residual.
