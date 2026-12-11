@@ -3,6 +3,7 @@
 import { writeFileSync, readFileSync, unlinkSync, mkdirSync, symlinkSync, renameSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import assert from 'node:assert/strict';
+const linkDir = (target, path) => symlinkSync(target, path, 'junction');   // a junction needs no privilege on Windows (lstat reports it as a link); 'junction' is ignored on POSIX
 import { tmpRoot, cleanup } from './lib/proactive-fixture.mjs';
 const TMP = tmpRoot(); process.env.XDG_STATE_HOME = join(TMP, 'xdg'); process.env.A2A_PROACTIVE_WAIT_MS = '0';
 const { proactiveWorld, meta, SELF, PEER, SELF_PRIV, REPO } = await import('./lib/proactive-fixture.mjs');
@@ -101,14 +102,19 @@ await t('retention: only FINISHED intents are touched (published or closed); tex
   const id2 = await submit(w, 'pending text', 't-p2'); assert.equal(readIntent(w.project, id2).text, 'pending text');
   writeIntent(w.project, { ...red, at: old(70) }); assert.equal(retainIntents(w.project, { days: 30 }).removed, 1); assert.equal(readIntent(w.project, id), null);
   const dir = proactiveDirOf(w.project); const elsewhere = join(w.base, 'elsewhere-r'); mkdirSync(elsewhere); writeFileSync(join(elsewhere, `p-${'a'.repeat(32)}.json`), '{}');
-  renameSync(dir, `${dir}.real`); symlinkSync(elsewhere, dir); assert.throws(() => retainIntents(w.project, { days: 30 })); assert.deepEqual(readdirSync(elsewhere), [`p-${'a'.repeat(32)}.json`], 'nothing deleted through the link');
+  renameSync(dir, `${dir}.real`); linkDir(elsewhere, dir); assert.throws(() => retainIntents(w.project, { days: 30 })); assert.deepEqual(readdirSync(elsewhere), [`p-${'a'.repeat(32)}.json`], 'nothing deleted through the link');
 });
 await t('intent rewrites go through the directory-safety primitive: a symlinked proactive/ directory is refused and nothing is written outside', async () => {
   const w = await world(); const id = await submit(w, 'safe dir'); const dir = proactiveDirOf(w.project); const elsewhere = join(w.base, 'elsewhere'); mkdirSync(elsewhere);
-  const i = readIntent(w.project, id); renameSync(dir, `${dir}.real`); symlinkSync(elsewhere, dir);
+  const i = readIntent(w.project, id); renameSync(dir, `${dir}.real`); linkDir(elsewhere, dir);
   assert.throws(() => writeIntent(w.project, { ...i, state: 'refused', reason: 'x' })); assert.deepEqual(readdirSync(elsewhere), [], 'nothing was written through the link');
 });
 
+await t('private state (win32 ACL gate): a not-private proactive state HOLDS the intent transiently before anything is signed; it proceeds once the check passes', async () => {
+  const w = await world(); const id = await submit(w, 'acl'); const n = ownMsgs(w).length;
+  await consumer(w, { acl: () => 'the proactive state is not private to this user (x)' }).tick(); const i = readIntent(w.project, id); assert.equal(i.state, 'intent'); assert.equal(i.heldReason, 'private_state'); assert.ok(i.retryAt); assert.equal(ownMsgs(w).length, n, 'no message created');
+  writeIntent(w.project, { ...i, retryAt: 0 }); await consumer(w, { acl: () => null }).tick(); assert.equal(readIntent(w.project, id).state, 'materialized');
+});
 await t('binding / recipient / signing: binding_held and recipient_not_authorized are terminal holds, registry or signing outage waits; nothing is signed', async () => {
   let w = await world(); let id = await submit(w, 'x'); await consumer(w, { gate: () => ({ ok: false, reason: 'binding_revoked' }) }).tick(); assert.equal(readIntent(w.project, id).reason, 'binding_revoked'); assert.equal(ownMsgs(w).length, 1);
   w = await world(); id = await submit(w, 'x'); await consumer(w, { canSendTo: { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) } }).tick(); assert.equal(readIntent(w.project, id).state, 'held');

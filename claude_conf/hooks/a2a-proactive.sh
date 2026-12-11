@@ -11,6 +11,7 @@
 #   a2a-proactive.sh resolve --send-id X (--dismiss | --adopt <mid>) --yes   MANUAL end of an intent left `materializing` (never retried automatically)
 #   a2a-proactive.sh unattended-on --grant G --expires <=8h [--per-hour N] [--per-day N] [--max-unanswered N] [--max-chars N] [--log-text] --workspace DIR --yes
 #                                                     opt in to a short unattended window (ONLY a2a_send, tighter caps); `unattended-off --grant G --yes` ends it
+#   a2a-proactive.sh doctor-acl                       read-only private-state check; on Windows prints the icacls command YOU run (never run by us); allow / unattended-on refuse while it fails
 # Default OFF: nothing changes until `allow` is run. Only the operator writes the policy; the model-facing tool cannot. Exit: 0 ok / 2 refusal or usage / 3 setup problem / 4 policy file unusable.
 set -uo pipefail
 AP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
@@ -25,6 +26,6 @@ NODE="$(command -v node)" || { err "node not found"; exit 3; }
 export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
 
 case "${1:-}" in
-  allow|show|revoke|status|audit|reset-budget|resolve|unattended-on|unattended-off) cmd="$1"; shift; exec "$NODE" "$LIB/a2a-proactive-cli.mjs" "$cmd" --project "$PROJECT" "$@" ;;
+  allow|show|revoke|status|audit|reset-budget|resolve|unattended-on|unattended-off|doctor-acl) cmd="$1"; shift; exec "$NODE" "$LIB/a2a-proactive-cli.mjs" "$cmd" --project "$PROJECT" "$@" ;;
   *) sed -n 2,16p "$0"; exit 2 ;;
 esac

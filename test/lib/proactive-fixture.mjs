@@ -5,6 +5,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { makePrivateWin } from './win-private-dir.mjs';
 import { pubkeyXOnly } from '../../lib/a2a-thread-crypto.mjs';
 import { openThreadRuntime } from '../../lib/a2a-thread-runtime.mjs';
 import { policyFileOf } from '../../lib/a2a-proactive.mjs';
@@ -14,7 +15,7 @@ export const SELF_PRIV = '11'.repeat(32); export const SELF = pubkeyXOnly(SELF_P
 export const PEER = pubkeyXOnly('22'.repeat(32)); export const OTHER = pubkeyXOnly('33'.repeat(32));
 export const DESKTOP_THREAD = '019c0000-0000-7000-8000-0000000000a1';
 export const meta = (turn = 'turn-1', thread = DESKTOP_THREAD) => ({ 'x-codex-turn-metadata': { thread_id: thread, turn_id: turn } });
-export const tmpRoot = () => realpathSync(mkdtempSync(join(tmpdir(), 'a2a-proactive-')));
+export const tmpRoot = () => makePrivateWin(realpathSync(mkdtempSync(join(tmpdir(), 'a2a-proactive-'))));   // win32: a REAL private dir (icacls), so the real ACL gate accepts the fixture projects
 export const cleanup = (dir) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } };
 
 // -> { base, project, stateDir, env, stub, rt, tid, policy(over), writePolicy(p), reg, openRt() }
