@@ -114,7 +114,7 @@ await t('hook lock: a live daemon running the hook blocks a replay; once that da
   const { sd } = project('lock1'); const dir = join(sd, 'locks'); mkdirSync(dir, { recursive: true });
   // "daemon A": a separate process that takes the lock and spawns a detached hook group (own pgid), then idles.
   const code = `const D=await import(${JSON.stringify(DAEMON)});const {spawn}=await import('node:child_process');
-    const l=D.acquireHookLock(${JSON.stringify(dir)},'msg-1',{selfInflight:()=>true});const h=spawn('sleep',['60'],{detached:true,stdio:'ignore'});l.setPgid(h.pid);console.log(h.pid);setTimeout(()=>{},60000);`;
+    const l=D.acquireHookLock(${JSON.stringify(dir)},'msg-1',{selfInflight:()=>true});const h=spawn('sleep',['60'],{detached:true,stdio:'ignore'});l.setPgid(h.pid);if(!l.rec.pgidStart)l.update({pgidStart:D.processStartToken(h.pid)});console.log(h.pid);setTimeout(()=>{},60000);`;
   const A = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] }); kids.push(A.pid);
   const hookPid = await new Promise((res) => A.stdout.once('data', (d) => res(parseInt(String(d), 10)))); kids.push(hookPid);
   assert.equal(D.acquireHookLock(dir, 'msg-1'), null, 'live owner daemon => busy: no overlapping run');
