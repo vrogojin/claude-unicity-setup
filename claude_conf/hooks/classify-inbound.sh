@@ -32,9 +32,13 @@
 # A2A worker INSTEAD of a legacy work item — exactly ONE owner per inbox item, so an interactive
 # session running /process-agent-requests and the headless worker can never both consume it.
 set -uo pipefail
+# Timing for the daemon's intake log (`A2A_TIMING` on stderr, counts/ids only): coarse seconds (bash 3.2 has no millisecond clock without a fork); the verdict
+# time itself is the ledger event's own timestamp. An optional `--a2a-exec=<tag>` argument is ignored here: it only rides on this process's command line.
+_CLS_T0=$SECONDS; _CLS_VERDICTS=""
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$HOOK_DIR/jq-real.sh" 2>/dev/null || :
 # Source the registry helpers (its CLI is guarded, so sourcing only defines funcs).
 . "$HOOK_DIR/agent-registry.sh" 2>/dev/null || true
 REGISTRY="$HOOK_DIR/agent-registry.sh"
@@ -84,6 +88,7 @@ ledger_stage() {
     node "$A2A_INBOX_CLI" stage "$mid" "$st" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1; rc=$?
   fi
   if [ "$rc" -eq 3 ]; then LEDGER_ABSENT=1; return 0; fi
+  [ "$rc" -eq 0 ] && _CLS_VERDICTS="${_CLS_VERDICTS:+$_CLS_VERDICTS,}${mid:0:10}:$st"
   return "$rc"
 }
 
@@ -742,4 +747,5 @@ if [ -s "$STAMPS_FILE" ]; then
 fi
 
 rebuild_pending_surface || { [ "$RC" -ne 0 ] || RC=74; }
+echo "A2A_TIMING cls secs=$((SECONDS - _CLS_T0)) verdicts=${_CLS_VERDICTS:-none}" >&2
 exit "$RC"
