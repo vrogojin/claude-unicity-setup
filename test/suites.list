@@ -48,6 +48,7 @@ test/a2a-desktop-passthrough.test.mjs @no-win=posix-shebang-fakes
 test/a2a-proactive-policy.test.mjs @no-win=posix-file-modes
 test/a2a-proactive-mcp.test.mjs @no-win=posix-file-modes
 test/a2a-proactive-worker.test.mjs @no-win=posix-shebang-fakes
+test/a2a-proactive-unattended.test.mjs @no-win=posix-shebang-fakes
 test/a2a-codex-bridge.test.mjs @no-win=posix-ipc
 test/a2a-bugfixes.test.mjs @no-win=symlinks
 test/codemap-fresh.test.mjs @no-win=symlinks

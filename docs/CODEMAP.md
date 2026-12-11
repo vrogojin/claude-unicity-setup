@@ -81,7 +81,7 @@ shared state for the per-host A2A bridge: paths, session registry, session liven
 
 * exports: `BridgeStore`, `DEBRIS_ABS_MS`, `DEBRIS_FAIL_MAX`, `DEBRIS_LIST_MAX`, `DEBRIS_REFUSED_MAX`, `DEBRIS_TRACK_MAX`, `DEBRIS_TTL_FLOOR_MS`, `DebrisSweeper`, `HEX64`, `INBOX_CLOSED`, `LEGACY_BATCH`, `LEGACY_DELIVERY_TMP_RE`, `LEGACY_REGISTRY_TMP_RE`, `LEGACY_STALE_RE`, `LEGACY_TMP_RE`, `LegacyMigrator`, `MAX_REPLY`, `PRUNE_SCAN_MAX`, `PRUNE_UNAVAILABLE_WARN_MS`, `STAGING`, `_setDirSyncForTest`, `activeOwner`, `answerFileOf`, `answerKind`, `answerMovable`, `answerPublishable`, `answerRead`, `answerStampMatches`, `answerStatus`, `answerStatusRead`, `answerValidity`, `answerWindowClosed`, `bridgeRoot`, `cleanEnv`, `closeAnswerWindow`, `closedMarkerOf`, `consumedAnswerMatches`, `consumedEvidence`, `createOnceFile`, `createOnceFileEx`, `cycleStamp`, `debrisDirsOf`, `debrisTtlMs`, `deliveryOwnerEvidence`, `ensureInc`, `fenceOf`, `genOf`, `inboxOpen`, `iso`, `lastActivityMs`, `legacyPlanOf`, `linkStaged`, `liveSession`, `migrateLegacyDebris`, `nativeOf`, `newTok`, `openSafeDir`, `ownerMismatch`, `pidAlive`, `projectPresenceEx`, `promptFileOf`, `pubkeyOf`, `publishAnswerOnce`, `publishAnswerOnceEx`, `publishSessionAnswer`, `quarantineDirOf`, `quarantineStaleAnswer`, `readSessionFile`, `reopenAnswerWindow`, `restartCycle`, `safeDebrisDir`, `sameAttempt`, `sameCycle`, `sameGen`, `selfSession`, `sessionsDir`, `shellQuote`, `stageFile`, `stagingDirOf`, `staleOwnerAnswer`, `stampArrival`, `stampStale`, `windowNeedsHeal`, `windowVerdict`, `withAnswerLock`
 * imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-adapters/codex-session.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive.mjs`, `a2a-session.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp.mjs`, `a2a-proactive-store.mjs`, `a2a-session.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
 ### `lib/a2a-bridge.mjs`
@@ -131,8 +131,8 @@ worker-side consumer of the answer a Codex DESKTOP thread wrote through `a2a_rep
 
 operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-experimental.md).
 
-* exports: `JQ_FIX`, `PINNED_VERSION`, `classifyReach`, `desktopWakeConfig`, `mcpBlock`, `mcpSendBlock`, `resolveDeliveryId`, `sendServerName`, `shq`, `tomlStr`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `exit-flush.mjs`
+* exports: `JQ_FIX`, `PINNED_VERSION`, `classifyReach`, `desktopWakeConfig`, `mcpBlock`, `mcpSendBlock`, `resolveDeliveryId`, `sendServerName`, `shq`, `tomlStr`, `unattendedToolTable`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
 * imported by: `a2a-proactive-cli.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
 
@@ -140,8 +140,8 @@ operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-exper
 
 EXPERIMENTAL, opt-in worker harness `codex-desktop` (docs/codex-desktop-experimental.md): wakes ONE bound Codex Desktop thread.
 
-* exports: `DesktopHarness`, `HEX64`, `PROTO_VERSION`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `validateDesktopHarnessConfig`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`
+* exports: `DesktopHarness`, `HEX64`, `PROTO_VERSION`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `unattendedEntryFindings`, `validateDesktopHarnessConfig`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-doctor.mjs`, `a2a-harnesses.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
 
@@ -167,7 +167,7 @@ EXPERIMENTAL "claim receipt" read and answer path of the opt-in Codex Desktop ha
 
 the durable files of the Codex Desktop claim-receipt backend (docs/codex-desktop-experimental.md), all under the adapter's stateDir: cdx-<marker>.json         the adapter's delivery record (written by the adapter; rea...
 
-* exports: `HEX_ID`, `IN_FLIGHT`, `REC_STATES`, `claimReceipt`, `dropMid`, `dropReceipt`, `heldFor`, `holdFile`, `isDelivered`, `isDesktopNonce`, `issueNonce`, `midFile`, `nonceFile`, `pickupReceipt`, `publish`, `readJsonStrict`, `readNonce`, `readRec`, `receiptByTurn`, `receiptFile`, `revokeNonce`, `scanRecords`, `sha`, `turnTouched`, `writeHold`, `writeMid`, `writeReceipt`
+* exports: `HEX_ID`, `IN_FLIGHT`, `REC_STATES`, `claimReceipt`, `dropMid`, `dropReceipt`, `heldFor`, `holdFile`, `isDelivered`, `isDesktopNonce`, `issueNonce`, `midFile`, `nonceFile`, `outstandingPointer`, `pickupReceipt`, `publish`, `readJsonStrict`, `readNonce`, `readRec`, `receiptByTurn`, `receiptFile`, `revokeNonce`, `scanRecords`, `sha`, `turnTouched`, `writeHold`, `writeMid`, `writeReceipt`
 * imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-receipt.test.mjs`
@@ -177,7 +177,7 @@ the durable files of the Codex Desktop claim-receipt backend (docs/codex-desktop
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-harness.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-proactive.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-harness.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-proactive-store.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -204,7 +204,7 @@ durable inbound A2A spool + lifecycle ledger.
 
 * exports: `FenceError`, `Inbox`, `LOCK_GRAVE_MAX`, `MILESTONES`, `SCHEMA_VERSION`, `STAGES`, `TERMINALS`, `_setGuardTimingForTest`, `_setLockUidForTest`, `bootId`, `canonicalId`, `clearForeignLockReport`, `compactRaw`, `correlationOf`, `envelopeIdOf`, `fsyncDir`, `inboxRootFor`, `lockLeftoverReports`, `lockWatchSize`, `npubToHex`, `otherBoot`, `pidAlive`, `pidGone`, `pidNs`, `redactExtra`, `replayMessage`, `sameLocal`, `scheduleRetention`, `selfStart`, `writeFileDurable`
 * imports: `a2a-lock-core.mjs`, `a2a-platform.mjs`
-* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-doctor.mjs`, `a2a-identity.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-send.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-bridge-live.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-bugfixes.test.mjs`, `a2a-codex-desktop.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-identity-cli.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-inbox-lock.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-scale-bench.mjs`, `a2a-scale.test.mjs`, `a2a-spool-retention.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-transport.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/a2a-lock-core.mjs`
@@ -220,7 +220,7 @@ the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks 
 the tool handlers of the proactive send front end (`a2a_send`, `a2a_send_status`; docs/a2a-proactive-send.md).
 
 * exports: `callSend`, `callStatus`, `waitMsOf`
-* imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive.mjs`, `a2a-thread-store.mjs`
+* imports: `a2a-codex-delivery.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-store.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-mcp.mjs`
@@ -255,33 +255,42 @@ the few platform differences the durable layer must know about (native Windows: 
 
 * exports: `PS_STATE_SCRIPT`, `PS_TICKS_SCRIPT`, `RENAME_BACKOFF_MS`, `RENAME_RETRY_CODES`, `START_TOLERANCE_MS`, `helperPathProblem`, `installJqShim`, `isAbsPath`, `killTree`, `nativePath`, `processCreationTicks`, `processState`, `renameRetry`, `sphereHelperOf`, `withJqShim`
 * imports: (none)
-* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `windows-portability.test.mjs`, `windows-real-smoke.test.mjs`
 
 ### `lib/a2a-proactive-cli.mjs`
 
-the OPERATOR's verbs for the proactive send policy (docs/a2a-proactive-send.md).
+the OPERATOR's verbs for the proactive send GRANTS (docs/a2a-proactive-send.md).
 
 * exports: `runCli`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-cli.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`, `a2a-share-lib.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`
+* imports: `a2a-binding.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-cli.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-share-lib.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
+* imported by tests: `a2a-proactive-policy.test.mjs`
+
+### `lib/a2a-proactive-store.mjs`
+
+the INTENT store, budget, audit log and health of the proactive send (docs/a2a-proactive-send.md).
+
+* exports: `INTENT_STATES`, `appendAudit`, `auditFields`, `budgetState`, `deliveryStage`, `intentFileOf`, `lastInboundMs`, `listIntents`, `proactiveDirOf`, `proactiveHealth`, `readAudit`, `readIntent`, `retainIntents`, `scanIntents`, `sendIdOf`, `submitIntent`, `withIntentLock`, `writeIntent`
+* imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
+* imported by: `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-worker.mjs`
 * imported by tests: `a2a-proactive-policy.test.mjs`
 
 ### `lib/a2a-proactive-worker.mjs`
 
-the WORKER side of the proactive send (docs/a2a-proactive-send.md): turns a create-once INTENT (lib/a2a-proactive.mjs) into ONE signed thread message through the ordinary thread path (`svc.createMessage`, the call `a2...
+the WORKER side of the proactive send (docs/a2a-proactive-send.md): turns a create-once INTENT (lib/a2a-proactive-store.mjs) into ONE signed thread message through the ordinary thread path (`svc.createMessage`, the ca...
 
-* exports: `ProactiveSendConsumer`, `driveProactive`, `secretInText`
-* imports: `a2a-identity.mjs`, `a2a-outbound-guard.mjs`, `a2a-proactive.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`
+* exports: `ProactiveSendConsumer`, `driveProactive`, `grantProblemFor`, `publishCheck`, `secretInText`
+* imports: `a2a-identity.mjs`, `a2a-outbound-guard.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`
 * imported by: `a2a-worker.mjs`
 
 ### `lib/a2a-proactive.mjs`
 
-the contract core of the project-scoped PROACTIVE SEND ("A2A proactive send contract v1", docs/a2a-proactive-send.md).
+the GRANT and TOOL CONTRACT of the proactive send ("A2A proactive send contract", docs/a2a-proactive-send.md).
 
-* exports: `BOUNDS`, `DEFAULT_EXPIRY_MS`, `DEFAULT_LIMITS`, `HARNESSES`, `INTENT_STATES`, `POLICY_KEYS`, `PROACTIVE_TOOLS`, `activePolicy`, `bindingMatches`, `deliveryStage`, `intentFileOf`, `lastInboundMs`, `listIntents`, `policyExists`, `policyFileOf`, `policyProblems`, `policyStatus`, `proactiveDirOf`, `proactiveHealth`, `readIntent`, `readPolicyFile`, `sendIdOf`, `sha`, `submitIntent`, `textProblem`, `withIntentLock`, `writeIntent`
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
-* imported by: `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-worker.mjs`
+* exports: `BOUNDS`, `DEFAULT_LIMITS`, `GRANT_KEYS`, `HARNESSES`, `MAX_EXPIRY_MS`, `MAX_GRANTS`, `PROACTIVE_TOOLS`, `UNATT_BOUNDS`, `UNATT_DEFAULT_LIMITS`, `anyLiveUnattended`, `bindingMatches`, `effectiveLimits`, `findGrant`, `grantProblems`, `grantStatus`, `policyExists`, `policyFileOf`, `policyProblems`, `readPolicyFile`, `resolveRoute`, `sha`, `textProblem`, `unattendedState`
+* imports: `a2a-binding.mjs`, `a2a-thread.mjs`
+* imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-worker.mjs`
 * imported by tests: `a2a-proactive-policy.test.mjs`
 
 ### `lib/a2a-safe-dir.mjs`
@@ -290,7 +299,7 @@ THE one gate for every directory an UNSANDBOXED process (worker, bridge, thread 
 
 * exports: `O_NOFOLLOW`, `_forceNoProcfsForTest`, `_resetUnsafeReportsForTest`, `canonicalDirRefusal`, `myUid`, `openSafeDir`, `reportUnsafeDir`, `resolveOperatorRoot`, `safeDebrisDir`, `setOperatorRootLogger`, `setUnsafeDirReporter`, `unsafeDirEvents`, `unsafeDirHint`
 * imports: (none)
-* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex-session.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-proactive-store.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`
 
 ### `lib/a2a-send.mjs`
 
@@ -417,7 +426,7 @@ the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 
 * exports: `ThreadService`, `atomicWrite`, `default`, `ledgerRecordFor`, `stateOutcome`, `storedMessage`
 * imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
-* imported by: `a2a-desktop-ledger.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-proactive-store.mjs`
 * imported by tests: `a2a-bugfixes.test.mjs`, `a2a-scale.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-service.test.mjs`
 
 ### `lib/a2a-thread-store.mjs`
@@ -426,7 +435,7 @@ durable filesystem persistence for A2A threads (design: docs/a2a-threads-design.
 
 * exports: `ThreadStore`
 * imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-store.mjs`, `a2a-thread-runtime.mjs`
 * imported by tests: `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-store.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-thread.mjs`
@@ -435,7 +444,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
 * imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`

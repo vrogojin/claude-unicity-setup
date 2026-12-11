@@ -623,16 +623,30 @@ await t('R6-d: publishAnswerOnce runs its check INSIDE the answer lock, adjacent
 
 console.log('== proactive send contract (docs/a2a-proactive-send.md section 7): any front end writes the same create-once intent ==');
 await t('a fake front end driven through submitIntent: one send per caller turn, create-once, budget under the lock, recipient and thread only from the policy', async () => {
-  const { submitIntent, readIntent, listIntents, sendIdOf, PROACTIVE_TOOLS } = await import('../lib/a2a-proactive.mjs');
+  const { PROACTIVE_TOOLS } = await import('../lib/a2a-proactive.mjs'); const { submitIntent, readIntent, listIntents, sendIdOf } = await import('../lib/a2a-proactive-store.mjs');
   const proj = join(TMP, 'proactive-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true });
-  const policy = { v: 1, policyId: 'ab'.repeat(8), enabled: true, self: 'a'.repeat(64), bindingId: null, peer: 'b'.repeat(64), tid: 'c'.repeat(64), caller: { harness: 'codex', threadId: 'thr-1' },
-    limits: { maxChars: 100, perHour: 2, perDay: 5, minIntervalSec: 0, maxUnanswered: 9 }, expiresAt: new Date(Date.now() + 1e6).toISOString(), createdAt: new Date().toISOString(), createdBy: 't' };
-  const front = (turnId, text) => submitIntent({ project: proj, policy, caller: { harness: 'codex', threadId: 'thr-1', turnId }, text, inboundMs: () => 0 });
-  const a = front('t1', 'hello'); assert.equal(a.ok, true); assert.equal(a.created, true); assert.equal(a.sendId, sendIdOf({ policyId: policy.policyId, threadId: 'thr-1', turnId: 't1' }));
+  const policy = { grantId: 'ab'.repeat(8), route: 'cd'.repeat(8), label: 'x', enabled: true, self: 'a'.repeat(64), bindingId: null, peer: 'b'.repeat(64), tid: 'c'.repeat(64), caller: { harness: 'codex-desktop', threadId: 'thr-1' },
+    limits: { maxChars: 100, perHour: 2, perDay: 5, minIntervalSec: 0, maxUnanswered: 2 }, expiresAt: new Date(Date.now() + 1e6).toISOString(), createdAt: new Date().toISOString(), createdBy: 't' };
+  const front = (turnId, text) => submitIntent({ project: proj, grant: policy, caller: { harness: 'codex-desktop', threadId: 'thr-1', turnId }, text, inboundMs: () => 0 });
+  const a = front('t1', 'hello'); assert.equal(a.ok, true); assert.equal(a.created, true); assert.equal(a.sendId, sendIdOf({ grantId: policy.grantId, threadId: 'thr-1', turnId: 't1' }));
   assert.equal(front('t1', 'hello').created, false, 'same turn + same text: the existing intent'); assert.equal(front('t1', 'other').code, 4, 'same turn + other text: refused');
   assert.equal(front('t2', 'second').ok, true); assert.equal(front('t3', 'third').code, 2, 'budget');
   const i = readIntent(proj, a.sendId); assert.equal(i.peer, policy.peer); assert.equal(i.tid, policy.tid); assert.equal(i.state, 'intent'); assert.equal(listIntents(proj).length, 2);
-  assert.deepEqual(Object.keys(PROACTIVE_TOOLS.send.inputSchema.properties), ['text', 'reply_to'], 'the tool contract has no recipient or thread parameter');
+  assert.deepEqual(Object.keys(PROACTIVE_TOOLS.send.inputSchema.properties), ['route', 'text', 'reply_to'], 'the tool contract has no recipient or thread parameter, only an opaque route');
+});
+await t('grant / route model (vendor-neutral): routes resolve only among the AUTHENTICATED caller\'s grants, state is partitioned per grant, one send per turn PER GRANT, caller identification is per harness', async () => {
+  const { resolveRoute, grantProblems, HARNESSES, policyProblems } = await import('../lib/a2a-proactive.mjs'); const { submitIntent, sendIdOf, listIntents } = await import('../lib/a2a-proactive-store.mjs');
+  const proj = join(TMP, 'grants-proj'); mkdirSync(join(proj, '.claude/agent'), { recursive: true });
+  const mk = (n, thread, peer) => ({ grantId: String(n).repeat(16).slice(0, 16), route: `${n}`.repeat(12).slice(0, 12), label: `g${n}`, enabled: true, self: 'a'.repeat(64), bindingId: null, peer: peer.repeat(64), tid: 'c'.repeat(64), caller: { harness: 'codex-desktop', threadId: thread },
+    limits: { maxChars: 100, perHour: 1, perDay: 5, minIntervalSec: 0, maxUnanswered: 2 }, expiresAt: new Date(Date.now() + 1e6).toISOString(), createdAt: new Date().toISOString(), createdBy: 't' });
+  const a1 = mk(1, 'thr-a', 'b'); const a2 = mk(2, 'thr-a', 'd'); const d1 = mk(3, 'thr-d', 'b');
+  assert.deepEqual(policyProblems({ v: 2, grants: [a1] }), []); assert.ok(policyProblems({ v: 2, grants: [a1, a2] }).length, 'this version holds ONE grant; the model below is the follow-up\'s contract (the pure functions already scope by caller)'); assert.deepEqual(HARNESSES, ['codex-desktop'], 'a harness declares how its caller is identified (Codex: the harness-written _meta turn metadata); only declared harnesses may hold a grant');
+  assert.ok(grantProblems({ ...a1, caller: { harness: 'some-other', threadId: 'x' } }).length);
+  const mineA = [a1, a2]; assert.equal(resolveRoute(mineA, a1.route).grant, a1); assert.equal(resolveRoute(mineA, d1.route).why, 'unknown', 'another caller\'s route never resolves'); assert.equal(resolveRoute(mineA, undefined).why, 'ambiguous');
+  const go = (grant, caller, turnId, text = 'x') => submitIntent({ project: proj, grant, caller: { harness: 'codex-desktop', threadId: caller, turnId }, text, inboundMs: () => 0 });
+  const r1 = go(a1, 'thr-a', 't1'); assert.equal(r1.ok, true); assert.equal(go(a1, 'thr-a', 't2').code, 2, 'a1 is out of budget'); assert.equal(go(a2, 'thr-a', 't2').ok, true, 'a2 has its OWN budget'); assert.equal(go(d1, 'thr-d', 't1').ok, true, 'another caller, same peer: its own budget');
+  assert.notEqual(sendIdOf({ grantId: a1.grantId, threadId: 'thr-a', turnId: 't1' }), sendIdOf({ grantId: a2.grantId, threadId: 'thr-a', turnId: 't1' }), 'one send per turn PER GRANT');
+  assert.deepEqual(listIntents(proj).map((i) => i.grantId).sort(), [a1.grantId, a2.grantId, d1.grantId].sort());
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

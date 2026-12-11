@@ -1,83 +1,114 @@
-# A2A proactive send (`a2a_send`): one peer, one thread, operator-fixed
+# A2A proactive send (`a2a_send`): one route, one session, fail closed
 
-Status: opt-in, default OFF. Nothing changes until the operator runs `a2a-proactive.sh allow`. First target: Codex Desktop (`docs/codex-desktop-experimental.md`, steps 3d and 6b).
-Design: contract "A2A proactive send contract v1". Schemas: `schemas/a2a-proactive-policy.schema.json`, `schemas/a2a-proactive-intent.schema.json`.
+Status: opt-in, default OFF. Nothing changes until the operator runs `a2a-proactive.sh allow`. Supported caller: Codex Desktop (`docs/codex-desktop-experimental.md`, steps 3a/3d, 6b, 6c); the Codex session harness is not supported (`allow` refuses it).
+Schemas: `schemas/a2a-proactive-policy.schema.json` (the grant file), `schemas/a2a-proactive-intent.schema.json`.
+This version is deliberately the smallest useful slice: ONE operator-configured route for ONE authenticated session. The tool interface (`a2a_send {route?, text, reply_to?}`) and the file format (`{v:2, grants:[...]}`) are the generic ones, so several routes, other sessions and hosts can follow without breaking either; they are not in this version (see the follow-up list at the end).
 
 ## What it is
 
-An answer (`a2a_reply`) only exists while a peer message is claimed. A proactive send lets a registered Codex thread send a follow-up on its own, **to the one peer and the one thread the
-operator configured**, with every call shown to the operator for approval. The model never names a recipient or a thread.
+An answer (`a2a_reply`) derives its target from the claimed message and exists only while that message is claimed. A proactive send lets the registered Codex Desktop session send a follow-up on its own, **only on the route the operator configured**: one peer, one thread, text only, a SHORT mandatory expiry (at most 8 h) and small caps. The model can name no peer, pubkey or thread. By default every call is shown to the operator for approval (prompt mode); an explicit, short, audited per-tool opt-in can make ONLY `a2a_send` click-free (below).
 
 ```
-model --a2a_send{text, reply_to?}--> MCP server (surface "send", approval "prompt")      key-free, network-free
-          validates caller + policy + budget, writes ONE create-once INTENT
-                                    --> worker (ProactiveSendConsumer)                  holds the key
-          re-checks everything, screens key material and content, svc.createMessage(...) = a normal signed thread message
-                                    --> existing outbox pump                            guard, recipient check, binding gate, relay_accepted, receipts
+model --a2a_send{route?, text, reply_to?}--> MCP server (surface "send", approval "prompt")  key-free, network-free
+          authenticates the caller, resolves the route, validates the grant, audits, writes ONE create-once INTENT
+                                    --> worker (ProactiveSendConsumer)                  holds the key of ITS identity only
+          re-checks the grant, screens key material and content, stamps `materializing`, svc.createMessage(...) = a normal signed thread message
+                                    --> existing outbox pump                            publish-time grant check, guard, recipient check, binding gate, relay_accepted, receipts
 ```
 
 ## Modules
 
 | File | Role |
 |---|---|
-| `lib/a2a-proactive.mjs` | contract core shared by every front end and the worker: policy read/validate (read-only, fail closed), tool descriptors (`PROACTIVE_TOOLS`), `submitIntent` (budget + idempotency + create-once under `Inbox.withLock('proactive-budget')`), intent store, `deliveryStage`, `proactiveHealth` (doctor) |
-| `lib/a2a-proactive-cli.mjs` + `claude_conf/hooks/a2a-proactive.sh` | the ONLY writer of the policy: `allow`, `show`, `revoke`, `status`, `reset-budget` |
+| `lib/a2a-proactive.mjs` | grant + tool contract shared by the front end, the worker and the CLI: `PROACTIVE_TOOLS`, strict grant/file validation (own keys, file mode and owner, no symlink, exactly one grant; fail closed), `resolveRoute`, `grantStatus`, `unattendedState`, `effectiveLimits`, `textProblem` |
+| `lib/a2a-proactive-store.mjs` | intents (`scanIntents` with unreadable accounting, `writeIntent` through `openSafeDir`/`stageFile`), `submitIntent`, THE budget helper `budgetState`, the append-only audit log, `deliveryStage`, retention, `proactiveHealth` |
+| `lib/a2a-proactive-cli.mjs` + `claude_conf/hooks/a2a-proactive.sh` | the ONLY writer of the grant file: `allow`, `show`, `revoke`, `status`, `audit`, `reset-budget`, `resolve`, `unattended-on`, `unattended-off`; every mutation under the `proactive-policy` lock, reading the current file inside it |
 | `lib/a2a-mcp-send.mjs` | tool handlers (`a2a_send`, `a2a_send_status`); routed from `lib/a2a-mcp.mjs` (`--surface`) |
-| `lib/a2a-proactive-worker.mjs` | `ProactiveSendConsumer` (intent -> signed message), `secretInText`, `driveProactive` (the one call `Worker.threadTick` makes) |
+| `lib/a2a-proactive-worker.mjs` | `ProactiveSendConsumer`, `grantProblemFor` / `publishCheck` (the pump calls it before it claims a record), `secretInText`, `driveProactive` |
 
-## Policy (`.claude/agent/a2a-proactive.json`, 0600)
+## The grant (`.claude/agent/a2a-proactive.json`, 0600, `{ "v": 2, "grants": [ one grant ] }`)
 
-Written only by `a2a-proactive.sh allow ... --yes`; the MCP server and the worker open it read-only. Missing, unreadable, symlinked, malformed, or with an unknown key means **no policy** (fail closed).
-Fields: `policyId`, `enabled`, `self`, `bindingId`, `peer`, `tid`, `caller {harness, threadId}`, `limits {maxChars 4000, perHour 6, perDay 24, minIntervalSec 60, maxUnanswered 2}`, `expiresAt` (default 7d, max 30d), `createdAt`, `createdBy`, optional `budgetResetAt`, `revokedAt`.
-`allow` refuses unless: threads are enabled, the peer is authorized with `chat`, the thread exists locally with exactly two participants (this identity and the peer), a Codex thread is bound to this identity (Desktop: `codexDesktop.bindings`; Codex session: the bridge registration) and is the native owner of the active binding.
-Re-running `allow` replaces the policy with a new `policyId` (a fresh budget). `revoke --yes` writes a tombstone (`enabled:false`); it takes effect on the next call and the worker refuses queued intents.
+Written only by the operator CLI; the MCP server and the worker open it read-only. Missing, unreadable, symlinked, writable by group/others, owned by another user, malformed, with an unknown key, or not exactly one grant means **no grant** (fail closed).
+Fields: `grantId`, `route` (opaque, random), `label`, `enabled`, `self`, `bindingId`, `peer`, `tid`, `caller {harness: codex-desktop, threadId}`, `limits {maxChars 1000, perHour 3, perDay 8, minIntervalSec 60, maxUnanswered 1}` (bounds 2000/6/12/3600/2), `expiresAt` (MANDATORY, at most 8 h after creation), `createdAt`, `createdBy`, optional `budgetResetAt`, `revokedAt`, `unattended`.
+`allow --peer P --thread T --expires <=8h --yes` refuses unless: threads are enabled, the peer is authorized with `chat`, the thread exists locally with exactly two participants (this identity and the peer), the Desktop thread bound to this identity is the native owner of the active binding, and no live grant exists. It prints the grant id and the ROUTE; give the session only the route (it may omit it: there is one).
+`revoke --grant G --yes` writes a tombstone; it takes effect on the next call, the worker refuses its queued intents and the pump holds its materialized-but-unpublished messages. A new `allow` after a revoke or an expiry creates a new grant with a NEW route.
+One MCP instance serves ONE session (its own project / identity root): the intent store, budget, audit log and signing identity of different sessions are separate by construction.
 
 ## Tool contract
 
-* `a2a_send {text, reply_to?}`: `text` 1..`maxChars` (over the cap is refused, never truncated), plain text, no control characters other than `\n` `\t`, no `a2a-attachments` fence. `reply_to` (8..64 hex) must name exactly one message of the configured thread; default is the worker's frontier. Annotations: `readOnlyHint:false, destructiveHint:false, idempotentHint:false, openWorldHint:true` (idempotent is deliberately not claimed: some clients relax approval for idempotent tools).
-* `a2a_send_status {send_id}` (answer surface, read-only, listed only while a policy file exists): stages, never text.
-* Result JSON `{ok, send_id, state: queued|relay_accepted|receipt_received|processing|reply_received|held|refused|publish_failed, tid, mid, left}`. Errors: code 2 refused, 3 closed or expired, 4 duplicate (one send per turn), 5 busy (retry the same call), 6 UNCERTAIN (recorded; do not call again; use the status tool).
-* Surfaces: `a2a-mcp.mjs --surface send` serves ONLY `a2a_send`; the default surface refuses it as an unknown tool, so the auto-approve entry cannot reach it.
+* `a2a_send {route?, text, reply_to?}`: `route` is the opaque route id (optional: one route exists); unknown, malformed and another session's route are the same answer "no such route for this session"; a revoked or expired route answers "closed". `text` 1..`maxChars` (over the cap is refused, never truncated), plain text, no control or bidi characters, no lone surrogate, no `a2a-attachments` fence. `reply_to` (8..64 hex) must name exactly one message of the route's conversation; without it the message continues the conversation from its current frontier. Annotations: `readOnlyHint:false, destructiveHint:false, idempotentHint:false, openWorldHint:true`.
+* `a2a_send_status {send_id}` (answer surface, read-only, listed only while a grant file exists): stages, never text.
+* Result JSON `{ok, send_id, state: queued|relay_accepted|receipt_received|processing|reply_received|held|refused|publish_failed, route, tid, mid, left}`. Errors: code 2 refused, 3 closed or expired, 4 duplicate (one send per turn), 5 busy (retry the same call), 6 UNCERTAIN (recorded; do not call again; use the status tool).
+* Surfaces: `a2a-mcp.mjs --surface send` serves ONLY `a2a_send`; the default surface refuses it as an unknown tool.
+* The caller is identified by the harness-written `_meta["x-codex-turn-metadata"]` thread and turn ids (never an argument or env var).
 
-## Enforcement order
+## Enforcement
 
-MCP server (all before anything is written): caller from the harness `_meta` equals `policy.caller.threadId` and is still the bound thread -> `ownerGate` + `sendGate` + policy `bindingId` -> policy enabled and unexpired -> the turn holds **no claim** (Desktop: `turnTouched`; Codex session: a delivery with `readTurnId`) -> syntactic content checks -> `reply_to` -> budget and one-send-per-turn under one lock -> create-once intent.
-All caller failures are the one generic text "a2a_send is not available for this session" (no oracle).
-Worker (authoritative), per intent: policy unchanged (else `refused policy_changed`, nothing signed) -> binding pin -> recipient authorized (uncached registry) -> thread participants exactly {self, peer} and `re` in the thread -> key-material screen (`refused secret_material`: private-key hex, a scalar deriving our public key, `nsec1...`, PEM) -> outbound content guard -> under `pi-<sendId>`: stamp `materializing`, `createMessage`, stamp `materialized`.
-Intent states: `intent`, `materializing`, `materialized`, `held` (terminal: quarantine, recipient, binding), `refused` (terminal). Guard, registry or signing outage keep the intent and retry every 30 s.
+MCP server (all before anything is written): the caller from `_meta` authenticates against the grant (`grant.caller.threadId`, the thread bound to the grant's identity, `ownerGate` + `sendGate` + `bindingId`); no grant authenticates: the generic refusal "a2a_send is not available for this session" (no oracle) -> route -> grant `ok` (enabled, unexpired, unattended window not expired) -> the turn may not be answering a peer message (it touched a pointer, OR any pointer in this thread is still unread: an adapter-started pointer turn that has not called `a2a_read` yet cannot be told from an operator turn; fail closed on an unreadable state directory) -> syntactic content checks -> `reply_to` -> budget, accounting completeness and one-send-per-turn under one lock -> audit line -> create-once intent.
+`maxUnanswered` is measured against the LOCAL delivery time of peer messages this host actually delivered, never the peer's own `ts`. If ANY intent record cannot be read the accounting is incomplete and admission is refused (a damaged file is not absence).
+Worker, per intent: the grant the intent was admitted under (`grantProblemFor`: still present, enabled, unexpired, same peer / thread / caller / identity), binding pin, recipient authorized by the uncached registry, thread has exactly {self, peer}, `re` in the thread -> key-material screen (`secret_material`) -> outbound content guard (async) -> under `pi-<sendId>`: the authority AGAIN (a revoke or rebind during the guard wait wins and no outbox record is created), stamp, `createMessage`, stamp. It signs only as the identity of its own project. The worker is authoritative for where a message goes and what it may contain; the budget, one-send-per-turn and the caller's identity are the front end's.
+Publish time: the pump calls `publishCheck` before it claims a proactive message (first attempt, every retry, after a restart): a grant revoked, removed, disabled or expired, a changed binding, or an earlier UNCONFIRMED attempt HOLDS the record (`proactive_policy_changed` / `proactive_<binding reason>` / `proactive_outcome_unknown`) and writes a `cancelled` audit line.
 
-## Failure table (never blind resend)
+## Fail closed on ambiguity (never a second message)
+
+`createMessage` persists the recoverable outbound manifest, then the message file, then the outbox record; a crash or an error can leave any prefix, and the thread service's heal may restore a message later. So the intent is stamped `materializing` durably BEFORE `createMessage`, and an intent in that state is **never touched again** by the worker: no retry, no second `createMessage`, no adoption by guessing, no matter what evidence exists or cannot be read (crash between the stamp and the end, an error from `createMessage`, unreadable records). It waits for MANUAL reconciliation: doctor `proactive_intent_manual_reconcile`; the operator inspects the thread (`a2a-thread.sh show|pending`) and ends it with `a2a-proactive.sh resolve --send-id X --dismiss --yes` (nothing was sent; it never will be) or `--adopt <full mid> --yes` (the message exists in the thread store: the normal outbox tracks and delivers it). Errors thrown before anything is persisted (`bad_text`, `bad_re`, ...) end the intent as `refused`.
+The same rule holds after materialization: a message whose first publication did not end in a confirmed `relay_accepted` (outcome unknown, rejected, a claim that died) is HELD at the next publish check for the operator, never retried automatically. Crash-point tests cover each step.
+
+## Audit and retention
+
+`proactive/audit.jsonl` is append-only: one line per `allow`, `intent`, refusal, `materialized`, `ambiguous`, `held`, `refused`, `cancelled`, `resolve`, `revoke`, `reset_budget`, `unattended_on/off`, each with the `grantId`. It holds hashes and lengths, never message text, except for an unattended window opened with `--log-text`. A policy change whose audit line cannot be written is not applied; an intent whose audit line cannot be written is not recorded.
+The text of a finished intent is redacted after `A2A_RETENTION_DAYS` (default 30; the skeleton stays for the budget windows) and the skeleton is removed after twice that.
+
+## Unattended window (explicit per-tool opt-in, short, audited)
+
+`a2a-proactive.sh unattended-on --expires <=8h [--per-hour N --per-day N --max-unanswered N --max-chars N] [--log-text] [--workspace DIR] --yes`: the expiry is mandatory (no default, at most 8 h, never beyond the grant), the caps are tighter than any normal grant (defaults 3/h, 8/day, 1 unanswered, 1000 chars; bounds 6/12/2/2000), still the ONE bound chat, peer and thread, text only. `a2a-desktop-cli.mjs mcp-config --send-only --unattended --write` then emits, only while the live unattended grant exists, the documented per-tool key `[mcp_servers.<name>_send.tools.a2a_send] approval_mode = "approve"` (the entry's own default stays `prompt`); it is never emitted for the answer entry or the global user config. `user-mcp-check --workspace` and the doctor (`proactive_unattended_entry`, via the recorded `--workspace`) reject an approve-mode `a2a_send` that is not backed by a LIVE unattended grant, any other per-tool table, and a `--surface send` server under a name not ending in `_send`. When the window expires the grant is CLOSED (the server cannot see the entry's approval mode) until `unattended-off --yes`; `revoke` also ends it.
+
+## Failure table
 
 | Situation | Behaviour |
 |---|---|
 | model or Codex retries the call | same turn and text: same `send_id`, the existing state; different text: refused (4) |
 | MCP crash after the intent link | the intent is durable; the worker sends it once; the status tool tells the truth |
 | worker down | the intent waits; doctor `proactive_intent_waiting` after 5 min; nothing lost or duplicated |
-| worker crash during `materializing` | the next tick adopts our own message in the thread newer than the stamp with the same text hash (never one another intent owns); none found: created once (createMessage persists message and outbox before it returns) |
-| relay down or no OK | the pump retries the SAME signed message (same mid); ledger `publish_failed outcome:unknown`; the consumer never creates a second one |
-| guard quarantine | `held`; release only with `a2a-thread.sh release <id> --reviewed` for an already-created message; a held intent is never retried, the model may send a new one |
-| binding changed in flight | `binding_held` (intent) or the pump's `releaseForBinding` (message) |
-| policy revoked after the intent, before materialization | `refused policy_changed`; after materialization the message is an ordinary outbox record (hold it with `a2a-thread.sh`) |
+| crash / error while `materializing` | held for MANUAL reconciliation (previous section) |
+| relay outcome unknown | the record is held at the next publish check; the operator decides; no automatic retry |
+| guard quarantine | `held`; a held intent is never retried, the model may send a new one |
+| grant revoked / expired / binding changed in flight | before creation: `held`/`refused`, no outbox record; after materialization: the pump holds the record at publish time |
 
 ## Threat model
 
-Assets: the identity key, local files, operator intent, peers' trust in our identity. Adversaries: (a) the allowed peer, (b) a third party whose text reaches the model (peer-relayed text, web pages, repo files), (c) a local same-user process (out of scope: it can already run `a2a-send.mjs --operator`; the same accepted limit as `a2a_reply`, `_meta` is forgeable by it).
-Primary scenario: prompt injection in text read via `a2a_read` makes the model call `a2a_send`. The attacker **cannot**: choose another recipient or thread, cc, reach a group, start a thread, send a legacy DM (not parameters; re-checked by the worker); attach or fetch files; use or reveal the key (the MCP process never loads it; the worker screens key material); bypass the content guard (worker and pump, independent of the model); exceed the caps or send twice in a turn; send from the turn that read the injection (claim refusal); reach the tool through the auto-approve entry (surface split).
-Residual: at most `perDay` messages of at most `maxChars` to the peer the operator already trusts with `chat` in that thread, each shown in an approval prompt. Exfiltration of model-visible context to that peer is possible if the operator approves without reading; injected text persists in the Desktop thread history, so a later turn can still be steered. Controls that actually bound the damage, in order: fixed recipient and thread (policy, re-checked in the worker) > rate and length caps, one send per turn, `maxUnanswered` > guard and key screen > per-call approval (consent and visibility, **not** a security boundary: the server cannot see whether approval happened) > claimed-turn refusal > 7 day expiry. Refusal texts never contain peer-controlled text; status never includes message text. The intent file keeps the text in the local 0600 state directory (like the outbound ledger's `sent`).
+Assets: the identity key, local files, operator intent, the peer's trust in our identity. Adversaries: (a) the allowed peer, (b) a third party whose text reaches the model (peer-relayed text, web pages, repo files), (c) another session or a local same-user process (it can already run `a2a-send.mjs --operator`; `_meta` is forgeable by it, the same accepted limit as `a2a_reply`).
+Primary scenario: prompt injection in text read via `a2a_read` makes the model call `a2a_send`. The attacker **cannot**: choose another recipient or thread, cc, reach a group, start a thread, send a legacy DM (a route fixes both; the worker re-checks them); attach or fetch files; use or reveal the key; bypass the content guard (worker and pump); exceed the caps or send twice in a turn; send from a turn that may be answering a peer message; reach the tool through the auto-approve entry.
+Residual: at most `perDay` messages of at most `maxChars` to a peer the operator already trusts with `chat` in that conversation, for at most 8 h. Exfiltration of model-visible context to that peer is possible if the operator approves without reading, and in an unattended window it needs no approval at all (bounded by the tighter caps, the short expiry, the guard and the key screen); injected text persists in the Desktop thread history. Per-call approval is consent and visibility, **not** a security boundary: the server cannot see whether approval happened.
+
+## Limitations (exact list)
+
+1. Codex Desktop honouring `default_tools_approval_mode = "prompt"` on every call, and not persisting "always allow", is unverified on the pinned build (runbook 3d is a STOP gate).
+2. The per-tool key `approval_mode = "approve"` is accepted by CLI 0.174.0-alpha.17, but whether the Desktop RUNTIME honours it, and whether a running thread reloads it, is unverified (runbook 6c is a STOP gate).
+3. ONE route for ONE session in this version; several routes, several callers and other hosts are a follow-up. Only Codex Desktop is a supported caller.
+4. The harness `_meta` is forgeable by a local same-user process (same accepted limit as `a2a_reply`).
+5. A revoke is not instantaneous for a record the pump has already claimed (the relay call is in flight); the check runs before the claim.
+6. The turn rule is conservative: any unread pointer in the thread closes `a2a_send` (a HELD pointer blocks sends until the operator releases it).
+7. The content guard can be disabled or fail-open by configuration, and the key screen is not general secret detection; neither prevents exfiltration of model-visible context to the allowed peer.
+8. An ambiguous outcome is never resolved automatically: a crash, a `createMessage` error or an unconfirmed relay attempt needs the operator (`resolve`, the thread CLI). That is the price of never sending twice.
+9. An expired unattended window closes the grant until `unattended-off`.
+10. The audit log is append-only by convention (a same-user process can edit it); it is evidence, not a tamper-proof ledger.
+11. A workspace-write model can edit `<workspace>/.codex/config.toml` unless Codex protects it; the doctor and `user-mcp-check` detect an approve-mode entry afterwards, they do not prevent the edit.
+12. Not in this version (follow-up branch `feat/a2a-proactive-grants`): multiple grants / routes and their UX, automatic crash-recovery reconciliation, per-caller route scoping inside one file, shared MCP hosting, other harnesses.
 
 ## Operator verbs
 
 ```bash
-bash .claude/hooks/a2a-proactive.sh allow --peer <hex|npub|name> --thread <tid|prefix> [--caller-thread <uuid>] [--per-hour N] [--per-day N] [--max-chars N] [--min-interval-sec N] [--max-unanswered N] [--expires 7d] --yes
-bash .claude/hooks/a2a-proactive.sh show | status [--send-id X] | reset-budget --yes | revoke --yes
-node lib/a2a-desktop-cli.mjs mcp-config --project "$P" --workspace "$DW" --server-name "$MCP_NAME" --send-only --write   # appends the prompt-mode <name>_send entry (Desktop)
-node lib/a2a-desktop-cli.mjs user-mcp-check --workspace "$DW"                                                      # fails on any *_send entry that is not prompt mode
+bash .claude/hooks/a2a-proactive.sh allow --peer <hex|npub|name> --thread <tid|prefix> --expires 2h [--label L] [--per-hour N] [--per-day N] [--max-chars N] [--min-interval-sec N] [--max-unanswered N] --yes
+bash .claude/hooks/a2a-proactive.sh show | status [--send-id X] | audit | reset-budget --yes | revoke --grant G --yes
+bash .claude/hooks/a2a-proactive.sh resolve --send-id X (--dismiss | --adopt <mid>) --yes
+bash .claude/hooks/a2a-proactive.sh unattended-on --expires 2h [--per-hour N ...] [--log-text] [--workspace DIR] --yes | unattended-off --yes
+node lib/a2a-desktop-cli.mjs mcp-config --project "$P" --workspace "$DW" --server-name "$MCP_NAME" --with-send --write                # step 3a: both entries
+node lib/a2a-desktop-cli.mjs mcp-config --project "$P" --workspace "$DW" --server-name "$MCP_NAME" --send-only --unattended --write # step 6c: ONLY the per-tool table
+node lib/a2a-desktop-cli.mjs user-mcp-check --project "$P" --workspace "$DW"      # fails on any *_send entry that is not prompt mode (or approve without a live unattended grant)
 ```
+`--grant` takes the grant id or a unique prefix and is optional while one grant exists (`revoke` always names what it ends).
 
 ## Doctor
 
-`proactive_policy_expired`, `proactive_policy_invalid`, `proactive_intent_waiting` (an intent unconsumed for 5 min), `proactive_send_held`, plus a `proactive_policy` note.
-
-## Not verified hermetically
-
-Whether Codex Desktop really prompts for **every** `a2a_send` call in `prompt` mode, and whether it records a persistent "always allow", is unverified on the pinned build: the server cannot see approval. The runbook's step 3d is a hard STOP gate. Vendor-neutral front ends (Claude Code, AstraOS) write the same intent through `submitIntent`; only the Codex `_meta` caller authentication exists today.
+A `proactive_grant` note (status, peer, thread, expiry, unattended window) and the findings `proactive_policy_expired`, `proactive_policy_invalid`, `proactive_unattended_expired`, `proactive_unattended_entry`, `proactive_intent_unreadable`, `proactive_intent_waiting` (unconsumed for 5 min), `proactive_intent_manual_reconcile` (any intent left `materializing`), `proactive_send_held`.
