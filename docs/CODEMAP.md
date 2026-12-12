@@ -230,7 +230,7 @@ THE termination protocol of a daemon hook run (spec: docs/a2a-wake.md "Hook pipe
 
 per-session Unicity identity profiles and session bindings (design: docs/a2a-identity-model.md).
 
-* exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `linkHooksDir`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `resolveCaller`, `sendGate`
+* exports: `ADAPTERS`, `IdentityError`, `IdentityStore`, `STATES`, `_setDirSyncForTest`, `bindingGate`, `bindingOf`, `bindingProblem`, `identityRoot`, `invalidateHarnessSession`, `legacyOf`, `linkHooksDir`, `main`, `osPrincipal`, `pubkeyOfIdentity`, `removeStaging`, `resolveCaller`, `sendGate`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `exit-flush.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-worker.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-identity-cli.test.mjs`, `a2a-identity-link.test.mjs`, `a2a-identity.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`

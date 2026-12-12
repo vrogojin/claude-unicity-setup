@@ -63,7 +63,7 @@
   "lib/a2a-hook-release.mjs": 102,
   "lib/a2a-hook-run.mjs": 129,
   "lib/a2a-hook-term.mjs": 147,
-  "lib/a2a-identity.mjs": 456,
+  "lib/a2a-identity.mjs": 476,
   "lib/a2a-inbox.mjs": 818,
   "lib/a2a-intake-sched.mjs": 167,
   "lib/a2a-lock-core.mjs": 232,
