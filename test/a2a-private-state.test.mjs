@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { makePrivateWin } from './lib/win-private-dir.mjs';
-import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS, targetsEnv } from '../lib/a2a-private-state.mjs';
+import { privateStateProblem, privateStateProblems, parseScan, aclRemediation, currentUserSid, systemTools, systemRoot, MAX_ITEMS, targetsEnv, childEnv, makeRun } from '../lib/a2a-private-state.mjs';
 import { proactiveAclReport, proactiveAclFinding, proactiveRuntimeProblem } from '../lib/a2a-proactive-acl.mjs';
 import { readPolicyFile, policyFileOf } from '../lib/a2a-proactive.mjs';
 import { proactiveDirOf } from '../lib/a2a-proactive-store.mjs';
@@ -71,6 +71,22 @@ await t('the OS tools are started by ABSOLUTE System32 path with that cwd, never
   const who = []; assert.equal(currentUserSid((c, a, e, cwd) => { who.push({ c, cwd }); return { status: 0, stdout: `"DESKTOP\\v","${ME}"\r\n`, stderr: '' }; }, { SystemRoot: 'C:\\Windows' }), ME); assert.equal(who[0].c, 'C:\\Windows\\System32\\whoami.exe');
   const p = { platform: 'win32' }; assert.deepEqual(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P)]])) }), []);
   assert.equal(privateStateProblem(P, { ...p, run: runOf(scanOut([[item(P, OTHER)]])) }).length, 1, 'a replaced / loosened file is seen on the very next call');
+});
+await t('child PowerShell env is an ALLOWLIST: no PSModulePath (any case) or other parent variable reaches it, even when the parent has PS7 entries; PATH is rebuilt from System32', () => {
+  const parent = { SystemRoot: 'C:\\Windows', psmodulepath: 'C:\\Program Files\\PowerShell\\7\\Modules', PSExecutionPolicyPreference: 'Bypass', PATH: 'C:\\evil', NODE_OPTIONS: '--x', HOME: 'h', TEMP: 'C:\\T', USERPROFILE: 'C:\\U', ProgramFiles: 'C:\\PF' };
+  const e = childEnv(parent, { A2A_ACL_TARGETS: 'F\tC:\\a', PSModulePath: 'x' });
+  assert.deepEqual(Object.keys(e).sort(), ['A2A_ACL_TARGETS', 'Path', 'ProgramFiles', 'SystemRoot', 'TEMP', 'USERPROFILE'].sort());
+  assert.equal(e.Path, 'C:\\Windows\\System32;C:\\Windows'); assert.equal(e.A2A_ACL_TARGETS, 'F\tC:\\a');
+  const seen = []; const spawn = (c, a, o) => { seen.push(o); return { status: 0, stdout: scanOut([[item(P)]]), stderr: '' }; };
+  assert.deepEqual(privateStateProblem(P, { platform: 'win32', run: makeRun(spawn, parent) }), []);
+  assert.equal(seen.length, 1); assert.ok(!Object.keys(seen[0].env).some((k) => /^PSModulePath$/i.test(k) || k === 'NODE_OPTIONS' || k === 'PSExecutionPolicyPreference'), 'nothing PowerShell-version specific is inherited');
+  assert.equal(seen[0].shell, false); assert.equal(seen[0].env.A2A_ACL_TARGETS, targetsEnv([{ path: P }]));
+});
+await t('fail closed on the PSModulePath symptom: output truncated after ME/TARGET (exit 1 or even 0) is REFUSED; exit 1 adds the PSModulePath hint', () => {
+  const trunc = `ME\t${ME}\r\nTARGET\t0\r\n`;
+  const a = privateStateProblem(P, { platform: 'win32', run: runOf(trunc, 1) }); assert.equal(a.length, 1); assert.match(a[0], /unknown is refused/); assert.match(a[0], /check PSModulePath \/ module autoload/);
+  const b = privateStateProblem(P, { platform: 'win32', run: runOf(trunc, 0) }); assert.equal(b.length, 1); assert.match(b[0], /truncated/);
+  assert.doesNotMatch(privateStateProblem(P, { platform: 'win32', run: runOf('', 1) })[0], /PSModulePath/, 'no hint without the symptom');
 });
 await t('every write-class right is refused ONE BIT AT A TIME for a foreign principal (incl. WRITE_DAC 0x40000 and WRITE_OWNER); read-class rights are not', () => {
   for (const [bit, name] of [[0x2, 'write data'], [0x4, 'append'], [0x10, 'write EA'], [0x40, 'delete child'], [0x100, 'write attributes'], [0x10000, 'DELETE'], [0x40000, 'WRITE_DAC'], [0x80000, 'WRITE_OWNER'], [0x40000000, 'generic write'], [0x10000000, 'generic all']]) {
