@@ -88,6 +88,38 @@ await t('fail closed on the PSModulePath symptom: output truncated after ME/TARG
   const b = privateStateProblem(P, { platform: 'win32', run: runOf(trunc, 0) }); assert.equal(b.length, 1); assert.match(b[0], /truncated/);
   assert.doesNotMatch(privateStateProblem(P, { platform: 'win32', run: runOf('', 1) })[0], /PSModulePath/, 'no hint without the symptom');
 });
+const scriptOf = () => { let sc = ''; privateStateProblem(P, { platform: 'win32', run: (c, a) => { sc = Buffer.from(a[3], 'base64').toString('utf16le'); return { status: 0, stdout: scanOut([[item(P)]]), stderr: '' }; } }); return sc; };
+await t('script pins: ErrorActionPreference=Stop (Continue would skip an unreadable child = fail OPEN), the enumeration cap, a TopDirectoryOnly walk of our own (no AllDirectories: it follows junctions), reparse points reported not followed, .NET only', () => {
+  const sc = scriptOf();
+  assert.match(sc, /^\$ErrorActionPreference="Stop"$/m); assert.doesNotMatch(sc, /ErrorActionPreference\s*=\s*["']?(Continue|SilentlyContinue)/i);
+  assert.ok(sc.includes(`$n -le ${MAX_ITEMS}`) && sc.includes(`$n -gt ${MAX_ITEMS}`), 'the walk stops one past MAX_ITEMS so an over-cap target is seen as over-cap, never as complete');
+  assert.match(sc, /TopDirectoryOnly/); assert.doesNotMatch(sc, /AllDirectories/); assert.ok(sc.includes('ReparsePoint){ $lk+=$e; continue }')); assert.match(sc, /"LINK`t/);
+  assert.doesNotMatch(sc, /Get-Acl|Get-Item|Get-ChildItem|Import-Module/);
+});
+await t('enumeration cap: exactly MAX_ITEMS entries are accepted, one more (what a cap one short would leave unread) is refused; a script that stops at the cap is refused too', () => {
+  const D = 'C:\\proj\\cap'; const kid = (n) => item(`${D}\\${n}`); const run = (n) => privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(scanOut([[item(D), ...Array.from({ length: n }, (_, k) => kid(`f${k}`))]])) });
+  assert.deepEqual(run(MAX_ITEMS - 1), [], 'MAX_ITEMS entries in all'); assert.match(run(MAX_ITEMS)[0].problems[0], /too many to verify/); assert.match(run(MAX_ITEMS + 5)[0].problems[0], /too many to verify/);
+});
+await t('links: a reparse point found inside a recursive target is REFUSED (named, not followed); the target root itself is judged by its own ACL', () => {
+  const D = 'C:\\proj\\a2a\\proactive'; const out = [`ME\t${ME}`, 'TARGET\t0', `LINK\t${D}\\junc`, item(D), item(`${D}\\p-1.json`), 'END'].join('\r\n');
+  const r = privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(out) }); assert.equal(r.length, 1); assert.match(r[0].problems[0], /^junc: is a link \/ junction/);
+  assert.deepEqual(privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(scanOut([[item(D)]])) }), []);
+});
+await t('strict parser: a repeated ME or END, any record after END, ME after TARGET, a mask out of 32-bit range or non-integer, an empty LINK are all refused', () => {
+  const base = [`ME\t${ME}`, 'TARGET\t0', item(P)]; const bad = (lines, re) => { const r = probe(lines.join('\r\n')); assert.equal(r.length, 1); assert.match(r[0], re); };
+  assert.deepEqual(probe([...base, 'END'].join('\r\n')), []);
+  bad([...base, 'END', 'END'], /output after END/); bad([...base, 'END', item(P)], /output after END/); bad([...base, 'END', `ME\t${ME}`], /output after END/);
+  bad([`ME\t${ME}`, `ME\t${OTHER}`, 'TARGET\t0', item(P), 'END'], /repeated or misplaced ME/); bad([`ME\t${ME}`, 'TARGET\t0', `ME\t${OTHER}`, item(P), 'END'], /repeated or misplaced ME/);
+  bad(['TARGET\t0', `ME\t${ME}`, item(P), 'END'], /unexpected output|misplaced/);
+  for (const m of ['4294967296', '99999999999', '-2147483649', '1e3', '1.5', '0x1f']) bad([...base.slice(0, 2), item(P, ME, [`Allow;${m};${ME}`]), 'END'], /unparsable|out of 32-bit/);
+  assert.deepEqual(probe([...base.slice(0, 2), item(P, ME, [`Allow;4294967295;${ME}`, `Allow;-2147483648;${SY}`]), 'END'].join('\r\n')), [], 'the extremes of the range still parse');
+  bad([...base, 'LINK\t', 'END'], /unexpected output/);
+});
+await t('the injected targets variable can never be overridden by the parent env (any case): the extra wins', () => {
+  const e = childEnv({ A2A_ACL_TARGETS: 'F\tC:\\evil', a2a_acl_targets: 'F\tC:\\evil2', SystemRoot: 'C:\\Windows' }, { A2A_ACL_TARGETS: 'F\tC:\\good' });
+  assert.equal(e.A2A_ACL_TARGETS, 'F\tC:\\good'); assert.equal(Object.keys(e).filter((k) => /^a2a_acl_targets$/i.test(k)).length, 1);
+  const e2 = childEnv({ A2A_ACL_TARGETS: 'F\tC:\\evil' }, {}); assert.equal(e2.A2A_ACL_TARGETS, 'F\tC:\\evil', 'documented: callers always pass the targets as extra (privateStateProblems does)');
+});
 await t('every write-class right is refused ONE BIT AT A TIME for a foreign principal (incl. WRITE_DAC 0x40000 and WRITE_OWNER); read-class rights are not', () => {
   for (const [bit, name] of [[0x2, 'write data'], [0x4, 'append'], [0x10, 'write EA'], [0x40, 'delete child'], [0x100, 'write attributes'], [0x10000, 'DELETE'], [0x40000, 'WRITE_DAC'], [0x80000, 'WRITE_OWNER'], [0x40000000, 'generic write'], [0x10000000, 'generic all']]) {
     assert.equal(probe(scanOut([[item(P, ME, [ace(ME), ace(OTHER, bit)])]])).length, 1, `${name} (0x${bit.toString(16)}) must be refused`);

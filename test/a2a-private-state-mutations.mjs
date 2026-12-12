@@ -17,6 +17,15 @@ const MUTANTS = [
   ['the runner no longer passes the filtered env to the child', "shell: false, env: childEnv(parent, env) }", "shell: false }"],
   ['no hint on the PSModulePath symptom', "check PSModulePath / module autoload", "check the shell"],
   ['truncated output (no END) accepted', "if (!me || !ended || targets.length !== expected)", "if (!me || targets.length !== expected)"],
+  ['parent can override the targets variable (parent spread after extra)', "for (const src of [parent, extra])", "for (const src of [extra, parent])"],
+  ['ErrorActionPreference Continue (unreadable child skipped = fail open)', "'$ErrorActionPreference=\"Stop\"'", "'$ErrorActionPreference=\"Continue\"'"],
+  ['walk follows junctions (AllDirectories)', "[System.IO.SearchOption]::TopDirectoryOnly", "[System.IO.SearchOption]::AllDirectories"],
+  ['cap one short in the walk (n -le)', "$n -le ${MAX_ITEMS}", "$n -le ${MAX_ITEMS - 1}"],
+  ['reparse points not reported', "$lk+=$e; continue", "continue"],
+  ['LINK records ignored by the verdict', "for (const l of t.links) bad.push(", "for (const l of []) bad.push("],
+  ['repeated ME accepted', "if (me !== null || targets.length) throw", "if (false) throw"],
+  ['records after END accepted', "if (ended) throw new Error('output after END');", ""],
+  ['mask range not checked', "if (!Number.isSafeInteger(m) || m < -2147483648 || m > 4294967295) throw", "if (false) throw"],
 ];
 const run = () => spawnSync(process.execPath, [TEST], { encoding: 'utf8', timeout: 120000 }).status;
 let bad = 0;

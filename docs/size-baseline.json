@@ -72,7 +72,7 @@
   "lib/a2a-outbound-guard.mjs": 189,
   "lib/a2a-peers.mjs": 27,
   "lib/a2a-platform.mjs": 247,
-  "lib/a2a-private-state.mjs": 135,
+  "lib/a2a-private-state.mjs": 140,
   "lib/a2a-proactive-acl.mjs": 45,
   "lib/a2a-proactive-cli.mjs": 239,
   "lib/a2a-proactive-gate.mjs": 36,
