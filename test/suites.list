@@ -36,6 +36,7 @@ test/a2a-worker.test.mjs @no-win=posix-shebang-fakes
 test/a2a-bridge.test.mjs @no-win=symlinks
 test/a2a-bridge-races.test.mjs @no-win=posix-signals
 test/a2a-identity-cli.test.mjs @no-win=posix-signals
+test/a2a-identity-link.test.mjs
 test/a2a-adapter-contract.test.mjs @no-win=posix-shebang-fakes
 test/a2a-harnesses.test.mjs
 test/a2a-codex-rpc.test.mjs @no-win=posix-ipc
