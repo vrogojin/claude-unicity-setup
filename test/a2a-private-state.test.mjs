@@ -92,8 +92,9 @@ const scriptOf = () => { let sc = ''; privateStateProblem(P, { platform: 'win32'
 await t('script pins: ErrorActionPreference=Stop (Continue would skip an unreadable child = fail OPEN), the enumeration cap, a TopDirectoryOnly walk of our own (no AllDirectories: it follows junctions), reparse points reported not followed, .NET only', () => {
   const sc = scriptOf();
   assert.match(sc, /^\$ErrorActionPreference="Stop"$/m); assert.doesNotMatch(sc, /ErrorActionPreference\s*=\s*["']?(Continue|SilentlyContinue)/i);
-  assert.ok(sc.includes(`$n -le ${MAX_ITEMS}`) && sc.includes(`$n -gt ${MAX_ITEMS}`), 'the walk stops one past MAX_ITEMS so an over-cap target is seen as over-cap, never as complete');
-  assert.match(sc, /TopDirectoryOnly/); assert.doesNotMatch(sc, /AllDirectories/); assert.ok(sc.includes('ReparsePoint){ $lk+=$e; continue }')); assert.match(sc, /"LINK`t/);
+  assert.ok(sc.includes(`$n -gt ${MAX_ITEMS}`), 'the walk stops past MAX_ITEMS entries: an over-cap target is seen as over-cap, never as complete');
+  assert.match(sc, /TopDirectoryOnly/); assert.doesNotMatch(sc, /AllDirectories/); assert.ok(sc.includes('$n++; if($n -gt ' + MAX_ITEMS + '){ $stop=$true; break }'), 'EVERY entry is counted before the reparse branch'); assert.ok(sc.indexOf('$n++') < sc.indexOf('ReparsePoint)'), 'budget first');
+  assert.ok(sc.includes('ReparsePoint) -or $nm.EndsWith(\'.\') -or $nm.EndsWith(\' \')){ $lk+=$e; $stop=$true; break }'), 'the first link or normalised name is reported and STOPS the walk (no array growth)'); assert.doesNotMatch(sc, /continue \}/); assert.match(sc, /"LINK`t/);
   assert.doesNotMatch(sc, /Get-Acl|Get-Item|Get-ChildItem|Import-Module/);
 });
 await t('enumeration cap: exactly MAX_ITEMS entries are accepted, one more (what a cap one short would leave unread) is refused; a script that stops at the cap is refused too', () => {
@@ -102,8 +103,13 @@ await t('enumeration cap: exactly MAX_ITEMS entries are accepted, one more (what
 });
 await t('links: a reparse point found inside a recursive target is REFUSED (named, not followed); the target root itself is judged by its own ACL', () => {
   const D = 'C:\\proj\\a2a\\proactive'; const out = [`ME\t${ME}`, 'TARGET\t0', `LINK\t${D}\\junc`, item(D), item(`${D}\\p-1.json`), 'END'].join('\r\n');
-  const r = privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(out) }); assert.equal(r.length, 1); assert.match(r[0].problems[0], /^junc: is a link \/ junction/);
+  const r = privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(out) }); assert.equal(r.length, 1); assert.match(r[0].problems[0], /^junc: is a reparse point \(link, junction or cloud-sync placeholder\)/);
   assert.deepEqual(privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(scanOut([[item(D)]])) }), []);
+});
+await t('a name Windows normalises (trailing dot or space) is reported like a link and refuses the target', () => {
+  const D = 'C:\\proj\\a2a\\proactive'; for (const nm of ['x.', 'y ']) {
+    const out = [`ME\t${ME}`, 'TARGET\t0', `LINK\t${D}\\${nm}`, item(D), 'END'].join('\r\n'); const r = privateStateProblems([{ path: D, recurse: true }], { platform: 'win32', run: runOf(out) }); assert.equal(r.length, 1); assert.match(r[0].problems[0], /trailing dot or space/);
+  }
 });
 await t('strict parser: a repeated ME or END, any record after END, ME after TARGET, a mask out of 32-bit range or non-integer, an empty LINK are all refused', () => {
   const base = [`ME\t${ME}`, 'TARGET\t0', item(P)]; const bad = (lines, re) => { const r = probe(lines.join('\r\n')); assert.equal(r.length, 1); assert.match(r[0], re); };
