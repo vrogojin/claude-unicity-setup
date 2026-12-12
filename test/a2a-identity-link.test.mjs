@@ -93,7 +93,7 @@ t('fork: a win32 junction failure => exit 3, nothing created (through the real f
   assert.ok(err instanceof IdentityError && err.code === 3); assert.deepEqual(profilesOf(r), []); assert.deepEqual(stagingOf(r), []);
 });
 t('create on win32 passes the junction type and an absolute (realpath) target to symlink; the profile gets the link', () => {
-  const r = mkRoot('c3'); const calls = []; const st = new IdentityStore(r, { io: { platform: 'win32', symlink: (a, b, c) => { calls.push([a, b, c]); symlinkSync(a, b, 'dir'); } } });
+  const r = mkRoot('c3'); const calls = []; const st = new IdentityStore(r, { io: { platform: 'win32', symlink: (a, b, c) => { calls.push([a, b, c]); symlinkSync(a, b, c); } } });
   const alias = join(TMP, 'hooks-alias'); symlinkSync(HOOKS, alias, LNK);   // reached through an alias: the target must be the REALPATH, not the alias
   const o = O({ hooks: relative(process.cwd(), alias) });   // and a RELATIVE input path
   const b = st.create(o, baseEnv).binding;
