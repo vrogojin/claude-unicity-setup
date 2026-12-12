@@ -153,7 +153,7 @@ await t('REAL OS (native Windows only): a directory made private with the docume
   if (process.platform !== 'win32') return 'SKIP: the real query needs Windows (the windows CI job runs it)';
   const d = mkdtempSync(join(tmpdir(), 'a2a-real-acl-')); try {
     makePrivateWin(d); writeFileSync(join(d, 'child.json'), '{}'); mkdirSync(join(d, 'sub')); writeFileSync(join(d, 'sub', 'x'), '1');
-    assert.deepEqual(privateStateProblems([{ path: d, recurse: true }, { path: join(d, 'child.json') }]), [], 'the real gate accepts the operator-style private dir and its children');
+    const g1 = privateStateProblems([{ path: d, recurse: true }, { path: join(d, 'child.json') }]); assert.deepEqual(g1, [], 'the real gate accepts the operator-style private dir and its children: ' + JSON.stringify(g1).replace(/\s+/g, ' ').slice(0, 1800));
     execFileSync(systemTools().icacls, [join(d, 'sub', 'x'), '/grant', '*S-1-5-32-545:M'], { stdio: 'pipe' });   // loosen ONLY a grandchild: proves the -Recurse walk reaches it
     const deep = privateStateProblems([{ path: d, recurse: true }]); assert.equal(deep.length, 1); assert.match(deep[0].problems.join(), /sub\\x: .*S-1-5-32-545 holds write\/modify/, 'a loosened grandchild is seen');
     assert.deepEqual(privateStateProblems([{ path: d, recurse: false }]), [], 'without recurse only the directory itself is checked');
@@ -166,7 +166,7 @@ await t('REAL OS (native Windows only): a PRIVATE root with an unsafe DESCENDANT
   if (process.platform !== 'win32') return 'SKIP: the real query needs Windows (the windows CI job runs it)';
   const d = mkdtempSync(join(tmpdir(), 'a2a-real-acl2-')); try {
     makePrivateWin(d); mkdirSync(join(d, 'sub2')); writeFileSync(join(d, 'sub2', 'y.json'), '{}');
-    assert.deepEqual(privateStateProblems([{ path: d, recurse: true }]), [], 'the private root with its children is accepted');
+    const g2 = privateStateProblems([{ path: d, recurse: true }]); assert.deepEqual(g2, [], 'the private root with its children is accepted: ' + JSON.stringify(g2).replace(/\s+/g, ' ').slice(0, 1800));
     execFileSync(systemTools().icacls, [join(d, 'sub2'), '/grant', '*S-1-5-32-545:(OI)(CI)M'], { stdio: 'pipe' });   // Users Modify on sub2 only: y.json INHERITS it
     const r = privateStateProblems([{ path: d, recurse: true }]); assert.equal(r.length, 1, 'refused'); assert.match(r[0].problems.join('\n'), /sub2\\y\.json: .*S-1-5-32-545 holds write\/modify/, 'names the inheriting descendant');
     assert.deepEqual(privateStateProblems([{ path: d, recurse: false }]), [], 'the same root WITHOUT recurse is accepted: the R flag is what finds the descendant');
