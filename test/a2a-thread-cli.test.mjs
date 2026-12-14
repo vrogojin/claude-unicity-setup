@@ -88,7 +88,12 @@ await t('readThreadConfig: defaults, enabled only when true, overrides merged', 
   assert.equal(readThreadConfig(none).enabled, false);
 });
 
-await t('npubToHex decodes a generated NIP-19 npub and rejects a corrupted checksum', () => {
+await t('npubToHex decodes the published NIP-19 vector (KAT), a generated npub, and rejects a corrupted checksum / wrong prefix', () => {
+  // The first three lines are the public NIP-19 spec example (not anyone's identity); allowlisted by hash in tools/scrub-allowlist.json.
+  const KAT = 'npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg';
+  assert.equal(npubToHex(KAT), '7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e');
+  assert.equal(npubToHex(KAT.slice(0, -1) + 'q'), null);
+  assert.equal(npubToHex('nsec1' + KAT.slice(5)), null);
   const k = genKey(); const last = k.npub.slice(-1); const bad = k.npub.slice(0, -1) + (last === 'q' ? 'p' : 'q');
   assert.equal(npubToHex(k.npub), k.pubHex);
   assert.equal(npubToHex(bad), null);

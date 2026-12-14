@@ -30,6 +30,8 @@ export function genKey() {
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const k = genKey(); const w = process.argv[2] || 'npub';
-  if (w === 'npub' && /^[0-9a-f]{64}$/.test(process.argv[3] || '')) { process.stdout.write(`${bech32Encode('npub', process.argv[3])}\n`); process.exit(0); }
+  if (!['npub', 'nsec', 'hex'].includes(w)) { process.stderr.write('gen-nostr-key: unknown mode\n'); process.exit(2); }
+  if (process.argv[3] !== undefined && !(w === 'npub' && /^[0-9a-f]{64}$/.test(process.argv[3]))) { process.stderr.write('gen-nostr-key: usage: [npub|nsec|hex] | npub <64 lowercase hex>\n'); process.exit(2); }
+  if (w === 'npub' && process.argv[3] !== undefined) { process.stdout.write(`${bech32Encode('npub', process.argv[3])}\n`); process.exit(0); }
   process.stdout.write(`${w === 'hex' ? k.pubHex : w === 'nsec' ? k.nsec : k.npub}\n`);
 }
