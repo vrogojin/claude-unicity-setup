@@ -94,6 +94,15 @@ one A2A bridge per host.
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-identity.test.mjs`
 
+### `lib/a2a-cli.mjs`
+
+the `bin/a2a` front door: ONE argument-mapping table from the frozen M1 verbs to the existing CLIs (lib/*.mjs, hooks/*.sh).
+
+* exports: `ROOT`, `TABLE`, `VERBS`, `helpText`, `planCommand`, `resolveBash`, `resolveHooksDir`, `runCli`
+* imports: (none)
+* imported by: (entry point or run directly)
+* imported by tests: `a2a-cli-contract.test.mjs`
+
 ### `lib/a2a-codex-delivery.mjs`
 
 THE delivery-transition interface of the interactive Codex wake (docs/a2a-codex-session.md, "Delivery state / evidence transition table").
