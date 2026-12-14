@@ -33,7 +33,7 @@ export CLAUDE_PROJECT_DIR="$SBX/proj" COORD_ROOT="$SBX/coord" \
   TEAM_IDENTITY_FILE="$SBX/proj/.claude/agent/identity.json" \
   AGENT_REGISTRY_FILE="$SBX/registry.json" TEAM_SELF_NAME="test-self"
 
-PEER="npub1faketestpeer00000000000000000000000000000000000000000000000"
+PEER="$(node "$REPO/test/lib/gen-nostr-key.mjs" npub)"   # generated per run
 
 echo "== a2a dm --body-file =="
 

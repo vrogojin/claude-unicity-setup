@@ -171,7 +171,7 @@ await t('R23-H1l (sibling): the thread store tmp sweep does not follow a planted
   symlinkSync(vic.v, join(root, 'threads', 'tmp'));
   new ThreadStore(root); intact(vic);
 });
-// Review round 26 (Astra item 5, fixed in round 27): the former second half of this test grepped a 12,000-character window after each consumer for ANY safety-helper name,
+// Review round 26 (item 5, fixed in round 27): the former second half of this test grepped a 12,000-character window after each consumer for ANY safety-helper name,
 // which cannot show that the consumer's own path goes through it. The claim is narrowed to what a static check proves (no recursive removal call in the bridge lib);
 // "every debris consumer refuses a planted symlink" is established BEHAVIOURALLY by H1a/H1b (the sweep), H1h (the legacy migration step), H1i/H1n (stageFile /
 // createOnceFile), H1j (the quarantine writer) and H1k (prune's give-up move) above, and by R27-5 (test/a2a-round27.test.mjs: stageFile through a plain-path wrapper).

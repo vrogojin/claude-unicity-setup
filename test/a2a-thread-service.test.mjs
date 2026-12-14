@@ -670,7 +670,7 @@ t('stats()', () => {
 });
 
 
-// ================================================================ review fixes (Astra + Opus): regression tests
+// ================================================================ review fixes (independent reviews): regression tests
 const mkBig = (peer, tid, parents, to, targetBytes = LIMITS.MAX_ENVELOPE_BYTES - 50) => {         // an envelope of ~targetBytes (control chars cost 6 B each)
   let best = null;
   for (let c = 0; c < 4000; c += 20) {

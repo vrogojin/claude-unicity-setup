@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Hermetic regression tests for the thread service/store race audit (docs/a2a-concurrency-audit.md, Astra #10/#13/#14/#15/#16/#25, Fable #8).
+// Hermetic regression tests for the thread service/store race audit (docs/a2a-concurrency-audit.md, audit #10/#13/#14/#15/#16/#25, audit #8).
 // Each interleaving is forced deterministically by a hook that runs "the other process" between the two racing steps.
 // Real core + store + Inbox + crypto, injected clock, fake registry (same style as a2a-thread-service.test.mjs).
 import fs, { mkdtempSync, readFileSync, readlinkSync, realpathSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -27,7 +27,7 @@ function pair(cfg) {
 const other = (A, X) => { const B = mkAgent('A', A.clk, { root: A.root, authorized: [X.hex] }); B.store.setPeer(X.hex, { capable: true }); return B; };
 const tests = []; const t = (n, f) => tests.push([n, f]);
 
-t('R1 (Astra #10, Fable #8) heal() cannot resurrect an own message whose creation is aborting', () => {
+t('R1 (audit #10, audit #8) heal() cannot resurrect an own message whose creation is aborting', () => {
   const { A, X } = pair(); const B = other(A, X);
   const orig = A.store.putMessage.bind(A.store); let healRes = null;
   A.store.putMessage = () => { healRes = B.svc.heal(); throw Object.assign(new Error('no space left'), { code: 'ENOSPC' }); };   // another process heals mid-creation
@@ -41,7 +41,7 @@ t('R1 (Astra #10, Fable #8) heal() cannot resurrect an own message whose creatio
   assert.equal(claimOutbox(A.inbox, sha256hex(`${man.mid}|${X.hex}`).slice(0, 32)), null);
 });
 
-t('R2 (Astra #10) a partially created outbox set is unclaimable until creation commits', () => {
+t('R2 (audit #10) a partially created outbox set is unclaimable until creation commits', () => {
   const { A, X } = pair(); const Y = mkPeer('Y'); A.reg.set.add(Y.hex); for (const p of [X, Y]) A.store.setPeer(p.hex, { capable: true });
   const orig = A.inbox.outboxPut.bind(A.inbox); let n = 0; let pumpClaim = 'unset';
   A.inbox.outboxPut = (r) => {
@@ -63,7 +63,7 @@ t('R2b a crash mid-creation leaves records unclaimable; heal completes the set a
   assert.equal(h.outbox, 1); assert.equal(outboxBy(A).length, 2); assert.ok(outboxBy(A).every((o) => o.state === 'pending'));
 });
 
-t('R3 (Astra #10) abort holds an unclaimed record, is refused while a record is being SENT (review #4: was: cancelled the live claim) and once it reached a relay', () => {
+t('R3 (audit #10) abort holds an unclaimed record, is refused while a record is being SENT (review #4: was: cancelled the live claim) and once it reached a relay', () => {
   const { A, X } = pair();
   const m = A.svc.createMessage({ to: [X.hex], text: 'hi' }); const id = m.outboxIds[0];
   assert.equal(A.svc._abortOwn(m.tid, m.mid, new Error('x')), true);
@@ -79,7 +79,7 @@ t('R3 (Astra #10) abort holds an unclaimed record, is refused while a record is 
   assert.equal(A.store.hasMessage(m2.tid, m2.mid), true);
 });
 
-t('R4 (Fable #8) a discarded own message leaves the cached graph', () => {
+t('R4 (audit #8) a discarded own message leaves the cached graph', () => {
   const { A, X } = pair();
   const m = A.svc.createMessage({ to: [X.hex], text: 'hi' });
   assert.equal(A.svc._graph(m.tid).g.has(m.mid), true);
@@ -87,7 +87,7 @@ t('R4 (Fable #8) a discarded own message leaves the cached graph', () => {
   assert.equal(A.svc._graph(m.tid).g.has(m.mid), false, 'stale cache entry must be dropped');
 });
 
-t('R5 (Astra #13) the receipt-resend timer never overwrites a live outbox claim', () => {
+t('R5 (audit #13) the receipt-resend timer never overwrites a live outbox claim', () => {
   const { A, X, clk } = pair();
   const m = A.svc.createMessage({ to: [X.hex], text: 'hi' }); const id = m.outboxIds[0];
   const c = claimOutbox(A.inbox, id); finalizeOutbox(A.inbox, id, c.claimToken, (x) => { x.state = 'sent'; x.attempts = 1; return x; });
@@ -102,7 +102,7 @@ t('R5 (Astra #13) the receipt-resend timer never overwrites a live outbox claim'
   clk.t += 5 * 1000; assert.equal(A.svc.tick().resent, 1); assert.equal(outboxBy(A)[0].state, 'pending');
 });
 
-t('R6 (Astra #16) placeholder read-modify-write is serialized: no lost reference between two runtimes', () => {
+t('R6 (audit #16) placeholder read-modify-write is serialized: no lost reference between two runtimes', () => {
   const { A, X } = pair(); const B = other(A, X);
   const tid = sha256hex('tid-r6'); const P1 = sha256hex('p1'); const P2 = sha256hex('p2');
   const ent = (mid) => ({ mid, kind: 'parent', firstReferencedAt: 1, deadline: 9e15, citedBy: [], citer: X.hex, citers: [X.hex], asks: {}, total: 0 });
@@ -117,7 +117,7 @@ t('R6 (Astra #16) placeholder read-modify-write is serialized: no lost reference
   assert.ok(fin[P1] && fin[P2], `both references survive: ${Object.keys(fin).map((k) => k.slice(0, 4))}`);
 });
 
-t('R7 (Astra #15) the outbound ledger exists before the outbox becomes claimable (and again after heal)', () => {
+t('R7 (audit #15) the outbound ledger exists before the outbox becomes claimable (and again after heal)', () => {
   const { A, X } = pair();
   const orig = A.inbox.outboxUpdate.bind(A.inbox); const seen = [];
   A.inbox.outboxUpdate = (id, fn) => { seen.push(!!A.inbox.outboundGet(id)); return orig(id, fn); };   // the commit flips creating -> pending
@@ -126,7 +126,7 @@ t('R7 (Astra #15) the outbound ledger exists before the outbox becomes claimable
   const l = A.inbox.outboundGet(m.outboxIds[0]); assert.ok(l && l.to === X.hex && l.convId === m.tid && l.sent === 'hello ledger');
 });
 
-t('R8 (Astra #14) heal reconciles an outbox that is `sent` into the manifest without retransmitting', () => {
+t('R8 (audit #14) heal reconciles an outbox that is `sent` into the manifest without retransmitting', () => {
   const { A, X } = pair();
   const m = A.svc.createMessage({ to: [X.hex], text: 'hi' }); const id = m.outboxIds[0];
   const c = claimOutbox(A.inbox, id); finalizeOutbox(A.inbox, id, c.claimToken, (x) => { x.state = 'sent'; x.relayEventId = 'ev'; return x; });   // crash before markRecipient
@@ -136,7 +136,7 @@ t('R8 (Astra #14) heal reconciles an outbox that is `sent` into the manifest wit
   assert.equal(outboxBy(A).length, 1); assert.equal(outboxBy(A)[0].state, 'sent', 'never re-armed');
 });
 
-t('R9 (Astra #25) store duplicate-success paths fsync the existing record and the creation makes directories durable', () => {
+t('R9 (audit #25) store duplicate-success paths fsync the existing record and the creation makes directories durable', () => {
   const clk = { t: Date.now() }; const root = mkdtempSync(join(tmpdir(), 'a2a-trace-')); const s = new ThreadStore(root, { now: () => clk.t });
   const X = mkPeer('X'); const g = bm(X, { kind: 'a2a.message', tid: null, topic: 'tp', participants: [X.hex, sha256hex('o')].sort(), to: [], text: 'g' });
   const msg = validateEnvelope(g.json).msg;

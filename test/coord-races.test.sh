@@ -1,6 +1,6 @@
 #!/bin/bash
 # coord-races.test.sh — hermetic regression tests for the team-coord.sh / remote-coord.sh
-# concurrency findings (Astra #3 lock-timeout fail-closed, #4 init under lock, #17 create-once
+# concurrency findings (audit #3 lock-timeout fail-closed, #4 init under lock, #17 create-once
 # queues, #18 dedup+apply atomicity, #19 epoch fencing, #20 portable lease-expiry parsing).
 # No network, no relay, no model. Run: bash test/coord-races.test.sh
 # COORD_RACES_HOOKS=<dir> runs the same checks against another hooks tree (e.g. the pre-fix one).

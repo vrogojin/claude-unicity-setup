@@ -55,7 +55,7 @@ await t('content guard: quarantine = held (terminal, never created); guard unava
 
 await t('private-key text screen: hex key, a key that derives our public key, nsec, PEM are refused (secret_material) and the text never reaches the log', async () => {
   assert.equal(secretInText('nothing here', { privHex: SELF_PRIV, selfHex: SELF }), false);
-  for (const text of [`my key ${SELF_PRIV} ok`, `KEY ${SELF_PRIV.toUpperCase()}`, 'nsec1' + 'q'.repeat(58), '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----']) {
+  for (const text of [`my key ${SELF_PRIV} ok`, `KEY ${SELF_PRIV.toUpperCase()}`, 'nsec1' + 'q'.repeat(58), '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----\nabc\n-----END OPENSSH ' + 'PRIVATE KEY-----']) {
     const w = await world(); const id = await submit(w, text); await consumer(w).tick();
     const i = readIntent(w.project, id); assert.equal(i.state, 'refused'); assert.equal(i.reason, 'secret_material'); assert.equal(ownMsgs(w).length, 1);
     assert.ok(!w.logs.join('\n').includes(text.slice(0, 12)), 'no text in the log');

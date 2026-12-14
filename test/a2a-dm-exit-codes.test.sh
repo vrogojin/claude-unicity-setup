@@ -31,7 +31,7 @@ export CLAUDE_PROJECT_DIR="$SBX/proj" COORD_ROOT="$SBX/coord" \
   TEAM_SPHERE_HELPER="$SBX/fake-helper.mjs" \
   TEAM_IDENTITY_FILE="$SBX/proj/.claude/agent/identity.json" \
   AGENT_REGISTRY_FILE="$SBX/registry.json" TEAM_SELF_NAME="test-self"
-PEER="npub1faketestpeer00000000000000000000000000000000000000000000000"
+PEER="$(node "$REPO/test/lib/gen-nostr-key.mjs" npub)"   # generated per run
 
 echo "== a2a dm: exit-code handling =="
 OUT="$(FAKE_RC=0 bash "$A2A" dm "$PEER" hello --no-intro 2>&1)"; rc=$?

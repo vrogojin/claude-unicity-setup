@@ -32,7 +32,7 @@ let failed = 0; let passed = 0; let seq = 0;
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { new BridgeStore().mutateRegistry((g) => { g.sessions = {}; }); await fn(); passed++; console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 6).join('\n        ')}`); } }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const tick = () => new Promise((r) => setImmediate(() => setImmediate(r)));
 const hex = (n) => createHash('sha256').update(`codex-bridge-test|${n}`).digest('hex'); const iso = () => new Date().toISOString();
-const T1 = '01a23da9-1878-7880-b4bf-31bfad54d212'; const T2 = '01a23da9-6c04-7c82-b105-e9fe27696e2b'; const KA = 'a'.repeat(64); const KB = 'b'.repeat(64);
+const T1 = '019a0000-0000-7000-8000-0000000000a1'; const T2 = '019a0000-0000-7000-8000-0000000000a2'; const KA = 'a'.repeat(64); const KB = 'b'.repeat(64);
 const run = (cmd, args, env = {}) => new Promise((resolve) => { const p = spawn(cmd, args, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; }); p.on('close', (code) => resolve({ status: code, stdout: out, stderr: err })); });
 const bridge = (...a) => run('node', [join(REPO, 'lib/a2a-bridge.mjs'), ...a]);
 function mkProject() {

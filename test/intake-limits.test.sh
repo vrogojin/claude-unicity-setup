@@ -31,7 +31,7 @@ mk_project() {
   local n="$1"
   P="$TMP/$n/project"; mkdir -p "$P/.claude/agent"
   cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
-  printf '{"public_key":"02%s","npub":"npub1selfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}' "$SELF" > "$P/.claude/agent/identity.json"
+  printf '{"public_key":"02%s","npub":"%s"}' "$SELF" "$(node "$REPO/test/lib/gen-nostr-key.mjs" npub "$SELF")" > "$P/.claude/agent/identity.json"
   printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":""}' > "$P/.claude/agent/config.json"
   HK="$P/.claude/hooks"
   SD="$(. "$HK/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR")"

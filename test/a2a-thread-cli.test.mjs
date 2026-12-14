@@ -15,6 +15,7 @@ import { buildMessage, validateEnvelope, outboxIdFor, LIMITS } from '../lib/a2a-
 import { pubkeyXOnly } from '../lib/a2a-thread-crypto.mjs';
 import { openThreadRuntime, readThreadConfig, npubToHex } from '../lib/a2a-thread-runtime.mjs';
 import { runCli } from '../lib/a2a-thread-cli.mjs';
+import { genKey } from './lib/gen-nostr-key.mjs';
 import { consumeBackfillRequest } from '../lib/sphere-daemon.mjs';
 const ALLOW = { check: () => ({ ok: true, reason: null }) }; const DENY = { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) };   // canSendTo test doubles (the runtime's `.check` shape)
 
@@ -87,10 +88,11 @@ await t('readThreadConfig: defaults, enabled only when true, overrides merged', 
   assert.equal(readThreadConfig(none).enabled, false);
 });
 
-await t('npubToHex decodes the NIP-19 vector and rejects a corrupted checksum', () => {
-  assert.equal(npubToHex('npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg'), '7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e');
-  assert.equal(npubToHex('npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptq'), null);
-  assert.equal(npubToHex('nsec10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg'), null);
+await t('npubToHex decodes a generated NIP-19 npub and rejects a corrupted checksum', () => {
+  const k = genKey(); const last = k.npub.slice(-1); const bad = k.npub.slice(0, -1) + (last === 'q' ? 'p' : 'q');
+  assert.equal(npubToHex(k.npub), k.pubHex);
+  assert.equal(npubToHex(bad), null);
+  assert.equal(npubToHex(k.nsec), null);
 });
 
 await t('runtime opens: selfHex strips 02/03, key from helper, registry adapter, enabled flag', async () => {

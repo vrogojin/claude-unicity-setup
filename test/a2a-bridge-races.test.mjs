@@ -72,7 +72,7 @@ console.log('==============================================================');
 console.log(' A2A BRIDGE RACE / CONCURRENCY REGRESSION TESTS');
 console.log('==============================================================');
 
-console.log('\n── tombstoned answer vs requeue (Fable #6) ──');
+console.log('\n── tombstoned answer vs requeue (audit #6) ──');
 await t('requeue after a closed answer window re-points the session and is answered (was: permanently dead)', async () => {
   resetFakes(); const P = mkProject({ wake: { timeoutSec: 1, bridge: { answerTimeoutSec: 1, deliveryTimeoutSec: 10 } } }); const id = queue(P, 1, 'CHALLENGE:requeue');
   const br = await startBridge(); const s0 = startSession({ readOnly: true });
@@ -102,7 +102,7 @@ await t('a tombstone is not an "answer": the bridge still points the session whe
   const br = await startBridge(); try { await waitFor(() => pointers().some((x) => x.message.includes(`id ${id.slice(0, 20)}`)), 8000); } finally { br.stop(); }
 });
 
-console.log('\n── pruning vs a worker retry (Astra #21) ──');
+console.log('\n── pruning vs a worker retry (audit #21) ──');
 await t('prune re-checks under the lock: a record reset after the snapshot is NOT deleted (with its prompt/answer)', () => {
   const st = new BridgeStore(); const P = mkProject(); const id = hex(21); const a = { msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' };
   const put = st.putDelivery(a); st.updateDelivery(put.rec.key, (r) => { r.state = 'failed'; r.createdAt = old(30); r.failedAt = old(30); r.lastError = 'x'; return r; });
@@ -123,7 +123,7 @@ await t('prune ages from last activity (a recently retried old record survives) 
   P.ib.stage(bid, 'ambiguous'); assert.equal(st.prune(7), 1); assert.equal(st.getDelivery(b.key), null, 'pruned once the inbox record is terminal');
 });
 
-console.log('\n── bridge lease / status file (Fable #10) ──');
+console.log('\n── bridge lease / status file (audit #10) ──');
 await t('an old bridge that lost its lease does not unlink the NEW bridge\'s status file', async () => {
   const b = await startBridge(); const f = join(BR, 'bridge-status.json'); assert.ok(existsSync(f));
   const newer = { pid: process.pid + 1, token: 'other-token', hb: 1, ts: Math.floor(Date.now() / 1000), sessions: {} }; writeFileSync(f, JSON.stringify(newer));
@@ -159,7 +159,7 @@ await t('wall-clock step: a REAL live bridge whose lease looks long expired is s
   } finally { b2.stop(); }
 });
 
-console.log('\n── unregister vs a running worker (Astra #9, bridge part) ──');
+console.log('\n── unregister vs a running worker (audit #9, bridge part) ──');
 await t('unregister waits for the worker to exit and never rolls back while it is alive', async () => {
   resetFakes(); const P = mkProject(); const id = queue(P, 50, 'x');
   const sl = spawn('sleep', ['120']); kids.push(sl);
@@ -173,7 +173,7 @@ await t('unregister waits for the worker to exit and never rolls back while it i
   assert.equal(r2.status, 0, r2.stderr); assert.equal(JSON.parse(r2.stdout).rolledBackToManual, 1); assert.equal(P.ib.get(id).state, 'review');
 });
 
-console.log('\n── liveness uncertainty (Fable #10c) ──');
+console.log('\n── liveness uncertainty (audit #10c) ──');
 await t('register does not steal a registration whose session liveness is uncertain (pid invisible, metadata recent) without --takeover', () => {
   const P = mkProject(); const ghost = 999991; putSession(ghost, 'ghost-session', 'sid-ghost');
   new BridgeStore().mutateRegistry((r) => { r.sessions[P.selfHex] = { project: P.project, pid: ghost, sessionId: 'sid-ghost', receiverClass: 'bypass', registeredAt: new Date().toISOString() }; });
