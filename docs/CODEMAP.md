@@ -332,7 +332,7 @@ the Codex plugin: the codex / codex-session / codex-desktop harnesses, their doc
 
 the ONE static list of harness plugins and the registry lookups the core uses to reach them.
 
-* exports: `PLUGINS`, `doctorFindings`, `proactiveCaller`, `registrarFor`, `runDoctorChecks`
+* exports: `PLUGINS`, `doctorFindings`, `proactiveCaller`, `registrarFor`, `runDoctorChecks`, `validatePlugin`
 * imports: `a2a-plugin-claude.mjs`, `a2a-plugin-codex.mjs`
 * imported by: `a2a-bridge.mjs`, `a2a-doctor.mjs`, `a2a-harnesses.mjs`, `a2a-proactive-cli.mjs`
 * imported by tests: `a2a-plugins.test.mjs`

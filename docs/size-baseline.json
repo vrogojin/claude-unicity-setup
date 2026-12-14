@@ -75,7 +75,7 @@
   "lib/a2a-platform.mjs": 247,
   "lib/a2a-plugin-claude.mjs": 22,
   "lib/a2a-plugin-codex.mjs": 77,
-  "lib/a2a-plugins.mjs": 20,
+  "lib/a2a-plugins.mjs": 32,
   "lib/a2a-private-state.mjs": 140,
   "lib/a2a-proactive-acl.mjs": 45,
   "lib/a2a-proactive-cli.mjs": 241,
