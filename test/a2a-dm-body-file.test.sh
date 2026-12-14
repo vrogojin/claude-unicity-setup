@@ -189,11 +189,11 @@ rm -f "$HK/sif-guard.sh"
 # 4th-argument path of the shared function (explicit config file, project/tree config irrelevant)
 printf '%s' '{"sif":{"enabled":true,"required":true}}' > "$SBX/cfg-req.json"; printf '%s' '{"sif":{"enabled":true}}' > "$SBX/cfg-opt.json"
 if (unset SIF_ENABLED SIF_REQUIRED; . "$HK/team-coord.sh"; ! _tc_sif_outbound_allows "$SBX/none.sh" p b "$SBX/cfg-req.json" && _tc_sif_outbound_allows "$SBX/none.sh" p b "$SBX/cfg-opt.json"); then ok "4th argument: explicit config decides the missing-guard rule"; else bad "4th-argument config path"; fi
-# shared function not loaded (team-coord.sh unreadable): fails closed with its own message, nothing sent
-HK2="$SBX/hooks12b"; cp -r "$HK" "$HK2"; rm -f "$HK2/team-coord.sh"
+# shared function not loaded (a2a-common.sh unreadable): fails closed with its own message, nothing sent
+HK2="$SBX/hooks12b"; cp -r "$HK" "$HK2"; rm -f "$HK2/a2a-common.sh" "$HK2/team-coord.sh"
 rm -f "$SBX/cap12"; msg="$(unset SIF_ENABLED SIF_REQUIRED; CAPTURE_FILE="$SBX/cap12" bash "$HK2/a2a.sh" dm "$PEER" "guard test body" --no-intro 2>&1 >/dev/null)"
-if [ ! -f "$SBX/cap12" ]; then ok "team-coord.sh not loaded: nothing sent"; else bad "team-coord.sh not loaded: message SENT"; fi
-case "$msg" in *"content guard unavailable (team-coord.sh not loaded)"*) ok "team-coord.sh not loaded: distinct message";; *) bad "not-loaded message was: $msg";; esac
+if [ ! -f "$SBX/cap12" ]; then ok "a2a-common.sh not loaded: nothing sent"; else bad "a2a-common.sh not loaded: message SENT"; fi
+case "$msg" in *"content guard unavailable (a2a-common.sh not loaded)"*) ok "a2a-common.sh not loaded: distinct message";; *) bad "not-loaded message was: $msg";; esac
 
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"

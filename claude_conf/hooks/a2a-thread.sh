@@ -12,7 +12,7 @@
 # Exit: 0 ok / 2 usage or refusal / 3 not found / 4 verify found problems.
 set -uo pipefail
 AT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AT_DIR/team-coord.sh" 2>/dev/null || true
+. "$AT_DIR/a2a-common.sh" 2>/dev/null || true
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AT_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-thread): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"

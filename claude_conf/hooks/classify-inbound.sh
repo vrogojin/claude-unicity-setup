@@ -44,7 +44,7 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .
 REGISTRY="$HOOK_DIR/agent-registry.sh"
 # Source the team-coordination engine (guarded CLI → sourcing only defines funcs). Provides
 # team_is_verb / team_verb_cap / team_enqueue_event / team_exists for routing team A2A verbs.
-. "$HOOK_DIR/team-coord.sh" 2>/dev/null || true
+. "$HOOK_DIR/a2a-common.sh" 2>/dev/null || true; . "$HOOK_DIR/team-coord.sh" 2>/dev/null || true
 # Source the remote-agent coordination engine (guarded CLI → sourcing only defines funcs).
 # Provides rc_is_verb / rc_verb_cap / rc_enqueue_event for routing peer A2A verbs
 # (peer.announce, consult.*, work.*, area.*, split.*, conflict.*) — autonomous remote

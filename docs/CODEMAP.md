@@ -585,22 +585,23 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 
 | Script | Summary | Sources |
 |---|---|---|
-| `a2a-bridge.sh` | operator/skill entry point for the per-host A2A bridge. | `team-coord.sh` |
-| `a2a-identity.sh` | per-session A2A identity profiles (docs/a2a-identity-model.md). | `team-coord.sh` |
+| `a2a-bridge.sh` | operator/skill entry point for the per-host A2A bridge. | `a2a-common.sh` |
+| `a2a-common.sh` | the shared transport-helper-path and outbound-guard primitives the A2A hooks need, split out of team-coord.sh (seam S6) so A2A hooks no longer source the team engine. |  |
+| `a2a-identity.sh` | per-session A2A identity profiles (docs/a2a-identity-model.md). | `a2a-common.sh` |
 | `a2a-proactive.sh` | operator entry point for the project-scoped PROACTIVE SEND policy (docs/a2a-proactive-send.md). | `team-coord.sh` |
 | `a2a-probe.sh` | `a2a.sh verify` and `a2a.sh probe <peer>` plus the helpers they share (timeout validation, guarded probe send, echo wait, npub decode). |  |
 | `a2a-queue-watch.sh` | EVENT-DRIVEN A2A queue watcher (armed via the Monitor tool, persistent). | `state-dir.sh` |
 | `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
-| `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `team-coord.sh` |
-| `a2a-thread.sh` | operator/skill entry point for A2A threads (docs/a2a-threads-design.md). | `team-coord.sh` |
+| `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `a2a-common.sh` |
+| `a2a-thread.sh` | operator/skill entry point for A2A threads (docs/a2a-threads-design.md). | `a2a-common.sh` |
 | `a2a-wake-win.sh` | SOURCED by a2a-wake.sh: the native-Windows (Git Bash / MSYS / Cygwin) pieces, kept out of the main script so it stays small. |  |
-| `a2a-wake.sh` | operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs). | `a2a-wake-win.sh`, `team-coord.sh` |
+| `a2a-wake.sh` | operator entry point for A2A wake (event-driven Claude Code / Codex turns on DMs). | `a2a-common.sh`, `a2a-wake-win.sh` |
 | `a2a.sh` | one turnkey entry point for EVERY agent-to-agent (A2A) operation. |  |
 | `agent-comms-check.sh` | Async PostToolUse hook: fallback polling for agent messages. | `notify.sh`, `pflock.sh`, `state-overflow.sh` |
 | `agent-registry.sh` | authorized-agents registry: single source of truth for WHO a remote Claude agent is (cryptographic pubkey) and WHAT it may ask us to do (explicit capability grants). |  |
 | `branch-guard.sh` | PreToolUse hook (Edit\|Write): blocks writes to REPO CODE while the target file's OWN git worktree is on main/master — forcing a feature branch first. |  |
 | `check-diagnostics.sh` | Stop hook: blocks Claude from stopping if there are build errors. |  |
-| `classify-inbound.sh` | the authorization router for inbound agent messages. | `agent-registry.sh`, `jq-real.sh`, `remote-coord.sh`, `state-dir.sh`, `team-coord.sh` |
+| `classify-inbound.sh` | the authorization router for inbound agent messages. | `a2a-common.sh`, `agent-registry.sh`, `jq-real.sh`, `remote-coord.sh`, `state-dir.sh`, `team-coord.sh` |
 | `daemon-session.sh` | session lifecycle for the A2A message daemon. | `state-dir.sh`, `team-coord.sh` |
 | `dep-update-check.sh` | Async PostToolUse hook: detects when upstream npm/git dependencies have new versions. | `notify.sh` |
 | `jq-real.sh` | sourced by the intake hooks (on-dm, on-group-message, classify-inbound). |  |
@@ -620,7 +621,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `state-dir.sh` | Shared helper: compute a per-repo $STATE_DIR for hook coordination files so two Claude sessions in different repos don't collide on the shared /tmp/claude path. |  |
 | `state-overflow.sh` | shared by on-dm.sh, on-group-message.sh and agent-comms-check.sh (SOURCED, defines things only). |  |
 | `steelman-plan.sh` | PreToolUse hook for ExitPlanMode: forces steelman critique. |  |
-| `team-coord.sh` | the team-coordination engine: one place for the Contract-Net-over-A2A protocol state machine that /team-* skills and classify-inbound.sh both drive. | `agent-registry.sh`, `state-dir.sh` |
+| `team-coord.sh` | the team-coordination engine: one place for the Contract-Net-over-A2A protocol state machine that /team-* skills and classify-inbound.sh both drive. | `a2a-common.sh`, `agent-registry.sh`, `state-dir.sh` |
 | `ticket.sh` | one-time invite tickets for single-command mutual onboarding. | `agent-registry.sh`, `remote-coord.sh` |
 | `win-stop-worker.ps1` | win-stop-worker.ps1 - run by a2a-wake-win.sh (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ...`): VERIFY and TERMINATE the A2A worker in ONE script, holding an OS handle to the process from the... |  |
 | `shim/jq` | hooks/shim/jq — PATH shim for native Windows (Git Bash with a native jq.exe). |  |

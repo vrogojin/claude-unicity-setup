@@ -37,7 +37,7 @@ _a2a_timeout_arg() {  # <value> [<option-name>]
 _a2a_send_probe_dm() {  # <target-npub-or-hex> <body>
   local target="$1" body="$2" rc=0 relay id
   id="$(_a2a_identity)"; relay="$(_a2a_relay)"; _A2A_PROBE_JSON=""
-  type _tc_sif_outbound_allows >/dev/null 2>&1 || { echo "  [FAIL] send          outbound blocked: content guard unavailable (team-coord.sh not loaded) - NOT sent"; return 9; }
+  type _tc_sif_outbound_allows >/dev/null 2>&1 || { echo "  [FAIL] send          outbound blocked: content guard unavailable (a2a-common.sh not loaded) - NOT sent"; return 9; }
   _tc_sif_outbound_allows "$A2A_SIF" "$target" "$body" "$(_a2a_sif_cfg)" || {   # same two wordings as `a2a dm`: flagged by the guard vs required but not installed
     if [ -f "$A2A_SIF" ]; then echo "  [FAIL] send          outbound blocked by content-guard - NOT sent"; else echo "  [FAIL] send          outbound blocked: content guard required but not installed - NOT sent"; fi
     return 9; }

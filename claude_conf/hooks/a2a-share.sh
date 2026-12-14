@@ -10,7 +10,7 @@
 # Exit: 0 ok / 1 error / 2 refusal or bad input / 3 cannot resolve the framework clone.
 set -uo pipefail
 AS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AS_DIR/team-coord.sh" 2>/dev/null || true
+. "$AS_DIR/a2a-common.sh" 2>/dev/null || true
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AS_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-share): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"

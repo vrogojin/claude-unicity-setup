@@ -1,5 +1,6 @@
 {
   "claude_conf/hooks/a2a-bridge.sh": 70,
+  "claude_conf/hooks/a2a-common.sh": 103,
   "claude_conf/hooks/a2a-identity.sh": 29,
   "claude_conf/hooks/a2a-proactive.sh": 31,
   "claude_conf/hooks/a2a-probe.sh": 208,
@@ -35,7 +36,7 @@
   "claude_conf/hooks/state-dir.sh": 17,
   "claude_conf/hooks/state-overflow.sh": 59,
   "claude_conf/hooks/steelman-plan.sh": 45,
-  "claude_conf/hooks/team-coord.sh": 1547,
+  "claude_conf/hooks/team-coord.sh": 1469,
   "claude_conf/hooks/ticket.sh": 774,
   "claude_conf/hooks/win-stop-worker.ps1": 123,
   "lib/a2a-adapter-contract.mjs": 530,
