@@ -51,7 +51,7 @@ if (cmd === 'check-messages') {
   try { process.stdout.write(readFileSync(dir + 'stub-poll.json', 'utf-8')); } catch { process.stdout.write('{"messages":[],"complete":true}'); }
 } else if (cmd === 'watch') { setInterval(() => {}, 1 << 30); }
 JS
-  printf '{"public_key":"02%s","npub":"npub1selfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}' "$SELF" > "$P/.claude/agent/identity.json"
+  printf '{"public_key":"02%s","npub":"%s"}' "$SELF" "$(node "$REPO/test/lib/gen-nostr-key.mjs" npub "$SELF")" > "$P/.claude/agent/identity.json"
   printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
   printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":".claude/hooks/on-dm.sh","on_group_message":".claude/hooks/on-group-message.sh"}}' > "$P/.claude/agent/daemon.json"
   HK="$P/.claude/hooks"

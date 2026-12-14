@@ -23,7 +23,7 @@ const item = (path, owner = ME, aces = GOOD_ACES) => `ITEM\t${path}\t${owner}\t$
 const scanOut = (targets, me = ME, end = true) => [`ME\t${me}`, ...targets.flatMap((items, k) => [`TARGET\t${k}`, ...items]), ...(end ? ['END'] : [])].join('\r\n');
 // the targets as the script receives them ("R|F<TAB>path" lines)
 const targetsOf = (env) => env.A2A_ACL_TARGETS.split('\n').map((l) => ({ recurse: l[0] === 'R', path: l.slice(2) }));
-const P = 'C:\\Users\\vrogojin\\proj\\.claude\\agent\\a2a-proactive.json';
+const P = 'C:\\Users\\user\\proj\\.claude\\agent\\a2a-proactive.json';
 const runOf = (stdout, status = 0) => () => ({ status, stdout, stderr: '' });
 const probe = (stdout, o = {}) => privateStateProblem(P, { platform: 'win32', run: runOf(stdout), ...o });
 

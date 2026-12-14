@@ -257,7 +257,7 @@ test('driveLetterNormalize: c:\\ and C:\\ collapse to one key on win32', () => {
 });
 
 test('driveLetterNormalize: POSIX path is unchanged (no-op)', () => {
-  const p = '/home/vrogojin/concierge';
+  const p = '/home/user/project';
   assert.equal(driveLetterNormalize(p, 'linux'), p);
   assert.equal(driveLetterNormalize(p, 'darwin'), p);
   // A path that merely contains a colon is untouched on POSIX.
@@ -267,7 +267,7 @@ test('driveLetterNormalize: POSIX path is unchanged (no-op)', () => {
 test('stateDirFor: POSIX state key is byte-identical to the pre-fix sha1(resolve(path)) scheme', () => {
   // Regression guard: the running daemon must resolve the SAME state dir after this change,
   // or it loses its PID file + seen-set. Compare against the exact old formula.
-  const p = '/home/vrogojin/concierge';
+  const p = '/home/user/project';
   const oldKey = createHash('sha1').update(resolve(p)).digest('hex').slice(0, 12);
   assert.equal(stateDirFor(p), `/tmp/claude/${oldKey}`, 'Linux state dir unchanged');
 });

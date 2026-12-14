@@ -350,7 +350,7 @@ await t('operator helpers: TOML strings round-trip any path, unique id prefixes 
 });
 
 await t('probe reach classification: PASS only for a rejection naming the random uuid; accepted, config/connection errors and unnamed messages are not PASS', async () => {
-  const u = '3f2b0c1e-0000-4000-8000-000000000abc';
+  const u = '019a0000-0000-7000-8000-000000000abc';
   assert.equal(classifyReach({ code: 1, out: `Error: thread not found: ${u}` }, u)[0], 'PASS');
   assert.equal(classifyReach({ code: 1, out: 'Error: configuration file not found' }, u)[0], 'INFO');
   assert.equal(classifyReach({ code: 1, out: 'thread not found' }, u)[0], 'INFO', 'must name the generated uuid');

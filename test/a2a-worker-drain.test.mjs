@@ -57,7 +57,7 @@ console.log('==============================================================');
 
 console.log('\n── 1. Inbox.withLock: a clock disagreement never steals a LIVE holder\'s lock ──');
 // Hold durations of 3 s and 6 s: longer than the 2 s observation window of round 13, which stole a live holder's lock after 2 s of an
-// unchanged owner token once the wall clock disagreed by more than an hour (Astra round-13 review, HIGH). A live same-host holder is now
+// unchanged owner token once the wall clock disagreed by more than an hour (round-13 review, HIGH). A live same-host holder is now
 // only reclaimed after liveHolderStaleMs (5 min) of monotonic observation, far above any critical section.
 for (const [label, skew, holdMs] of [['in-process clock 2 h AHEAD of the holder (soak virtual clock / forward clock step), 3 s hold', 2 * 3600000, 3000], ['in-process clock 2 h ahead, 6 s hold', 2 * 3600000, 6000], ['in-process clock 10 min ahead, 3 s hold', 600000, 3000]]) {
   await t(`${label}: the waiter runs only after the holder released`, async () => {

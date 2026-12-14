@@ -16,7 +16,7 @@ has() { printf '%s' "$1" | grep -qF -- "$2"; }
 
 SBX="$(mktemp -d)"; trap 'rm -rf "$SBX"' EXIT
 mkdir -p "$SBX/proj/.claude/agent" "$SBX/coord"
-echo '{"npub":"npub1selfselfselfselfselfselfselfselfselfselfselfselfselfselfsel"}' > "$SBX/proj/.claude/agent/identity.json"
+printf '{"npub":"%s"}\n' "$(node "$REPO/test/lib/gen-nostr-key.mjs" npub)" > "$SBX/proj/.claude/agent/identity.json"
 echo '{}' > "$SBX/proj/.claude/agent/config.json"
 
 cat > "$SBX/fake-helper.mjs" <<'EOF'

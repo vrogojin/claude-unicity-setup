@@ -39,7 +39,7 @@ if (cmd === 'check-messages') {
 JS
   # a2a-wake.sh takes LIB from the helper's directory and now calls lib/a2a-worker.mjs (check-workspace): link the real modules next to the fake helper
   for _f in "$REPO"/lib/*.mjs; do _b="$(basename "$_f")"; [ -e "$L/$_b" ] || ln -s "$_f" "$L/$_b"; done
-  printf '{"public_key":"02%s","npub":"npub1selfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}' "$SELF" > "$P/.claude/agent/identity.json"
+  printf '{"public_key":"02%s","npub":"%s"}' "$SELF" "$(node "$REPO/test/lib/gen-nostr-key.mjs" npub "$SELF")" > "$P/.claude/agent/identity.json"
   printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
   HK="$P/.claude/hooks"
   SD="$(. "$HK/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR")"

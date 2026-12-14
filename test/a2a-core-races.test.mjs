@@ -276,7 +276,7 @@ await t('liveHolderStaleMs: a LIVE holder watched unchanged for that long (monot
   const t0 = performance.now(); let ran = false; ib.withLock('rec-wedged2', () => { ran = true; }, { timeoutMs: 3000, liveHolderStaleMs: 400 });
   assert.equal(ran, true); assert.ok(performance.now() - t0 >= 350, 'not before the observation window');
 });
-// Round 15 (Astra round-13 HIGH): round 13 still stole a live same-host holder after 2 s of an unchanged token once its wall age passed
+// Round 15 (round-13 HIGH): round 13 still stole a live same-host holder after 2 s of an unchanged token once its wall age passed
 // absoluteStaleMs (1 h). A live holder (pid alive, same boot, same process start) is now never reclaimed on clock evidence at all.
 const withSkewSync = (ms, fn) => { const real = Date.now; Date.now = () => real() + ms; try { return fn(); } finally { Date.now = real; } };
 await t('a LIVE same-host holder whose owner time is 2 h old (or our clock 2 h ahead) is NOT stolen after 2 s of observation', () => {

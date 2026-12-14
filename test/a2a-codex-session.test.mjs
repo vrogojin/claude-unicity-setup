@@ -32,7 +32,7 @@ async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 8000) => { const t0 = Date.now(); for (;;) { const v = await fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('waitFor timeout'); await sleep(10); } };
 const hex = (n) => createHash('sha256').update(`codex-session-test|${n}`).digest('hex');
-const PEER = 'a'.repeat(64); const THREAD = '01a23da9-1878-7880-b4bf-31bfad54d212'; const THREAD2 = '01a23da9-6c04-7c82-b105-e9fe27696e2b';
+const PEER = 'a'.repeat(64); const THREAD = '019a0000-0000-7000-8000-0000000000a1'; const THREAD2 = '019a0000-0000-7000-8000-0000000000a2';
 const iso = () => new Date().toISOString(); const json = (f) => JSON.parse(readFileSync(f, 'utf-8'));
 const SECRET = 'PEER-SECRET-TEXT-7731';
 let seq = 0;
@@ -567,7 +567,7 @@ await t('I5 a STARTED delivery is never restarted, requeued or given a new gener
     r = await turn(P, ad, a); assert.equal(r.status, 'pending'); assert.equal(recOf(P, a).gen, g); assert.equal(srv.adds.length, 1); assert.equal((await ad.awaitAnswer({ msgId: a, delivery: r.delivery, timeoutMs: 2000 })).status, 'timeout');
     assert.equal(new BridgeStore().ensureDelivery({ msgId: a, pubkey: P.selfHex, project: P.project, peer: PEER, kind: 'a2a.message', prompt: 'x', harness: D.codexPolicy(P.threadId) }).restartVetoed, true);
     P.ib.stage(a, 'ambiguous', {});
-    // the Astra schedule: an accepted pointer; the worker's (re)connect is awaiting while the pointer starts and thread A commits a2a_read; the connect fails
+    // the reviewer's schedule: an accepted pointer; the worker's (re)connect is awaiting while the pointer starts and thread A commits a2a_read; the connect fails
     const b = queueMsg(P, 2); const cb = craft(P, b, 'accepted', { queueOn: srv }); const ad2 = adapter(P);
     ad2.connect = async () => { const rd = tool(P, 'a2a_read', { id: b.slice(0, 20), nonce: cb.nonce }, 'running-A'); assert.equal(rd.ok, true, rd.error); throw Object.assign(new Error('daemon_unreachable:ECONNREFUSED'), { code: 'DAEMON_DOWN' }); };
     let started = null; r = await turn(P, ad2, b, { onStarted: (h) => { started = h; } }); assert.equal(r.status, 'pending', `${r.status}: ${r.error}`); assert.equal(started.turnId, 'running-A'); assert.equal(recOf(P, b).readTurnId, 'running-A');
