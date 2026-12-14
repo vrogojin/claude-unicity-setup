@@ -14,7 +14,7 @@ let n = 0; const ok = (m) => { n++; console.log(`  ok ${n} ${m}`); };
 const tmp = mkdtempSync(join(tmpdir(), 'a2a-cli-'));
 const run = (args, env = {}, input) => spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf-8', input, env: { ...process.env, ...env }, timeout: 60000 });
 
-// 1. the frozen verb set (docs/cli.md); adding or removing a verb must be a conscious change here
+// 1. the frozen verb set (see the PR description; docs/cli.md is a later task); adding or removing a verb must be a conscious change here
 assert.deepEqual([...VERBS].sort(), ['ack', 'authorize', 'bridge', 'daemon', 'deny', 'doctor', 'identity', 'install', 'pair', 'peers', 'probe', 'read', 'reply', 'send', 'session', 'thread', 'verify', 'wake', 'whoami']);
 const subs = (v) => TABLE.filter((t) => t[0] === v).map((t) => t[1]).sort();
 assert.deepEqual(subs('identity'), ['attach', 'create', 'fork', 'list', 'release', 'revoke', 'root', 'show']);
@@ -47,15 +47,38 @@ hook(['wake', 'allow-peer', 'bob'], 'a2a-wake.sh', 'allow-peer', 'bob');
 hook(['session', 'register'], 'a2a-bridge.sh', 'register');
 hook(['bridge', 'prune-gone'], 'a2a-bridge.sh', 'prune-gone');
 const node = (argv, lib, ...rest) => { const r = plan(...argv); assert.equal(r.cmd, process.execPath); assert.deepEqual([base(r.args[0]), ...r.args.slice(1)], [lib, ...rest], argv.join(' ')); };
-node(['doctor', '--json'], 'a2a-doctor.mjs', '--json', '--project', resolve('/w'));
-node(['send', '--to', 'p', '--text-file', '-'], 'a2a-send.mjs', '--to', 'p', '--text-file', '-', '--project', resolve('/w'));
+node(['doctor', '--json'], 'a2a-doctor.mjs', '--project', resolve('/w'), '--json');
+node(['send', '--to', 'p', '--text-file', '-'], 'a2a-send.mjs', '--project', resolve('/w'), '--to', 'p', '--text-file', '-');
 node(['--project', '/p', 'thread', 'gaps'], 'a2a-thread-cli.mjs', 'gaps', '--project', resolve('/p'));
 node(['read', 'abc123'], 'a2a-session.mjs', 'read', 'abc123');
 node(['reply', 'abc123', '--text-file', '-'], 'a2a-session.mjs', 'reply', 'abc123', '--text-file', '-');
 node(['ack', 'abc123'], 'a2a-session.mjs', 'ack', 'abc123');
 assert.ok(!plan('read', 'abc123').args.includes('--project'), 'session verbs derive the project themselves: no --project is injected');
-assert.deepEqual(plan('doctor', '--project=/q').args.slice(-2), ['--project', resolve('/q')], '--project=DIR form');
+// front-door options are read only BEFORE the verb; after it everything is the target's and untouched (P2-1)
+assert.deepEqual(plan('--project=/q', 'doctor').args.slice(-2), ['--project', resolve('/q')], '--project=DIR form before the verb');
+assert.deepEqual(plan('--project', '/q', '--', 'doctor').args.slice(-2), ['--project', resolve('/q')], '-- ends front-door options');
+{
+  const a = plan('authorize', 'bob', 'chat', '--note', '--project=/victim');
+  assert.equal(a.env.CLAUDE_PROJECT_DIR, '/w', 'an option VALUE that looks like --project never switches the project');
+  assert.deepEqual(a.args.slice(1), ['authorize', 'bob', 'chat', '--note', '--project=/victim']);
+  const s = plan('send', '--to', 'bob', '--text', '--project=/other');
+  assert.equal(s.env.CLAUDE_PROJECT_DIR, '/w'); assert.deepEqual(s.args.slice(1), ['--project', '/w', '--to', 'bob', '--text', '--project=/other']);
+  const t = plan('send', '--text', '--help'); assert.ok(t.cmd, '--help as a VALUE is not intercepted');
+}
+for (const bad of [['--project='], ['--project', ''], ['--project', '-x', 'doctor'], ['--project', '/a', '--project', '/b', 'doctor'], ['install', 'x'], ['install', '--dry-run'], ['install', '--project=']]) assert.equal(plan(...bad).code, 2, bad.join(' '));
+assert.ok(plan('install', '--project', '/p').cmd, 'install with an explicit project is planned');
 assert.equal(plan('install', '--project', '/p', '--dry-run').args.slice(1).join(' '), `${resolve('/p')} --dry-run`);
+{   // P1-1: the TARGET PROJECT's deployed hooks run, never the clone's claude_conf/hooks
+  const e = (p) => (/\.sh$/.test(p) ? p.startsWith('/proj/.claude/hooks/') : true);
+  const r = planCommand(['identity', 'show'], { env: {}, platform: 'linux', cwd: '/x', exists: e });
+  assert.equal(r.code, 3, 'no deployed hooks in the cwd project: 3, not the clone source tree');
+  assert.match(r.err, /no deployed hooks/);
+  const r2 = planCommand(['--project', '/proj', 'identity', 'show'], { env: {}, platform: 'linux', cwd: '/x', exists: e });
+  assert.equal(r2.args[0], '/proj/.claude/hooks/a2a-identity.sh');
+  assert.ok(!r2.args[0].startsWith(ROOT), 'never under the clone');
+  const r3 = planCommand(['--project', '/proj', 'whoami'], { env: { A2A_HOOKS_DIR: '/dev/hooks' }, platform: 'linux', cwd: '/x', exists: (p) => /\.sh$/.test(p) });
+  assert.equal(r3.args[0], '/dev/hooks/a2a.sh', 'A2A_HOOKS_DIR overrides (dev/test)');
+}
 ok('verb -> target mapping');
 
 // 3. help, unknown verbs, refusal
@@ -84,30 +107,43 @@ ok('real process: --help (0), unknown verb (2)');
   const hooks = join(tmp, 'hooks'); mkdirSync(hooks, { recursive: true });
   for (const f of ['a2a.sh', 'a2a-identity.sh']) writeFileSync(join(hooks, f), 'echo "ARGS:$*"; echo "PROJ:$CLAUDE_PROJECT_DIR"; exit "${A2A_FAKE_EXIT:-0}"\n');
   const env = { A2A_HOOKS_DIR: hooks, CLAUDE_PROJECT_DIR: '' };
-  const hk = spawnSync(process.execPath, [BIN, '--project', proj, 'identity', 'show', '--json'], { encoding: 'utf-8', env: { ...process.env, ...env, A2A_FAKE_EXIT: '0' } });
+  const hk = spawnSync(process.execPath, [BIN, '--project', proj, 'identity', 'show', '--json'], { encoding: 'utf-8', timeout: 60000, env: { ...process.env, ...env, A2A_FAKE_EXIT: '0' } });
   assert.equal(hk.status, 0, hk.stderr); assert.match(hk.stdout, /ARGS:show --json/); if (process.platform !== 'win32') assert.ok(hk.stdout.includes('PROJ:' + proj));   // Git Bash rewrites Windows paths in the env
-  for (const code of ['2', '3', '4', '17']) { const r = spawnSync(process.execPath, [BIN, 'whoami'], { encoding: 'utf-8', env: { ...process.env, ...env, A2A_FAKE_EXIT: code } }); assert.equal(String(r.status), code, `hook exit ${code} passes through`); }
+  for (const code of ['2', '3', '4', '17']) { const r = spawnSync(process.execPath, [BIN, 'whoami'], { encoding: 'utf-8', timeout: 60000, env: { ...process.env, ...env, A2A_FAKE_EXIT: code } }); assert.equal(String(r.status), code, `hook exit ${code} passes through`); }
 }
 ok('exit codes pass through unchanged (node target and hook target)');
 
-// 6. Windows: dispatcher is Node-only, hook scripts are handed to Git Bash with forward slashes, never the WSL launcher
+// 6. Windows: dispatcher is Node-only; hook scripts go to an ABSOLUTE Git Bash with forward slashes; never a bare name, never the WSL launcher
 {
-  const exists = (p) => p === 'C:\\Program Files\\Git\\bin\\bash.exe' || /a2a\.sh$/.test(p) || /a2a-wake\.sh$/.test(p);
-  const env = { A2A_HOOKS_DIR: 'C:\\proj\\.claude\\hooks', ProgramFiles: 'C:\\Program Files', CLAUDE_PROJECT_DIR: 'C:\\proj' };
-  assert.equal(resolveBash(env, 'win32', exists), 'C:\\Program Files\\Git\\bin\\bash.exe');
+  const GB = 'C:\\Program Files\\Git\\bin\\bash.exe';
+  const exists = (p) => p === GB || /a2a(-wake)?\.sh$/.test(p) || /setup\.sh$/.test(p);
+  const env = { ProgramFiles: 'C:\\Program Files', SystemRoot: 'C:\\Windows' };
+  assert.equal(resolveBash(env, 'win32', exists), GB);
   assert.equal(resolveBash({ ...env, A2A_BASH: 'D:\\g\\bash.exe' }, 'win32', exists), 'D:\\g\\bash.exe');
-  assert.equal(resolveBash({}, 'win32', () => false), 'bash', 'falls back to PATH bash');
+  assert.equal(resolveBash({}, 'win32', () => false), null, 'no Git Bash found: null, never a bare bash');
+  for (const bad of ['bash', 'bash.exe', '.\\bash.exe', 'C:\\Windows\\System32\\bash.exe', 'c:/windows/system32/bash.exe', 'C:\\WINDOWS\\Sysnative\\bash.exe', '\\bash.exe'])
+    assert.equal(resolveBash({ ...env, A2A_BASH: bad }, 'win32', exists), null, 'A2A_BASH refused: ' + bad);
   assert.equal(resolveBash({}, 'linux', () => false), 'bash');
-  const wp = planCommand(['wake', 'status'], { env, platform: 'win32', cwd: 'C:\\proj', exists: () => true });
-  assert.equal(wp.cmd, 'C:\\Program Files\\Git\\bin\\bash.exe');
-  assert.ok(!wp.args[0].includes('\\'), 'script path has no backslashes: ' + wp.args[0]);
+  const wp = planCommand(['wake', 'status'], { env: { ...env, CLAUDE_PROJECT_DIR: 'C:\\proj' }, platform: 'win32', cwd: 'C:\\elsewhere', exists });
+  assert.equal(wp.cmd, GB);
+  assert.equal(wp.args[0], 'C:/proj/.claude/hooks/a2a-wake.sh', 'the PROJECT hooks, forward slashes: ' + wp.args[0]);
   assert.deepEqual(wp.args.slice(1), ['status']);
-  assert.ok(!/system32/i.test(wp.cmd));
+  assert.equal(wp.env.CLAUDE_PROJECT_DIR, 'C:\\proj', 'windows project path resolved with win32 rules');
+  assert.equal(planCommand(['wake', 'status'], { env, platform: 'win32', cwd: 'C:\\proj', exists: (p) => /a2a(-wake)?\.sh$/.test(p) }).code, 3, 'no Git Bash -> 3 with a hint');
+  assert.equal(planCommand(['whoami'], { env: { ...env, A2A_BASH: 'C:\\Windows\\System32\\bash.exe' }, platform: 'win32', cwd: 'C:\\proj', exists }).code, 3);
+  const ip = planCommand(['install', '--project', 'C:\\proj'], { env, platform: 'win32', cwd: 'C:\\x', exists });
+  assert.ok(ip.args[0] && !ip.args[0].includes('\\') && ip.args[1] === 'C:\\proj', 'setup.sh path forward-slash: ' + ip.args[0]);
 }
 ok('Windows: Git Bash resolution, forward-slash script path');
 
-// 7. purely additive: existing hook entry points are untouched by the front door (it never edits or wraps them)
-assert.ok(ROOT.length > 0);
+// 7. a signalled child exits 128+signo
+if (process.platform !== 'win32') {
+  const hooks = join(tmp, 'hooks2'); mkdirSync(hooks, { recursive: true });
+  writeFileSync(join(hooks, 'a2a.sh'), 'kill -TERM $$\n');
+  const r = spawnSync(process.execPath, [BIN, 'whoami'], { encoding: 'utf-8', timeout: 60000, env: { ...process.env, A2A_HOOKS_DIR: hooks } });
+  assert.equal(r.status, 128 + 15, 'child killed by SIGTERM -> 143');
+}
+ok('signal exit 128+signo');
 rmSync(tmp, { recursive: true, force: true });
 ok('cleanup');
 console.log(`a2a-cli-contract: ${n} ok`);
