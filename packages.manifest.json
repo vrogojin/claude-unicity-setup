@@ -1,0 +1,25 @@
+{
+  "comment": "File -> package map for tools/pkg-boundary.mjs. A file matching no pattern is core. Patterns are paths relative to the repo root; '*' matches within one path segment.",
+  "scan": ["lib"],
+  "default": "core",
+  "packages": {
+    "claude": ["lib/a2a-plugin-claude.mjs", "lib/a2a-adapters/claude.mjs"],
+    "codex": [
+      "lib/a2a-plugin-codex.mjs",
+      "lib/a2a-adapters/codex.mjs",
+      "lib/a2a-adapters/codex-*.mjs",
+      "lib/a2a-codex-*.mjs",
+      "lib/a2a-desktop-*.mjs",
+      "lib/a2a-mcp.mjs",
+      "lib/a2a-mcp-send.mjs"
+    ]
+  },
+  "allow": {
+    "core": ["core"],
+    "claude": ["core", "claude"],
+    "codex": ["core", "codex"]
+  },
+  "seams": {
+    "lib/a2a-plugins.mjs": ["claude", "codex"]
+  }
+}
