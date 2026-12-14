@@ -47,16 +47,23 @@ hook(['wake', 'allow-peer', 'bob'], 'a2a-wake.sh', 'allow-peer', 'bob');
 hook(['session', 'register'], 'a2a-bridge.sh', 'register');
 hook(['bridge', 'prune-gone'], 'a2a-bridge.sh', 'prune-gone');
 const node = (argv, lib, ...rest) => { const r = plan(...argv); assert.equal(r.cmd, process.execPath); assert.deepEqual([base(r.args[0]), ...r.args.slice(1)], [lib, ...rest], argv.join(' ')); };
-node(['doctor', '--json'], 'a2a-doctor.mjs', '--project', resolve('/w'), '--json');
-node(['send', '--to', 'p', '--text-file', '-'], 'a2a-send.mjs', '--project', resolve('/w'), '--to', 'p', '--text-file', '-');
-node(['--project', '/p', 'thread', 'gaps'], 'a2a-thread-cli.mjs', 'gaps', '--project', resolve('/p'));
+node(['doctor', '--json'], 'a2a-doctor.mjs', '--project', '/w', '--json');
+node(['send', '--to', 'p', '--text-file', '-'], 'a2a-send.mjs', '--project', '/w', '--to', 'p', '--text-file', '-');
+node(['--project', '/p', 'thread', 'gaps'], 'a2a-thread-cli.mjs', 'gaps', '--project', '/p');
+// the same mapping under an injected win32 platform (host-independent: win32 path rules, drive-letter paths)
+{
+  const W = { env: { A2A_HOOKS_DIR: 'C:\\h', A2A_BASH: 'C:\\Git\\bin\\bash.exe' }, platform: 'win32', cwd: 'C:\\w', exists: () => true };
+  const d = planCommand(['doctor', '--json'], W); assert.deepEqual([base(d.args[0]), ...d.args.slice(1)], ['a2a-doctor.mjs', '--project', 'C:\\w', '--json']);
+  const t = planCommand(['--project', 'D:\\p', 'thread', 'gaps'], W); assert.deepEqual(t.args.slice(-2), ['--project', 'D:\\p']);
+  const h = planCommand(['whoami'], W); assert.equal(h.args[0], 'C:/h/a2a.sh'); assert.equal(h.env.CLAUDE_PROJECT_DIR, 'C:\\w');
+}
 node(['read', 'abc123'], 'a2a-session.mjs', 'read', 'abc123');
 node(['reply', 'abc123', '--text-file', '-'], 'a2a-session.mjs', 'reply', 'abc123', '--text-file', '-');
 node(['ack', 'abc123'], 'a2a-session.mjs', 'ack', 'abc123');
 assert.ok(!plan('read', 'abc123').args.includes('--project'), 'session verbs derive the project themselves: no --project is injected');
 // front-door options are read only BEFORE the verb; after it everything is the target's and untouched (P2-1)
-assert.deepEqual(plan('--project=/q', 'doctor').args.slice(-2), ['--project', resolve('/q')], '--project=DIR form before the verb');
-assert.deepEqual(plan('--project', '/q', '--', 'doctor').args.slice(-2), ['--project', resolve('/q')], '-- ends front-door options');
+assert.deepEqual(plan('--project=/q', 'doctor').args.slice(-2), ['--project', '/q'], '--project=DIR form before the verb');
+assert.deepEqual(plan('--project', '/q', '--', 'doctor').args.slice(-2), ['--project', '/q'], '-- ends front-door options');
 {
   const a = plan('authorize', 'bob', 'chat', '--note', '--project=/victim');
   assert.equal(a.env.CLAUDE_PROJECT_DIR, '/w', 'an option VALUE that looks like --project never switches the project');
@@ -67,7 +74,7 @@ assert.deepEqual(plan('--project', '/q', '--', 'doctor').args.slice(-2), ['--pro
 }
 for (const bad of [['--project='], ['--project', ''], ['--project', '-x', 'doctor'], ['--project', '/a', '--project', '/b', 'doctor'], ['install', 'x'], ['install', '--dry-run'], ['install', '--project=']]) assert.equal(plan(...bad).code, 2, bad.join(' '));
 assert.ok(plan('install', '--project', '/p').cmd, 'install with an explicit project is planned');
-assert.equal(plan('install', '--project', '/p', '--dry-run').args.slice(1).join(' '), `${resolve('/p')} --dry-run`);
+assert.equal(plan('install', '--project', '/p', '--dry-run').args.slice(1).join(' '), `/p --dry-run`);
 {   // P1-1: the TARGET PROJECT's deployed hooks run, never the clone's claude_conf/hooks
   const e = (p) => (/\.sh$/.test(p) ? p.startsWith('/proj/.claude/hooks/') : true);
   const r = planCommand(['identity', 'show'], { env: {}, platform: 'linux', cwd: '/x', exists: e });
