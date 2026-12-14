@@ -101,11 +101,14 @@ function strip(src) {
 // ---- specifier -> repo-relative target (or null when it is outside this repo / a builtin / an external package) ----
 const strip2 = (s) => s.replace(/[?#].*$/, '');
 function target(spec, fromFile) {
+  const isUrl = typeof spec === 'string' && spec.startsWith('file:');
+  const outside = (r) => r.startsWith('..') || isAbsolute(r);   // another drive on Windows: relative() returns an absolute path
+  const out = (r) => (isUrl ? { bad: `file URL points outside the repository: ${spec.slice(0, 80)}` } : null);   // fail closed for file:// URLs
   let s = spec; if (!s || s.startsWith('node:') || /^data:|^https?:/.test(s)) return null;
   if (s.startsWith('file:')) { try { s = fileURLToPath(s); } catch { return { bad: `unparseable file URL ${spec.slice(0, 60)}` }; } } else s = strip2(s);
   const cands = isAbsolute(s) ? [s] : /^\.{1,2}\//.test(s) ? [resolve(dirname(fromFile), s)] : [resolve(dirname(fromFile), s), resolve(ROOT, s), resolve(ROOT, 'lib', s)];
-  for (const c of cands) for (const e of ['', '.mjs', '.js', '.cjs', '.mts', '/index.mjs', '/index.js']) { const f = c + e; try { if (statSync(f).isFile()) { const r = relative(ROOT, f); return r.startsWith('..') ? null : { rel: r.split(sep).join('/') }; } } catch { /* try the next candidate */ } }
-  if (/^\.{1,2}\//.test(s) || isAbsolute(s)) { const r = relative(ROOT, cands[0]); return r.startsWith('..') ? null : { rel: r.split(sep).join('/') }; }   // unresolvable relative path: still classified by its name
+  for (const c of cands) for (const e of ['', '.mjs', '.js', '.cjs', '.mts', '/index.mjs', '/index.js']) { const f = c + e; try { if (statSync(f).isFile()) { const r = relative(ROOT, f); return outside(r) ? out(r) : { rel: r.split(sep).join('/') }; } } catch { /* try the next candidate */ } }
+  if (/^\.{1,2}\//.test(s) || isAbsolute(s)) { const r = relative(ROOT, cands[0]); return outside(r) ? out(r) : { rel: r.split(sep).join('/') }; }   // unresolvable relative path: still classified by its name
   return null;
 }
 

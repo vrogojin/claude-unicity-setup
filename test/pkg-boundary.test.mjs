@@ -3,7 +3,7 @@
 import { mkdtempSync, mkdirSync, cpSync, rmSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 
@@ -40,9 +40,14 @@ t('non-literal import() / require() / createRequire / new URL(file) are refused 
   const ok = fresh(); manifest(ok, (m) => { m.dynamicAllow['lib/a2a-bridge.mjs'] = 'test'; }); append(ok, 'lib/a2a-bridge.mjs', "const p = process.env.X; const m = await import(p);"); assert.equal(run(ok).status, 0);
 });
 t('?query, #hash, file:// and bare specifiers that resolve to a Codex file are refused', () => {
-  for (const spec of [`${BAD}?x=1`, `${BAD}#h`, `file://${join(REPO, 'lib', 'a2a-codex-delivery.mjs')}`, 'a2a-codex-delivery.mjs', 'lib/a2a-codex-delivery.mjs', './a2a-codex-delivery', '../lib/a2a-codex-delivery.mjs']) {
-    const r = fresh(); const abs = spec.startsWith('file://') ? `file://${join(r, 'lib', 'a2a-codex-delivery.mjs')}` : spec; append(r, 'lib/a2a-bridge.mjs', `import { CODEX } from '${abs}';`); refused(r, /a2a-bridge\.mjs: \(core\) imports lib\/a2a-codex-delivery\.mjs/);
+  for (const spec of [`${BAD}?x=1`, `${BAD}#h`, 'a2a-codex-delivery.mjs', 'lib/a2a-codex-delivery.mjs', './a2a-codex-delivery', '../lib/a2a-codex-delivery.mjs']) {
+    const r = fresh(); append(r, 'lib/a2a-bridge.mjs', `import { CODEX } from '${spec}';`); refused(r, /a2a-bridge\.mjs: \(core\) imports lib\/a2a-codex-delivery\.mjs/);
   }
+});
+t('file:// URLs: one inside the root resolves to the repo file (host path built with pathToFileURL); Windows-style, outside-root and unparseable URLs fail closed', () => {
+  const r = fresh(); append(r, 'lib/a2a-bridge.mjs', `import { CODEX } from '${pathToFileURL(join(r, 'lib', 'a2a-codex-delivery.mjs')).href}';`); refused(r, /a2a-bridge\.mjs: \(core\) imports lib\/a2a-codex-delivery\.mjs \(codex\)/);
+  const ok = fresh(); append(ok, 'lib/a2a-bridge.mjs', `import { Inbox } from '${pathToFileURL(join(ok, 'lib', 'a2a-inbox.mjs')).href}';`); assert.equal(run(ok).status, 0);
+  for (const url of ['file:///C:/Users/runner/work/repo/lib/a2a-codex-delivery.mjs', 'file:///etc/passwd', 'file://remote-host/share/x.mjs', 'file://%']) { const x = fresh(); append(x, 'lib/a2a-bridge.mjs', `import '${url}';`); refused(x, /a2a-bridge\.mjs: (file URL points outside|unparseable file URL)/); }
 });
 t('.js / .cjs / .mts files, tools/ and bin/ are scanned too', () => {
   for (const f of ['lib/extra.js', 'lib/extra.cjs', 'lib/extra.mts', 'tools/extra.mjs', 'bin/a2a.mjs']) { const r = fresh(); put(r, f, `import { CODEX } from '${f.startsWith('lib/') ? './a2a-codex-delivery.mjs' : '../lib/a2a-codex-delivery.mjs'}';\n`); refused(r, new RegExp(`${f.replace('.', '\\.')}: \\(core\\) imports`)); }
