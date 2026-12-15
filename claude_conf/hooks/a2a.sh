@@ -24,7 +24,8 @@ A2A_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || ec
 # executed directly): coord_root, rc_self_npub/name, rc_envelope, rc_emit, rc_resolve_target,
 # rc_consult_open/get, rc_advise, rc_is_verb, _tc_sphere_helper, team_identity_path, AGENT_*.
 . "$A2A_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
-. "$A2A_HOOK_DIR/a2a-common.sh"     2>/dev/null || true; . "$A2A_HOOK_DIR/team-coord.sh" 2>/dev/null || true   # common first (helper/guard primitives); team-coord stays optional for rc_*
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$A2A_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+. "$A2A_HOOK_DIR/team-coord.sh" 2>/dev/null || true   # optional: rc_*/team_* verbs; a2a-common.sh above is REQUIRED (guard + helper), inherited copies of its functions are discarded
 . "$A2A_HOOK_DIR/remote-coord.sh"   2>/dev/null || true
 # a2a_verify, a2a_probe and their shared helpers live in a2a-probe.sh (split out to keep this file small); verify depends on it, so a missing file is a loud error, never silent
 [ -f "$A2A_HOOK_DIR/a2a-probe.sh" ] && . "$A2A_HOOK_DIR/a2a-probe.sh" || { echo "ERROR(a2a): $A2A_HOOK_DIR/a2a-probe.sh is missing or unreadable (re-run setup.sh)" >&2; return 3 2>/dev/null || exit 3; }
@@ -244,7 +245,7 @@ a2a_dm() {
   if [ "$intro" = "1" ] && [ -z "$known" ]; then
     body="[$(rc_self_name 2>/dev/null || echo agent) · a2a] $msg"
   fi
-  # Egress content-guard: the ONE shared contract (team-coord.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
+  # Egress content-guard: the ONE shared contract (a2a-common.sh _tc_sif_outbound_allows); a missing script blocks only when sif is enabled+required.
   _tc_sif_outbound_allows "$A2A_SIF" "$npub" "$body" "$(_a2a_sif_cfg)" || {
     if [ -f "$A2A_SIF" ]; then _a2a_err "outbound blocked by content-guard — NOT sent"; else _a2a_err "outbound blocked: content guard required but not installed — NOT sent"; fi
     return 1

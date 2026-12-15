@@ -193,7 +193,7 @@ if (unset SIF_ENABLED SIF_REQUIRED; . "$HK/team-coord.sh"; ! _tc_sif_outbound_al
 HK2="$SBX/hooks12b"; cp -r "$HK" "$HK2"; rm -f "$HK2/a2a-common.sh" "$HK2/team-coord.sh"
 rm -f "$SBX/cap12"; msg="$(unset SIF_ENABLED SIF_REQUIRED; CAPTURE_FILE="$SBX/cap12" bash "$HK2/a2a.sh" dm "$PEER" "guard test body" --no-intro 2>&1 >/dev/null)"
 if [ ! -f "$SBX/cap12" ]; then ok "a2a-common.sh not loaded: nothing sent"; else bad "a2a-common.sh not loaded: message SENT"; fi
-case "$msg" in *"content guard unavailable (a2a-common.sh not loaded)"*) ok "a2a-common.sh not loaded: distinct message";; *) bad "not-loaded message was: $msg";; esac
+case "$msg" in *"a2a-common.sh not loaded or incomplete"*) ok "a2a-common.sh not loaded: distinct fail-closed message (load gate)";; *) bad "not-loaded message was: $msg";; esac
 
 echo ""
 echo "a2a-dm-body-file: $PASS passed, $FAIL failed"

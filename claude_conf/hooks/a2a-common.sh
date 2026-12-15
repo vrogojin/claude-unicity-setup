@@ -9,10 +9,10 @@
 # this file, so sourcing team-coord.sh still defines all of them.
 #
 # Sourcing only defines functions (no side effects, no `set` changes, no state dir).
-TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || { echo "ERROR(a2a-common): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # ============================================================================
-# Identity + paths
+# Helper path, outbound guard, send verdict
 # ============================================================================
 _tc_agent_dir() {
   if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ -d "$CLAUDE_PROJECT_DIR/.claude/agent" ]; then

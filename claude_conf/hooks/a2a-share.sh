@@ -10,7 +10,7 @@
 # Exit: 0 ok / 1 error / 2 refusal or bad input / 3 cannot resolve the framework clone.
 set -uo pipefail
 AS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AS_DIR/a2a-common.sh" 2>/dev/null || true
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$AS_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a-share): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AS_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-share): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"

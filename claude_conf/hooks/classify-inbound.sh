@@ -44,7 +44,8 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .
 REGISTRY="$HOOK_DIR/agent-registry.sh"
 # Source the team-coordination engine (guarded CLI → sourcing only defines funcs). Provides
 # team_is_verb / team_verb_cap / team_enqueue_event / team_exists for routing team A2A verbs.
-. "$HOOK_DIR/a2a-common.sh" 2>/dev/null || true; . "$HOOK_DIR/team-coord.sh" 2>/dev/null || true
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(classify-inbound): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+. "$HOOK_DIR/team-coord.sh" 2>/dev/null || true
 # Source the remote-agent coordination engine (guarded CLI → sourcing only defines funcs).
 # Provides rc_is_verb / rc_verb_cap / rc_enqueue_event for routing peer A2A verbs
 # (peer.announce, consult.*, work.*, area.*, split.*, conflict.*) — autonomous remote

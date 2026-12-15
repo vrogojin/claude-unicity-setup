@@ -63,6 +63,7 @@ CONSULT_EVENTS_DIR="$STATE_DIR/agent-consult-events"
 # helpers (team_self_npub/team_self_name/team_identity_path) and _tc_sphere_helper so
 # both engines resolve self + transport identically.
 . "$RC_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$RC_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(remote-coord): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 . "$RC_HOOK_DIR/team-coord.sh" 2>/dev/null || true
 RC_REGISTRY="$RC_HOOK_DIR/agent-registry.sh"
 RC_SIF="$RC_HOOK_DIR/sif-guard.sh"

@@ -28,11 +28,12 @@
 # a skill the localhost session runs.
 set -uo pipefail
 
-TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # --- Shared transport-helper-path + outbound-guard primitives (moved to a2a-common.sh, seam S6) ---
-# Defines _tc_agent_dir, team_identity_path, _tc_sif_required_enabled, _tc_sif_outbound_allows, _tc_sphere_helper.
-[ -f "$TC_HOOK_DIR/a2a-common.sh" ] && . "$TC_HOOK_DIR/a2a-common.sh" || { echo "ERROR(team-coord): $TC_HOOK_DIR/a2a-common.sh is missing or unreadable (re-run setup.sh)" >&2; return 3 2>/dev/null || exit 3; }
+# Defines _tc_agent_dir, team_identity_path, _tc_sif_required_enabled, _tc_sif_outbound_allows, _tc_dm_verdict, _tc_sphere_helper.
+# Inherited (exported) copies are discarded first and the load is verified, so a missing/partial a2a-common.sh fails closed.
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$TC_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # --- Runtime state dir (per-repo), shared with the rest of the A2A pipeline -----------
 . "$TC_HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"

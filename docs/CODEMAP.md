@@ -613,7 +613,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `pre-commit-check.sh` | Block git commit if language-specific checks fail. |  |
 | `prefer-serena.sh` | PreToolUse hook: steers code search from the native Grep tool to Serena's semantic (symbol-aware) tools. |  |
 | `recall-prior-work.sh` | UserPromptSubmit hook: "did I do this before?" | `state-dir.sh` |
-| `remote-coord.sh` | the REMOTE-AGENT coordination engine: peer-scoped consults, holistic advisories, and work-area claims/leases between AUTONOMOUS agents and a coordinator, layered on the same default-deny A2A substrate as team-coord.sh. | `agent-registry.sh`, `state-dir.sh`, `team-coord.sh` |
+| `remote-coord.sh` | the REMOTE-AGENT coordination engine: peer-scoped consults, holistic advisories, and work-area claims/leases between AUTONOMOUS agents and a coordinator, layered on the same default-deny A2A substrate as team-coord.sh. | `a2a-common.sh`, `agent-registry.sh`, `state-dir.sh`, `team-coord.sh` |
 | `remote-sync-check.sh` | Async PostToolUse hook: detects when remote branches have new commits. | `notify.sh` |
 | `roadmap-sync-check.sh` | Async PostToolUse hook: detects when a feature branch has landed code/feature changes WITHOUT a corresponding docs/ROADMAP.md update, and nudges the agent to run /roadmap-sync so the roadmap and the GitHub Project boa... | `notify.sh` |
 | `serena-reaper.sh` | SessionStart hook: reap ORPHANED Serena MCP containers. |  |

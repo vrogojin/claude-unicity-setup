@@ -19,7 +19,7 @@
 # registry, grants and relays (no re-pairing) and only adds .claude/agent/a2a-wake.json.
 set -uo pipefail
 AW_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AW_HOOK_DIR/a2a-common.sh" 2>/dev/null || true     # defines _tc_sphere_helper (helper resolver)
+unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$AW_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a-wake): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }     # defines _tc_sphere_helper (helper resolver); fails closed
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
 . "$AW_HOOK_DIR/a2a-wake-win.sh" || { echo "ERROR(a2a-wake): a2a-wake-win.sh is missing beside a2a-wake.sh (half-deployed hooks): re-run setup.sh" >&2; exit 3; }   # Git Bash helpers + jq shim PATH
 CFG="$PROJECT/.claude/agent/a2a-wake.json"
