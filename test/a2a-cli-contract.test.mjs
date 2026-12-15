@@ -101,7 +101,7 @@ ok('help, unknown verb/subcommand refused (2), unavailable target (3)');
 // 4. real process: help and refusal exit codes, stdout/stderr split
 {
   const h = run(['--help']); assert.equal(h.status, 0); assert.match(h.stdout, /usage: a2a/); assert.equal(h.stderr, '');
-  const h2 = run(['doctor', '--help']); assert.equal(h2.status, 0); assert.match(h2.stdout, /exit 0 healthy, 4 degraded, 3 down/);
+  const h2 = run(['doctor', '--help']); assert.equal(h2.status, 0); assert.match(h2.stdout, /exit 0 healthy, 4 degraded, 5 attention needed, 3 down/);
   const u = run(['nonsense']); assert.equal(u.status, 2); assert.equal(u.stdout, ''); assert.match(u.stderr, /unknown verb/);
 }
 ok('real process: --help (0), unknown verb (2)');

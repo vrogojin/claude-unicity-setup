@@ -255,7 +255,7 @@ await t('R17-S1 (was R14-6): a binding for ANOTHER identity makes the answer unp
 await t('R17-S2 (was R14-8): awaitAnswer with 1 s left and a 900 s configured window waits ~1 s', async () => {
   reset(); const P = mkWorkerProject(); const { id } = ready(P, 81); const ad = adapterFor(P, { answerTimeoutSec: 900, closeLockMs: 300 }); const t0 = Date.now();
   const res = await Promise.race([ad.awaitAnswer({ msgId: id, timeoutMs: 1000 }), sleep(6000).then(() => 'hung')]); ad.close();
-  assert.notEqual(res, 'hung'); assert.equal(res.status, 'timeout'); assert.ok(Date.now() - t0 < 5500);
+  assert.notEqual(res, 'hung'); assert.equal(res.status, 'unanswered'); assert.ok(Date.now() - t0 < 5500);
 });
 await t('R17-S3 (was R14-1/R15-8): a closer that cannot get the locks concludes nothing, keeps the event loop responsive, writes no marker, and closes once it holds them', async () => {
   reset(); const P = mkWorkerProject(); const { id, key, af } = ready(P, 82); const ad = adapterFor(P, { closeLockMs: 100 });
@@ -265,7 +265,7 @@ await t('R17-S3 (was R14-1/R15-8): a closer that cannot get the locks concludes 
   try { assert.equal(settled, null, 'unresolved while the locks are held'); assert.equal(existsSync(af), false, 'no tombstone / marker without the locks'); assert.ok(max < 600, `event loop blocked ${max} ms`); }
   finally { await h.release(); }
   const res = await Promise.race([p, sleep(8000).then(() => 'hung')]); ad.close();
-  assert.equal(res.status, 'timeout'); assert.equal(json(af).tombstone, true);
+  assert.equal(res.status, 'unanswered'); assert.equal(json(af).tombstone, true);
 });
 await t('R17-S4: the deleted queue machinery stays deleted; the CLI takes no lock and no bridge write primitive', () => {
   const lib = ['a2a-bridge-lib.mjs', 'a2a-session.mjs', 'a2a-adapters/session.mjs', 'a2a-worker.mjs', 'a2a-bridge.mjs'].map((f) => readFileSync(join(REPO, 'lib', f), 'utf-8')).join('\n');
