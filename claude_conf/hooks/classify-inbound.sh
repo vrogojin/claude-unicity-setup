@@ -44,12 +44,16 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .
 REGISTRY="$HOOK_DIR/agent-registry.sh"
 # Source the team-coordination engine (guarded CLI → sourcing only defines funcs). Provides
 # team_is_verb / team_verb_cap / team_enqueue_event / team_exists for routing team A2A verbs.
-. "$HOOK_DIR/team-coord.sh" 2>/dev/null || true
+unset BASH_ENV ENV 2>/dev/null; _acl_classify_inbound=0
+for _acf_classify_inbound in $(compgen -A function); do case "$_acf_classify_inbound" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_classify_inbound" 2>/dev/null; if declare -F "$_acf_classify_inbound" >/dev/null 2>&1; then _acl_classify_inbound=1; fi;; esac; done
+if [ "$_acl_classify_inbound" = 0 ]; then . "$HOOK_DIR/remote-coord.sh" 2>/dev/null || _acl_classify_inbound=1; fi
+for _acf_classify_inbound in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper team_is_verb team_emit rc_is_verb rc_envelope rc_emit rc_resolve_target; do declare -F "$_acf_classify_inbound" >/dev/null 2>&1 || _acl_classify_inbound=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*) _acl_classify_inbound=1;; esac
+if [ "$_acl_classify_inbound" != 0 ]; then for _acf_classify_inbound in $(compgen -A function); do case "$_acf_classify_inbound" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_classify_inbound" 2>/dev/null;; esac; done; echo "ERROR(classify-inbound): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_classify_inbound _acf_classify_inbound; return 3 2>/dev/null || exit 3; fi; unset _acl_classify_inbound _acf_classify_inbound
 # Source the remote-agent coordination engine (guarded CLI → sourcing only defines funcs).
 # Provides rc_is_verb / rc_verb_cap / rc_enqueue_event for routing peer A2A verbs
 # (peer.announce, consult.*, work.*, area.*, split.*, conflict.*) — autonomous remote
 # agents coordinating with our coordinator.
-. "$HOOK_DIR/remote-coord.sh" 2>/dev/null || true
 
 STATE_FILE="$STATE_DIR/agent-messages.json"
 PENDING_FILE="$STATE_DIR/agent-authz-pending.json"
