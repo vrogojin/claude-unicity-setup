@@ -48,7 +48,7 @@ async function cleanup() {
   if (had.length) await sleep(100);
   return { leaked, capped };
 }
-async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const c = await cleanup(); if (c.leaked) console.log(`  WARN  ${c.leaked} unfinished delivery(ies) were abandoned by cleanup after "${name}" (a passing test should leave none)`); if (c.capped) console.log(`  WARN  the shared bridge still had a delivery in flight 20 s after "${name}"; the next test may be contaminated`); } }
+async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(process.env.STK ? e.stack : e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const c = await cleanup(); if (c.leaked) console.log(`  WARN  ${c.leaked} unfinished delivery(ies) were abandoned by cleanup after "${name}" (a passing test should leave none)`); if (c.capped) console.log(`  WARN  the shared bridge still had a delivery in flight 20 s after "${name}"; the next test may be contaminated`); } }
 const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
@@ -70,10 +70,10 @@ const putSession = (pid, name, sessionId = `sid-${pid}`) => writeFileSync(join(S
 const ME = process.pid; putSession(ME, 'fake-session');
 
 let seq = 0;
-function mkProject({ wake = {}, peerName = 'peer-bee', register = true, receiverClass = 'bypass' } = {}) {
+function mkProject({ wake = {}, peerName = 'peer-bee', register = true, receiverClass = 'bypass', selfHexOf = null } = {}) {
   const base = join(TMP, `p${++seq}`); const project = join(base, 'project'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true });
   cpSync(join(REPO, 'claude_conf', 'hooks'), join(project, '.claude', 'hooks'), { recursive: true });
-  const selfHex = (seq.toString(16).padStart(2, '0') + SELF).slice(0, 64);
+  const selfHex = selfHexOf || (seq.toString(16).padStart(2, '0') + SELF).slice(0, 64);
   writeFileSync(join(project, '.claude/agent/identity.json'), JSON.stringify({ public_key: '02' + selfHex }));
   writeFileSync(join(project, '.claude/agent/config.json'), JSON.stringify({ group: { relays: ['ws://127.0.0.1:1'] } }));
   const env = { CLAUDE_PROJECT_DIR: project, AGENT_REGISTRY_FILE: join(project, '.claude/agent/agent-registry.json'), TEAM_SPHERE_HELPER: join(HERE, 'lib/fake-helper.mjs'),
@@ -125,7 +125,7 @@ async function startWorker(P) {
 const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) { await w.drain(); await w.pump(); const open = P.ib.list((r) => ['queued', 'leased', 'dispatched', 'started', 'finished', 'reply_queued'].includes(r.state) && r.verdict?.wake); const pend = P.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)); if (!open.length && !pend.length) return; if (Date.now() - t0 > ms) return; await sleep(50); } };
 
 import { mkAgent, mkPeer } from './lib/thread-fixture.mjs';
-import { buildMessage } from '../lib/a2a-thread.mjs';
+import { buildMessage, outboxIdFor } from '../lib/a2a-thread.mjs';
 import { readdirSync } from 'node:fs';
 
 const fileHash = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
@@ -218,13 +218,15 @@ await t('D: strict thread evidence: an own signed re=<mid> message counts only o
   const r = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'my answer', re: m1.mid });
   assert.equal(A.svc.answeredOutOfBand(rec), null, 'created but not relay-accepted: not an answer');
   A.store.markRecipient(r.tid, r.mid, X.hex, 'held'); assert.equal(A.svc.answeredOutOfBand(rec), null, 'held copy is not an answer');
-  A.store.markRecipient(r.tid, r.mid, X.hex, 'relay_accepted'); assert.deepEqual(A.svc.answeredOutOfBand(rec), { tid: g.mid, mid: r.mid });
+  A.store.markRecipient(r.tid, r.mid, X.hex, 'relay_accepted'); assert.equal(A.svc.answeredOutOfBand(rec), null, 'P1-4: a manifest transition alone (what a forged receipt produces) is NOT proof: OUR outbound ledger must show the send');
+  A.store.markRecipient(r.tid, r.mid, X.hex, 'receipted'); assert.equal(A.svc.answeredOutOfBand(rec), null, 'P1-4: a (forged) receipt for a copy we never sent proves nothing');
+  A.inbox.outboxUpdate(r.outboxIds[0], (o) => { o.state = 'sent'; o.relayEventId = 'ab'.repeat(32); o.attempts = 1; return o; }); assert.deepEqual(A.svc.answeredOutOfBand(rec), { tid: g.mid, mid: r.mid });
   assert.equal(A.svc.answeredOutOfBand({ ...rec, from: mkPeer('Y').hex }), null, 'a different transport sender cannot claim it');
   assert.equal(A.svc.answeredOutOfBand({ ...rec, id: 'f'.repeat(64), body: 'plain text' }), null);
 });
 await t('D: a parked record answered through the thread LATER is resolved by the attention pass (answered_out_of_band, body kept, no reply sent); others stay parked; idempotent', () => {
   const answered = new Set([ids[0], ids[1]]);
-  const fake = { stopped: false, log: () => {}, ib: P.ib, scanInbox: (f) => P.ib.list(f), threads: { isThreadRecord: () => true }, oobEvidence: (r) => (answered.has(r.id) ? { tid: 'd'.repeat(64), mid: 'e'.repeat(64) } : null) };
+  const fake = { stopped: false, adapter: {}, log: () => {}, ib: P.ib, scanInbox: (f) => P.ib.list(f), threads: { isThreadRecord: () => true }, oobEvidence: (r) => (answered.has(r.id) ? { tid: 'd'.repeat(64), mid: 'e'.repeat(64) } : null) };
   Worker.prototype.attentionPass.call(fake); Worker.prototype.attentionPass.call(fake);
   for (const id of [ids[0], ids[1]]) { const r = P.ib.get(id); assert.equal(r.state, 'answered_out_of_band'); assert.equal(r.attention.oob.mid, 'e'.repeat(64)); assert.equal(r.attention.oob.from, 'unanswered_timeout'); }
   for (const id of [ids[2], ids[3]]) assert.equal(P.ib.get(id).state, 'unanswered_timeout');
@@ -251,7 +253,7 @@ await t('E: ambiguous is listed only with --all, as UNVERIFIED; an operator requ
 // ---- review fixes (PR #136) ----
 await t('P2-1: the attention pass is bounded: rate-limited, at most 25 parked records per pass (round-robin) over 200 parked records', () => {
   const calls = []; const recs = Array.from({ length: 200 }, (_, i) => ({ id: String(1000 + i), state: 'unanswered_timeout', attention: { kind: 'message' } }));
-  const fake = { stopped: false, log: () => {}, ib: { resolveOob: () => {} }, threads: {}, scanInbox: (f) => recs.filter(f), oobEvidence: (r) => { calls.push(r.id); return null; } };
+  const fake = { stopped: false, adapter: {}, log: () => {}, ib: { resolveOob: () => {} }, threads: {}, scanInbox: (f) => recs.filter(f), oobEvidence: (r) => { calls.push(r.id); return null; } };
   Worker.prototype.attentionPass.call(fake); assert.equal(calls.length, 25, 'one pass examines at most 25');
   Worker.prototype.attentionPass.call(fake); assert.equal(calls.length, 25, 'a second pass inside the minimum gap does nothing');
   fake._attnAt = -1e9; Worker.prototype.attentionPass.call(fake); assert.equal(calls.length, 50); assert.equal(new Set(calls).size, 50, 'round-robin: the next pass takes the NEXT records');
@@ -265,7 +267,7 @@ await t('P2-1: a "no evidence" verdict is memoised: the thread store is not re-r
   const { utimesSync } = await import('node:fs'); const old = new Date(Date.now() - 600000); for (const d of ['msgs', 'out']) { const dir = join(A.store._tdir(g.mid), d); try { utimesSync(dir, old, old); } catch { /* dir may not exist yet */ } }
   assert.equal(A.svc.answeredOutOfBand(rec), null); const first = reads; assert.ok(first >= 1);
   for (let i = 0; i < 20; i++) assert.equal(A.svc.answeredOutOfBand(rec), null); assert.equal(reads, first, 'unchanged thread: no further store reads');
-  const m = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'answer', re: g.mid }); A.store.markRecipient(m.tid, m.mid, X.hex, 'relay_accepted');
+  const m = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'answer', re: g.mid }); A.store.markRecipient(m.tid, m.mid, X.hex, 'relay_accepted'); A.inbox.outboxUpdate(m.outboxIds[0], (o) => { o.state = 'sent'; o.relayEventId = 'cd'.repeat(32); o.attempts = 1; return o; });
   assert.deepEqual(A.svc.answeredOutOfBand(rec), { tid: g.mid, mid: m.mid }, 'a changed thread is re-examined');
 });
 await t('P2-2: `read --force-closed` fallback neutralises the frame terminator and prints the human text only', () => {
@@ -295,6 +297,62 @@ await t('N4: a timed-out peer REPLY (ack only) is never an ERROR; N6: parkUnansw
   for (const x of dib.list((r) => r.state === 'unanswered_timeout' && r.attention.kind !== 'reply')) dib.rewind(x.id, 'queued', 'test');
   const d = doctor(DP); assert.equal(d.rep.errors.length, 0, 'only a reply is aged: no ERROR'); assert.ok(d.rep.degraded.some((x) => x.code === 'messages_unanswered_timeout'));
   const q = dib.parkUnanswered(hex(5001), { cause: 'x' }); assert.notEqual(q.state, 'unanswered_timeout', 'a non-dispatched record is not parked'); assert.ok(old >= 0);
+});
+
+
+// ---- Astra review fixes ----
+const THREADS_STUB = { isThreadRecord: () => false, replyPin: () => null, release: () => 0, promptContext: () => null };   // the attention pass only runs for a worker that has a thread runtime
+await t('P1-2: a background resolution is a compare-and-set: a requeue + redispatch between snapshot and resolve is never overwritten', () => {
+  const id = hex(9300); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.parkUnanswered(id, {});
+  const snap = P.ib.get(id); P.ib.rewind(id, 'queued', 'operator_requeue'); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started');   // another worker's live dispatch
+  const r = P.ib.resolveOob(id, { mid: 'e'.repeat(64), tid: 'd'.repeat(64) }, { cas: { state: 'unanswered_timeout', since: snap.attention.since } });
+  assert.equal(r.state, 'started', 'the live record is untouched'); assert.equal(P.ib.get(id).attention, undefined);
+  P.ib.parkUnanswered(id, {}); const s2 = P.ib.get(id); P.ib.update(id, (x) => { x.attention.since = new Date(Date.now() + 1000).toISOString(); return x; });
+  assert.equal(P.ib.resolveOob(id, { mid: 'e'.repeat(64), tid: 'd'.repeat(64) }, { cas: { state: 'unanswered_timeout', since: s2.attention.since } }).state, 'unanswered_timeout', 'a re-parked record (new stamp) is not resolved from the old snapshot');
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('P2: the attention cause is derived inside the record lock (a read after the snapshot still counts)', () => {
+  const id = hex(9301); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
+  P.ib.update(id, (r) => { r.sessionReadAt = new Date().toISOString(); return r; });   // the read lands AFTER the worker's snapshot
+  assert.equal(P.ib.parkUnanswered(id, {}).attention.cause, 'window_expired_read'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('P2: terminal protection: a delayed `classified`/`queued` stamp cannot move a parked or resolved record (so its content stays retention-exempt)', async () => {
+  const id = hex(9302); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: 'KEEPME', wrap_created_at: 1 }, { route: 'live' });
+  P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.parkUnanswered(id, {});
+  P.ib.stage(id, 'classified', {}); P.ib.stage(id, 'queued', {}); assert.equal(P.ib.get(id).state, 'unanswered_timeout'); await P.ib.redactOld(0.000001); assert.equal(P.ib.get(id).body, 'KEEPME');
+  P.ib.resolveOob(id, { mid: 'e'.repeat(64), tid: 'd'.repeat(64) }); P.ib.stage(id, 'classified', {}); assert.equal(P.ib.get(id).state, 'answered_out_of_band'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('P1-4: the worker ignores a receipt for a message we never published to that peer', () => {
+  const sent = hex(9400); const never = hex(9401);
+  const fake = { ib: { outboxGet: (oid) => (oid === outboxIdFor(sent, PEER) ? { state: 'sent', relayEventId: 'ab'.repeat(32), attempts: 1 } : null) } };
+  assert.equal(Worker.prototype.published.call(fake, sent, PEER), true); assert.equal(Worker.prototype.published.call(fake, never, PEER), false); assert.equal(Worker.prototype.published.call(fake, sent, 'c'.repeat(64)), false);
+});
+await t('P1-3a: a thread answer found while the window is OPEN closes the window and resolves the message; a later session reply is refused and relays nothing', async () => {
+  resetFakes(); const P4 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 30, deliveryTimeoutSec: 10 } } }); const id = queue(P4, 60, 'answered via thread first');
+  const w4 = await startWorker(P4); w4.threads = THREADS_STUB; w4.tcchain = Promise.resolve(); w4.oobEvidence = () => null; await w4.drain(); await waitFor(() => ['dispatched', 'started'].includes(P4.ib.get(id).state) && pointers().length >= 1, 15000);
+  w4.oobEvidence = () => ({ tid: 'a'.repeat(64), mid: 'b'.repeat(64) }); w4._attnAt = null; w4.attentionPass();
+  assert.equal(P4.ib.get(id).state, 'answered_out_of_band', 'resolved while the window was open'); assert.ok(JSON.parse(readFileSync(join(inboxRootFor(P4.project), 'session-answers', `${id}.json`), 'utf-8')).tombstone, 'window closed by our tombstone');
+  const late = cli(['reply', id.slice(0, 20)], { input: 'second answer' }); assert.notEqual(late.status, 0, 'the session reply is refused'); await w4.drain(); await w4.pump(); w4.stop(); assert.equal(replies(P4).length, 0, 'no second answer relayed');
+});
+await t('P1-3b: if the session reply lands first, the worker does NOT relay it once the thread answer exists (settle suppression)', async () => {
+  resetFakes(); const P5 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 30, deliveryTimeoutSec: 10 } } }); const id = queue(P5, 61, 'CHALLENGE:both');
+  const w5 = await startWorker(P5); w5.threads = THREADS_STUB; w5.tcchain = Promise.resolve(); w5.oobEvidence = () => ({ tid: 'a'.repeat(64), mid: 'b'.repeat(64) }); w5._attnAt = Number(process.hrtime.bigint() / 1000000n) + 3600000;   // the sweep is not what resolves it here
+  const s5 = startSession(); await settleAll(w5, P5, 15000); s5.stop(); w5.stop();
+  assert.equal(P5.ib.get(id).state, 'answered_out_of_band'); assert.equal(replies(P5).length, 0, 'exactly zero session replies relayed');
+});
+await t('P1-3c: `a2a-session reply` exits 4 (already answered) when the thread answer is relay-accepted in OUR ledger', async () => {
+  const clk = { t: Date.now() }; const SELFP = mkPeer('SELFA'); const X = mkPeer('X2'); resetFakes();
+  const P6 = mkProject({ selfHexOf: SELFP.hex }); const A = mkAgent('SELFA', clk, { root: inboxRootFor(P6.project), authorized: [X.hex], cfg: { enabled: true } }); assert.equal(A.hex, P6.selfHex);
+  const g = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 't', participants: [A.hex, X.hex], to: [A.hex], text: 'q', ts: clk.t });
+  const r0 = A.inbox.put({ id: hex(9500), type: 'dm', from: X.hex, to: A.hex, content: g.json, wrap_created_at: Math.floor(clk.t / 1000) }, { route: 'live', to: A.hex }); A.inbox.stage(r0.id, 'classified'); A.inbox.stage(r0.id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); A.svc.admit(A.inbox.get(r0.id)); A.inbox.stage(r0.id, 'leased'); A.inbox.stage(r0.id, 'dispatched');
+  const st = new BridgeStore(); const put = st.putDelivery({ msgId: r0.id, pubkey: P6.selfHex, project: P6.project, peer: X.hex.slice(0, 8), kind: 'a2a.message' }); st.updateDelivery(put.rec.key, (d) => { d.state = 'delivered'; d.deliveredAt = new Date().toISOString(); d.sessionId = `sid-${ME}`; d.attempts = 1; return d; });
+  mkdirSync(join(inboxRootFor(P6.project), 'session-prompts'), { recursive: true }); writeFileSync(join(inboxRootFor(P6.project), 'session-prompts', `${r0.id}.txt`), 'prompt');
+  const m = A.svc.createMessage({ tid: g.mid, to: [X.hex], text: 'my thread answer', re: g.mid });
+  let rr = cli(['reply', r0.id.slice(0, 20)], { input: 'x' }); assert.notEqual(rr.status, 4, 'not yet sent: no evidence: ' + rr.stderr);
+  A.store.markRecipient(m.tid, m.mid, X.hex, 'relay_accepted'); A.inbox.outboxUpdate(m.outboxIds[0], (o) => { o.state = 'sent'; o.relayEventId = 'ef'.repeat(32); o.attempts = 1; return o; });
+  rr = cli(['reply', r0.id.slice(0, 20)], { input: 'second answer' }); assert.equal(rr.status, 4, rr.stderr); assert.match(rr.stderr, /already answered/);
 });
 
 w.stop(); bridge.stop(); await sleep(200);
