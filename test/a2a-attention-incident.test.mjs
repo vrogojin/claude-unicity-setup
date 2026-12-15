@@ -126,6 +126,8 @@ const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) 
 
 import { readdirSync } from 'node:fs';
 
+import { mkAgent, mkPeer } from './lib/thread-fixture.mjs';
+import { buildMessage } from '../lib/a2a-thread.mjs';
 const fileHash = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
 const spoolHash = (P) => { const d = join(inboxRootFor(P.project), 'inbox'); return readdirSync(d).sort().map((f) => `${f}:${fileHash(join(d, f))}`).join('|'); };
 const doctor = (project, env = {}) => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', project, '--json'], { encoding: 'utf-8', env: { ...process.env, ...env }, timeout: 60000 }); return { code: r.status, rep: JSON.parse(r.stdout) }; };
@@ -211,8 +213,8 @@ await t('D: `dismiss` clears a parked message (compare-and-set); the content sta
   assert.equal(JSON.parse(cli(['pending', '--json']).stdout).count, 3, 'it left the pending list');
   // CAS: the record was requeued and parked AGAIN (a new attention stamp) after the caller looked at it
   const snap = P.ib.get(ids[1]); P.ib.rewind(ids[1], 'queued', 'operator_requeue'); P.ib.stage(ids[1], 'leased'); P.ib.stage(ids[1], 'dispatched'); P.ib.parkUnanswered(ids[1], {}); P.ib.update(ids[1], (x) => { x.attention.since = new Date(Date.now() + 5000).toISOString(); return x; });
-  assert.equal(P.ib.dismiss(ids[1], { since: snap.attention.since }).state, 'unanswered_timeout', 'the old stamp does not match: not dismissed');
-  P.ib.rewind(ids[1], 'queued', 'operator_requeue'); P.ib.stage(ids[1], 'leased'); P.ib.stage(ids[1], 'dispatched'); P.ib.stage(ids[1], 'started'); assert.equal(P.ib.dismiss(ids[1], { since: snap.attention.since }).state, 'started', 'a live record is untouched');
+  assert.equal(P.ib.dismiss(ids[1], { gen: snap.attention.gen }).state, 'unanswered_timeout', 'the old stamp does not match: not dismissed');
+  P.ib.rewind(ids[1], 'queued', 'operator_requeue'); P.ib.stage(ids[1], 'leased'); P.ib.stage(ids[1], 'dispatched'); P.ib.stage(ids[1], 'started'); assert.equal(P.ib.dismiss(ids[1], { gen: snap.attention.gen }).state, 'started', 'a live record is untouched');
   P.ib.stage(ids[1], 'skipped', { reason: 'x' }, { force: true });
 });
 await t('D: a normal `read` racing a parking does not stamp sessionReadAt on the parked record (CAS on state); the cause is derived inside the lock', () => {
@@ -220,7 +222,7 @@ await t('D: a normal `read` racing a parking does not stamp sessionReadAt on the
   P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
   P.ib.update(id, (r) => { r.sessionReadAt = new Date().toISOString(); return r; });   // a read landed after the worker's snapshot
   assert.equal(P.ib.parkUnanswered(id, {}).attention.cause, 'window_expired_read');
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /if \(!READABLE\.includes\(r\.state\)\) return r;/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /if \(!STAMPABLE\.includes\(r\.state\) \|\| ended0\) return r;/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('D: terminal protection: a delayed `classified`/`queued` stamp cannot move a parked or dismissed record (content stays retention-exempt / not re-opened)', async () => {
   const id = hex(9302); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: 'KEEPME', wrap_created_at: 1 }, { route: 'live' });
@@ -280,9 +282,68 @@ await t('D: a transient parking write failure keeps the fence and retries (never
   const w7 = await startWorker(P7); w7.ib.parkUnanswered = () => { throw new Error('EIO simulated'); }; w7.resumeRetryBaseMs = 5; const run7 = w7.drain(); await waitFor(() => pointers().length >= 1 && ['dispatched', 'started'].includes(P7.ib.get(id7).state), 15000);
   await waitFor(() => existsSync(join(inboxRootFor(P7.project), 'session-answers', `${id7}.json`)), 15000); await sleep(400); w7.stop(); await sleep(200);
   assert.ok(['dispatched', 'started'].includes(P7.ib.get(id7).state), 'the failed parking left it open (with the durable tombstone)');
+  const rd = cli(['read', id7.slice(0, 20)]); assert.equal(P7.ib.get(id7).sessionReadAt, undefined, 'P2d: a started record whose tombstone already won gets no read stamp'); assert.ok(rd.status === 0 || rd.status === 3);
   const w8 = await startWorker(P7); await w8.drain(); await sleep(300); w8.stop(); assert.equal(P7.ib.get(id7).state, 'unanswered_timeout', 'recovery parks it: NOT ambiguous');
 });
 
+
+
+// ---- Astra round 3 ----
+const claimOf = (ib, id, token) => ib.update(id, (r) => { r.claim = { token }; return r; });
+const openRec = (ib, id, token = 'T1') => { ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' }); ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); ib.stage(id, 'leased'); ib.stage(id, 'dispatched'); ib.stage(id, 'started'); claimOf(ib, id, token); return id; };
+const retryFake = (ib, project) => ({ stopped: false, ib, project, fences: new Map(), log: () => {}, finishFence(id) { this.fences.delete(id); }, armRetry() { this.armed = (this.armed || 0) + 1; }, parkUnanswered: Worker.prototype.parkUnanswered });
+await t('R3 P1-1: a parking retry is bound to the claim captured when the window ended; after a requeue + redispatch (new claim) the old retry parks nothing', () => {
+  const id = openRec(P.ib, hex(9600), 'T-old'); const fk = retryFake(P.ib, P.project); fk.fences.set(id, 'T-old');
+  P.ib.rewind(id, 'queued', 'operator_requeue'); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); claimOf(P.ib, id, 'T-new');   // requeue + redispatch during the backoff
+  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-old', 1), false); assert.equal(P.ib.get(id).state, 'started', 'the NEW cycle is not parked by the old timer');
+  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-new', 0), false); assert.equal(P.ib.get(id).state, 'unanswered_timeout', 'the retry bound to the live claim parks');
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R3 P1-2: parking under a stale claim fence is a FenceError and writes nothing (recovery passes its adopted claim token)', () => {
+  const id = openRec(P.ib, hex(9601), 'T-live'); assert.throws(() => P.ib.parkUnanswered(id, {}, { fence: 'T-stale' }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started');
+  const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.match(src, /this\.parkUnanswered\(rec\.id, kind0, \{ fence: claim\.token \}/);
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R3 P1-3: requeuing the OLDEST of two parked chained thread messages is admitted (not demoted to context_only); a plain admission of it still is; the flag clears at dispatch', () => {
+  const clk = { t: Date.now() }; const X = mkPeer('X3'); const A = mkAgent('A3', clk, { authorized: [X.hex], cfg: { enabled: true } });
+  const g = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 't', participants: [A.hex, X.hex], to: [A.hex], text: 'g', ts: clk.t });
+  const m1 = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: g.mid, parents: [g.mid], to: [A.hex], text: 'q1', ts: clk.t + 10 });
+  const m2 = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: g.mid, parents: [m1.mid], to: [A.hex], text: 'q2', ts: clk.t + 20 });
+  const put = (b, n) => { const r = A.inbox.put({ id: hex(n), type: 'dm', from: X.hex, to: A.hex, content: b.json, wrap_created_at: Math.floor(clk.t / 1000) }, { route: 'live', to: A.hex }); A.inbox.stage(r.id, 'classified'); A.inbox.stage(r.id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); return r.id; };
+  const run = (id) => { A.svc.admit(A.inbox.get(id)); A.inbox.stage(id, 'leased'); A.inbox.stage(id, 'dispatched'); A.inbox.stage(id, 'started'); };
+  const ig = put(g, 9700); run(ig); const i1 = put(m1, 9701); A.svc.admit(A.inbox.get(i1)); A.inbox.stage(i1, 'leased'); A.inbox.stage(i1, 'dispatched'); A.inbox.stage(i1, 'started');
+  const i2 = put(m2, 9702); A.svc.admit(A.inbox.get(i2)); A.inbox.stage(i2, 'leased'); A.inbox.stage(i2, 'dispatched'); A.inbox.stage(i2, 'started');
+  A.inbox.parkUnanswered(i2, {}); A.inbox.parkUnanswered(i1, {});   // both parked (the descendant counts as DELIVERED for other children)
+  A.inbox.rewind(i1, 'queued', 'operator_requeue'); assert.ok(A.inbox.get(i1).requeued, 'the requeue set the bypass flag');
+  assert.equal(A.svc.admit(A.inbox.get(i1)).action, 'deliver', 'the requeued question is admitted');
+  A.inbox.update(i1, (r) => { delete r.requeued; return r; }); assert.equal(A.svc.admit(A.inbox.get(i1)).action, 'context', 'without the flag the parked descendant demotes it (the regression this guards)');
+  A.inbox.update(i1, (r) => { r.requeued = { at: 'x' }; return r; }); A.inbox.stage(i1, 'leased'); A.inbox.stage(i1, 'dispatched'); assert.equal(A.inbox.get(i1).requeued, undefined, 'cleared at dispatch');
+});
+await t('R3 P2a: settle() of an `unanswered` window does not depend on the redundant `started` stamp; exhausted parking retries leave a durable marker the doctor reports', () => {
+  const id = openRec(P.ib, hex(9610), 'T-s'); P.ib.update(id, (r) => { r.state = 'dispatched'; delete r.stages.started; return r; });
+  const ib2 = Object.create(P.ib); ib2.stage = (i, name, ...rest) => { if (name === 'started') throw new Error('lock timeout'); return P.ib.stage(i, name, ...rest); };
+  const fk = { stopped: false, fences: new Map([[id, 'T-s']]), ib: ib2, log: () => {}, parkUnanswered: Worker.prototype.parkUnanswered };
+  return Worker.prototype.settle.call(fk, id, { status: 'unanswered', startedAt: new Date().toISOString(), error: 'x' }).then(() => {
+    assert.equal(P.ib.get(id).state, 'unanswered_timeout', 'parked despite a failing `started` stamp');
+    const id2 = openRec(P.ib, hex(9611), 'T-x'); const failing = Object.create(P.ib); failing.parkUnanswered = () => { throw new Error('EIO'); };
+    const fk2 = { ...retryFake(failing, P.project), armRetry() { throw new Error('must not re-arm after 6 tries'); } }; fk2.fences.set(id2, 'T-x');
+    assert.equal(Worker.prototype.retryPark.call(fk2, id2, 'T-x', 6), false); assert.ok(existsSync(join(inboxRootFor(P.project), 'park-failed', `${id2}.json`)), 'durable marker written');
+    const d = doctor(P.project); assert.ok([...d.rep.degraded, ...d.rep.errors].some((x) => x.code === 'unanswered_park_failed'), 'the doctor reports it');
+    P.ib.stage(id2, 'skipped', { reason: 'x' }, { force: true }); rmSync(join(inboxRootFor(P.project), 'park-failed'), { recursive: true, force: true });
+  });
+});
+await t('R3 P2c: dismissal compares a MONOTONIC generation: a stale dismissal cannot hit a re-parked record even when the wall clock repeats', () => {
+  const id = openRec(P.ib, hex(9620)); P.ib.parkUnanswered(id, {}); const g1 = P.ib.get(id).attention.gen;
+  const same = P.ib.get(id).attention.since; P.ib.rewind(id, 'queued', 'operator_requeue'); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.parkUnanswered(id, {}); P.ib.update(id, (r) => { r.attention.since = same; return r; });   // identical wall-clock stamp
+  assert.ok(P.ib.get(id).attention.gen > g1); assert.equal(P.ib.dismiss(id, { gen: g1 }).state, 'unanswered_timeout', 'stale generation: not dismissed'); assert.equal(P.ib.dismiss(id, { gen: P.ib.get(id).attention.gen }).state, 'dismissed');
+});
+await t('R3 P2e: the generic stage() cannot set unanswered_timeout or dismissed (only parkUnanswered / dismiss)', () => {
+  const id = openRec(P.ib, hex(9630)); assert.throws(() => P.ib.stage(id, 'unanswered_timeout', {}, { force: true }), /settable only through/); assert.throws(() => P.ib.stage(id, 'dismissed', {}, { force: true }), /settable only through/); assert.equal(P.ib.get(id).state, 'started');
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R3 P2d: a normal `read` stamps neither a finished/replied record nor a started record whose tombstone already won', () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /STAMPABLE = \['queued', 'leased', 'dispatched', 'started'\]/); assert.match(src, /if \(!STAMPABLE\.includes\(r\.state\) \|\| ended0\) return r;/);
+});
 
 w.stop(); bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
