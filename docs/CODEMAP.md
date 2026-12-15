@@ -428,7 +428,7 @@ send a correlated A2A message and track what actually happened to it.
 what a registered INTERACTIVE session runs when the bridge points it at a message.
 
 * exports: (none; script)
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-share-backends/gdrive.mjs`
@@ -538,9 +538,9 @@ wires the thread service to a real project: identity, signing key, registry adap
 
 the A2A thread engine (design: docs/a2a-threads-design.md v2, §4-§9).
 
-* exports: `ThreadService`, `atomicWrite`, `default`, `ledgerRecordFor`, `oobEvidenceOf`, `stateOutcome`, `storedMessage`
+* exports: `ThreadService`, `atomicWrite`, `default`, `ledgerRecordFor`, `stateOutcome`, `storedMessage`
 * imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-proactive-store.mjs`, `a2a-session.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-proactive-store.mjs`
 * imported by tests: `a2a-bugfixes.test.mjs`, `a2a-scale.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-service.test.mjs`
 
 ### `lib/a2a-thread-store.mjs`
@@ -549,7 +549,7 @@ durable filesystem persistence for A2A threads (design: docs/a2a-threads-design.
 
 * exports: `ThreadStore`
 * imports: `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-safe-dir.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-store.mjs`, `a2a-session.mjs`, `a2a-thread-runtime.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-store.mjs`, `a2a-thread-runtime.mjs`
 * imported by tests: `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-store.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-thread.mjs`
@@ -558,15 +558,15 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-worker.mjs`
-* imported by tests: `a2a-attention-incident.test.mjs`, `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
+* imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`
 
 wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and returns a correlated reply.
 
 * exports: `Worker`, `checkWakeConfig`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-proactive-worker.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-proactive-worker.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-codex-register.mjs`, `a2a-doctor.mjs`
 * imported by tests: `a2a-attention-incident.test.mjs`, `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-intake-scheduler.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`, `windows-portability.test.mjs`
 

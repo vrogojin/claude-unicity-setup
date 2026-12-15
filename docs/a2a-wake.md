@@ -59,7 +59,7 @@ Each stage is stamped separately with a timestamp; none implies the next.
 | `started` | harness turn observed started (Claude: `system/init`; Codex: `turn/started`) + thread/turn ids |
 | `finished` | harness terminal event with success (`completed` only) |
 | `reply_queued` → `replied` | reply persisted in outbox → relay **confirmed** the gift-wrap by id |
-| side states | `skipped` `denied` `review` `quarantined` `failed` `ambiguous` `needs_approval` `loop_suppressed` `unanswered_timeout` (clean answer-window timeout, parked + visible) `answered_out_of_band` (answered through the thread) |
+| side states | `skipped` `denied` `review` `quarantined` `failed` `ambiguous` `needs_approval` `loop_suppressed` `unanswered_timeout` (clean answer-window timeout, parked + visible) `dismissed` (an operator/session decided no answer is needed) |
 
 | failure | behaviour |
 |---|---|
