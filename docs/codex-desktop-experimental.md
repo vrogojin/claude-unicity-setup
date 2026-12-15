@@ -498,6 +498,25 @@ In the bound Desktop test thread (a turn YOU start, with NO unread pointer waiti
 **Success:** the tool returns `state: queued` or `relay_accepted` with a `send_id`; `bash "$P/.claude/hooks/a2a-proactive.sh" status` reaches `relay_accepted` then `receipt_received`; the orchestrator's session is woken with the message; the orchestrator's answer arrives as a NORMAL pointer in the Desktop thread (read it, answer or `a2a_ack` it through the claimed turn as in step 6). Exactly ONE message was sent; a second `a2a_send` in the same turn with the SAME text returns the same `send_id` (nothing new), with different text it is refused.
 Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send_status`). A stage `publish_failed ... unknown`, a doctor finding `proactive_intent_manual_reconcile`, or a record held as `proactive_outcome_unknown` / `proactive_unreconciled` is NEVER retried by anything automatic: STOP and report; the operator checks the thread (`a2a-thread.sh show|pending`) and the relay, then ends it with `a2a-proactive.sh resolve` (dismiss or adopt). `held` is reported, not worked around. Afterwards: `a2a-proactive.sh revoke --grant <grant id> --yes` (or continue with 6c).
 
+#### 6b-genesis. Odin canary steps: the bound Desktop session creates the thread itself (optional replacement of the "orchestrator starts the thread" part of 6b)
+
+Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`. NO existing thread, no unattended window (6c), no other peer or topic is possible.
+```bash
+# 1. operator CLI on the Desktop identity's project (one grant, <= 2h, topic fixed here, the model can choose neither peer nor topic)
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PEER_HEX" --new-thread --topic odin-canary --label odin --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 2h --yes
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # note the ROUTE; thread = "to be created (not created yet)"
+```
+2. In the bound Desktop test thread (a turn YOU start, no unread pointer): `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"ODIN-1 <marker>"}` and allow once. Only `route` and `text` are accepted on this first call. A second create attempt is refused.
+3. Read afterwards (the worker creates the thread within seconds):
+```bash
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # thread = the new TID, genesis.state = bound
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" status    # materialized -> relay_accepted -> receipt_received, with the tid
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, materialized, a `genesis` line with the full tid
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" show "<tid prefix>"   # exactly two participants, topic odin-canary
+```
+From here the grant is an ordinary single-thread grant on that thread (`reply_to` allowed, same caps). A `materializing` intent or a doctor finding `proactive_intent_manual_reconcile` is NEVER retried: `a2a-proactive.sh resolve --send-id X --adopt <mid>|--dismiss --yes` (docs/a2a-proactive-send.md).
+4. Revoke: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --grant <grant id> --yes`; then remove the `_send` block (step 8). A revoked or expired grant sends nothing and creates no thread, including an intent written before the revoke.
+
 ### 6c. OPTIONAL unattended pilot (only after 6b passed; the coordinator must ask for it; default stays prompt)
 
 An explicit, short, per-tool opt-in: ONLY `a2a_send` on the dedicated `<MCP_NAME>_send` entry is auto-approved through the documented per-tool key `mcp_servers.<id>.tools.a2a_send.approval_mode = "approve"` (accepted by CLI 0.174.0-alpha.17; whether the Desktop RUNTIME honours it is UNVERIFIED: the check below is a STOP gate). Never on the answer entry, never a blanket approval.
