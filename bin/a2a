@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// a2a - front door for the A2A CLI. All logic lives in lib/a2a-cli.mjs (argument mapping only); see `a2a --help`.
+import { runCli } from '../lib/a2a-cli.mjs';
+import { exitFlush } from '../lib/exit-flush.mjs';
+runCli(process.argv.slice(2)).then((c) => exitFlush(c), (e) => { console.error(`a2a: ${e.message}`); return exitFlush(3); });

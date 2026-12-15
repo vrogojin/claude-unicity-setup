@@ -48,6 +48,7 @@
   "lib/a2a-binding.mjs": 54,
   "lib/a2a-bridge-lib.mjs": 1219,
   "lib/a2a-bridge.mjs": 602,
+  "lib/a2a-cli.mjs": 162,
   "lib/a2a-codex-delivery.mjs": 235,
   "lib/a2a-codex-register.mjs": 117,
   "lib/a2a-codex-rpc.mjs": 167,

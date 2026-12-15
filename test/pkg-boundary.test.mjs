@@ -50,6 +50,7 @@ t('file:// URLs: one inside the root resolves to the repo file (host path built 
   for (const url of ['file:///C:/Users/runner/work/repo/lib/a2a-codex-delivery.mjs', 'file:///etc/passwd', 'file://remote-host/share/x.mjs', 'file://%']) { const x = fresh(); append(x, 'lib/a2a-bridge.mjs', `import '${url}';`); refused(x, /a2a-bridge\.mjs: (file URL points outside|unparseable file URL)/); }
 });
 t('.js / .cjs / .mts files, tools/ and bin/ are scanned too', () => {
+  { const r = fresh(); cpSync(join(REPO, 'bin'), join(r, 'bin'), { recursive: true }); assert.equal(run(r).status, 0); append(r, 'bin/a2a', "import { CODEX } from '../lib/a2a-codex-delivery.mjs';"); refused(r, /bin\/a2a: \(core\) imports lib\/a2a-codex-delivery\.mjs/); }   // extensionless node-shebang executable
   for (const f of ['lib/extra.js', 'lib/extra.cjs', 'lib/extra.mts', 'tools/extra.mjs', 'bin/a2a.mjs']) { const r = fresh(); put(r, f, `import { CODEX } from '${f.startsWith('lib/') ? './a2a-codex-delivery.mjs' : '../lib/a2a-codex-delivery.mjs'}';\n`); refused(r, new RegExp(`${f.replace('.', '\\.')}: \\(core\\) imports`)); }
 });
 t('a Claude plugin may not import a Codex file; the seam may import plugins; another core file may not; a plugin may import core', () => {

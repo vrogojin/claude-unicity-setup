@@ -51,7 +51,8 @@ const rules = Object.entries(M.packages).flatMap(([pkg, globs]) => globs.map((g)
 const pkgOf = (rel) => { for (const r of rules) if (r.re.test(rel)) return r.pkg; return M.default; };
 const rel = (f) => relative(ROOT, f).split(sep).join('/');
 const EXT = /\.(mjs|js|cjs|mts)$/;
-const walk = (d) => { const out = []; for (const n of readdirSync(d).sort()) { if (n === 'node_modules' || n.startsWith('.')) continue; const f = join(d, n); const st = statSync(f); if (st.isDirectory()) out.push(...walk(f)); else if (EXT.test(n)) out.push(f); } return out; };
+// scans source files by extension, plus extensionless executables with a node shebang (bin/a2a)
+const walk = (d) => { const out = []; for (const n of readdirSync(d).sort()) { if (n === 'node_modules' || n.startsWith('.')) continue; const f = join(d, n); const st = statSync(f); if (st.isDirectory()) out.push(...walk(f)); else if (EXT.test(n) || (!/\./.test(n) && /^#!.*\bnode\b/.test(readFileSync(f, 'utf-8').slice(0, 120)))) out.push(f); } return out; };
 
 // ---- tokenizer: drops comments, replaces every string/template literal by a placeholder, keeps the values ----
 const REGEX_AFTER = /[(,=:[!&|?{};+\-*%<>~^]$|(^|[^\w$.])(return|typeof|case|void|delete|in|of|new|throw|else|do)$/;
