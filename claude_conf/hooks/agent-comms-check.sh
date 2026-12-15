@@ -18,13 +18,13 @@ CONFIG_FILE="$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
 [ -f "$IDENTITY_FILE" ] || exit 0
 [ -f "$CONFIG_FILE" ] || exit 0
 
-. "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 STATE_FILE="$STATE_DIR/agent-messages.json"
 COOLDOWN_FILE="$STATE_DIR/agent-comms-last-poll"
 # Timestamp of the last SUCCESSFUL poll (messages actually fetched), used as the lookback
 # floor so a gap longer than the cooldown can't silently drop inbound messages.
 LAST_OK_FILE="$STATE_DIR/agent-comms-last-ok"
-HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+HOOK_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 
 mkdir -p "$STATE_DIR"
 
@@ -74,7 +74,7 @@ fi
 
 # NODE_PATH → the clone's node_modules (helper dir → ../node_modules) so the helper loads
 # @unicitylabs/sphere-sdk even when invoked from outside the clone (mirrors sphere-daemon.mjs).
-HELPER_NODE_PATH="$(cd "$(dirname "$HELPER")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
+HELPER_NODE_PATH="$(CDPATH= cd "$(dirname "$HELPER")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
 
 # --- Calculate since timestamp ---
 # Look back to the LAST SUCCESSFUL poll, not a fixed NOW-600. The cooldown (600s) can be

@@ -18,20 +18,20 @@
 # `enable` is the ONE configuration step for an already-paired agent: it keeps the existing identity,
 # registry, grants and relays (no re-pairing) and only adds .claude/agent/a2a-wake.json.
 set -uo pipefail
-AW_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+AW_HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 unset BASH_ENV ENV 2>/dev/null; _acl_a2a_wake=0
 for _acf_a2a_wake in $(compgen -A function); do case "$_acf_a2a_wake" in _tc_*|team_identity_path) unset -f "$_acf_a2a_wake" 2>/dev/null; if declare -F "$_acf_a2a_wake" >/dev/null 2>&1; then _acl_a2a_wake=1; fi;; esac; done
 if [ "$_acl_a2a_wake" = 0 ]; then . "$AW_HOOK_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_wake=1; fi
 for _acf_a2a_wake in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_wake" >/dev/null 2>&1 || _acl_a2a_wake=1; done
 case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_wake=1;; esac
 if [ "$_acl_a2a_wake" != 0 ]; then for _acf_a2a_wake in $(compgen -A function); do case "$_acf_a2a_wake" in _tc_*|team_identity_path) unset -f "$_acf_a2a_wake" 2>/dev/null;; esac; done; echo "ERROR(a2a-wake): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_wake _acf_a2a_wake; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_wake _acf_a2a_wake     # defines _tc_sphere_helper (helper resolver); fails closed
-PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
+PROJECT="${CLAUDE_PROJECT_DIR:-$(CDPATH= cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
 . "$AW_HOOK_DIR/a2a-wake-win.sh" || { echo "ERROR(a2a-wake): a2a-wake-win.sh is missing beside a2a-wake.sh (half-deployed hooks): re-run setup.sh" >&2; exit 3; }   # Git Bash helpers + jq shim PATH
 CFG="$PROJECT/.claude/agent/a2a-wake.json"
 err() { echo "ERROR(a2a-wake): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
 [ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
-LIB="$(cd "$(dirname "$helper")" && pwd)"
+LIB="$(CDPATH= cd "$(dirname "$helper")" && pwd)"
 NODE="$(command -v node)" || { err "node not found"; exit 3; }
 KEY="$(printf '%s' "$PROJECT" | { sha1sum 2>/dev/null || shasum 2>/dev/null; } | cut -c1-12)"
 UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -74,11 +74,11 @@ cmd_uninstall_units() {
   echo "units removed (queue untouched)"
 }
 # codex-desktop guard: a CLAUDE_PROJECT_DIR inherited from another session must never redirect enable/disable to a project these hooks do not belong to.
-_aw_hooks_project() { (cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd -P); }
+_aw_hooks_project() { (CDPATH= cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd -P); }
 _aw_is_desktop_cfg() { jq -e '.harness == "codex-desktop"' "$1/.claude/agent/a2a-wake.json" >/dev/null 2>&1; }
 _aw_project_guard() {   # $1 = action; returns 1 (refuse) when CLAUDE_PROJECT_DIR is set and is not the project of these hooks
   [ -n "${CLAUDE_PROJECT_DIR:-}" ] || return 0
-  local a b; a="$(cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P)"; b="$(_aw_hooks_project)"
+  local a b; a="$(CDPATH= cd "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P)"; b="$(_aw_hooks_project)"
   [ -n "$a" ] && [ "$a" = "$b" ] && return 0
   err "CLAUDE_PROJECT_DIR ($CLAUDE_PROJECT_DIR) is not the project these hooks belong to (${b:-unknown}): refusing '$1' for codex-desktop; re-run as CLAUDE_PROJECT_DIR=\"${b}\" bash ${b}/.claude/hooks/a2a-wake.sh $1 ..."; return 1
 }

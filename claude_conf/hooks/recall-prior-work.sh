@@ -29,7 +29,7 @@ set -uo pipefail
 
 [ "${RECALL_DISABLE:-0}" = "1" ] && exit 0
 
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 
 INPUT=$(cat)
@@ -66,7 +66,7 @@ fi
 printf '%s %s\n' "$KW_HASH" "$(date +%s)" > "$MARKER" 2>/dev/null || true
 
 # --- Resolve search roots ------------------------------------------------------------
-PROJ="${CLAUDE_PROJECT_DIR:-$(cd "$HOOK_DIR/../.." 2>/dev/null && pwd || echo .)}"
+PROJ="${CLAUDE_PROJECT_DIR:-$(CDPATH= cd "$HOOK_DIR/../.." 2>/dev/null && pwd || echo .)}"
 if [ -n "${RECALL_MEMORY_DIR:-}" ]; then
   MEM_DIR="$RECALL_MEMORY_DIR"
 else

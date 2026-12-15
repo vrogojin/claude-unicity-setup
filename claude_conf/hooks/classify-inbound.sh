@@ -36,10 +36,11 @@ set -uo pipefail
 # time itself is the ledger event's own timestamp. An optional `--a2a-exec=<tag>` argument is ignored here: it only rides on this process's command line.
 _CLS_T0=$SECONDS; _CLS_VERDICTS=""
 
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 . "$HOOK_DIR/jq-real.sh" 2>/dev/null || :
 # Source the registry helpers (its CLI is guarded, so sourcing only defines funcs).
+for _acf_pre in $(compgen -A function); do case "$_acf_pre" in _ar_*|registry_*|_pflock*) unset -f "$_acf_pre" 2>/dev/null;; esac; done; unset _acf_pre   # discard INHERITED registry/lock definitions before the real ones load (a failed load must leave them undefined, never attacker-supplied)
 . "$HOOK_DIR/agent-registry.sh" 2>/dev/null || true
 REGISTRY="$HOOK_DIR/agent-registry.sh"
 # Source the team-coordination engine (guarded CLI → sourcing only defines funcs). Provides
@@ -48,7 +49,7 @@ unset BASH_ENV ENV 2>/dev/null; _acl_classify_inbound=0
 for _acf_classify_inbound in $(compgen -A function); do case "$_acf_classify_inbound" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_classify_inbound" 2>/dev/null; if declare -F "$_acf_classify_inbound" >/dev/null 2>&1; then _acl_classify_inbound=1; fi;; esac; done
 if [ "$_acl_classify_inbound" = 0 ]; then . "$HOOK_DIR/remote-coord.sh" 2>/dev/null || _acl_classify_inbound=1; fi
 for _acf_classify_inbound in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper team_is_verb team_emit rc_is_verb rc_envelope rc_emit rc_resolve_target; do declare -F "$_acf_classify_inbound" >/dev/null 2>&1 || _acl_classify_inbound=1; done
-case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*) _acl_classify_inbound=1;; esac
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*|*"declare -fr _ar_"*|*"declare -fr registry_"*|*"declare -fr _pflock"*) _acl_classify_inbound=1;; esac
 if [ "$_acl_classify_inbound" != 0 ]; then for _acf_classify_inbound in $(compgen -A function); do case "$_acf_classify_inbound" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_classify_inbound" 2>/dev/null;; esac; done; echo "ERROR(classify-inbound): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_classify_inbound _acf_classify_inbound; return 3 2>/dev/null || exit 3; fi; unset _acl_classify_inbound _acf_classify_inbound
 # Source the remote-agent coordination engine (guarded CLI → sourcing only defines funcs).
 # Provides rc_is_verb / rc_verb_cap / rc_enqueue_event for routing peer A2A verbs
@@ -487,7 +488,10 @@ while IFS= read -r MSG <&3; do
     if [ "$SIF_Q" = "1" ]; then
       quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
     else
-      bash "$HOOK_DIR/ticket.sh" "ingest-${ENV_KIND#ticket.}" "$MSG" >/dev/null 2>&1 || true
+      # ticket-level refusals (rc 1/2: bad/expired/rate-limited ticket) are final and swallowed; an ENGINE failure (3 = half-deployed load, 75 = transient
+      # lock timeout) must NOT consume the redeem: the message stays unstamped and the daemon retries it from the spool.
+      bash "$HOOK_DIR/ticket.sh" "ingest-${ENV_KIND#ticket.}" "$MSG" >/dev/null 2>&1; TKRC=$?
+      if [ "$TKRC" = 75 ]; then CLS_FAIL_T=1; elif [ "$TKRC" = 3 ]; then CLS_FAIL=1; fi
     fi
     AUTHZJSON="$(jq -nc --arg kind "$ENV_KIND" --argjson q "$SIF_Q" '{role:"agent", ticketVerb:$kind, sifQuarantined:($q==1), classified:true}')"
   else

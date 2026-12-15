@@ -79,7 +79,7 @@ if echo "$FIRST_LINE" | grep -qE '^cd[[:space:]]'; then
   # construct. `cd --` below cannot re-parse its argument as shell syntax regardless,
   # but this also stops a malformed extraction from resolving somewhere unintended.
   if [[ "$CD_ARG" =~ ^[A-Za-z0-9_./-]+$ ]]; then
-    RESOLVED="$(cd "$BASE_DIR" 2>/dev/null && cd -- "$CD_ARG" 2>/dev/null && pwd)"
+    RESOLVED="$(CDPATH= cd "$BASE_DIR" 2>/dev/null && CDPATH= cd -- "$CD_ARG" 2>/dev/null && pwd)"
     [ -n "$RESOLVED" ] && TARGET_DIR="$RESOLVED"
   fi
 fi

@@ -136,7 +136,7 @@ a2a_verify() {
     # surface the real self-test error, so a filesystem/temp-dir or runtime failure is not
     # misdiagnosed as "not resolvable" (which sends people to `npm install` for hours).
     local _cloneroot _sterr
-    _cloneroot="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)"
+    _cloneroot="$(CDPATH= cd "$(dirname "$helper")/.." 2>/dev/null && pwd)"
     _sterr="$(bash "$A2A_TICKET" self-test 2>&1 | tail -3)"
     if NODE_PATH="$_cloneroot/node_modules:${NODE_PATH:-}" node -e "require.resolve('@unicitylabs/sphere-sdk')" >/dev/null 2>&1; then
       echo "  [FAIL] crypto/sdk    self-test failed, but @unicitylabs/sphere-sdk RESOLVES — the SDK is NOT the cause."

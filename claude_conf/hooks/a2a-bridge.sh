@@ -22,14 +22,14 @@ AB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && p
 # round 30: `prune-gone` is dispatched BEFORE sourcing a2a-common.sh (previously team-coord.sh -> state-dir.sh which ran `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
 # The helper is resolved here without sourcing anything: $TEAM_SPHERE_HELPER, then transport.helper_path of the agent config, then in-place candidates.
 if [ "${1:-}" = "prune-gone" ]; then
-  _pg_proj="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"; _pg_h=""
+  _pg_proj="${CLAUDE_PROJECT_DIR:-$(CDPATH= cd "$AB_DIR/../.." 2>/dev/null && pwd)}"; _pg_h=""
   if [ -n "${TEAM_SPHERE_HELPER:-}" ] && [ -f "$TEAM_SPHERE_HELPER" ]; then _pg_h="$TEAM_SPHERE_HELPER"; fi
   if [ -z "$_pg_h" ] && [ -f "$_pg_proj/.claude/agent/config.json" ] && command -v jq >/dev/null 2>&1; then
     _pg_hp="$(jq -r '.transport.helper_path // ""' "$_pg_proj/.claude/agent/config.json" 2>/dev/null || echo "")"; [ -n "$_pg_hp" ] && [ -f "$_pg_hp" ] && _pg_h="$_pg_hp"
   fi
   if [ -z "$_pg_h" ]; then for _pg_c in "$_pg_proj/../lib/sphere-helper.mjs" "$_pg_proj/lib/sphere-helper.mjs" "$AB_DIR/../../lib/sphere-helper.mjs" "$AB_DIR/../../../lib/sphere-helper.mjs"; do [ -f "$_pg_c" ] && { _pg_h="$_pg_c"; break; }; done; fi
   [ -n "$_pg_h" ] || { echo "ERROR(a2a-bridge): cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)" >&2; exit 3; }
-  _pg_lib="$(cd "$(dirname "$_pg_h")" && pwd)"; _pg_node="$(command -v node)" || { echo "ERROR(a2a-bridge): node not found" >&2; exit 3; }
+  _pg_lib="$(CDPATH= cd "$(dirname "$_pg_h")" && pwd)"; _pg_node="$(command -v node)" || { echo "ERROR(a2a-bridge): node not found" >&2; exit 3; }
   shift
   A2A_BRIDGE_INVOKED_AS="$AB_DIR/$(basename -- "${BASH_SOURCE[0]:-$0}")" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
@@ -39,11 +39,11 @@ if [ "$_acl_a2a_bridge" = 0 ]; then . "$AB_DIR/a2a-common.sh" 2>/dev/null || _ac
 for _acf_a2a_bridge in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_bridge" >/dev/null 2>&1 || _acl_a2a_bridge=1; done
 case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_bridge=1;; esac
 if [ "$_acl_a2a_bridge" != 0 ]; then for _acf_a2a_bridge in $(compgen -A function); do case "$_acf_a2a_bridge" in _tc_*|team_identity_path) unset -f "$_acf_a2a_bridge" 2>/dev/null;; esac; done; echo "ERROR(a2a-bridge): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_bridge _acf_a2a_bridge; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_bridge _acf_a2a_bridge
-PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
+PROJECT="${CLAUDE_PROJECT_DIR:-$(CDPATH= cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-bridge): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
 [ -n "$helper" ] || { err "cannot resolve sphere-helper.mjs (set TEAM_SPHERE_HELPER or re-run setup.sh)"; exit 3; }
-LIB="$(cd "$(dirname "$helper")" && pwd)"
+LIB="$(CDPATH= cd "$(dirname "$helper")" && pwd)"
 NODE="$(command -v node)" || { err "node not found"; exit 3; }
 export TEAM_SPHERE_HELPER="$helper" NODE_PATH="$LIB/../node_modules:${NODE_PATH:-}"
 UDIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; UNIT="$UDIR/unicity-a2a-bridge.service"
