@@ -19,7 +19,7 @@
 #         Exit 0 ok / 1 usage error or no bridge state / 2 a delete failed.
 set -uo pipefail
 AB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"   # absolute (pwd), so A2A_BRIDGE_INVOKED_AS below is a runnable path even for `bash a2a-bridge.sh` without a slash
-# round 30: `prune-gone` is dispatched BEFORE sourcing team-coord.sh -> state-dir.sh (which runs `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
+# round 30: `prune-gone` is dispatched BEFORE sourcing a2a-common.sh (previously team-coord.sh -> state-dir.sh which ran `mkdir -p /tmp/claude/<hash>`), so its dry run creates nothing.
 # The helper is resolved here without sourcing anything: $TEAM_SPHERE_HELPER, then transport.helper_path of the agent config, then in-place candidates.
 if [ "${1:-}" = "prune-gone" ]; then
   _pg_proj="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"; _pg_h=""
@@ -33,7 +33,12 @@ if [ "${1:-}" = "prune-gone" ]; then
   shift
   A2A_BRIDGE_INVOKED_AS="$AB_DIR/$(basename -- "${BASH_SOURCE[0]:-$0}")" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
-. "$AB_DIR/team-coord.sh" 2>/dev/null || true
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a_bridge=0
+for _acf_a2a_bridge in $(compgen -A function); do case "$_acf_a2a_bridge" in _tc_*|team_identity_path) unset -f "$_acf_a2a_bridge" 2>/dev/null; if declare -F "$_acf_a2a_bridge" >/dev/null 2>&1; then _acl_a2a_bridge=1; fi;; esac; done
+if [ "$_acl_a2a_bridge" = 0 ]; then . "$AB_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_bridge=1; fi
+for _acf_a2a_bridge in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_bridge" >/dev/null 2>&1 || _acl_a2a_bridge=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_bridge=1;; esac
+if [ "$_acl_a2a_bridge" != 0 ]; then for _acf_a2a_bridge in $(compgen -A function); do case "$_acf_a2a_bridge" in _tc_*|team_identity_path) unset -f "$_acf_a2a_bridge" 2>/dev/null;; esac; done; echo "ERROR(a2a-bridge): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_bridge _acf_a2a_bridge; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_bridge _acf_a2a_bridge
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-bridge): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
