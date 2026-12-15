@@ -270,10 +270,10 @@ await t('pid reuse by a different session is detected (sessionId mismatch) → n
   const id = queue(P, 11, 'x'); const w = await startWorker(P); await w.drain(); await sleep(150);
   assert.equal(pointers().length, 0); assert.equal(P.ib.get(id).state, 'queued'); w.stop(); putSession(ME, 'fake-session');
 });
-await t('session never answers: the message becomes AMBIGUOUS (visible), never re-sent', async () => {
+await t('session never answers: the message becomes UNANSWERED_TIMEOUT (parked, visible), never re-sent', async () => {
   resetFakes(); const P = mkProject({ wake: { timeoutSec: 1, bridge: { answerTimeoutSec: 1, deliveryTimeoutSec: 10 } } }); const id = queue(P, 12, 'x'); const s = startSession({ readOnly: true });
   const w = await startWorker(P); await settleAll(w, P, 8000); s.stop(); w.stop();
-  assert.equal(P.ib.get(id).state, 'ambiguous'); assert.equal(pointers().length, 1); assert.equal(P.sent().filter((x) => JSON.parse(x.body).kind === 'a2a.reply').length, 0);
+  assert.equal(P.ib.get(id).state, 'unanswered_timeout'); assert.equal(P.ib.get(id).attention.cause, 'window_expired_read'); assert.equal(pointers().length, 1); assert.equal(P.sent().filter((x) => JSON.parse(x.body).kind === 'a2a.reply').length, 0);
   const late = cli(['reply', id.slice(0, 20)], { input: 'too late' }); assert.equal(late.status, 3, 'a late answer must fail loudly'); assert.match(late.stderr, /closed|ended/);
   assert.ok(JSON.parse(readFileSync(join(inboxRootFor(P.project), 'session-answers', `${id}.json`), 'utf-8')).tombstone, 'window closed with an atomic tombstone');
 });

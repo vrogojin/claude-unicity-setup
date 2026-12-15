@@ -59,7 +59,7 @@ Each stage is stamped separately with a timestamp; none implies the next.
 | `started` | harness turn observed started (Claude: `system/init`; Codex: `turn/started`) + thread/turn ids |
 | `finished` | harness terminal event with success (`completed` only) |
 | `reply_queued` → `replied` | reply persisted in outbox → relay **confirmed** the gift-wrap by id |
-| side states | `skipped` `denied` `review` `quarantined` `failed` `ambiguous` `needs_approval` `loop_suppressed` |
+| side states | `skipped` `denied` `review` `quarantined` `failed` `ambiguous` `needs_approval` `loop_suppressed` `unanswered_timeout` (clean answer-window timeout, parked + visible) `answered_out_of_band` (answered through the thread) |
 
 | failure | behaviour |
 |---|---|
@@ -185,7 +185,7 @@ ChatGPT Dot waking from A2A is a separate platform integration and is out of sco
 
 ## Operations
 
-* `a2a-wake.sh status [--json]` / `node lib/a2a-doctor.mjs --project .` — read-only; exit 0 ok · 4 degraded · 3 down. Shows relay/subscription
+* `a2a-wake.sh status [--json]` / `node lib/a2a-doctor.mjs --project .` — read-only; exit 0 ok · 4 degraded · 5 error (unanswered peer messages older than `A2A_ATTENTION_ERROR_AFTER_SEC`, default 3600; precedence 3 > 5 > 4) · 3 down. Shows relay/subscription
   health, last confirmed event, queue depth/oldest age, adapter readiness, worker liveness, last confirmed stage per message id, and a
   fix for every degraded reason.
 * Operator actions: `node lib/a2a-worker.mjs requeue <id> --project .` (re-arm `ambiguous`/`failed`), `node lib/a2a-inbox.mjs get <id>`.

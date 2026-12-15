@@ -433,7 +433,7 @@ await t('R4-7: a stale previous-owner answer never stops the window-close tombst
   writeFileSync(af, JSON.stringify({ text: 'late-from-A', owner: 'native-A', epoch: 1 }));
   const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
   const r = await ad.awaitAnswer({ msgId: MSG(1), timeoutMs: 150 });
-  assert.equal(r.status, 'timeout', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
+  assert.equal(r.status, 'unanswered', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
   assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 }), () => true), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
   assert.ok(readdirSync(join(inboxRoot, 'session-answers', '.quarantine')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator (in the quarantine debris directory)');
 });

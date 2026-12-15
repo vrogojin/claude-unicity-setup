@@ -82,6 +82,7 @@ test/a2a-round32.test.mjs @no-win=posix-file-modes
 test/a2a-round33.test.mjs @no-win=posix-file-modes
 test/exit-flush.test.mjs
 test/a2a-doctor-headless-note.test.mjs
+test/a2a-attention-incident.test.mjs @no-win=posix-shebang-fakes
 test/a2a-thread-crypto.test.mjs
 test/a2a-thread-core.test.mjs
 test/a2a-thread-store.test.mjs @no-win=posix-signals
