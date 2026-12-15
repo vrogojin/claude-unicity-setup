@@ -1,0 +1,203 @@
+// a2a-proactive-genesis.test.mjs — the ONE-SHOT create-thread grant of the proactive send (`allow --new-thread`; docs/a2a-proactive-send.md "One-shot new-thread grant"): the operator CLI records a grant with
+// no thread yet, the key-free MCP tool writes ONE intent, the WORKER creates the genesis message exactly once (create-once claim before createMessage) and binds the grant to the resulting tid in its own
+// record. Hermetic: temp project, real hooks / thread store / CLI / MCP handlers / worker consumer, injected guard and recipient check, no network.   node test/a2a-proactive-genesis.test.mjs
+import { writeFileSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync, spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { tmpRoot, cleanup } from './lib/proactive-fixture.mjs';
+const TMP = tmpRoot(); process.env.XDG_STATE_HOME = join(TMP, 'xdg'); process.env.A2A_PROACTIVE_WAIT_MS = '0'; process.on('exit', () => cleanup(TMP));
+const { proactiveWorld, meta, PEER, OTHER, SELF, DESKTOP_THREAD, REPO } = await import('./lib/proactive-fixture.mjs');
+const { runCli } = await import('../lib/a2a-proactive-cli.mjs');
+const { callSend, callStatus } = await import('../lib/a2a-mcp-send.mjs');
+const { policyFileOf, readPolicyFile, grantProblems, policyProblems, GRANT_KEYS, MAX_GENESIS_EXPIRY_MS } = await import('../lib/a2a-proactive.mjs');
+const { listIntents, readIntent, readAudit, intentFileOf, submitIntent, proactiveHealth } = await import('../lib/a2a-proactive-store.mjs');
+const { readGenesis, genesisFileOf, effectiveGrant, claimGenesis } = await import('../lib/a2a-proactive-genesis.mjs');
+if (process.argv[2] === '--child') {   // one racing claimant of the multi-process test
+  const [, , , project, grantId, peer, n] = process.argv; const r = claimGenesis(project, { grantId, peer, genesis: { topic: 'canary' } }, String(n).repeat(32), new Date().toISOString()); console.log(r.created ? 'won' : 'lost'); process.exit(0);
+}
+const { ProactiveSendConsumer, publishCheck } = await import('../lib/a2a-proactive-worker.mjs');
+const { createOnceFile } = await import('../lib/a2a-bridge-lib.mjs');
+const { outboxIdFor } = await import('../lib/a2a-thread.mjs');
+const { sendOutboxIds } = await import('../lib/a2a-thread-runtime.mjs');
+const { unattendedEntryFindings } = await import('../lib/a2a-desktop-harness.mjs');
+
+let failed = 0; let seq = 0;
+async function t(name, fn) { try { await fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n    ${String(e.stack || e).split('\n').slice(0, 7).join('\n    ')}`); } }
+const GENERIC = 'a2a_send is not available for this session';
+const ALLOW = { check: () => ({ ok: true, reason: null }) };
+const relayOk = async () => ({ ok: true, eventId: 'e'.repeat(64), relay: 'ws://x', evidence: 'ok', attempts: [] });
+// a world whose identity has NO thread yet, with the grant exactly as the operator verb writes it
+async function world({ allow = ['--topic', 'canary', '--expires', '1h', '--min-interval-sec', '0', '--max-unanswered', '2'], authorize = [PEER], noAllow = false } = {}) {
+  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false, authorize }); Object.assign(process.env, w.env);
+  w.rt = await w.openRt(); w.cli = (...a) => runCli([...a, '--project', w.project]);
+  if (!noAllow) { const r = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', ...allow); assert.equal(r.code, 0, r.err); w.out = r.out.join('\n'); }
+  w.grant = () => readPolicyFile(w.project).policy.grants[0];
+  w.send = (args, turn = `turn-${++seq}`, o = {}) => callSend({ project: w.project, args, meta: meta(turn), stateDir: w.stateDir, waitMs: 0, ...o });
+  w.consumer = (o = {}) => new ProactiveSendConsumer({ project: w.project, hooksDir: join(w.project, '.claude/hooks'), rt: w.rt, guard: async () => ({ allow: true }), canSendTo: ALLOW, ...o });
+  w.threads = () => w.rt.store.listThreads();
+  w.spy = () => { const c = { n: 0 }; const orig = w.rt.svc.createMessage.bind(w.rt.svc); w.rt.svc.createMessage = (...a) => { c.n++; return orig(...a); }; return c; };
+  return w;
+}
+const idOf = (r) => JSON.parse(r.text).send_id;
+
+await t('a bound Desktop call creates EXACTLY ONE genesis thread: two participants (this identity and the peer), the grant\'s topic, the text, provenance in the outbox; tid bound, audited, delivered by the pump', async () => {
+  const w = await world(); const g = w.grant(); assert.equal(g.tid, null); assert.deepEqual(g.genesis, { topic: 'canary' }); assert.match(w.out, /TO BE CREATED/);
+  const r = await w.send({ text: 'hello from the canary' }); assert.equal(r.ok, true, r.error); const id = idOf(r); assert.equal(JSON.parse(r.text).tid, null);
+  assert.equal(w.threads().length, 0, 'the MCP call only wrote an intent'); const i0 = readIntent(w.project, id); assert.equal(i0.state, 'intent'); assert.equal(i0.tid, ''); assert.deepEqual(i0.genesis, { topic: 'canary' }); assert.equal(i0.peer, PEER);
+  assert.equal(await w.consumer().tick(), 1);
+  assert.deepEqual(w.threads().length, 1); const tid = w.threads()[0]; const meta0 = w.rt.store.getThread(tid); assert.deepEqual([...meta0.participants].sort(), [SELF, PEER].sort()); assert.equal(meta0.topic, 'canary'); assert.equal(meta0.author, SELF);
+  const [m] = w.rt.store.listMessages(tid).map((x) => x.msg); assert.equal(m.text, 'hello from the canary'); assert.equal(m.tid, tid); assert.equal(m.mid, tid); assert.deepEqual(m.to, [PEER]);
+  const i = readIntent(w.project, id); assert.equal(i.state, 'materialized'); assert.equal(i.tid, tid); assert.equal(i.mid, tid);
+  const rec = readGenesis(w.project, g.grantId); assert.equal(rec.kind, 'ok'); assert.equal(rec.rec.state, 'bound'); assert.equal(rec.rec.tid, tid); assert.equal(rec.rec.sendId, id);
+  const ob = w.rt.inbox.outboxGet(outboxIdFor(i.mid, PEER)); assert.deepEqual(ob.provenance, { proactive: { sendId: id, grantId: g.grantId } }); assert.equal(publishCheck(w.project, ob).ok, true);
+  const ev = readAudit(w.project).find((e) => e.ev === 'genesis'); assert.equal(ev.tid, tid); assert.equal(ev.grantId, g.grantId); assert.equal(ev.topic, 'canary');
+  const r2 = await sendOutboxIds({ rt: w.rt, ids: i.outboxIds, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], send: relayOk, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} });
+  assert.equal(r2[0].relayAccepted, true);
+  assert.equal(JSON.parse((await callStatus({ project: w.project, args: { send_id: id }, meta: meta('turn-s') })).text).state, 'relay_accepted');
+});
+
+await t('duplicate intent, retry, a second turn, worker restart and CONCURRENT workers can never produce a second thread', async () => {
+  const w = await world(); const spy = w.spy();
+  const a = await w.send({ text: 'once' }, 'tA'); const again = await w.send({ text: 'once' }, 'tA'); assert.equal(idOf(a), idOf(again), 'the retry of the same call is the same intent'); assert.equal(listIntents(w.project).length, 1);
+  const b = await w.send({ text: 'twice' }, 'tB'); assert.equal(b.ok, false); assert.match(b.error, /one-shot/); assert.equal(listIntents(w.project).length, 1, 'a second create-thread call before the first is done is refused');
+  // a second intent smuggled past the front end (a forged duplicate): the worker\'s create-once claim lets exactly one through, even from two workers at once
+  const i = listIntents(w.project)[0]; const sid = 'f'.repeat(32); assert.equal(createOnceFile(intentFileOf(w.project, sid), JSON.stringify({ ...i, sendId: sid, turnId: 'forged', textSha: i.textSha, at: new Date(Date.now() + 1).toISOString() })), true);
+  const [c1, c2] = [w.consumer(), w.consumer()]; await Promise.all([c1.tick(), c2.tick()]);
+  assert.equal(w.threads().length, 1); assert.equal(spy.n, 1, 'createMessage ran once'); const st = listIntents(w.project).map((x) => `${x.sendId === sid ? 'forged' : 'real'}:${x.state}`).sort();
+  assert.equal(st.filter((x) => x.endsWith(':materialized')).length, 1); assert.ok(listIntents(w.project).some((x) => x.state === 'refused' && /genesis_taken|policy_changed/.test(x.reason)), `the other intent is refused: ${st}`);
+  assert.equal(await w.consumer().tick(), 0, 'a restarted worker creates nothing'); assert.equal(w.threads().length, 1); assert.equal(spy.n, 1);
+  const n = readdirSync(join(w.project, '.claude/agent/a2a/proactive')).filter((f) => f.startsWith('genesis-')); assert.deepEqual(n, [`genesis-${w.grant().grantId}.json`]);
+});
+
+await t('operator edge cases: --dismiss of an intent whose record is already BOUND is refused (adopt it); a permanent create error spends the grant as dismissed; a held first message does not block the next one under maxUnanswered 1', async () => {
+  let w = await world(); const id = idOf(await w.send({ text: 'bind then die' }, 'tb')); const orig = w.rt.svc.createMessage.bind(w.rt.svc); const { settleGenesis } = await import('../lib/a2a-proactive-genesis.mjs');
+  w.rt.svc.createMessage = (...a) => { const m = orig(...a); settleGenesis(w.project, w.grant().grantId, id, { state: 'bound', tid: m.tid, mid: m.mid, boundAt: new Date().toISOString() }); throw Object.assign(new Error('died after the bind'), { crash: true }); };
+  await w.consumer().tick(); assert.equal(readIntent(w.project, id).state, 'materializing'); assert.equal(readGenesis(w.project, w.grant().grantId).rec.state, 'bound');
+  const d = w.cli('resolve', '--send-id', id, '--dismiss', '--yes'); assert.equal(d.code, 2); assert.match(d.err, /already BOUND/); assert.equal(readIntent(w.project, id).state, 'materializing');
+  const a = w.cli('resolve', '--send-id', id, '--adopt', w.threads()[0], '--yes'); assert.equal(a.code, 0, a.err); assert.equal(readIntent(w.project, id).state, 'materialized');
+  w = await world(); const id2 = idOf(await w.send({ text: 'permanent' }, 'tp')); w.rt.svc.createMessage = () => { throw Object.assign(new Error('bad'), { code: 'bad_participants' }); };
+  await w.consumer().tick(); assert.match(readIntent(w.project, id2).reason, /^create_failed/); assert.equal(readGenesis(w.project, w.grant().grantId).rec.state, 'dismissed'); assert.equal((await w.send({ text: 'again' }, 'tq')).ok, false); assert.equal(w.threads().length, 0);
+  w = await world({ allow: ['--topic', 'canary', '--expires', '1h', '--min-interval-sec', '0'] }); assert.equal(w.grant().limits.maxUnanswered, 1);
+  await w.send({ text: 'quarantined' }, 'th1'); await w.consumer({ guard: async () => ({ allow: false, reason: 'content_guard_quarantine' }) }).tick(); const again = await w.send({ text: 'clean' }, 'th2'); assert.equal(again.ok, true, again.error);
+});
+
+await t('the claim is exactly-once ACROSS PROCESSES: eight racing claimants, one winner, one record', async () => {
+  const w = await world(); const gid = w.grant().grantId; mkdirSync(join(w.project, '.claude/agent/a2a/proactive'), { recursive: true });
+  const run = (n) => new Promise((res) => { const c = spawn(process.execPath, [join(REPO, 'test/a2a-proactive-genesis.test.mjs'), '--child', w.project, gid, PEER, String(n)], { env: { ...process.env, ...w.env }, stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });
+  const res = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(run)); assert.equal(res.filter((x) => x === 'won').length, 1, res.join()); assert.equal(res.filter((x) => x === 'lost').length, 7);
+  assert.equal(readGenesis(w.project, gid).kind, 'ok'); assert.equal(readGenesis(w.project, gid).rec.state, 'claimed');
+});
+
+await t('crash / error DURING materialization: the intent is held for the operator, the claim stays, no second createMessage ever, a new call is refused; --adopt binds the existing thread, --dismiss spends the grant', async () => {
+  let w = await world(); let spy = w.spy(); const id = idOf(await w.send({ text: 'crash me' }, 'tc'));
+  const orig = w.rt.svc.createMessage; w.rt.svc.createMessage = (...a) => { orig(...a); throw Object.assign(new Error('process died after the message was persisted'), { crash: true }); };   // the message exists, the worker did not see the end
+  await w.consumer().tick(); let i = readIntent(w.project, id); assert.equal(i.state, 'materializing'); assert.match(i.heldReason, /manual_reconcile/); assert.equal(readGenesis(w.project, w.grant().grantId).rec.state, 'claimed'); assert.equal(spy.n, 1);
+  assert.equal(await w.consumer().tick(), 0); assert.equal(await w.consumer({ now: () => Date.now() + 99999 }).tick(), 0); assert.equal(spy.n, 1, 'never retried');
+  const again = await w.send({ text: 'second try' }, 'td'); assert.equal(again.ok, false); assert.equal(listIntents(w.project).length, 1); assert.equal(w.threads().length, 1, 'the (healed) message is the only thread');
+  assert.equal((await w.send({ text: 'crash me' }, 'tc')).ok, true, 'the retry of the very call that created it still answers (its stage)');
+  assert.ok(proactiveHealth(w.project).degraded.some((d) => d.code === 'proactive_intent_manual_reconcile'));
+  const tid = w.threads()[0]; const ob = w.rt.inbox.outboxGet(outboxIdFor(tid, PEER)); assert.equal(publishCheck(w.project, ob).reason, 'proactive_unreconciled', 'the pump holds the unreconciled message');
+  let r = w.cli('resolve', '--send-id', id, '--adopt', 'a'.repeat(64), '--yes'); assert.equal(r.code, 2, 'not a message of this thread');
+  r = w.cli('resolve', '--send-id', id, '--adopt', tid, '--yes'); assert.equal(r.code, 0, r.err);
+  i = readIntent(w.project, id); assert.equal(i.state, 'materialized'); assert.equal(i.tid, tid); assert.equal(readGenesis(w.project, w.grant().grantId).rec.tid, tid); assert.equal(effectiveGrant(w.project, w.grant()).mode, 'normal');
+  assert.equal(publishCheck(w.project, w.rt.inbox.outboxGet(outboxIdFor(tid, PEER))).ok, true, 'adopted: the publish check passes behind the live grant');
+  assert.equal(readAudit(w.project).find((e) => e.ev === 'resolve').tid, tid);
+  w = await world(); spy = w.spy(); const id2 = idOf(await w.send({ text: 'crash me too' }, 'te')); w.rt.svc.createMessage = () => { spy.n++; throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); };
+  await w.consumer().tick(); assert.equal(readIntent(w.project, id2).state, 'materializing'); assert.equal(w.threads().length, 0);
+  r = w.cli('resolve', '--send-id', id2, '--dismiss', '--yes'); assert.equal(r.code, 0, r.err); assert.equal(readIntent(w.project, id2).state, 'refused'); assert.equal(readGenesis(w.project, w.grant().grantId).rec.state, 'dismissed');
+  const after = await w.send({ text: 'after dismiss' }, 'tf'); assert.equal(after.ok, false, 'a dismissed one-shot is SPENT: revoke and allow anew'); assert.equal(spy.n, 1); assert.equal(w.threads().length, 0);
+});
+
+await t('revoked / expired / wrong session / wrong route / peer without chat / binding held / intent older than the revoke: NO send and NO thread', async () => {
+  let w = await world(); await w.send({ text: 'x' }); assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 0);
+  let spy = w.spy(); await w.consumer().tick(); assert.equal(readIntent(w.project, listIntents(w.project)[0].sendId).reason, 'policy_changed'); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0); assert.equal(readGenesis(w.project, w.grant().grantId).kind, 'missing');
+  assert.equal((await w.send({ text: 'y' }, 'tr')).code, 3, 'a revoked route is closed');
+  w = await world(); await w.send({ text: 'x' }); const f = JSON.parse(readFileSync(policyFileOf(w.project), 'utf-8')); f.grants[0].expiresAt = new Date(Date.now() - 1000).toISOString(); writeFileSync(policyFileOf(w.project), JSON.stringify(f), { mode: 0o600 });
+  spy = w.spy(); await w.consumer().tick(); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0); assert.equal((await w.send({ text: 'y' }, 'tx')).code, 3);
+  w = await world(); spy = w.spy(); let r = await callSend({ project: w.project, args: { text: 'x' }, meta: meta('t1', 'another-desktop-thread'), stateDir: w.stateDir, waitMs: 0 }); assert.equal(r.error, GENERIC); assert.equal(listIntents(w.project).length, 0);
+  r = await w.send({ text: 'x', route: 'ab'.repeat(8) }, 't2'); assert.equal(r.ok, false); assert.match(r.error, /no such route/); assert.equal(listIntents(w.project).length, 0);
+  w = await world({ authorize: [], noAllow: true }); const t0 = Date.now(); w.writePolicy({ ...w.policy({ tid: null, genesis: { topic: 'canary' } }), expiresAt: new Date(t0 + 3600000).toISOString() });   // the registry does not know the peer
+  assert.equal((await w.send({ text: 'x' })).ok, true); spy = w.spy(); await w.consumer({ canSendTo: null }).tick(); assert.equal(readIntent(w.project, listIntents(w.project)[0].sendId).state, 'held', 'the REAL registry: peer not authorized with chat'); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0);
+  w = await world(); await w.send({ text: 'x' }); spy = w.spy(); await w.consumer({ canSendTo: { check: () => ({ ok: false, reason: 'recipient_not_authorized' }) } }).tick(); assert.equal(readIntent(w.project, listIntents(w.project)[0].sendId).state, 'held'); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0);
+  w = await world(); await w.send({ text: 'x' }); spy = w.spy(); await w.consumer({ gate: () => ({ ok: false, reason: 'binding_revoked' }) }).tick(); assert.equal(readIntent(w.project, listIntents(w.project)[0].sendId).state, 'held'); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0);
+  w = await world(); await w.send({ text: 'x' }); spy = w.spy(); await w.consumer({ guard: async () => ({ allow: false, reason: 'content_guard_quarantine' }) }).tick(); assert.equal(w.threads().length, 0); assert.equal(spy.n, 0);
+  assert.equal((await w.send({ text: 'y' }, 'tg')).ok, true, 'held BEFORE the claim: the one-shot is not spent, the model may send a new first message');
+});
+
+await t('a peer WITHOUT the chat capability is refused at `allow`; the unattended window is refused (CLI), invalid in the file and so closes the route; create-thread never interplays with 6c', async () => {
+  const w = await world({ authorize: [], noAllow: true }); const r = w.cli('allow', '--peer', PEER, '--new-thread', '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /chat/);
+  const w2 = await world(); const u = w2.cli('unattended-on', '--expires', '1h', '--workspace', join(w2.base, 'ws'), '--yes'); assert.equal(u.code, 2); assert.match(u.err, /never has an unattended window/);
+  const f = JSON.parse(readFileSync(policyFileOf(w2.project), 'utf-8')); f.grants[0].unattended = { createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(), limits: { maxChars: 1000, perHour: 3, perDay: 8, maxUnanswered: 1 }, logText: false };
+  assert.ok(grantProblems(f.grants[0]).some((p) => /unattended/.test(p))); writeFileSync(policyFileOf(w2.project), JSON.stringify(f), { mode: 0o600 });
+  assert.equal(readPolicyFile(w2.project).kind, 'corrupt'); assert.equal((await w2.send({ text: 'x' })).error, GENERIC); assert.equal(listIntents(w2.project).length, 0);
+});
+
+await t('caller-supplied peer / topic / tid / thread / reply_to are REFUSED on the create-thread call and nothing is written; the topic comes from the grant', async () => {
+  const w = await world();
+  for (const extra of [{ peer: OTHER }, { topic: 'my own' }, { tid: 'ab'.repeat(32) }, { thread: 'x' }, { to: OTHER }, { reply_to: 'ab'.repeat(8) }]) { const r = await w.send({ text: 'x', ...extra }, `tz${++seq}`); assert.equal(r.ok, false, JSON.stringify(extra)); assert.equal(r.code, 2); }
+  assert.equal(listIntents(w.project).length, 0); assert.ok(readAudit(w.project).filter((e) => e.reason === 'genesis_args').length >= 6, 'refusals are audited');
+  assert.equal((await w.send({ text: 'ok', route: w.grant().route }, 'tok')).ok, true); await w.consumer().tick(); assert.equal(w.rt.store.getThread(w.threads()[0]).topic, 'canary');
+});
+
+await t('after genesis the grant is an ordinary single-thread grant: reply_to works, limits hold, status and show carry the TID, the second call is NOT a create', async () => {
+  const w = await world({ allow: ['--topic', 'canary', '--expires', '1h', '--per-hour', '2', '--min-interval-sec', '0', '--max-unanswered', '2'] }); const spy = w.spy();
+  await w.send({ text: 'first' }, 't1'); await w.consumer().tick(); const tid = w.threads()[0];
+  const shown = w.cli('show', '--json'); const v = JSON.parse(shown.out[0]).grants[0]; assert.match(v.thread, new RegExp(`^${tid}`)); assert.equal(v.genesis.state, 'bound'); assert.equal(v.genesis.tid, tid);
+  assert.match(w.cli('show').out.join('\n'), new RegExp(tid)); assert.match(w.cli('status').out.join('\n'), new RegExp(`tid ${tid}`)); assert.equal(JSON.parse(w.cli('status', '--json').out[0]).intents[0].tid, tid);
+  const second = await w.send({ text: 'second', reply_to: tid.slice(0, 12) }, 't2'); assert.equal(second.ok, true, second.error); assert.equal(JSON.parse(second.text).tid, tid.slice(0, 8));
+  const bad = await w.send({ text: 'third', reply_to: 'ab'.repeat(8) }, 't3'); assert.equal(bad.ok, false); assert.match(bad.error, /reply_to/);
+  await w.consumer().tick(); const i2 = listIntents(w.project).find((i) => !i.genesis && i.state === 'materialized'); assert.ok(i2); assert.equal(i2.tid, tid); assert.equal(i2.re, tid); assert.equal(spy.n, 2);
+  assert.equal(w.rt.store.listThreads().length, 1, 'still ONE thread'); assert.deepEqual(w.rt.store.getThread(tid).participants.slice().sort(), [SELF, PEER].sort());
+  const a3 = await w.send({ text: 'third' }, 't4'); assert.equal(a3.ok, false); assert.match(a3.error, /rate limit/, 'perHour=2 counts the genesis message too');
+  assert.ok(readAudit(w.project).some((e) => e.ev === 'genesis' && e.tid === tid)); assert.ok(proactiveHealth(w.project).notes.some((n) => n.code === 'proactive_grant'));
+  const wp = w.cli('revoke', '--grant', w.grant().grantId, '--yes'); assert.equal(wp.code, 0); await w.consumer().tick(); assert.equal(publishCheck(w.project, w.rt.inbox.outboxGet(outboxIdFor(listIntents(w.project).find((i) => i.state === 'materialized' && !i.genesis).mid, PEER))).ok, false, 'a revoked bound grant holds publication');
+});
+
+await t('the worker never gains write access to the POLICY file: genesis, claim, bind and every worker path leave it byte-identical', async () => {
+  const w = await world(); const before = readFileSync(policyFileOf(w.project), 'utf-8'); await w.send({ text: 'x' }); await w.consumer().tick(); await w.send({ text: 'y' }, 'tn'); await w.consumer().tick();
+  assert.equal(readFileSync(policyFileOf(w.project), 'utf-8'), before); const src = readFileSync(join(REPO, 'lib/a2a-proactive-worker.mjs'), 'utf-8') + readFileSync(join(REPO, 'lib/a2a-proactive-genesis.mjs'), 'utf-8');
+  assert.ok(!/policyFileOf|writeFile|a2a-proactive-cli/.test(src.replace(/\/\/.*$/gm, '')), 'neither module can name the policy file writer');
+});
+
+await t('schema and validator: the new-thread grant shape is strict (null tid, topic only, <= 2h, no unattended, no unknown keys); the JSON schema lists the same keys; the CLI refusals', async () => {
+  const w = await world(); const g = w.grant(); assert.deepEqual(grantProblems(g), []); assert.ok(GRANT_KEYS.includes('genesis'));
+  const sch = JSON.parse(readFileSync(join(REPO, 'schemas/a2a-proactive-policy.schema.json'), 'utf-8')); assert.deepEqual(Object.keys(sch.$defs.grant.properties).sort(), GRANT_KEYS.slice().sort());
+  assert.deepEqual(sch.$defs.grant.properties.genesis.properties && Object.keys(sch.$defs.grant.properties.genesis.properties), ['topic']); assert.deepEqual(sch.$defs.grant.properties.tid.type, ['string', 'null']);
+  JSON.parse(readFileSync(join(REPO, 'schemas/a2a-proactive-intent.schema.json'), 'utf-8'));
+  const bad = (over, why) => assert.ok(grantProblems({ ...g, ...over }).length > 0, why);
+  bad({ genesis: { topic: 'x', extra: 1 } }, 'unknown genesis key'); bad({ genesis: {} }, 'no topic'); bad({ genesis: { topic: '' } }, 'empty topic'); bad({ genesis: { topic: ' lead' } }, 'leading space'); bad({ genesis: { topic: 'a\nb' } }, 'control char'); bad({ genesis: { topic: 'x'.repeat(65) } }, 'long topic'); bad({ genesis: 'canary' }, 'not an object');
+  bad({ tid: 'ab'.repeat(32) }, 'genesis with a tid'); bad({ expiresAt: new Date(Date.parse(g.createdAt) + MAX_GENESIS_EXPIRY_MS + 5000).toISOString() }, '2h ceiling'); bad({ unattended: { createdAt: g.createdAt, expiresAt: g.expiresAt, limits: { maxChars: 1, perHour: 1, perDay: 1, maxUnanswered: 1 }, logText: false } }, 'unattended');
+  const { genesis, ...plain } = g; assert.ok(grantProblems(plain).length > 0, 'a null tid without genesis is invalid'); assert.ok(policyProblems({ v: 2, grants: [g], extra: 1 }).length);
+  const E = (...a) => w.cli('allow', '--peer', PEER, ...a);
+  assert.equal(w.cli('revoke', '--grant', g.grantId, '--yes').code, 0);
+  assert.match(E('--new-thread', '--expires', '1h').err, /--yes/); assert.match(E('--new-thread', '--yes').err, /--expires is mandatory/); assert.match(E('--new-thread', '--expires', '3h', '--yes').err, /at most 2h/);
+  assert.match(E('--new-thread', '--thread', 'abcd', '--expires', '1h', '--yes').err, /exclusive/); assert.match(E('--thread', 'abcd', '--topic', 't', '--expires', '1h', '--yes').err, /--topic belongs/); assert.match(E('--new-thread', '--topic', 'bad\ttopic', '--expires', '1h', '--yes').err, /--topic/);
+  const ok = E('--new-thread', '--expires', '90m', '--label', 'odin', '--yes'); assert.equal(ok.code, 0, ok.err); assert.equal(w.grant().genesis.topic, 'odin', 'the topic defaults to the label'); assert.equal(w.grant().tid, null);
+  assert.match(E('--new-thread', '--expires', '1h', '--yes').err, /live grant already exists/);
+});
+
+await t('key-free and network-free, as BEHAVIOUR: a real `--surface send` server process serves the FIRST (create-thread) call without touching the identity file, a socket or a child process', async () => {
+  const w = await world(); const { unlinkSync } = await import('node:fs'); unlinkSync(join(w.project, '.claude/agent/identity.json')); const logf = join(w.base, 'spy.log'); writeFileSync(logf, '');
+  const child = spawn(process.execPath, ['--require', join(REPO, 'test/lib/runtime-spy.cjs'), join(REPO, 'lib/a2a-mcp.mjs'), '--project', w.project, '--surface', 'send'],
+    { env: { ...process.env, ...w.env, A2A_SPY_LOG: logf, A2A_DESKTOP_STATE_DIR: w.stateDir, A2A_PROACTIVE_WAIT_MS: '0' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = ''; child.stdout.on('data', (d) => { out += d; }); const rpc = (id, method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  rpc(1, 'initialize', {}); rpc(2, 'tools/call', { name: 'a2a_send', arguments: { text: 'first message of the thread' }, _meta: meta('turn-spy') }); child.stdin.end(); await new Promise((res) => child.on('close', res));
+  const byId = Object.fromEntries(out.trim().split('\n').map((l) => JSON.parse(l)).map((l) => [l.id, l])); assert.equal(byId[2].result.isError, false, JSON.stringify(byId[2])); assert.equal(listIntents(w.project).length, 1); assert.equal(w.threads().length, 0, 'the MCP process created no thread');
+  const spy = readFileSync(logf, 'utf-8'); assert.ok(spy.includes('a2a-wake.json')); assert.ok(!/identity\.json|signing|private[-_.]?key/i.test(spy), `no identity or key file was touched:\n${spy}`); assert.ok(!/^net /m.test(spy), 'no socket');
+  const offenders = spy.split('\n').filter((x) => x.startsWith('spawn ')).filter((l) => { let e = null; try { e = JSON.parse(l.slice(6)); } catch { /* offender */ } return !(e && ((process.platform === 'darwin' && e.cmd === 'sysctl') || (process.platform === 'win32' && /powershell\.exe$/i.test(e.cmd)))); });
+  assert.deepEqual(offenders, [], 'no child process');
+});
+
+await t('doctor and user-mcp-check still pass with a new-thread grant, before and after the thread exists; the doctor names the state', async () => {
+  const w = await world(); const doctor = () => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', w.project, '--json'], { encoding: 'utf-8', env: process.env }); return JSON.parse(r.stdout); };
+  let d = doctor(); const codes = (x) => JSON.stringify(x); assert.ok(!/proactive_policy_invalid|proactive_intent_unreadable/.test(codes(d)), codes(d).slice(0, 600)); assert.match(codes(d), /not yet created/);
+  await w.send({ text: 'x' }); await w.consumer().tick(); d = doctor(); assert.match(codes(d), new RegExp(`bound tid ${w.threads()[0].slice(0, 8)}`)); assert.ok(!/proactive_policy_invalid|proactive_intent_unreadable|manual_reconcile/.test(codes(d)));
+  const ws = join(w.base, 'desk ws'); mkdirSync(join(ws, '.git'), { recursive: true });
+  const base = ['mcp-config', '--project', w.project, '--workspace', ws, '--state-dir', w.stateDir, '--server-name', 'a2a_proto_ab12cd34'];
+  const mcp = (...a) => spawnSync(process.execPath, [join(REPO, 'lib/a2a-desktop-cli.mjs'), ...a], { encoding: 'utf-8', env: { ...process.env, ...w.env, CODEX_HOME: join(w.base, 'codex-home') } });
+  assert.equal(mcp(...base, '--with-send', '--write').status, 0); assert.equal(mcp('user-mcp-check', '--project', w.project, '--workspace', ws).status, 0);
+  let r = mcp(...base, '--send-only', '--unattended', '--write'); assert.notEqual(r.status, 0, 'no unattended table for a new-thread grant'); assert.deepEqual(unattendedEntryFindings(w.project), []);
+});
+
+if (failed) { console.log(`\n${failed} FAILED`); process.exit(1); } console.log('\nall passed');

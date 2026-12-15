@@ -73,8 +73,12 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "tid": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "the thread of the route; null ONLY in a one-shot new-thread grant (`genesis`), whose thread the worker creates once and records in its own create-once file proactive/genesis-<grantId>.json (never here)"
         },
         "caller": {
           "type": "object",
@@ -212,6 +216,20 @@
           "type": "string",
           "maxLength": 1024,
           "description": "the Desktop project folder whose .codex/config.toml may hold the per-tool approve entry; recorded by unattended-on and KEPT after the window ends so the doctor and unattended-off keep checking it"
+        },
+        "genesis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "topic"
+          ],
+          "description": "ONE-SHOT create-thread grant: tid is null, the expiry is at most 2h, there is no unattended window; the worker creates the genesis message (two participants: this identity and `peer`) from the first a2a_send",
+          "properties": {
+            "topic": {
+              "type": "string",
+              "pattern": "^[\\x21-\\x7e](?:[\\x20-\\x7e]{0,62}[\\x21-\\x7e])?$"
+            }
+          }
         }
       }
     }
