@@ -9,7 +9,7 @@
 # this file, so sourcing team-coord.sh still defines all of them.
 #
 # Sourcing only defines functions (no side effects, no `set` changes, no state dir).
-TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || { echo "ERROR(a2a-common): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { echo "ERROR(a2a-common): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # ============================================================================
 # Helper path, outbound guard, send verdict

@@ -24,9 +24,12 @@ A2A_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || ec
 # executed directly): coord_root, rc_self_npub/name, rc_envelope, rc_emit, rc_resolve_target,
 # rc_consult_open/get, rc_advise, rc_is_verb, _tc_sphere_helper, team_identity_path, AGENT_*.
 . "$A2A_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
-unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$A2A_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
-. "$A2A_HOOK_DIR/team-coord.sh" 2>/dev/null || true   # optional: rc_*/team_* verbs; a2a-common.sh above is REQUIRED (guard + helper), inherited copies of its functions are discarded
-. "$A2A_HOOK_DIR/remote-coord.sh"   2>/dev/null || true
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a=0
+for _acf_a2a in $(compgen -A function); do case "$_acf_a2a" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_a2a" 2>/dev/null; if declare -F "$_acf_a2a" >/dev/null 2>&1; then _acl_a2a=1; fi;; esac; done
+if [ "$_acl_a2a" = 0 ]; then . "$A2A_HOOK_DIR/remote-coord.sh" 2>/dev/null || _acl_a2a=1; fi
+for _acf_a2a in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper team_is_verb team_emit rc_is_verb rc_envelope rc_emit rc_resolve_target; do declare -F "$_acf_a2a" >/dev/null 2>&1 || _acl_a2a=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*) _acl_a2a=1;; esac
+if [ "$_acl_a2a" != 0 ]; then for _acf_a2a in $(compgen -A function); do case "$_acf_a2a" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_a2a" 2>/dev/null;; esac; done; echo "ERROR(a2a): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a _acf_a2a; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a _acf_a2a
 # a2a_verify, a2a_probe and their shared helpers live in a2a-probe.sh (split out to keep this file small); verify depends on it, so a missing file is a loud error, never silent
 [ -f "$A2A_HOOK_DIR/a2a-probe.sh" ] && . "$A2A_HOOK_DIR/a2a-probe.sh" || { echo "ERROR(a2a): $A2A_HOOK_DIR/a2a-probe.sh is missing or unreadable (re-run setup.sh)" >&2; return 3 2>/dev/null || exit 3; }
 

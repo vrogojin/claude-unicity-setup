@@ -630,7 +630,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `a2a-bridge.sh` | operator/skill entry point for the per-host A2A bridge. | `a2a-common.sh` |
 | `a2a-common.sh` | the shared transport-helper-path and outbound-guard primitives the A2A hooks need, split out of team-coord.sh (seam S6) so A2A hooks no longer source the team engine. |  |
 | `a2a-identity.sh` | per-session A2A identity profiles (docs/a2a-identity-model.md). | `a2a-common.sh` |
-| `a2a-proactive.sh` | operator entry point for the project-scoped PROACTIVE SEND policy (docs/a2a-proactive-send.md). | `team-coord.sh` |
+| `a2a-proactive.sh` | operator entry point for the project-scoped PROACTIVE SEND policy (docs/a2a-proactive-send.md). | `a2a-common.sh` |
 | `a2a-probe.sh` | `a2a.sh verify` and `a2a.sh probe <peer>` plus the helpers they share (timeout validation, guarded probe send, echo wait, npub decode). |  |
 | `a2a-queue-watch.sh` | EVENT-DRIVEN A2A queue watcher (armed via the Monitor tool, persistent). | `state-dir.sh` |
 | `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
@@ -643,7 +643,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `agent-registry.sh` | authorized-agents registry: single source of truth for WHO a remote Claude agent is (cryptographic pubkey) and WHAT it may ask us to do (explicit capability grants). |  |
 | `branch-guard.sh` | PreToolUse hook (Edit\|Write): blocks writes to REPO CODE while the target file's OWN git worktree is on main/master — forcing a feature branch first. |  |
 | `check-diagnostics.sh` | Stop hook: blocks Claude from stopping if there are build errors. |  |
-| `classify-inbound.sh` | the authorization router for inbound agent messages. | `a2a-common.sh`, `agent-registry.sh`, `jq-real.sh`, `remote-coord.sh`, `state-dir.sh`, `team-coord.sh` |
+| `classify-inbound.sh` | the authorization router for inbound agent messages. | `agent-registry.sh`, `jq-real.sh`, `remote-coord.sh`, `state-dir.sh` |
 | `daemon-session.sh` | session lifecycle for the A2A message daemon. | `state-dir.sh`, `team-coord.sh` |
 | `dep-update-check.sh` | Async PostToolUse hook: detects when upstream npm/git dependencies have new versions. | `notify.sh` |
 | `jq-real.sh` | sourced by the intake hooks (on-dm, on-group-message, classify-inbound). |  |
@@ -655,7 +655,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `pre-commit-check.sh` | Block git commit if language-specific checks fail. |  |
 | `prefer-serena.sh` | PreToolUse hook: steers code search from the native Grep tool to Serena's semantic (symbol-aware) tools. |  |
 | `recall-prior-work.sh` | UserPromptSubmit hook: "did I do this before?" | `state-dir.sh` |
-| `remote-coord.sh` | the REMOTE-AGENT coordination engine: peer-scoped consults, holistic advisories, and work-area claims/leases between AUTONOMOUS agents and a coordinator, layered on the same default-deny A2A substrate as team-coord.sh. | `a2a-common.sh`, `agent-registry.sh`, `state-dir.sh`, `team-coord.sh` |
+| `remote-coord.sh` | the REMOTE-AGENT coordination engine: peer-scoped consults, holistic advisories, and work-area claims/leases between AUTONOMOUS agents and a coordinator, layered on the same default-deny A2A substrate as team-coord.sh. | `agent-registry.sh`, `state-dir.sh`, `team-coord.sh` |
 | `remote-sync-check.sh` | Async PostToolUse hook: detects when remote branches have new commits. | `notify.sh` |
 | `roadmap-sync-check.sh` | Async PostToolUse hook: detects when a feature branch has landed code/feature changes WITHOUT a corresponding docs/ROADMAP.md update, and nudges the agent to run /roadmap-sync so the roadmap and the GitHub Project boa... | `notify.sh` |
 | `serena-reaper.sh` | SessionStart hook: reap ORPHANED Serena MCP containers. |  |

@@ -12,7 +12,12 @@
 # Exit: 0 ok / 2 usage or refusal / 3 not found / 4 verify found problems.
 set -uo pipefail
 AT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$AT_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a-thread): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a_thread=0
+for _acf_a2a_thread in $(compgen -A function); do case "$_acf_a2a_thread" in _tc_*|team_identity_path) unset -f "$_acf_a2a_thread" 2>/dev/null; if declare -F "$_acf_a2a_thread" >/dev/null 2>&1; then _acl_a2a_thread=1; fi;; esac; done
+if [ "$_acl_a2a_thread" = 0 ]; then . "$AT_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_thread=1; fi
+for _acf_a2a_thread in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_thread" >/dev/null 2>&1 || _acl_a2a_thread=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_thread=1;; esac
+if [ "$_acl_a2a_thread" != 0 ]; then for _acf_a2a_thread in $(compgen -A function); do case "$_acf_a2a_thread" in _tc_*|team_identity_path) unset -f "$_acf_a2a_thread" 2>/dev/null;; esac; done; echo "ERROR(a2a-thread): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_thread _acf_a2a_thread; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_thread _acf_a2a_thread
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AT_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-thread): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"

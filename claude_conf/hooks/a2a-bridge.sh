@@ -33,7 +33,12 @@ if [ "${1:-}" = "prune-gone" ]; then
   shift
   A2A_BRIDGE_INVOKED_AS="$AB_DIR/$(basename -- "${BASH_SOURCE[0]:-$0}")" NODE_PATH="$_pg_lib/../node_modules:${NODE_PATH:-}" exec "$_pg_node" "$_pg_lib/a2a-bridge.mjs" prune-gone "$@"
 fi
-unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$AB_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(a2a-bridge): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a_bridge=0
+for _acf_a2a_bridge in $(compgen -A function); do case "$_acf_a2a_bridge" in _tc_*|team_identity_path) unset -f "$_acf_a2a_bridge" 2>/dev/null; if declare -F "$_acf_a2a_bridge" >/dev/null 2>&1; then _acl_a2a_bridge=1; fi;; esac; done
+if [ "$_acl_a2a_bridge" = 0 ]; then . "$AB_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_bridge=1; fi
+for _acf_a2a_bridge in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_bridge" >/dev/null 2>&1 || _acl_a2a_bridge=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_bridge=1;; esac
+if [ "$_acl_a2a_bridge" != 0 ]; then for _acf_a2a_bridge in $(compgen -A function); do case "$_acf_a2a_bridge" in _tc_*|team_identity_path) unset -f "$_acf_a2a_bridge" 2>/dev/null;; esac; done; echo "ERROR(a2a-bridge): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_bridge _acf_a2a_bridge; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_bridge _acf_a2a_bridge
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AB_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-bridge): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"

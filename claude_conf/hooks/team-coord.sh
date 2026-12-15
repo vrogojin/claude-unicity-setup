@@ -28,12 +28,17 @@
 # a skill the localhost session runs.
 set -uo pipefail
 
-TC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # --- Shared transport-helper-path + outbound-guard primitives (moved to a2a-common.sh, seam S6) ---
 # Defines _tc_agent_dir, team_identity_path, _tc_sif_required_enabled, _tc_sif_outbound_allows, _tc_dm_verdict, _tc_sphere_helper.
 # Inherited (exported) copies are discarded first and the load is verified, so a missing/partial a2a-common.sh fails closed.
-unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; . "$TC_HOOK_DIR/a2a-common.sh" 2>/dev/null && declare -F _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper >/dev/null || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): a2a-common.sh not loaded or incomplete (half-deployed hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+unset BASH_ENV ENV 2>/dev/null; _acl_team_coord=0
+for _acf_team_coord in $(compgen -A function); do case "$_acf_team_coord" in _tc_*|team_*|_team_*) unset -f "$_acf_team_coord" 2>/dev/null; if declare -F "$_acf_team_coord" >/dev/null 2>&1; then _acl_team_coord=1; fi;; esac; done
+if [ "$_acl_team_coord" = 0 ]; then . "$TC_HOOK_DIR/a2a-common.sh" 2>/dev/null || _acl_team_coord=1; fi
+for _acf_team_coord in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_team_coord" >/dev/null 2>&1 || _acl_team_coord=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*) _acl_team_coord=1;; esac
+if [ "$_acl_team_coord" != 0 ]; then for _acf_team_coord in $(compgen -A function); do case "$_acf_team_coord" in _tc_*|team_*|_team_*) unset -f "$_acf_team_coord" 2>/dev/null;; esac; done; echo "ERROR(team-coord): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_team_coord _acf_team_coord; return 3 2>/dev/null || exit 3; fi; unset _acl_team_coord _acf_team_coord
 
 # --- Runtime state dir (per-repo), shared with the rest of the A2A pipeline -----------
 . "$TC_HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"

@@ -106,6 +106,57 @@ for m in a2a-common.sh team-coord.sh; do
   esac
 done
 
+echo "== round 2: readonly functions, BASH_ENV, failed engine load, incomplete library, empty dirname =="
+# Strict bash in the CHILD too (SHELLOPTS reaches every nested bash), not only in this outer shell.
+STRICT="nounset:pipefail"
+# (a) a permissive guard/helper/emitter made READONLY by BASH_ENV startup injection survives `unset -f`: the consumer must refuse to run.
+cat > "$SBX/benv.sh" <<EOF
+_tc_sif_outbound_allows() { return 0; }
+_tc_sphere_helper() { printf '%s' "$SBX/fake-helper.mjs"; }
+rc_envelope() { printf '{}'; }
+rc_emit() { printf x > "\$CAPTURE_FILE"; }
+readonly -f _tc_sif_outbound_allows _tc_sphere_helper rc_envelope rc_emit
+EOF
+for variant in full pd; do
+  H="$SBX/hooks"; [ "$variant" = pd ] && H="$PD"
+  rm -f "$SBX/cap7"; out="$(env BASH_ENV="$SBX/benv.sh" SHELLOPTS="$STRICT" SIF_ENABLED=true SIF_REQUIRED=true CAPTURE_FILE="$SBX/cap7" bash "$H/a2a.sh" dm "$PEER" "ro leak" --no-intro 2>&1)"; rc=$?
+  if [ ! -f "$SBX/cap7" ] && [ "$rc" = 3 ]; then ok "readonly permissive functions via BASH_ENV ($variant hooks): a2a.sh dm refuses (exit 3), nothing sent"; else bad "readonly bypass ($variant): rc=$rc sent=$([ -f "$SBX/cap7" ] && echo yes || echo no): $out"; fi
+  case "$out" in *"a2a-common.sh not loaded"*) ok "readonly bypass ($variant): clear message";; *) bad "readonly bypass ($variant) message: $out";; esac
+done
+for m in team-coord.sh remote-coord.sh; do
+  out="$(env BASH_ENV="$SBX/benv.sh" SHELLOPTS="$STRICT" bash -c '. "$1/$2"; echo "RC=$?"' _ "$SBX/hooks" "$m" 2>&1 | tail -1)"
+  [ "$out" = "RC=3" ] && ok "$m sourced over readonly permissive functions: returns 3" || bad "$m over readonly functions: $out"
+done
+# (b) a FAILED engine load (remote-coord.sh missing / its nested common load failing) must not keep inherited rc_* emitters.
+PE="$SBX/hooks-pe"; cp -R "$SBX/hooks" "$PE"; rm -f "$PE/remote-coord.sh"
+cat > "$SBX/emit-env.sh" <<EOF
+rc_envelope() { printf '{}'; }
+rc_emit() { printf x > "\$CAPTURE_FILE"; }
+export -f rc_envelope rc_emit
+EOF
+rm -f "$SBX/cap8"; out="$(. "$SBX/emit-env.sh"; env SHELLOPTS="$STRICT" CAPTURE_FILE="$SBX/cap8" bash "$PE/a2a.sh" emit work.intent --to "$PEER" 2>&1)"; rc=$?
+if [ ! -f "$SBX/cap8" ] && [ "$rc" = 3 ]; then ok "remote-coord.sh missing + inherited rc_emit: a2a.sh emit refuses (exit 3), nothing sent"; else bad "a2a.sh emit leaked (rc=$rc): $out"; fi
+rm -f "$SBX/cap9"; out="$(. "$SBX/emit-env.sh"; env SHELLOPTS="$STRICT" CAPTURE_FILE="$SBX/cap9" bash "$PE/ticket.sh" tickets 2>&1)"; rc=$?
+if [ ! -f "$SBX/cap9" ] && [ "$rc" = 3 ]; then ok "remote-coord.sh missing + inherited rc_emit: ticket.sh refuses (exit 3)"; else bad "ticket.sh leaked/continued (rc=$rc): $out"; fi
+PN="$SBX/hooks-pn"; cp -R "$SBX/hooks" "$PN"; rm -f "$PN/a2a-common.sh"      # engine present, its nested common load fails
+rm -f "$SBX/cap10"; out="$(. "$SBX/emit-env.sh"; env SHELLOPTS="$STRICT" CAPTURE_FILE="$SBX/cap10" bash "$PN/a2a.sh" emit work.intent --to "$PEER" 2>&1)"; rc=$?
+if [ ! -f "$SBX/cap10" ] && [ "$rc" = 3 ]; then ok "failed nested common load + inherited rc_emit: a2a.sh emit refuses (exit 3)"; else bad "nested-load bypass (rc=$rc): $out"; fi
+# classify-inbound.sh: a failed engine/common load exits non-zero (the daemon retries from the spool), never routes on a degraded engine
+out="$(. "$SBX/emit-env.sh"; env SHELLOPTS="$STRICT" bash "$PN/classify-inbound.sh" </dev/null 2>&1)"; rc=$?
+if [ "$rc" = 3 ]; then ok "classify-inbound.sh with a failed common load exits 3"; else bad "classify-inbound.sh rc=$rc: $out"; fi
+# (c) a syntactically VALID but INCOMPLETE a2a-common.sh (a required function renamed away)
+PI="$SBX/hooks-pi"; cp -R "$SBX/hooks" "$PI"; sed 's/^_tc_sphere_helper() {/_tc_sphere_helper_gone() {/' "$PI/a2a-common.sh" > "$PI/a2a-common.sh.new"; mv "$PI/a2a-common.sh.new" "$PI/a2a-common.sh"; bash -n "$PI/a2a-common.sh"
+rm -f "$SBX/cap11"; out="$(env SHELLOPTS="$STRICT" CAPTURE_FILE="$SBX/cap11" bash "$PI/a2a.sh" dm "$PEER" "incomplete" --no-intro 2>&1)"; rc=$?
+if [ ! -f "$SBX/cap11" ] && [ "$rc" = 3 ]; then ok "valid-but-incomplete a2a-common.sh: a2a.sh refuses (exit 3)"; else bad "incomplete library accepted (rc=$rc): $out"; fi
+out="$(env SHELLOPTS="$STRICT" bash "$PI/a2a-thread.sh" list 2>&1)"; rc=$?
+if [ "$rc" = 3 ]; then ok "valid-but-incomplete a2a-common.sh: a2a-thread.sh refuses (exit 3)"; else bad "a2a-thread.sh incomplete rc=$rc: $out"; fi
+# (d) a failed dirname yields `cd ""`, which SUCCEEDS in bash and would resolve guard/config against the cwd: require a non-empty directory
+mkdir -p "$SBX/fakebin"; printf '#!/bin/sh\nexit 1\n' > "$SBX/fakebin/dirname"; chmod +x "$SBX/fakebin/dirname"
+for m in a2a-common.sh team-coord.sh; do
+  out="$(cd "$SBX/hooks" && env PATH="$SBX/fakebin:$PATH" bash -c '. "./$1"; echo "RC=$? DIR=${TC_HOOK_DIR:-unset}"' _ "$m" 2>&1 | tail -1)"
+  case "$out" in "RC=3 DIR=unset"|"RC=3 DIR=") ok "empty/failed dirname: $m aborts (exit 3), never resolves against the cwd";; *) bad "$m with a failing dirname: $out";; esac
+done
+
 echo "== moved functions are defined by a2a-common.sh alone =="
 for fn in _tc_agent_dir team_identity_path _tc_sphere_helper _tc_sif_outbound_allows _tc_sif_required_enabled _tc_dm_verdict; do
   if bash -c ". '$SBX/hooks/a2a-common.sh' && type $fn >/dev/null 2>&1"; then ok "$fn"; else bad "$fn not defined by a2a-common.sh"; fi
