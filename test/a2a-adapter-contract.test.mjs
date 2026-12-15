@@ -434,15 +434,6 @@ await t('ATTN-P1: an answer that exists but cannot be proven valid (binding rele
   const r = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 150 }); assert.equal(r.status, 'timeout'); assert.equal(existsSync(af), true, 'the possibly genuine answer is kept');
   const again = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 100 }); assert.equal(again.status, 'timeout', 'the resume path (marker already present) is also unprovable'); ad.close?.();
 });
-await t('ATTN-P2b: a tombstone on a delivery another harness may have RUN is not reported as OUR clean `unanswered` (recovery keeps it ambiguous)', async () => {
-  const proj = join(TMP, 'attn2-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn2-bridge');
-  const af = join(inboxRoot, 'session-answers', `${MSG(8)}.json`); writeFileSync(af, JSON.stringify({ tombstone: true }));
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
-  const put = ad.store.putDelivery({ msgId: MSG(8), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' });
-  assert.equal(ad.reconcile({ msgId: MSG(8) }).unanswered, true, 'our own clean tombstone');
-  ad.store.updateDelivery(put.rec.key, (d) => { d.harness = 'codex'; d.ran = true; return d; });
-  const r = ad.reconcile({ msgId: MSG(8) }); assert.equal(r.found, true); assert.equal(r.unanswered, undefined, 'a foreign harness that ran: nothing is claimed'); ad.close?.();
-});
 await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
   const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
   const proj = join(TMP, 'win-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'win-bridge');

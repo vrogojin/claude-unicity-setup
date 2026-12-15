@@ -78,6 +78,7 @@ await t('requeue after a closed answer window re-points the session and is answe
   const br = await startBridge(); const s0 = startSession({ readOnly: true });
   const w = await startWorker(P); await settleAll(w, P, 8000); s0.stop(); w.stop();
   assert.equal(P.ib.get(id).state, 'unanswered_timeout'); assert.equal(pointers().length, 1);
+  assert.throws(() => P.ib.rewind(id, 'queued', 'operator_requeue'), /parked/, 'a parked message is never re-armed'); P.ib.stage(id, 'ambiguous', { reason: 'test: an unprovable end (the requeue path below applies to ambiguous)' }, { force: true });
   assert.ok(JSON.parse(readFileSync(answerFileOf(P.project, id), 'utf-8')).tombstone);
   const rq = spawnSync('node', [join(REPO, 'lib/a2a-worker.mjs'), 'requeue', id, '--project', P.project], { encoding: 'utf-8', env: process.env }); assert.equal(rq.status, 0, rq.stderr);
   const s = startSession(); const w2 = await startWorker(P); await settleAll(w2, P, 20000); s.stop(); w2.stop(); br.stop();
