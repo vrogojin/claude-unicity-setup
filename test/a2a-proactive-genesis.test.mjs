@@ -82,6 +82,45 @@ await t('operator edge cases: --dismiss of an intent whose record is already BOU
   await w.send({ text: 'quarantined' }, 'th1'); await w.consumer({ guard: async () => ({ allow: false, reason: 'content_guard_quarantine' }) }).tick(); const again = await w.send({ text: 'clean' }, 'th2'); assert.equal(again.ok, true, again.error);
 });
 
+await t('interrupted transitions, both orders: dismissed and bound are mutually exclusive terminal states; the intent follows the record', async () => {
+  const { settleGenesis } = await import('../lib/a2a-proactive-genesis.mjs'); const iso = () => new Date().toISOString();
+  let w = await world(); let id = idOf(await w.send({ text: 'x' }, 'ti1')); const g = w.grant(); w.rt.svc.createMessage = () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }; await w.consumer().tick();
+  assert.equal(readIntent(w.project, id).state, 'materializing'); settleGenesis(w.project, g.grantId, id, { state: 'dismissed', dismissedAt: iso() });   // crash AFTER the record, BEFORE the intent
+  const mid = 'ab'.repeat(32); let r = w.cli('resolve', '--send-id', id, '--adopt', mid, '--yes'); assert.equal(r.code, 2); assert.equal(readGenesis(w.project, g.grantId).rec.state, 'dismissed', 'an adopt never flips a dismissed record');
+  assert.throws(() => settleGenesis(w.project, g.grantId, id, { state: 'bound', tid: mid, mid, boundAt: iso() }), /already dismissed/);
+  r = w.cli('resolve', '--send-id', id, '--dismiss', '--yes'); assert.equal(r.code, 0, r.err); assert.equal(readIntent(w.project, id).state, 'refused');
+  w = await world(); id = idOf(await w.send({ text: 'y' }, 'ti2')); const g2 = w.grant(); const orig = w.rt.svc.createMessage.bind(w.rt.svc); let made;
+  w.rt.svc.createMessage = (...a) => { made = orig(...a); settleGenesis(w.project, g2.grantId, id, { state: 'bound', tid: made.tid, mid: made.mid, boundAt: iso() }); throw Object.assign(new Error('died after bind'), { crash: true }); };
+  await w.consumer().tick(); assert.throws(() => settleGenesis(w.project, g2.grantId, id, { state: 'dismissed', dismissedAt: iso() }), /already bound/); assert.equal(w.cli('resolve', '--send-id', id, '--dismiss', '--yes').code, 2);
+  assert.equal(w.cli('resolve', '--send-id', id, '--adopt', made.mid, '--yes').code, 0); assert.equal(readGenesis(w.project, g2.grantId).rec.state, 'bound'); assert.equal(readIntent(w.project, id).state, 'materialized');
+});
+
+await t('crash AFTER bind, BEFORE materialized: no follow-up is admitted or published while the genesis is unreconciled (even a forged one with maxUnanswered 2)', async () => {
+  const { settleGenesis } = await import('../lib/a2a-proactive-genesis.mjs'); const w = await world(); const id = idOf(await w.send({ text: 'first' }, 'tk1')); const g = w.grant(); const orig = w.rt.svc.createMessage.bind(w.rt.svc); let made; const spy = { n: 0 };
+  w.rt.svc.createMessage = (...a) => { spy.n++; made = orig(...a); settleGenesis(w.project, g.grantId, id, { state: 'bound', tid: made.tid, mid: made.mid, boundAt: new Date().toISOString() }); throw Object.assign(new Error('died after bind'), { crash: true }); };
+  await w.consumer().tick(); assert.equal(readIntent(w.project, id).state, 'materializing'); assert.equal(g.limits.maxUnanswered, 2);
+  const f = await w.send({ text: 'follow-up' }, 'tk2'); assert.equal(f.ok, false); assert.equal(listIntents(w.project).length, 1);
+  const forged = submitIntent({ project: w.project, grant: { ...g, tid: made.tid }, caller: { harness: 'codex-desktop', threadId: DESKTOP_THREAD, turnId: 'forged' }, text: 'forged follow-up', inboundMs: () => 0 }); assert.equal(forged.ok, true);
+  await w.consumer().tick(); const fi = readIntent(w.project, forged.sendId); assert.equal(fi.state, 'refused'); assert.equal(fi.reason, 'policy_changed'); assert.equal(spy.n, 1);
+  assert.equal(publishCheck(w.project, w.rt.inbox.outboxGet(outboxIdFor(made.mid, PEER))).reason, 'proactive_unreconciled');
+});
+
+await t('claim failures: a claim that is not durable or cannot be written creates NO message, holds the intent for the operator (reported), and --dismiss ends it', async () => {
+  for (const [claim, reason] of [[() => ({ created: true, durable: false, warning: 'fsync' }), 'claim_not_durable'], [() => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); }, 'claim_failed:ENOSPC']]) {
+    const w = await world(); const spy = w.spy(); const id = idOf(await w.send({ text: 'x' }, 'tcl')); const logs = []; await w.consumer({ claim, log: (m) => logs.push(m) }).tick();
+    const i = readIntent(w.project, id); assert.equal(i.state, 'materializing'); assert.equal(i.heldReason, `manual_reconcile:${reason}`); assert.equal(spy.n, 0); assert.equal(w.threads().length, 0);
+    await w.consumer({ log: (m) => logs.push(m) }).tick(); assert.equal(spy.n, 0, 'restart never retries'); assert.ok(logs.some((l) => /left materializing/.test(l)), 'restart reports it'); assert.ok(proactiveHealth(w.project).degraded.some((d) => d.code === 'proactive_intent_manual_reconcile'));
+    const r = w.cli('resolve', '--send-id', id, '--dismiss', '--yes'); assert.equal(r.code, 0, r.err); assert.equal(readIntent(w.project, id).state, 'refused');
+  }
+});
+
+await t('--adopt checks the manifest PROVENANCE: an older genesis with the same participants and topic (no provenance of this intent) is refused', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'x' }, 'tpv')); const orig = w.rt.svc.createMessage.bind(w.rt.svc); w.rt.svc.createMessage = () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
+  await w.consumer().tick(); assert.equal(readIntent(w.project, id).state, 'materializing');
+  const older = orig({ topic: 'canary', participants: [SELF, PEER], to: [PEER], text: 'an older genesis' });
+  const r = w.cli('resolve', '--send-id', id, '--adopt', older.mid, '--yes'); assert.equal(r.code, 2); assert.match(r.err, /provenance/); assert.equal(readIntent(w.project, id).state, 'materializing'); assert.equal(readGenesis(w.project, w.grant().grantId).rec.state, 'claimed');
+});
+
 await t('the claim is exactly-once ACROSS PROCESSES: eight racing claimants, one winner, one record', async () => {
   const w = await world(); const gid = w.grant().grantId; mkdirSync(join(w.project, '.claude/agent/a2a/proactive'), { recursive: true });
   const run = (n) => new Promise((res) => { const c = spawn(process.execPath, [join(REPO, 'test/a2a-proactive-genesis.test.mjs'), '--child', w.project, gid, PEER, String(n)], { env: { ...process.env, ...w.env }, stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });
@@ -145,6 +184,8 @@ await t('after genesis the grant is an ordinary single-thread grant: reply_to wo
   await w.send({ text: 'first' }, 't1'); await w.consumer().tick(); const tid = w.threads()[0];
   const shown = w.cli('show', '--json'); const v = JSON.parse(shown.out[0]).grants[0]; assert.match(v.thread, new RegExp(`^${tid}`)); assert.equal(v.genesis.state, 'bound'); assert.equal(v.genesis.tid, tid);
   assert.match(w.cli('show').out.join('\n'), new RegExp(tid)); assert.match(w.cli('status').out.join('\n'), new RegExp(`tid ${tid}`)); assert.equal(JSON.parse(w.cli('status', '--json').out[0]).intents[0].tid, tid);
+  const early = await w.send({ text: 'too early' }, 't1b'); assert.equal(early.ok, false, 'no follow-up before the genesis message is relay-confirmed'); assert.match(early.error, /already used or its thread/);
+  const gi = listIntents(w.project).find((i) => i.genesis); await sendOutboxIds({ rt: w.rt, ids: gi.outboxIds, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], send: relayOk, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} });
   const second = await w.send({ text: 'second', reply_to: tid.slice(0, 12) }, 't2'); assert.equal(second.ok, true, second.error); assert.equal(JSON.parse(second.text).tid, tid.slice(0, 8));
   const bad = await w.send({ text: 'third', reply_to: 'ab'.repeat(8) }, 't3'); assert.equal(bad.ok, false); assert.match(bad.error, /reply_to/);
   await w.consumer().tick(); const i2 = listIntents(w.project).find((i) => !i.genesis && i.state === 'materialized'); assert.ok(i2); assert.equal(i2.tid, tid); assert.equal(i2.re, tid); assert.equal(spy.n, 2);
@@ -165,6 +206,14 @@ await t('schema and validator: the new-thread grant shape is strict (null tid, t
   const sch = JSON.parse(readFileSync(join(REPO, 'schemas/a2a-proactive-policy.schema.json'), 'utf-8')); assert.deepEqual(Object.keys(sch.$defs.grant.properties).sort(), GRANT_KEYS.slice().sort());
   assert.deepEqual(sch.$defs.grant.properties.genesis.properties && Object.keys(sch.$defs.grant.properties.genesis.properties), ['topic']); assert.deepEqual(sch.$defs.grant.properties.tid.type, ['string', 'null']);
   JSON.parse(readFileSync(join(REPO, 'schemas/a2a-proactive-intent.schema.json'), 'utf-8'));
+  const sv = (sc, v, root = sch) => { const r = sc.$ref ? root.$defs[sc.$ref.split('/').pop()] : sc; const ty = [].concat(r.type || []); const tn = v === null ? 'null' : Array.isArray(v) ? 'array' : Number.isInteger(v) ? 'integer' : typeof v;
+    if (ty.length && !ty.includes(tn) && !(tn === 'integer' && ty.includes('number'))) return false; if (r.const !== undefined && v !== r.const) return false; if (r.enum && !r.enum.includes(v)) return false;
+    if (typeof v === 'string' && r.pattern && !new RegExp(r.pattern).test(v)) return false; if (typeof v === 'number' && ((r.minimum !== undefined && v < r.minimum) || (r.maximum !== undefined && v > r.maximum))) return false;
+    if (tn === 'object') { for (const k of r.required || []) if (!(k in v)) return false; for (const k of Object.keys(v)) { if (r.properties && r.properties[k]) { if (!sv(r.properties[k], v[k], root)) return false; } else if (r.additionalProperties === false) return false; } }
+    if (tn === 'array') return v.every((x) => sv(r.items || {}, x, root)); return true; };
+  const pf = (grant) => ({ v: 2, grants: [grant] }); assert.equal(sv(sch, pf(g)), true, 'the CLI-made new-thread grant validates against the JSON schema'); assert.equal(sv(sch, pf({ ...(({ genesis: _g, ...r }) => r)(g), tid: 'ab'.repeat(32) })), true);
+  for (const badg of [{ ...g, genesis: { topic: 'x', extra: 1 } }, { ...g, genesis: {} }, { ...g, genesis: { topic: ' lead' } }, { ...g, tid: 5 }, { ...g, extra: 1 }]) { assert.equal(sv(sch, pf(badg)), false, JSON.stringify(badg.genesis)); assert.ok(grantProblems(badg).length > 0); }
+
   const bad = (over, why) => assert.ok(grantProblems({ ...g, ...over }).length > 0, why);
   bad({ genesis: { topic: 'x', extra: 1 } }, 'unknown genesis key'); bad({ genesis: {} }, 'no topic'); bad({ genesis: { topic: '' } }, 'empty topic'); bad({ genesis: { topic: ' lead' } }, 'leading space'); bad({ genesis: { topic: 'a\nb' } }, 'control char'); bad({ genesis: { topic: 'x'.repeat(65) } }, 'long topic'); bad({ genesis: 'canary' }, 'not an object');
   bad({ tid: 'ab'.repeat(32) }, 'genesis with a tid'); bad({ expiresAt: new Date(Date.parse(g.createdAt) + MAX_GENESIS_EXPIRY_MS + 5000).toISOString() }, '2h ceiling'); bad({ unattended: { createdAt: g.createdAt, expiresAt: g.expiresAt, limits: { maxChars: 1, perHour: 1, perDay: 1, maxUnanswered: 1 }, logText: false } }, 'unattended');
