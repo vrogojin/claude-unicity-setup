@@ -426,6 +426,14 @@ await t('R4-8: a RELEASED/revoked/corrupt binding never causes quarantine (only 
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' })); assert.equal(ownerMismatch(proj, JSON.parse(readFileSync(af, 'utf-8'))), false);
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-C' })); assert.equal(quarantineStaleAnswer(af, proj, () => true), true, 'active binding, different owner: quarantined');
 });
+await t('ATTN-P1: an answer that exists but cannot be proven valid (binding released at close) ends `timeout` (ambiguous), NEVER `unanswered`; the answer file is kept', async () => {
+  const proj = join(TMP, 'attn-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn-bridge');
+  const af = join(inboxRoot, 'session-answers', `${MSG(7)}.json`); writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: 'native-B' }));
+  writeFileSync(af, JSON.stringify({ text: 'a real answer, owner unverifiable right now', owner: 'native-B', epoch: 2 }));
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
+  const r = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 150 }); assert.equal(r.status, 'timeout'); assert.equal(existsSync(af), true, 'the possibly genuine answer is kept');
+  const again = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 100 }); assert.equal(again.status, 'timeout', 'the resume path (marker already present) is also unprovable'); ad.close?.();
+});
 await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
   const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
   const proj = join(TMP, 'win-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'win-bridge');

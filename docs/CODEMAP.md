@@ -53,9 +53,9 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 
 how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 
-* exports: `THREAD_RULES`, `buildPrompt`, `markerFor`, `rulesFor`, `safeLabelOf`, `textOf`, `uuidFor`
+* exports: `THREAD_RULES`, `buildPrompt`, `fence`, `markerFor`, `rulesFor`, `safeLabelOf`, `textOf`, `uuidFor`
 * imports: (none)
-* imported by: `a2a-adapters/codex.mjs`, `a2a-desktop-receipt.mjs`, `a2a-harnesses.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-adapters/codex.mjs`, `a2a-desktop-receipt.mjs`, `a2a-harnesses.mjs`, `a2a-session.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-thread-prompt.test.mjs`
 
 ### `lib/a2a-adapters/session.mjs`
@@ -395,7 +395,7 @@ send a correlated A2A message and track what actually happened to it.
 what a registered INTERACTIVE session runs when the bridge points it at a message.
 
 * exports: (none; script)
-* imports: `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-share-backends/gdrive.mjs`
