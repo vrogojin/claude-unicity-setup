@@ -27,17 +27,18 @@
 # stored hash-only; consumption is atomic + flock-serialized (concurrent-redeem safe).
 set -uo pipefail
 
-TK_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+TK_HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 # Sourcing these defines functions only (both have source-guards): coord_root, _rc_write,
 # rc_envelope, rc_emit, rc_self_npub/name, _ar_npub_to_hex, _ar_validate_caps, AGENT_*,
 # and the transport helper resolvers (_tc_sphere_helper / team_identity_path).
+for _acf_pre in $(compgen -A function); do case "$_acf_pre" in _ar_*|registry_*|_pflock*) unset -f "$_acf_pre" 2>/dev/null;; esac; done; unset _acf_pre   # discard INHERITED registry/lock definitions before the real ones load (a failed load must leave them undefined, never attacker-supplied)
 . "$TK_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
 unset BASH_ENV ENV 2>/dev/null; _acl_ticket=0
-for _acf_ticket in $(compgen -A function); do case "$_acf_ticket" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_ticket" 2>/dev/null; if declare -F "$_acf_ticket" >/dev/null 2>&1; then _acl_ticket=1; fi;; esac; done
+for _acf_ticket in $(compgen -A function); do case "$_acf_ticket" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*|_tk_*) unset -f "$_acf_ticket" 2>/dev/null; if declare -F "$_acf_ticket" >/dev/null 2>&1; then _acl_ticket=1; fi;; esac; done
 if [ "$_acl_ticket" = 0 ]; then . "$TK_HOOK_DIR/remote-coord.sh" 2>/dev/null || _acl_ticket=1; fi
 for _acf_ticket in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper team_is_verb team_emit rc_is_verb rc_envelope rc_emit rc_resolve_target; do declare -F "$_acf_ticket" >/dev/null 2>&1 || _acl_ticket=1; done
-case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*) _acl_ticket=1;; esac
-if [ "$_acl_ticket" != 0 ]; then for _acf_ticket in $(compgen -A function); do case "$_acf_ticket" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*) unset -f "$_acf_ticket" 2>/dev/null;; esac; done; echo "ERROR(ticket): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_ticket _acf_ticket; return 3 2>/dev/null || exit 3; fi; unset _acl_ticket _acf_ticket
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*|*"declare -fr _tk_"*|*"declare -fr _ar_"*|*"declare -fr registry_"*|*"declare -fr _pflock"*) _acl_ticket=1;; esac
+if [ "$_acl_ticket" != 0 ]; then for _acf_ticket in $(compgen -A function); do case "$_acf_ticket" in _tc_*|team_*|_team_*|rc_*|_rc_*|coord_*|_tk_*) unset -f "$_acf_ticket" 2>/dev/null;; esac; done; echo "ERROR(ticket): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_ticket _acf_ticket; return 3 2>/dev/null || exit 3; fi; unset _acl_ticket _acf_ticket
 
 TK_REGISTRY="$TK_HOOK_DIR/agent-registry.sh"
 TK_SIF="$TK_HOOK_DIR/sif-guard.sh"
@@ -123,7 +124,7 @@ _tk_identity() { local i=""; type team_identity_path >/dev/null 2>&1 && i="$(tea
 _tk_run_helper() {
   local helper; helper="$(_tk_helper)"
   [ -n "$helper" ] || { _tk_err "sphere-helper.mjs not resolvable (set \$TEAM_SPHERE_HELPER or re-run setup.sh)"; return 3; }
-  local np; np="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
+  local np; np="$(CDPATH= cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
   NODE_PATH="$np" node "$helper" "$@"
 }
 
@@ -134,7 +135,7 @@ _tk_run_helper_stdin() {  # <stdin-data> <helper-args...>
   local data="$1"; shift
   local helper; helper="$(_tk_helper)"
   [ -n "$helper" ] || { _tk_err "sphere-helper.mjs not resolvable (set \$TEAM_SPHERE_HELPER or re-run setup.sh)"; return 3; }
-  local np; np="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
+  local np; np="$(CDPATH= cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
   printf '%s' "$data" | NODE_PATH="$np" node "$helper" "$@"
 }
 

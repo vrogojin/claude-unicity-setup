@@ -27,7 +27,7 @@ set -uo pipefail
 # Everything this script creates (request body, config with the bearer token, response) is private to the owner.
 umask 077
 
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
 CONFIG_FILE="${CLAUDE_PROJECT_DIR:-}"
 if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE/.claude/agent/config.json" ]; then

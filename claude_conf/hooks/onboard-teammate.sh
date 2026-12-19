@@ -17,8 +17,8 @@
 # Env: CLAUDE_PROJECT_DIR (defaults to the project this hook tree lives under).
 set -euo pipefail
 
-HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-: "${CLAUDE_PROJECT_DIR:=$(cd "$HOOK_DIR/../.." && pwd)}"
+HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${CLAUDE_PROJECT_DIR:=$(CDPATH= cd "$HOOK_DIR/../.." && pwd)}"
 REGISTRY="$HOOK_DIR/agent-registry.sh"
 RC="$HOOK_DIR/remote-coord.sh"
 AGENT_DIR="$CLAUDE_PROJECT_DIR/.claude/agent"

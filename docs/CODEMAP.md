@@ -199,14 +199,23 @@ the ONE registry of wake harnesses: names, adapter classes, config validation, c
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-harnesses.test.mjs`, `a2a-plugins.test.mjs`
 
+### `lib/a2a-hook-env.mjs`
+
+how Node spawns OUR hook scripts: `bash -p` with an environment scrubbed of the variables that let a stale or foreign shell environment inject code before line 1 of a hook (see docs/a2a-hook-threat-model.md).
+
+* exports: `HOOK_BASH_FLAGS`, `hookBashArgs`, `hookSpawnEnv`, `isScrubbedName`
+* imports: (none)
+* imported by: `a2a-hook-exec.mjs`, `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
+* imported by tests: `a2a-hook-env.test.mjs`
+
 ### `lib/a2a-hook-exec.mjs`
 
 run ONE daemon hook (on-dm.sh / on-group-message.sh) as a child process and report its outcome.
 
 * exports: `HOOK_TIMEOUT_MS`, `drainHooks`, `hookTimeoutMs`, `inflightHookCount`, `newExecTag`, `parseTimingLine`, `runHook`, `safeGroup`
-* imports: `a2a-hook-term.mjs`
+* imports: `a2a-hook-env.mjs`, `a2a-hook-term.mjs`
 * imported by: `a2a-hook-run.mjs`, `sphere-daemon.mjs`
-* imported by tests: `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-intake-scheduler.test.mjs`
+* imported by tests: `a2a-hook-env.test.mjs`, `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-intake-scheduler.test.mjs`
 
 ### `lib/a2a-hook-release.mjs`
 
@@ -300,7 +309,7 @@ stdio MCP server through which a registered INTERACTIVE Codex thread reads and a
 the ONE outbound content-guard (sif) check every A2A sender uses.
 
 * exports: `GUARD_HELD_REASON`, `GUARD_UNAVAILABLE_REASON`, `guardBreakerSec`, `guardDeadlineMs`, `guardEnabled`, `guardOutboxRecord`, `guardTimeoutMs`, `isGuardedOutbox`, `outboundGuardCheck`, `outboundGuardCheckAsync`, `outboundTextOf`, `resetGuardBreaker`, `sifConfig`, `topLevelKeyCount`
-* imports: (none)
+* imports: `a2a-hook-env.mjs`
 * imported by: `a2a-proactive-worker.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-outbound-guard.test.mjs`, `a2a-thread-guard.test.mjs`
 
@@ -530,7 +539,7 @@ zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids.
 wires the thread service to a real project: identity, signing key, registry adapter, config, stores.
 
 * exports: `BINDING_RETRY_MS`, `CLAIM_HARD_MS`, `CLAIM_STALE_MS`, `HOLD_LOCK_TIMEOUT`, `HOLD_RETRY_MS`, `MAX_SEND_ATTEMPTS_KEPT`, `REARMABLE_HOLDS`, `THREAD_DEFAULTS`, `claimOutbox`, `clearClaim`, `defaultHelper`, `finalizeOutbox`, `holdOutbox`, `isThreadOutbox`, `lastAttemptExtra`, `ledgerStateOf`, `makeCanSendTo`, `makeRegistry`, `mergeSendAttempts`, `npubToHex`, `openStores`, `openThreadRuntime`, `outboxClaimable`, `outboxDueAt`, `plainSendPolicy`, `projectSendGate`, `readSelfHex`, `readThreadConfig`, `rearmAfterHoldTimeout`, `recordInFlight`, `relaySend`, `relaysFor`, `releaseForBinding`, `resolvePeer`, `runThreadSend`, `sendOutboxIds`, `sendOutboxRecord`, `touchClaim`
-* imports: `a2a-binding.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
+* imports: `a2a-binding.mjs`, `a2a-hook-env.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-proactive-cli.mjs`, `a2a-proactive-worker.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-service.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-core-races.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-snapshot.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker.test.mjs`
 
@@ -566,7 +575,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and returns a correlated reply.
 
 * exports: `Worker`, `checkWakeConfig`, `loadWakeConfig`, `rollbackToManual`, `workspaceRuleViolation`
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-proactive-worker.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-harnesses.mjs`, `a2a-hook-env.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-proactive-worker.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-runtime.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: `a2a-codex-register.mjs`, `a2a-doctor.mjs`
 * imported by tests: `a2a-bridge-races.test.mjs`, `a2a-bridge.test.mjs`, `a2a-conversation-soak.test.mjs`, `a2a-core-races.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-intake-scheduler.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker-drain.test.mjs`, `a2a-worker.test.mjs`, `windows-portability.test.mjs`
 
@@ -644,7 +653,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `branch-guard.sh` | PreToolUse hook (Edit\|Write): blocks writes to REPO CODE while the target file's OWN git worktree is on main/master — forcing a feature branch first. |  |
 | `check-diagnostics.sh` | Stop hook: blocks Claude from stopping if there are build errors. |  |
 | `classify-inbound.sh` | the authorization router for inbound agent messages. | `agent-registry.sh`, `jq-real.sh`, `remote-coord.sh`, `state-dir.sh` |
-| `daemon-session.sh` | session lifecycle for the A2A message daemon. | `state-dir.sh`, `team-coord.sh` |
+| `daemon-session.sh` | session lifecycle for the A2A message daemon. | `a2a-common.sh`, `pflock.sh`, `state-dir.sh` |
 | `dep-update-check.sh` | Async PostToolUse hook: detects when upstream npm/git dependencies have new versions. | `notify.sh` |
 | `jq-real.sh` | sourced by the intake hooks (on-dm, on-group-message, classify-inbound). |  |
 | `notify.sh` | Cross-platform notification utility. |  |

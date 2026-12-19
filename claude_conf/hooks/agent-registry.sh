@@ -126,7 +126,7 @@ _ar_registry_path() {
     printf '%s' "$CLAUDE_PROJECT_DIR/.claude/agent/agent-registry.json"; return 0
   fi
   local self_dir
-  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  self_dir="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   if [ -n "$self_dir" ]; then
     printf '%s' "$self_dir/../agent/agent-registry.json"; return 0
   fi
@@ -141,7 +141,7 @@ AGENT_REGISTRY_FILE="$(_ar_registry_path)"
 _ar_project_root() {
   if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then printf '%s' "$CLAUDE_PROJECT_DIR"; return 0; fi
   local d p
-  d="$(cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd || true)"   # LOGICAL path (no -P): a symlinked .claude/agent must not move the root to the link target
+  d="$(CDPATH= cd "$(dirname "$AGENT_REGISTRY_FILE")" 2>/dev/null && pwd || true)"   # LOGICAL path (no -P): a symlinked .claude/agent must not move the root to the link target
   if [ -n "$d" ] && [ "$(basename "$d")" = agent ]; then
     p="$(dirname "$d")"
     if [ "$(basename "$p")" = .claude ]; then dirname "$p"; return 0; fi
@@ -444,7 +444,7 @@ _ar_replay_deferred_for() {  # <hex>
   local hex="$1"
   [ -n "$hex" ] || return 0
   local self_dir rc
-  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  self_dir="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   rc="$self_dir/remote-coord.sh"
   [ -f "$rc" ] || return 0
   local n; n="$(bash "$rc" replay-deferred "$hex" 2>/dev/null || echo 0)"
@@ -510,7 +510,7 @@ _ar_resolve_state_dir() {  # (re)derive the per-repo STATE_DIR the SAME way ever
   # surface MUST land exactly where the Stop gate reads it. (An inherited STATE_DIR can be a
   # STALE value: ticket.sh sources remote-coord → state-dir, mutating the exported var before
   # it spawns `authorize`.) Always mkdir so a first write never fails on a missing dir.
-  local sd; sd="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)/state-dir.sh"
+  local sd; sd="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)/state-dir.sh"
   if [ -f "$sd" ]; then . "$sd" 2>/dev/null || true; fi
   [ -n "${STATE_DIR:-}" ] || STATE_DIR="/tmp/claude"
   mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -543,7 +543,7 @@ _ar_surface_denied_reauth() {  # <hex> [context-note]
     else rm -f "$tmp" 2>/dev/null || true; exit 70; fi
   ) 9>"$lock" || srf=$?
   # Best-effort desktop / push notification (never fatal).
-  local nf; nf="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)/notify.sh"
+  local nf; nf="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)/notify.sh"
   if [ -f "$nf" ]; then
     ( . "$nf" 2>/dev/null && notify "Denied agent re-auth blocked" \
         "Denied ${hex:0:12}… attempted re-authorization via an automatic path. Explicitly re-authorize to allow." \

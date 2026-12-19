@@ -26,7 +26,7 @@ _aw_norm() { local p="$1"; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -m
 _aw_canon() {
   local p="$1" u r
   if command -v cygpath >/dev/null 2>&1; then u="$(cygpath -u "$p" 2>/dev/null || printf '%s' "$p")"; else u="$p"; fi
-  if [ -d "$u" ] && r="$(cd -P "$u" 2>/dev/null && pwd -P)" && [ -n "$r" ]; then _aw_norm "$r"; return; fi
+  if [ -d "$u" ] && r="$(CDPATH= cd -P "$u" 2>/dev/null && pwd -P)" && [ -n "$r" ]; then _aw_norm "$r"; return; fi
   _aw_lc "$(printf '%s' "$p" | tr '\\' '/' | sed 's#/\./#/#g; s#//*#/#g; s#/\.$##')"
 }
 # $1 = numeric pid. Prints NONE (the query SUCCEEDED and found no such process) or OK<TAB>image; returns 1 when the query failed or answered anything else (unknown).
