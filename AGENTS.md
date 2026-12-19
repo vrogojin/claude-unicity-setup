@@ -82,7 +82,7 @@ schemas/                    a2a-attachments.schema.json (must agree with LIMITS 
 * **Windows (Git Bash):** `hooks/a2a-wake-win.sh` (sourced by `a2a-wake.sh`: fail-closed stop; `hooks/win-stop-worker.ps1` verifies and kills in ONE script through a held process handle, a failed query is never "gone", and the `hooks/shim/jq` PATH shim) and `lib/a2a-platform.mjs`; `.gitattributes` pins LF (`test/line-endings.test.mjs`); `--profile win` / `@no-win=<reason>` in `test/suites.list`. Groundwork: the windows-latest CI job runs the Windows profile and a real PowerShell/taskkill smoke test (`test/windows-real-smoke.test.mjs`); the stop and recovery DECISION logic is tested against fake PowerShell/taskkill; no live wake run on Windows yet (see "Native Windows" in `docs/a2a-wake.md`).
   (`a2a-identity|bridge|thread|share.sh` resolve `lib/`, add `--project`/`--hooks` where needed, whitelist subcommands and `exec node` the CLI: `a2a-thread.sh` runs `lib/a2a-thread-cli.mjs`, the others `lib/<name>.mjs`).
 * Specs: agent-coordination.md (registry/authorization), team-coordination.md (teams), onboarding-ticket-design.md + TEAMMATE-ONBOARDING.md (tickets),
-  serena-memory-hardening.md, a2a-identity-model.md (profiles/bindings), a2a-sharing.md.
+  serena-memory-hardening.md, a2a-identity-model.md (profiles/bindings), a2a-sharing.md, a2a-thread-retention-design.md (local thread retention/archive/purge; design only).
 
 ## Where to start
 
