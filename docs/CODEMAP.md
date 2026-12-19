@@ -386,7 +386,7 @@ the PUBLISH-TIME authorization of the proactive send (docs/a2a-proactive-send.md
 the ONE-SHOT create-thread record of the proactive send (docs/a2a-proactive-send.md "One-shot new-thread grant").
 
 * exports: `claimGenesis`, `effectiveGrant`, `genesisFileOf`, `genesisNotes`, `readGenesis`, `settleGenesis`, `tidProblem`
-* imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-proactive-store.mjs`
+* imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-worker.mjs`
 
 ### `lib/a2a-proactive-store.mjs`
@@ -410,9 +410,9 @@ the WORKER side of the proactive send (docs/a2a-proactive-send.md): turns a crea
 
 the GRANT and TOOL CONTRACT of the proactive send ("A2A proactive send contract", docs/a2a-proactive-send.md).
 
-* exports: `BOUNDS`, `DEFAULT_LIMITS`, `GRANT_KEYS`, `HARNESSES`, `MAX_EXPIRY_MS`, `MAX_GENESIS_EXPIRY_MS`, `MAX_GRANTS`, `PROACTIVE_TOOLS`, `UNATT_BOUNDS`, `UNATT_DEFAULT_LIMITS`, `anyLiveUnattended`, `bindingMatches`, `effectiveLimits`, `findGrant`, `genesisTopicProblem`, `grantProblems`, `grantStatus`, `policyExists`, `policyFileOf`, `policyProblems`, `readPolicyFile`, `resolveRoute`, `sha`, `textProblem`, `unattendedState`
+* exports: `BOUNDS`, `DEFAULT_LIMITS`, `GRANT_KEYS`, `HARNESSES`, `MAX_EXPIRY_MS`, `MAX_GENESIS_EXPIRY_MS`, `MAX_GRANTS`, `PROACTIVE_TOOLS`, `UNATT_BOUNDS`, `UNATT_DEFAULT_LIMITS`, `anyLiveUnattended`, `bindingMatches`, `effectiveLimits`, `findGrant`, `genesisTopicProblem`, `grantFingerprint`, `grantProblems`, `grantStatus`, `policyExists`, `policyFileOf`, `policyProblems`, `readPolicyFile`, `resolveRoute`, `sha`, `textProblem`, `unattendedState`
 * imports: `a2a-binding.mjs`, `a2a-private-state.mjs`, `a2a-thread.mjs`
-* imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-worker.mjs`
+* imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-genesis.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-worker.mjs`
 * imported by tests: `a2a-private-state.test.mjs`, `a2a-proactive-policy.test.mjs`
 
 ### `lib/a2a-safe-dir.mjs`
@@ -566,7 +566,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-genesis.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
 * imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`

@@ -8,7 +8,7 @@
     "v": { "const": 2 },
     "sendId": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "sha256(proactive|grantId|callerThread|turnId)[:32]: one send per turn per grant" },
     "grantId": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-    "tid": { "type": "string", "pattern": "^([0-9a-f]{64})?$", "description": "empty only in a one-shot new-thread intent (`genesis`) until the worker has created the thread" }, "genesis": { "type": "object", "additionalProperties": false, "required": ["topic"], "properties": { "topic": { "type": "string" } }, "description": "present only on the ONE intent that creates the thread of a one-shot new-thread grant" },
+    "tid": { "type": "string", "pattern": "^([0-9a-f]{64})?$", "description": "empty only in a one-shot new-thread intent (`genesis`) until the worker has created the thread" }, "grantHash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "fingerprint of the grant as admitted (lib/a2a-proactive.mjs grantFingerprint); a policy replaced under the same grantId no longer matches" }, "genesis": { "type": "object", "additionalProperties": false, "required": ["topic"], "properties": { "topic": { "type": "string" } }, "description": "present only on the ONE intent that creates the thread of a one-shot new-thread grant" },
     "peer": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "re": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
     "text": { "type": "string" },

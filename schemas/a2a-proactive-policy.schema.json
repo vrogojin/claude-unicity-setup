@@ -231,7 +231,36 @@
             }
           }
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "genesis"
+          ],
+          "properties": {
+            "tid": {
+              "type": "null"
+            }
+          },
+          "not": {
+            "required": [
+              "unattended"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "genesis"
+            ]
+          },
+          "properties": {
+            "tid": {
+              "type": "string"
+            }
+          }
+        }
+      ]
     }
   }
 }
