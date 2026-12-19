@@ -19,7 +19,12 @@
 # registry, grants and relays (no re-pairing) and only adds .claude/agent/a2a-wake.json.
 set -uo pipefail
 AW_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AW_HOOK_DIR/team-coord.sh" 2>/dev/null || true     # defines _tc_sphere_helper (helper resolver)
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a_wake=0
+for _acf_a2a_wake in $(compgen -A function); do case "$_acf_a2a_wake" in _tc_*|team_identity_path) unset -f "$_acf_a2a_wake" 2>/dev/null; if declare -F "$_acf_a2a_wake" >/dev/null 2>&1; then _acl_a2a_wake=1; fi;; esac; done
+if [ "$_acl_a2a_wake" = 0 ]; then . "$AW_HOOK_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_wake=1; fi
+for _acf_a2a_wake in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_wake" >/dev/null 2>&1 || _acl_a2a_wake=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_wake=1;; esac
+if [ "$_acl_a2a_wake" != 0 ]; then for _acf_a2a_wake in $(compgen -A function); do case "$_acf_a2a_wake" in _tc_*|team_identity_path) unset -f "$_acf_a2a_wake" 2>/dev/null;; esac; done; echo "ERROR(a2a-wake): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_wake _acf_a2a_wake; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_wake _acf_a2a_wake     # defines _tc_sphere_helper (helper resolver); fails closed
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AW_HOOK_DIR/../.." 2>/dev/null && pwd)}"
 . "$AW_HOOK_DIR/a2a-wake-win.sh" || { echo "ERROR(a2a-wake): a2a-wake-win.sh is missing beside a2a-wake.sh (half-deployed hooks): re-run setup.sh" >&2; exit 3; }   # Git Bash helpers + jq shim PATH
 CFG="$PROJECT/.claude/agent/a2a-wake.json"

@@ -16,7 +16,12 @@
 # Default OFF: nothing changes until `allow` is run. Only the operator writes the policy; the model-facing tool cannot. Exit: 0 ok / 2 refusal or usage / 3 setup problem / 4 policy file unusable.
 set -uo pipefail
 AP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-. "$AP_DIR/team-coord.sh" 2>/dev/null || true
+unset BASH_ENV ENV 2>/dev/null; _acl_a2a_proactive=0
+for _acf_a2a_proactive in $(compgen -A function); do case "$_acf_a2a_proactive" in _tc_*|team_identity_path) unset -f "$_acf_a2a_proactive" 2>/dev/null; if declare -F "$_acf_a2a_proactive" >/dev/null 2>&1; then _acl_a2a_proactive=1; fi;; esac; done
+if [ "$_acl_a2a_proactive" = 0 ]; then . "$AP_DIR/a2a-common.sh" 2>/dev/null || _acl_a2a_proactive=1; fi
+for _acf_a2a_proactive in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_a2a_proactive" >/dev/null 2>&1 || _acl_a2a_proactive=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_a2a_proactive=1;; esac
+if [ "$_acl_a2a_proactive" != 0 ]; then for _acf_a2a_proactive in $(compgen -A function); do case "$_acf_a2a_proactive" in _tc_*|team_identity_path) unset -f "$_acf_a2a_proactive" 2>/dev/null;; esac; done; echo "ERROR(a2a-proactive): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_a2a_proactive _acf_a2a_proactive; return 3 2>/dev/null || exit 3; fi; unset _acl_a2a_proactive _acf_a2a_proactive
 PROJECT="${CLAUDE_PROJECT_DIR:-$(cd "$AP_DIR/../.." 2>/dev/null && pwd)}"
 err() { echo "ERROR(a2a-proactive): $*" >&2; }
 helper="$(type _tc_sphere_helper >/dev/null 2>&1 && _tc_sphere_helper)"
