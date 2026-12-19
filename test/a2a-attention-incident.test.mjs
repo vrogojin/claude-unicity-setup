@@ -4,7 +4,7 @@
 //   B  `a2a-session pending` lists them (read-only), `read <id>` hints, `read --force-closed` prints the body without writing anything, `reply` is refused
 //   C  doctor: young = DEGRADED (exit 4), aged = ERROR (exit 5), down beats error
 //   D  `dismiss` (CAS on state + attention stamp) clears a parked message that was answered another way; out-of-band auto-resolve is NOT in this slice
-//   E  a crash-style `ambiguous` stays `ambiguous` (and is only listed with --all as UNVERIFIED); an operator requeue still re-arms a parked message
+//   E  a crash-style `ambiguous` stays `ambiguous` (and is only listed with --all as UNVERIFIED); a parked message is never re-armed (fail closed)
 //   node test/a2a-attention-incident.test.mjs
 
 import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync } from 'node:fs';
@@ -222,7 +222,7 @@ await t('D: a normal `read` racing a parking does not stamp sessionReadAt on the
   P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched');
   P.ib.update(id, (r) => { r.sessionReadAt = new Date().toISOString(); return r; });   // a read landed after the worker's snapshot
   assert.equal(P.ib.parkUnanswered(id, {}).attention.cause, 'window_expired_read');
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.ended/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('D: terminal protection: a delayed `classified`/`queued` stamp cannot move a parked or dismissed record (content stays retention-exempt / not re-opened)', async () => {
   const id = hex(9302); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: 'KEEPME', wrap_created_at: 1 }, { route: 'live' });
@@ -230,8 +230,8 @@ await t('D: terminal protection: a delayed `classified`/`queued` stamp cannot mo
   P.ib.stage(id, 'classified', {}); P.ib.stage(id, 'queued', {}); assert.equal(P.ib.get(id).state, 'unanswered_timeout'); await P.ib.redactOld(0.000001); assert.equal(P.ib.get(id).body, 'KEEPME');
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
-// ---- E: unprovable stays unprovable; operator requeue still works ----
-await t('E: ambiguous is listed only with --all, as UNVERIFIED; an operator requeue re-arms a parked message (never automatic)', () => {
+// ---- E: unprovable stays unprovable; a parked message is never re-armed ----
+await t('E: ambiguous is listed only with --all, as UNVERIFIED; a parked message is never re-armed (fail closed)', () => {
   const id = hex(8001); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'ambiguous', { reason: 'crashed:x' });
   assert.equal(JSON.parse(cli(['pending', '--json']).stdout).count, 2);
   const all = JSON.parse(cli(['pending', '--all', '--json']).stdout); assert.equal(all.count, 3); assert.ok(all.items.some((i) => i.cause === 'UNVERIFIED-ambiguous'));
@@ -320,7 +320,7 @@ await t('R3 P2e: the generic stage() cannot set unanswered_timeout or dismissed 
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('R3 P2d: a normal `read` stamps neither a finished/replied record nor a started record whose tombstone already won', () => {
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /STAMPABLE = \['queued', 'leased', 'dispatched', 'started'\]/); assert.match(src, /!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.ended/);
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /STAMPABLE = \['queued', 'leased', 'dispatched', 'started'\]/); assert.match(src, /!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'/);
 });
 
 
@@ -340,7 +340,7 @@ await t('R4 P2: transient get() failures before the parking write are inside the
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('R4 P2: the read-stamp tombstone check runs INSIDE the record lock (not before it)', () => {
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /ib\.update\(msgId, \(r\) => \{ if \(!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.ended\) return r;/); assert.ok(!/const ended0/.test(src));
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /ib\.update\(msgId, \(r\) => \{ if \(!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'\) return r;/); assert.ok(!/const ended0/.test(src));
 });
 await t('R4 P2: a park-failed marker belongs to ONE dispatch: after a redispatch the doctor does not blame the new healthy window', () => {
   const id = hex(9720); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started');
@@ -349,6 +349,30 @@ await t('R4 P2: a park-failed marker belongs to ONE dispatch: after a redispatch
   dib.rewind(id, 'queued', 'recovered:x'); dib.stage(id, 'leased'); dib.update(id, (r) => { r.stages.dispatched = new Date(Date.now() + 5000).toISOString(); r.state = 'started'; return r; });   // a later redispatch
   d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(!d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'stale marker ignored');
   dib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+
+
+// ---- Astra round 5 (read failure = unknown, never a tombstone / unanswered) ----
+await t('R5 P2: concurrent dismissals: only the one that won reports success (the second exits 3 and the first reason survives)', () => {
+  const id = openRec(P.ib, hex(9800)); P.ib.parkUnanswered(id, {});
+  const a = cli(['dismiss', id.slice(0, 20), '--reason', 'first']); const b = cli(['dismiss', id.slice(0, 20), '--reason', 'second']);
+  assert.equal(a.status, 0, a.stderr); assert.equal(b.status, 3, 'the loser is told it did not win'); assert.equal(P.ib.get(id).attention.dismissed.reason, 'first');
+});
+await t('R5 P2: the marker writer never re-reads the record (a persistent get() failure still leaves a marker, with the dispatch captured earlier)', () => {
+  const id = openRec(P.ib, hex(9810), 'T-m'); const stamp = P.ib.get(id).stages.dispatched; let calls = 0;
+  const flaky = Object.create(P.ib); flaky.get = (x) => { if (calls++ === 0) return P.ib.get(x); throw new Error('EIO get'); }; flaky.parkUnanswered = () => { throw new Error('EIO'); };
+  const fk = retryFake(flaky, P.project); fk.fences.set(id, 'T-m'); assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-m', 6), false);
+  const mk = JSON.parse(readFileSync(join(inboxRootFor(P.project), 'park-failed', `${id}.json`), 'utf-8')); assert.equal(mk.dispatched, stamp); assert.equal(calls, 1, 'no second get()');
+  rmSync(join(inboxRootFor(P.project), 'park-failed'), { recursive: true, force: true }); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R5 P2: a transient failure of the redundant `started` stamp does not drop a real outcome (the stamp is best-effort)', async () => {
+  const id = openRec(P.ib, hex(9820), 'T-st'); const ib2 = Object.create(P.ib); ib2.stage = (i, name, ...rest) => { if (name === 'started') throw new Error('lock timeout'); return P.ib.stage(i, name, ...rest); };
+  const fk = { stopped: false, fences: new Map([[id, 'T-st']]), ib: ib2, log: () => {}, markConsumed() {}, afterFinished() {}, cfg: {} };
+  await Worker.prototype.settle.call(fk, id, { status: 'needs_approval', startedAt: new Date().toISOString(), error: 'x' });   // did not throw: the outcome stage was reached
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R5 P2: a normal read stamps only when the answer path is positively OPEN (an unreadable answer/tombstone file is unknown: no stamp)', () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'\) return r;/);
 });
 
 w.stop(); bridge.stop(); await sleep(200);

@@ -434,6 +434,15 @@ await t('ATTN-P1: an answer that exists but cannot be proven valid (binding rele
   const r = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 150 }); assert.equal(r.status, 'timeout'); assert.equal(existsSync(af), true, 'the possibly genuine answer is kept');
   const again = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 100 }); assert.equal(again.status, 'timeout', 'the resume path (marker already present) is also unprovable'); ad.close?.();
 });
+await t('ATTN-R5: a delivery record that cannot be READ is UNKNOWN: no tombstone, no quarantine, never `unanswered` (a valid published answer is kept)', async () => {
+  const proj = join(TMP, 'attn3-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn3-bridge');
+  const af = join(inboxRoot, 'session-answers', `${MSG(9)}.json`); const real = JSON.stringify({ text: 'a valid published answer', owner: 'native-B', epoch: 2 }); writeFileSync(af, real);
+  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
+  const put = ad.store.putDelivery({ msgId: MSG(9), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); writeFileSync(ad.store.dpath(put.rec.key), '{torn');   // unreadable delivery
+  const r = await ad.awaitAnswer({ msgId: MSG(9), timeoutMs: 120 }); assert.equal(r.status, 'timeout'); assert.match(r.error, /UNKNOWN/); assert.equal(readFileSync(af, 'utf-8'), real, 'the answer is untouched (not quarantined, not replaced by a tombstone)');
+  assert.equal(existsSync(join(inboxRoot, 'session-answers', '.quarantine')) ? readdirSync(join(inboxRoot, 'session-answers', '.quarantine')).length : 0, 0);
+  const r2 = await ad.awaitAnswer({ msgId: MSG(9), timeoutMs: 120, delivery: { inc: 1, gen: 1 } }); assert.equal(r2.status, 'timeout', 'a resumed wait with an older tombstone cannot look current either'); ad.close?.();
+});
 await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
   const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
   const proj = join(TMP, 'win-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'win-bridge');
