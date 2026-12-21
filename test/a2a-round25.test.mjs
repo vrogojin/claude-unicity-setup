@@ -67,7 +67,7 @@ function ready(P, n) {
 const oldRec = (P, r, extra = {}) => {
   const o = new Date(Date.now() - 20 * 86400000).toISOString();
   r.st.updateDelivery(r.key, (x) => { x.createdAt = o; x.deliveredAt = o; x.state = 'delivered'; Object.assign(x, extra); return x; });
-  const f = join(P.project, '.claude', 'agent', 'a2a', 'inbox', `${r.id}.json`); const j = json(f); j.state = 'ambiguous'; wf(f, JSON.stringify(j));
+  const f = join(P.project, '.claude', 'agent', 'a2a', 'inbox', `${r.id}.json`); const j = json(f); j.state = 'replied'; wf(f, JSON.stringify(j));
 };
 const doctor = (project) => spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', project, '--json'], { encoding: 'utf-8', env: process.env, timeout: 60000 });
 

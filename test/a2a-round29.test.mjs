@@ -76,7 +76,7 @@ function ready(P, n) {
 }
 const inboxFile = (P, r) => join(P.project, '.claude', 'agent', 'a2a', 'inbox', `${r.id}.json`);
 const setInbox = (P, r, state) => { const f = inboxFile(P, r); const j = json(f); j.state = state; wf(f, JSON.stringify(j)); };
-const oldRec = (P, r, { inbox = 'ambiguous', daysAgo = 40, extra = {} } = {}) => {
+const oldRec = (P, r, { inbox = 'replied', daysAgo = 40, extra = {} } = {}) => {
   const o = new Date(Date.now() - daysAgo * D).toISOString();
   r.st.updateDelivery(r.key, (x) => { x.createdAt = o; x.deliveredAt = o; x.state = 'delivered'; Object.assign(x, extra); return x; });
   setInbox(P, r, inbox);

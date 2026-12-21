@@ -69,7 +69,7 @@ function ready(P, n) {
 const oldRec = (P, r, extra = {}) => {
   const old = new Date(Date.now() - 20 * 86400000).toISOString();
   r.st.updateDelivery(r.key, (x) => { x.createdAt = old; x.deliveredAt = old; x.state = 'delivered'; Object.assign(x, extra); return x; });
-  const f = join(P.project, '.claude', 'agent', 'a2a', 'inbox', `${r.id}.json`); const j = json(f); j.state = 'ambiguous'; wf(f, JSON.stringify(j));
+  const f = join(P.project, '.claude', 'agent', 'a2a', 'inbox', `${r.id}.json`); const j = json(f); j.state = 'replied'; wf(f, JSON.stringify(j));
 };
 const adapterFor = (P) => new SessionAdapter({}, P.project, { project: P.project, selfHex: P.selfHex, inboxRoot: inboxRootFor(P.project), lib: join(REPO, 'lib') });
 const writeRecords = (root, P, n) => {

@@ -394,7 +394,7 @@ await t('R8: a stale actor queues NOTHING (emit gate) and the E_FENCE handler ne
   const fk = { ib: P.ib, log: () => {}, threads: null, kickOutbox() {}, emit: Worker.prototype.emit };
   Worker.prototype.emit.call(fk, P.ib.get(id), 'reply', 'late answer A', { fence: 'T-stale', dispatch: P.ib.get(id).stages.dispatched }); assert.equal(P.ib.outboxList().length, before, 'nothing queued by a stale actor');
   const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); const rc = src.slice(src.indexOf('async resumeCurrentCycle('), src.indexOf('async giveUpAmbiguous('));
-  assert.ok(!/this\.fences\.get\(id\)[^=]/.test(rc.replace(/this\.fences\.get\(id\) === F\.fence/g, '')), 'resumeCurrentCycle/onWaitError never read the current fence for a write'); assert.match(src, /const FR = \{ fence: claim\.token, dispatch: \(rec0\.stages \|\| \{\}\)\.dispatched \};/);
+  assert.ok(!/this\.fences\.get\(id\)[^=]/.test(rc.replace(/this\.fences\.get\(id\) === F\.fence/g, '')), 'resumeCurrentCycle/onWaitError never read the current fence for a write'); assert.match(src, /const FR = \{ fence: claim\.token, dispatch:/);
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('R8 (a): no windowOpen field exists anywhere (no busy/resume path), Codex path included', () => {
@@ -427,6 +427,69 @@ await t('R8 (e): a reply pin that cannot be READ stops the fallback (no plain se
 await t('R8 P2: no marker without a dispatch stamp (fail closed); the dismissal guard compares the registered project', () => {
   const root = inboxRootFor(P.project); rmSync(join(root, 'park-failed'), { recursive: true, force: true }); assert.equal(Worker.prototype.writeFailMarker.call({ project: P.project, log: () => {} }, hex(9104), null), false); assert.equal(existsSync(join(root, 'park-failed')), false, 'nothing written');
   assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /r0\.sessionId === me\.sessionId && r0\.project === entry\.project/);
+});
+
+
+// ---- Astra round 9: no effect runs unfenced ----
+const W = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8');
+await t('R9 (1): every caller of afterFinished passes the captured pair; an empty recovered answer cannot fail a successor; the pin-healing branch stamps nothing for a stale actor', async () => {
+  const calls = [...W.matchAll(/this\.afterFinished\([^;]*?\)\s*[;)}]/g)].map((m) => m[0]); assert.ok(calls.length >= 6); for (const c of calls) assert.match(c, /,\s*(F|FR|FF)\)/, c);
+  const id = openRec(P.ib, hex(9200), 'T-succ'); const fk = { ib: P.ib, log: () => {}, outKeyFor() { return null; } };
+  await assert.rejects(Worker.prototype.afterFinished.call(fk, P.ib.get(id), '   ', { fence: 'T-stale', dispatch: P.ib.get(id).stages.dispatched }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started', 'a stale actor cannot mark the successor failed');
+  assert.match(W, /pin healing stamps nothing/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R9 (2): the plain outbox entry carries the pair it was queued under and the PUMP drops a stale one before publication; a stale relay-confirmation stamp is refused', () => {
+  const id = openRec(P.ib, hex(9201), 'T-q'); const F = { fence: 'T-q', dispatch: P.ib.get(id).stages.dispatched }; const fk = { ib: P.ib, log: () => {}, threads: null, kickOutbox() {}, emit: Worker.prototype.emit };
+  Worker.prototype.emit.call(fk, P.ib.get(id), 'reply', 'answer A', F); const ob = P.ib.outboxList((o) => o.msgId === id)[0]; assert.deepEqual(ob.fence, { claim: 'T-q', dispatch: F.dispatch });
+  const sk = { ib: P.ib, staleOutbox: Worker.prototype.staleOutbox }; assert.equal(Worker.prototype.staleOutbox.call(sk, ob), false, 'still ours');
+  P.ib.update(id, (r) => { r.claim = { token: 'T-other' }; return r; }); assert.equal(Worker.prototype.staleOutbox.call(sk, ob), true, 'claim changed: stale'); assert.equal(Worker.prototype.staleOutbox.call(sk, { ...ob, msgId: hex(9299) }), true, 'unreadable/missing record: stale (fail closed)');
+  assert.match(W, /if \(o\.fence && this\.staleOutbox\(o\)\) \{[^}]*stale_fence_dropped/);
+  const sr = { ib: P.ib, log: () => {}, unstamped: new Map() }; assert.equal(Worker.prototype.stampReplied.call(sr, id, { replyId: 'x' }, { fence: 'T-q', dispatch: F.dispatch }), false); assert.notEqual(P.ib.get(id).state, 'replied', 'the stale confirmation did not advance the record to replied');
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R9 (3): giveUpAmbiguous and its timers use the captured pair (a same-worker redispatch before the final timer is never marked ambiguous)', async () => {
+  const id = openRec(P.ib, hex(9202), 'T-first'); const F = { fence: 'T-first', dispatch: P.ib.get(id).stages.dispatched };
+  P.ib.update(id, (r) => { r.claim = { token: 'T-second' }; r.stages.dispatched = new Date(Date.now() + 9000).toISOString(); return r; });   // redispatched by the SAME worker (fence map now holds the new token)
+  const fk = { stopped: false, fences: new Map([[id, 'T-second']]), ib: P.ib, log: () => {}, ownedBy: Worker.prototype.ownedBy, writeFailMarker() {}, finishFence() {}, armRetry() {}, captureF: Worker.prototype.captureF };
+  await Worker.prototype.giveUpAmbiguous.call(fk, id, 'rollback_persist_failed:x', F); assert.equal(P.ib.get(id).state, 'started', 'B untouched');
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R9 (4): a same-owner requeue reuses the delivery cycle: A\'s close is bound to A\'s DISPATCH and never tombstones B\'s open window', async () => {
+  const proj = join(TMP, 'r9d-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); mkdirSync(join(inboxRoot, 'inbox'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'r9d-bridge');
+  const { SessionAdapter } = await import('../lib/a2a-adapters/session.mjs'); const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(REPO, 'lib') }); const m = hex(9203);
+  ad.store.putDelivery({ msgId: m, pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  const ibx = new Inbox(inboxRootFor(proj)); ibx.put({ id: m, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); ibx.stage(m, 'classified'); ibx.stage(m, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); ibx.stage(m, 'leased'); ibx.stage(m, 'dispatched');
+  const dA = ibx.get(m).stages.dispatched; ibx.update(m, (r) => { r.stages.dispatched = new Date(Date.now() + 5000).toISOString(); return r; });   // B: same-owner requeue, a new dispatch on the SAME delivery cycle
+  await assert.rejects(ad.awaitAnswer({ msgId: m, timeoutMs: 100, dispatch: dA }), (e) => e.code === 'E_FENCE'); assert.equal(existsSync(join(inboxRoot, 'session-answers', `${m}.json`)), false, 'A wrote NO tombstone on B\'s window'); ad.close?.();
+});
+await t('R9 (5): a record-lock TIMEOUT during the ownership check is UNKNOWN (null), never lost ownership: the fence is kept and a marker is left', async () => {
+  const id = openRec(P.ib, hex(9204), 'T-own'); const F = { fence: 'T-own', dispatch: P.ib.get(id).stages.dispatched }; const flaky = Object.create(P.ib); flaky.updateIf = () => { throw new Error('lock timeout: rec-x'); };
+  const fk = { stopped: false, fences: new Map([[id, 'T-own']]), ib: flaky, log: () => {}, ownedBy: Worker.prototype.ownedBy, captureF: Worker.prototype.captureF, markers: [], writeFailMarker(i, d) { this.markers.push([i, d]); } };
+  assert.equal(Worker.prototype.ownedBy.call(fk, id, F), null); const handed = await Worker.prototype.onWaitError.call(fk, id, Object.assign(new Error('delivery_superseded'), { code: 'E_FENCE', kind: 'delivery' }), F);
+  assert.equal(handed, true, 'the fence is kept'); assert.equal(fk.fences.get(id), 'T-own'); assert.equal(fk.markers.length, 1, 'a marker is left (never silent)'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R9 (6): pruning re-reads the inbox record INSIDE the locks and fails closed: an unreadable record, an ambiguous or an in-flight message keeps the only answer copy', async () => {
+  const proj = join(TMP, 'r9f-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); mkdirSync(join(inboxRoot, 'inbox'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'r9f-bridge');
+  const { BridgeStore: BS } = await import('../lib/a2a-bridge-lib.mjs'); const st = new BS(); const ibx = new Inbox(inboxRootFor(proj)); const old = new Date(Date.now() - 9 * 86400000).toISOString();
+  const mk = (n, state) => { const m = hex(n); ibx.put({ id: m, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); if (state) { ibx.stage(m, state, { reason: 'x' }, { force: true }); }
+    const put = st.putDelivery({ msgId: m, pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); st.updateDelivery(put.rec.key, (d) => { d.state = 'delivered'; d.createdAt = old; d.deliveredAt = old; return d; }); const af = join(inboxRoot, 'session-answers', `${m}.json`); writeFileSync(af, JSON.stringify({ text: 'only copy' })); return { m, af, key: put.rec.key }; };
+  const a = mk(9210, 'ambiguous'); const b = mk(9211, null); const c = mk(9212, 'skipped');   // a: ambiguous + a published-looking answer writeFileSync(join(inboxRoot, 'inbox', `${hex(9211)}.json`), '{torn');   // b: UNREADABLE inbox record
+  st.prune(7, { budgetMs: 5000 }); assert.ok(existsSync(a.af), 'ambiguous: kept'); assert.ok(existsSync(b.af), 'unreadable inbox record: kept (fail closed)'); assert.equal(existsSync(c.af), false, 'a terminal skipped message may be pruned');
+  const d2 = mk(9213, 'ambiguous'); writeFileSync(d2.af, JSON.stringify({ tombstone: true })); st.prune(7, { budgetMs: 5000 }); assert.equal(existsSync(d2.af), false, 'an ambiguous message with only a tombstone is prunable as before');
+});
+await t('R9 (7): genOf is 1 for a record that carries an inc but no gen (a gen-1 delivery without `gen` is consistent everywhere)', async () => {
+  const { genOf, sameGen, fenceOf } = await import('../lib/a2a-bridge-lib.mjs'); const r = { inc: 'abcd', key: 'k' }; assert.equal(genOf(r), 1); assert.equal(genOf({}), 0); assert.equal(genOf({ inc: 'a', gen: 3 }), 3); assert.equal(sameGen(r, fenceOf(r)), true);
+});
+await t('R9 (8): reply/ack re-check the park-failed marker AFTER the publish decision too, and Codex MCP honours it; a marker of an OLDER dispatch is ignored; the operator can clear one', async () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /outcomeUnrecorded\(entry\.project, msgId\)\) \{ console\.error\(`a2a-session: UNCERTAIN/); assert.match(readFileSync(join(REPO, 'lib/a2a-mcp.mjs'), 'utf-8'), /outcomeUnrecorded\(c\.project, c\.msgId\)/);
+  const { outcomeUnrecorded } = await import('../lib/a2a-bridge-lib.mjs'); const proj = join(TMP, 'r9h-proj'); const root = join(proj, '.claude/agent/a2a'); mkdirSync(join(root, 'inbox'), { recursive: true }); mkdirSync(join(root, 'park-failed'), { recursive: true }); const m = hex(9220);
+  writeFileSync(join(root, 'inbox', `${m}.json`), JSON.stringify({ id: m, state: 'started', stages: { dispatched: 'D2' } }));
+  writeFileSync(join(root, 'park-failed', `${m}.aaaaaaaaaaaa.json`), JSON.stringify({ id: m, dispatched: 'D1' })); assert.equal(outcomeUnrecorded(proj, m), false, 'an old dispatch marker no longer blocks replies after a healthy redispatch');
+  writeFileSync(join(root, 'park-failed', `${m}.bbbbbbbbbbbb.json`), JSON.stringify({ id: m, dispatched: 'D2' })); assert.equal(outcomeUnrecorded(proj, m), true, 'a marker for the CURRENT dispatch blocks');
+  const rq = spawnSync('node', [join(REPO, 'lib/a2a-worker.mjs'), 'clear-park-failed', m.slice(0, 20), '--project', proj], { encoding: 'utf-8', env: process.env }); assert.equal(rq.status, 0, rq.stderr); assert.equal(JSON.parse(rq.stdout).cleared, 2); assert.equal(outcomeUnrecorded(proj, m), false);
+});
+await t('R9 P2: recovery takes the dispatch stamp from the record it ADOPTED; the doc matches the head (no busy/resume wording)', () => {
+  assert.match(W, /dispatch: \(\(this\.ib\.get\(rec0\.id\) \|\| \{\}\)\.stages \|\| \{\}\)\.dispatched/); assert.ok(!/is `busy`, not `timeout`/.test(readFileSync(join(REPO, 'docs/a2a-codex-session.md'), 'utf-8')));
 });
 
 w.stop(); bridge.stop(); await sleep(200);
