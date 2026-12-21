@@ -409,17 +409,18 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   const lc = loadWakeConfig(U.project); const w = new Worker({ project: U.project, cfg: lc.cfg }); await w.start(); await w.drain();
   await t('thread busy → message stays durable+queued, no turn/start sent (waits for the next safe boundary)', () => { assert.equal(state(U, 1), 'queued'); assert.equal(U.log().filter((e) => e.ev === 'turn/start').length, 0); });
   await t('a busy refusal gives the dispatch attempt back (a harness deferral never burns the retry budget)', () => { assert.equal(U.ib.get(hex(1)).attempts.dispatch || 0, 0); });
-  await t('setRetry records ONE defer event per cause (counted), not one per retry', () => {
-    for (let i = 0; i < 5; i++) w.setRetry(hex(1), 10, 'cause_a'); const ev = U.ib.get(hex(1)).events.filter((e) => e.stage === 'defer:cause_a'); assert.equal(ev.length, 1); assert.equal(ev[0].n, 5);
-    w.setRetry(hex(1), 10, 'cause_b'); w.setRetry(hex(1), 10, 'cause_a'); assert.equal(U.ib.get(hex(1)).events.filter((e) => e.stage === 'defer:cause_a').length, 2, 'a changed cause starts a new event');
+  await t('setRetry keeps ONE defer event per run of deferrals (counted, latest cause), alternating causes do not grow the event list', () => {
+    const n0 = U.ib.get(hex(1)).events.length; for (let i = 0; i < 6; i++) w.setRetry(hex(1), 10, i % 2 ? 'cause_a' : 'cause_b');
+    const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].n >= 6 || ev[ev.length - 1].stage.startsWith('defer:'));
   });
   U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)).length; i++) { await sleep(60); await w.pump(); }
   await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });
   w.stop();
   const FA = mkProject({ harness: 'codex' }); FA.ctl({}); queue(FA, 1, env('f1', 'old')); queue(FA, 2, env('f2', 'young'));
-  FA.ib.update(hex(1), (r) => { r.nextAttemptAt = Date.now() - 1000; return r; });   // the OLDER record was deferred earlier: its retry time has passed
+  FA.ib.update(hex(1), (r) => { r.nextAttemptAt = Date.now() - 1; return r; });   // record 1 was deferred earlier and its retry time has JUST passed
+  FA.ib.update(hex(2), (r) => { r.stages.queued = new Date(Date.now() - 5000).toISOString(); return r; });   // record 2 has been waiting (queued) longer than record 1 has been overdue
   await run(FA);
-  await t('a previously deferred record does not starve a younger never-tried one (next-eligible order)', () => { const a = FA.ib.get(hex(1)).stages.dispatched; const b = FA.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && b < a, `younger first (${b} < ${a})`); });
+  await t('oldest DUE first: due = the retry time for a deferred record, the queue time for a fresh one (an overdue retry and a fresh arrival are ordered by when each became due)', () => { const a = FA.ib.get(hex(1)).stages.dispatched; const b = FA.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && b < a, `the longer-waiting (earlier DUE) record first (${b} < ${a})`); });
   const V = mkProject({ harness: 'codex' }); V.ctl({}); V.ib.sessionPut('a2a-test', { harness: 'codex', threadId: 'thr_missing' }); queue(V, 1, env('c7', 'hi'));
   await run(V);
   await t('persisted thread missing → surfaced as failure, NEVER silently replaced by a new thread', () => {

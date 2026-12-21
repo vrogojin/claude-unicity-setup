@@ -51,7 +51,7 @@ project guard for enable/disable); `setup.sh` gains `SETUP_SKIP_GROUP` / `SETUP_
 * **Pointer names the unique project-local MCP server** (`codexDesktop.mcpServerName`, `a2a_proto_<8hex>` in the runbook); `user-mcp-check` fails closed
   when the user Codex config defines any a2a* server.
 * **`a2a_send` (optional, default off).** Only on the prompt-mode `<name>_send` server entry (`--surface send`; the auto-approve entry refuses it as an unknown tool), to the ONE peer and ONE thread the operator wrote with `a2a-proactive.sh allow`, never from a turn that holds a claim, one send per turn, capped; the MCP server stays key-free and network-free and the worker signs (`docs/a2a-proactive-send.md`).
-* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`. Matching is **exact-build**: `0.179.0` admits that release only (never a pre-release of it, never `0.179.0.1`); a pre-release entry admits that pre-release only. A `--version` output with a fourth numeric component is read as no version.
+* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`. Matching is **exact-build**: `0.179.0` admits that release only (never a pre-release of it, never `0.179.0.1`); a pre-release entry admits that pre-release only. A `--version` output is read from its FIRST line only (stdout), and only as `[name ]X.Y.Z[-pre]`; a fourth numeric component or an update notice is never taken as the version. Help is read as option lines / the `Usage:` line, never prose.
 
 ## Windows portability (PR #120, merged)
 
@@ -599,7 +599,7 @@ installed CLI is discovered at use time (re-resolved at most every 20 s, so no r
   the hint is used.
 * **Windows:** the hint's own versioned package directory (`<Name>_<version>_<arch>__<publisher>`) names the package family and the packages root; every
   sibling of the same family/arch/publisher is a candidate, newest numeric version first, the hint's relative tail appended (at most 512 family matches
-  considered, 8 versions probed). With no usable hint a generic default root/family is tried (UNVERIFIED). A standard user usually CANNOT list the
+  considered, 8 versions probed). With a hint that names no versioned package there is NO family to search, so nothing is guessed (fail closed: set `codexBin` to the CLI's current path). A standard user usually CANNOT list the
   WindowsApps root (EPERM): that is reported as `desktop_cli_discovery_unavailable` (not "missing"); set `codexBin` to the CLI's current path or run the doctor
   from a context that can list packages. Names are never guessed. **Real (non-admin) Windows verification is still required.**
 * **macOS:** the app bundle location.
@@ -612,7 +612,7 @@ installed CLI is discovered at use time (re-resolved at most every 20 s, so no r
   changes (or after the 20 s resolution window). The queue capability is checked exactly once per file identity before the first queue call
   (`queue --help` must list `--thread` and `--message`; `--thread-id` / `--message-file` do not count), the version probe, the capability probe and the
   queue call are bound to the SAME verified file (a swap in between queues nothing), and the doctor/probe apply the same checks.
-* A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
+* The configured Windows path must really live inside its own package directory and the REAL path is what runs; a configured path inside a symlinked macOS `Codex.app` is refused like a discovered one. The version/capability/queue identity includes owner, mode and ctime, so a `chmod` in between is a different file. Known limit: a pathname swap in the instant between the last check and the OS `exec` cannot be closed without `fexecve`; the directory-ownership rules are what bound it. A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
 * **Worker behaviour (deferral):** a refusal for one of these causes keeps the message queued and gives the dispatch attempt back; once the adapter is
   known not ready the worker defers WITHOUT a claim/rewind cycle, records one `defer:<cause>` event per cause (with a counter), and picks the next record by
   next-eligible time so a repeatedly deferred record cannot starve younger ones.
