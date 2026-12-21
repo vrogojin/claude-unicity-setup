@@ -548,39 +548,40 @@ while IFS= read -r MSG <&3; do
           # reconcile/commit) are made by /coordinator-advise with the admin in the loop.
           REQ_CAP="$(rc_verb_cap "$ENV_KIND")"
           if echo "$CAPS" | jq -e --arg c "$REQ_CAP" 'index($c)' >/dev/null 2>&1; then
-            SIF_Q=0; SIF_VOK=1
+            SIF_Q=0; SIF_VOK=0
             if [ -f "$SIF_GUARD" ]; then
               SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
               # the NEW wake below needs a real verdict: a guard that exited without one (crash/timeout) must not authorize a model turn
-              printf '%s' "$SIF_OUT" | jq -e '(.decision | type) == "string"' >/dev/null 2>&1 || SIF_VOK=0
+              printf '%s' "$SIF_OUT" | jq -e '(.decision | type) == "string" and (.decision | length) > 0' >/dev/null 2>&1 && SIF_VOK=1
               [ -n "$SIF_OUT" ] || SIF_OUT='{}'
               [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
             fi
             if [ "$SIF_Q" = "1" ]; then
               quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
             else
-              rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
-              # A bare-DM consult.request is a question that needs an answer: besides the consult-event record above (the coordinator
-              # review path stays), hand it to the worker's normal dispatch/wake path when wake is on, so it is never left silently
-              # `classified` (issue #140). Same gates as a plain wake: dm + canonical id + peer allowlist; the capability (consult) was
-              # checked above and is re-checked by the worker (verdict.skill). Other peer verbs stay record-only.
-              # `consult` alone never buys a model turn: waking needs `chat` too (the plain-DM wake rule), on top of the consult gate above.
-              if [ "$CLS_FAIL" != "1" ] && [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1 && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
-                # Fail closed for THIS wake only: an indeterminate guard verdict, an unreadable allowlist or an unbuildable verdict leaves the message
-                # unclassified (CLS_FAIL) so the daemon retries it, and never stages `queued`.
-                PEER_OK=1; PLEN=""
-                if [ "$SIF_VOK" != "1" ]; then PEER_OK=0; CLS_FAIL=1
+              # A bare-DM consult.request is a question that needs an answer: besides the consult-event record (the coordinator review path
+              # stays), hand it to the worker's normal dispatch/wake path when wake is on, so it is never left silently `classified`
+              # (issue #140). Gates: dm + canonical id + `chat` (consult alone never buys a model turn) + a real guard verdict + a readable,
+              # well-formed peer allowlist. EVERY precondition is evaluated BEFORE any side effect: if one is indeterminate the whole
+              # classification aborts (CLS_FAIL: no event, no stage, the daemon retries); a definite "not eligible" just stays record-only.
+              WAKE_NEW=0; WAKE_ABORT=0
+              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]] \
+                 && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; then
+                PMODE="$(jq -r 'if (.peers|type)=="null" then "none" elif (.peers|type)=="array" then (if length==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)"
+                WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)"
+                if [ "$SIF_VOK" != "1" ] || [ -z "$WVERDICT" ]; then WAKE_ABORT=1
                 else
-                  PLEN="$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null)"
-                  case "$PLEN" in ''|*[!0-9]*) PEER_OK=0; CLS_FAIL=1 ;; esac
-                  if [ "$PEER_OK" = "1" ] && [ "$PLEN" -gt 0 ]; then
-                    jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
-                  fi
+                  case "$PMODE" in
+                    none) WAKE_NEW=1 ;;
+                    list) jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1; case $? in 0) WAKE_NEW=1 ;; 1) ;; *) WAKE_ABORT=1 ;; esac ;;
+                    *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
+                  esac
                 fi
-                if [ "$PEER_OK" = "1" ]; then
-                  WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}')" && [ -n "$WVERDICT" ] || { WVERDICT=""; CLS_FAIL=1; }
-                  [ -n "$WVERDICT" ] && { ledger_stage "$MSGID" queued "$WVERDICT" || CLS_FAIL=1; }
-                fi
+              fi
+              if [ "$WAKE_ABORT" = "1" ]; then CLS_FAIL=1
+              else
+                rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
+                if [ "$CLS_FAIL" != "1" ] && [ "$WAKE_NEW" = "1" ]; then ledger_stage "$MSGID" queued "$WVERDICT" || CLS_FAIL=1; fi
               fi
             fi
             AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --argjson q "$SIF_Q" \

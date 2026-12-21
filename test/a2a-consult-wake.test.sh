@@ -109,8 +109,9 @@ deliver 9 "$CONSULTER" "$(cenv consult.request | jq -c '.text="EVIL"')"
 chk "SIF-quarantined consult.request from a consult+chat peer -> quarantined, NOT queued" '[ "$(state 9)" = quarantined ]'
 deliver 10 "$CONSULTER" "$(cenv consult.request)" group
 chk "group-message consult.request -> NOT queued" '[ "$(state 10)" != queued ]'
+Q0="$(doctor_json | jq -r '.queue.byState.queued // 0')"
 deliver 11 "$CONSULTER" "$(cenv consult.request)" dm "not-a-canonical-id"
-chk "malformed message id -> NOT queued" '[ "$(inbox state not-a-canonical-id 2>/dev/null)" != queued ]'
+chk "malformed message id -> nothing new is queued (ledger queued count unchanged)" '[ "$(doctor_json | jq -r ".queue.byState.queued // 0")" = "$Q0" ]'
 deliver 12 "$CONSULTER" "$(cenv consult.request)"
 chk "consult+chat peer -> woken (queued)" '[ "$(state 12)" = queued ]'
 
@@ -122,9 +123,19 @@ cat > "$HK/sif-guard.sh" <<'SH'
 #!/bin/bash
 cat >/dev/null; exit 1
 SH
+EV0="$(evn)"
 EXPECT_HOOK_FAIL=1 deliver 13 "$CONSULTER" "$(cenv consult.request)"
-chk "guard exits without a verdict -> hook fails (retry), message NOT queued" '[ "$HOOKRC" != 0 ] && [ "$(state 13)" = received ]'
+chk "guard exits without a verdict -> hook fails (retry), NOT queued, NO coordinator event published" '[ "$HOOKRC" != 0 ] && [ "$(state 13)" = received ] && [ "$(evn)" = "$EV0" ]'
+printf '#!/bin/bash\ncat >/dev/null; echo "{}"; exit 0\n' > "$HK/sif-guard.sh"
+EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 17 "$CONSULTER" "$(cenv consult.request)"
+chk "guard answers without a decision string -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 17)" = received ] && [ "$(evn)" = "$EV0" ]'
+rm -f "$HK/sif-guard.sh"
+EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 18 "$CONSULTER" "$(cenv consult.request)"
+chk "guard script missing -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 18)" = received ] && [ "$(evn)" = "$EV0" ]'
 cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+jq -nc --arg ws "$TMP/ws" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:{}}' > "$P/.claude/agent/a2a-wake.json"
+EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 23 "$CONSULTER" "$(cenv consult.request)"
+chk "malformed peers {} -> hook fails (never unrestricted), NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 23)" = received ] && [ "$(evn)" = "$EV0" ]'
 jq -nc --arg ws "$TMP/ws" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:true}' > "$P/.claude/agent/a2a-wake.json"
 EXPECT_HOOK_FAIL=1 deliver 14 "$CONSULTER" "$(cenv consult.request)"
 chk "allowlist unreadable -> hook fails (retry), message NOT queued" '[ "$HOOKRC" != 0 ] && [ "$(state 14)" = received ]'
@@ -138,7 +149,13 @@ chk "after the fault clears, a fresh consult.request is woken again" '[ "$(state
 
 echo; echo "── 3. doctor: stuck classified message ──"
 # a plain DM from a chat peer that arrived while wake was off, and record-only verbs from a consult+chat peer, all end up classified
+OWNERHEX="$(printf 'a%.0s' $(seq 1 63))7"; DESTR="$(printf 'a%.0s' $(seq 1 63))8"
+authorize "$OWNERHEX" "chat"; authorize "$DESTR" "chat,review-merge-pr"
+printf '{"agent_nametag":"me","owner_npub":"%s","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' "$OWNERHEX" > "$P/.claude/agent/config.json"
 wakecfg false
+deliver 24 "$OWNERHEX" "hello from the owner"
+deliver 25 "$DESTR" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"d1",skill:"review-merge-pr",text:"merge it"}')"
+deliver 26 "$CONSULTER" "$(cenv consult.request | jq -c '.skill="dev-advice"')"
 deliver 20 "$CHATPEER" "hello there"
 deliver 21 "$CONSULTER" "$(cenv consult.advise)"
 deliver 22 "$CONSULTER" "$(cenv peer.announce)"
@@ -148,11 +165,15 @@ P20="$(hex 20 | cut -c1-10)"
 SI="$(stuck_ids)"
 chk "classified plain DM that SHOULD have woken (chat peer, wake now enabled) is reported" 'grep -qx "$P20" <<<"$SI"'
 chk "  ... consult.advise / peer.announce (record-only verbs) are NOT counted" '! grep -qx "$(hex 21 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 22 | cut -c1-10)" <<<"$SI"'
+chk "  ... a registered owner DM and a destructive-skill ask (manual approval) are NOT counted" '! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 25 | cut -c1-10)" <<<"$SI"'
+chk "  ... a consult.request carrying an extra ungranted skill IS counted (the classifier ignores that skill)" 'grep -qx "$(hex 26 | cut -c1-10)" <<<"$SI"'
 chk "  ... a woken (queued) consult is not counted" '! grep -qx "$(hex 1 | cut -c1-10)" <<<"$SI"'
 chk "  ... consult-only peer and no-consult peer consult.requests are not counted" '! grep -qx "$(hex 8 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 2 | cut -c1-10)" <<<"$SI"'
 chk "  ... a quarantined message is not counted" '! grep -qx "$(hex 9 | cut -c1-10)" <<<"$SI"'
-node "$REPO/lib/a2a-doctor.mjs" --project "$P" >/dev/null 2>&1; RC=$?
-chk "  ... exit code is degraded (4) or down (3), never 0" '[ "$RC" = 4 ] || [ "$RC" = 3 ]'
+A2A_DOCTOR_CLASSIFIED_STUCK_MIN=0.001 A2A_BRIDGE_DIR="$TMP/br" node "$REPO/lib/a2a-doctor.mjs" --project "$P" >/dev/null 2>&1; RC=$?
+# precedence (shortened threshold, warning present): DOWN (3) beats DEGRADED (4); with nothing down it is exactly 4. (This doctor has no exit 5.)
+NDOWN="$(doctor_json | jq '.down | length')"
+chk "  ... exit code: 3 when anything is down (daemon not running here), else exactly 4" 'if [ "$NDOWN" -gt 0 ]; then [ "$RC" = 3 ]; else [ "$RC" = 4 ]; fi'
 wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'
 wakecfg false

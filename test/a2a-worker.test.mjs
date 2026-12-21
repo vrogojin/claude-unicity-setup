@@ -144,6 +144,21 @@ console.log('\n── authorization re-checked at dispatch ──');
   await t('peer allowlist enforced at dispatch time too', () => { assert.equal(state(S, 1), 'skipped'); assert.equal(S.invokes(), 0); });
 }
 
+console.log('\n── consult.request wake: dispatch-time recheck needs consult AND chat, and a well-formed peers list ──');
+{
+  const cq = (P, n) => { const id = hex(n); P.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: env(`c${n}`, 'which area?', { kind: 'consult.request' }), wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', skill: 'consult', peerVerb: 'consult.request', noReply: false } }); return id; };
+  const A = mkProject({ authorize: 'chat,consult' }); A.ctl({}); cq(A, 1);
+  await run(A);
+  await t('consult+chat consult wake is dispatched (harness invoked once)', () => { assert.equal(A.invokes(), 1); });
+  const B = mkProject({ authorize: 'chat,consult' }); B.ctl({}); cq(B, 1);
+  B.reg('authorize', PEER, 'consult', '--owner');                 // chat revoked after intake, consult kept
+  await run(B);
+  await t('chat revoked between intake and dispatch -> skipped, harness never invoked', () => { assert.equal(state(B, 1), 'skipped'); assert.equal(B.invokes(), 0); assert.ok(B.ib.get(hex(1)).events.some((e) => /capability_revoked\(chat\)/.test(e.reason || ''))); });
+  const C = mkProject({ authorize: 'chat,consult', wake: { peers: {} } }); C.ctl({}); cq(C, 1);
+  await run(C);
+  await t('malformed `peers: {}` -> a consult wake is skipped (never treated as unrestricted)', () => { assert.equal(state(C, 1), 'skipped'); assert.equal(C.invokes(), 0); assert.ok(C.ib.get(hex(1)).events.some((e) => /peers_malformed/.test(e.reason || ''))); });
+}
+
 console.log('\n── busy agent: burst while a turn is running ──');
 {
   const P = mkProject(); P.ctl({ delayMs: 120 });
