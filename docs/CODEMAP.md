@@ -28,9 +28,9 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 EXPERIMENTAL, opt-in adapter that wakes ONE existing Codex Desktop thread (docs/codex-desktop-experimental.md).
 
 * exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUED_NOTE`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `markerFor`, `pointerText`, `receiptOf`, `threadBusy`, `validateConfig`, `versionDecision`
-* imports: `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
+* imports: `a2a-desktop-discover.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
-* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
+* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-discover.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
 
 ### `lib/a2a-adapters/codex-session.mjs`
 
@@ -142,18 +142,27 @@ worker-side consumer of the answer a Codex DESKTOP thread wrote through `a2a_rep
 operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-experimental.md).
 
 * exports: `JQ_FIX`, `PINNED_VERSION`, `classifyReach`, `desktopWakeConfig`, `mcpBlock`, `mcpSendBlock`, `resolveDeliveryId`, `sendServerName`, `shq`, `tomlStr`, `unattendedToolTable`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-discover.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
 * imported by: `a2a-plugin-codex.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
+
+### `lib/a2a-desktop-discover.mjs`
+
+find the installed Codex Desktop-bundled CLI at USE time (docs/codex-desktop-experimental.md, "CLI discovery").
+
+* exports: `CAUSE`, `MAX_ENTRIES`, `MAX_TRIES`, `describeResolution`, `resolveDesktopCli`, `versionCause`
+* imports: (none)
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
+* imported by tests: `a2a-desktop-discover.test.mjs`
 
 ### `lib/a2a-desktop-harness.mjs`
 
 EXPERIMENTAL, opt-in worker harness `codex-desktop` (docs/codex-desktop-experimental.md): wakes ONE bound Codex Desktop thread.
 
 * exports: `DesktopHarness`, `HEX64`, `PROTO_VERSION`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `unattendedEntryFindings`, `validateDesktopHarnessConfig`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-discover.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-plugin-codex.mjs`
-* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
+* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-discover.test.mjs`, `a2a-desktop-passthrough.test.mjs`
 
 ### `lib/a2a-desktop-ledger.mjs`
 

@@ -24,6 +24,7 @@ tool argument) -> claim receipt + body (UNTRUSTED framing) -> `a2a_reply {id, no
 | `lib/a2a-desktop-ledger.mjs` | how a claim sees the ledger/thread store: causal-parent state (shared `ledgerRecordFor` / `stateOutcome` of `a2a-thread-service.mjs`), bounded sync request |
 | `lib/a2a-desktop-answer.mjs` | worker side of the answer file: owner/turn/marker must match the claim receipt; tombstone at window end |
 | `lib/a2a-desktop-harness.mjs` | the worker harness (registry entry `codex-desktop` in `lib/a2a-harnesses.mjs`): adapter + consumer, HOLD at window end, opt-in releases, `desktopStatus` |
+| `lib/a2a-desktop-discover.mjs` | read-only discovery of the installed Desktop CLI (`codexBin` is a hint), the `desktop_cli_*` causes |
 | `lib/a2a-desktop-cli.mjs` | operator verbs: `probe`, `enable`, `mcp-config` (`--with-send` / `--send-only`: the prompt-mode `_send` entry), `user-mcp-check` (`--workspace`: rejects a non-prompt `*_send` entry), `arm-nonce`, `status`, `release`, `clear-ambiguous` |
 | `lib/a2a-proactive.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-cli.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-worker.mjs` | OPTIONAL proactive send `a2a_send` (default off; `docs/a2a-proactive-send.md`): operator policy + CLI, the key-free `--surface send` MCP handlers, the worker consumer |
 
@@ -588,6 +589,33 @@ Then:
 ## Windows: private-state ACL check (before step 3a / 6b / 6c on a native Windows host)
 
 On native Windows the `.claude/agent` and state directories under your user home inherit Modify for other groups, so "private to the operator" is NOT true until you fix it. Run `bash .claude/hooks/a2a-proactive.sh doctor-acl`. If it prints the problem list, save the ACL first, then run the printed cmd.exe or PowerShell `icacls ... /inheritance:r /grant:r ...` command yourself (the tooling never changes an ACL; it also removes the Codex sandbox account's read access to that folder: undo with the printed `/restore`), then run `doctor-acl` again until it says `private state: ok`. `allow`, `unattended-on` and `mcp-config --unattended` are refused while it fails, and the doctor reports `proactive_private_state`. Details and limits of the check: `docs/a2a-proactive-send.md`, "Private state on Windows".
+
+## CLI discovery and explicit causes (survives a Desktop upgrade)
+
+`codexDesktop.codexBin` is a **hint**, tried first. When it is not a usable file (a Desktop auto-update replaced the versioned package directory), the
+installed CLI is discovered at use time (re-resolved at most every 20 s, so no restart is needed) by `lib/a2a-desktop-discover.mjs`:
+
+* **Windows:** the hint's own versioned package directory (`<Name>_<version>_<arch>__<publisher>`) names the package family and the packages root; every
+  sibling of the same family/arch/publisher is a candidate, newest numeric version first, the hint's relative tail appended (at most 512 entries read, 8
+  versions probed). With no usable hint, a generic default root/family is tried (UNVERIFIED on a real Windows Desktop).
+* **macOS:** the app bundle location. **Linux/macOS:** then absolute `PATH` directories only (an empty or relative entry, i.e. the cwd, is never searched).
+* A discovered path is untrusted: it must be a regular file (not a symlink; on posix not group/other-writable), inside its package root by real path, and
+  inside a non-symlinked package directory. It is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade;
+  `acceptedVersions` is never widened automatically.
+
+Causes (doctor `degraded` / `notes`, probe lines, worker `adapter` status; exit codes unchanged: 3 down, then 4 degraded):
+
+| code | meaning | doctor |
+|---|---|---|
+| `desktop_cli_missing` | hint missing AND discovery found nothing | degraded |
+| `desktop_cli_hint_stale` | hint missing, a CLI was discovered and works | note (advice: update `codexBin`) |
+| `desktop_cli_version_not_accepted` | detected version is not in the operator allow-list `acceptedVersions` (detected + accepted listed) | degraded |
+| `desktop_cli_capability_incompatible` | the CLI does not run, has no queue API, or `queue --help` lacks `--thread`/`--message` | degraded |
+
+Before this change a missing `codexBin` produced only the generic `adapter_not_ready: codexBin not found` and a version outside `acceptedVersions` was refused
+at submit time as a generic dispatch failure (retried, then the message was marked failed). Now both keep the message queued (nothing is sent, no attempt is
+consumed) and `ready()` / the doctor name the cause. The allow-list stays fail-closed: an unlisted build is refused until the operator adds it
+(`enable --accepted-version`), after re-verifying that build.
 
 ## Known limits (accepted for the experimental opt-in)
 
