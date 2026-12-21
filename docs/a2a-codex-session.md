@@ -114,9 +114,9 @@ Evidence rules:
   readable but its lock or directory failing) the message re-cycles: about 15 s of retry delay plus at least the 30 s observation floor per round,
   one queue lookup each, no second pointer; it converges when the dependency recovers and shows as a `dispatched` message with a growing attempt log
   (not bounded by an escalation to `ambiguous`: that verdict could not be made durable either).
-* **The answer wait** has one exit that cannot close the answer window (its close locks stay unavailable past the ceiling). That exit
-  is `timeout` for EVERY harness (the record becomes `ambiguous`, the answer file is kept): there is no busy/resume path - a resumed wait would re-enter
-  ordinary queue admission (thread supersession) and could demote the message.
+* **The answer wait** has one exit that cannot close the answer window (its close locks stay unavailable past the ceiling). For this harness that
+  exit is `busy`, not `timeout`: the message is dispatched again, the started record is adopted without a second pointer and the wait resumes, so a
+  reply that is accepted while the window is open is always consumed. (The Claude `session` harness keeps its `timeout` there.)
 * A restart that is vetoed touches nothing on the answer path either: an answer of the same owner sitting behind a stale closed marker is not
   released by a requeue of a started record (the message stays `ambiguous` with the answer on disk; operator).
 

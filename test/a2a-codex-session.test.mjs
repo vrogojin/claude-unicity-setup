@@ -579,12 +579,15 @@ await t('I5 a STARTED delivery is never restarted, requeued or given a new gener
     assert.deepEqual(ad3.reconcile({ msgId: b }), { found: true, completed: false }); ad2.close(); ad3.close();
   } finally { ad.close(); await srv.stop(); }
 });
-await t('I6 when the close locks cannot be taken within the ceiling the result is `timeout` (-> ambiguous): NO windowOpen / busy / resume path exists any more, and no tombstone is written', async () => {
-  const P = mkProject(); const srv = await server(P); const id = queueMsg(P, 1); craft(P, id, 'started');
+await t('I6 the answer wait never gives up with the window still open: when the close locks cannot be taken within the ceiling the result is `busy` (not `timeout`), the next dispatch adopts the started delivery without a second pointer, and a reply that landed meanwhile is relayed; a plain `held` on a started delivery is held + ambiguous', async () => {
+  const P = mkProject(); const srv = await server(P); const id = queueMsg(P, 1); const cr = craft(P, id, 'started'); const pa = { id: id.slice(0, 20), nonce: cr.nonce };
   const ad = adapter(P, { answerTimeoutSec: 0.05, closeMaxWaitMs: 1 });
   try {
-    ad.store.closeWindow = () => { throw new Error('lock timeout: answer lock held'); };
-    const r = await ad.awaitAnswer({ msgId: id, delivery: fenceOf(recOf(P, id)) }); assert.equal(r.status, 'timeout', r.error); assert.equal(r.windowOpen, undefined); assert.match(r.error, /UNKNOWN/); assert.equal(existsSync(answerFileOf(P.project, id)), false);
+    const close = ad.store.closeWindow.bind(ad.store); ad.store.closeWindow = () => { throw new Error('lock timeout: answer lock held'); };
+    let r = await ad.awaitAnswer({ msgId: id, delivery: fenceOf(recOf(P, id)) }); assert.equal(r.status, 'busy', r.error); assert.match(r.error, /answer window is still open/); assert.equal(existsSync(answerFileOf(P.project, id)), false);
+    ad.store.closeWindow = close; assert.equal(tool(P, 'a2a_reply', { ...pa, text: 'WINDOW-WAS-OPEN' }, 'turn-1').ok, true);
+    r = await turn(P, ad, id); assert.equal(r.status, 'pending'); assert.equal(srv.adds.length, 0); assert.equal((await ad.awaitAnswer({ msgId: id, delivery: r.delivery })).text, 'WINDOW-WAS-OPEN');
+    const h = await turn(P, ad, id, { guard: guardOf(false) }); assert.equal(h.status, 'held'); assert.equal(h.ambiguous, true, 'reconciled, never rolled back to the queue');
   } finally { ad.close(); await srv.stop(); }
 });
 await t('I6 no "unknown" without its durable verdict: when the closing annotation cannot be written the record is still open to a read, so the turn is held + ambiguous (the worker keeps the delivery and reconciles), never `timeout`; a read and reply that land afterwards are then waited on and relayed', async () => {

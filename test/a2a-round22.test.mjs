@@ -135,7 +135,7 @@ const inboxFile = (P, id) => join(P.project, '.claude', 'agent', 'a2a', 'inbox',
 const setInboxState = (P, id, state) => { const f = inboxFile(P, id); const j = json(f); j.state = state; wf(f, JSON.stringify(j)); };
 const sha12 = (t) => createHash('sha256').update(t).digest('hex').slice(0, 12);
 const quiet = async (w) => { try { await w.stop?.(); } catch {} };
-const oldRec = (st, key, P, id) => { const old = new Date(Date.now() - 20 * 86400000).toISOString(); st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'replied'); };
+const oldRec = (st, key, P, id) => { const old = new Date(Date.now() - 20 * 86400000).toISOString(); st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous'); };
 const age = (f, ms) => { const d = new Date(Date.now() - ms); fs.utimesSync(f, d, d); };
 
 const TTL = 600000;

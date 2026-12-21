@@ -426,42 +426,6 @@ await t('R4-8: a RELEASED/revoked/corrupt binding never causes quarantine (only 
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-B' })); assert.equal(ownerMismatch(proj, JSON.parse(readFileSync(af, 'utf-8'))), false);
   writeFileSync(bf, JSON.stringify({ id: 'b'.repeat(64), state: 'active', epoch: 3, native_ref: 'native-C' })); assert.equal(quarantineStaleAnswer(af, proj, () => true), true, 'active binding, different owner: quarantined');
 });
-await t('ATTN-P1: an answer that exists but cannot be proven valid (binding released at close) ends `timeout` (ambiguous), NEVER `unanswered`; the answer file is kept', async () => {
-  const proj = join(TMP, 'attn-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn-bridge');
-  const af = join(inboxRoot, 'session-answers', `${MSG(7)}.json`); writeFileSync(join(proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: 'native-B' }));
-  writeFileSync(af, JSON.stringify({ text: 'a real answer, owner unverifiable right now', owner: 'native-B', epoch: 2 }));
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
-  const r = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 150 }); assert.equal(r.status, 'timeout'); assert.equal(existsSync(af), true, 'the possibly genuine answer is kept');
-  const again = await ad.awaitAnswer({ msgId: MSG(7), timeoutMs: 100 }); assert.equal(again.status, 'timeout', 'the resume path (marker already present) is also unprovable'); ad.close?.();
-});
-await t('ATTN-R5: a delivery record that cannot be READ is UNKNOWN: no tombstone, no quarantine, never `unanswered` (a valid published answer is kept)', async () => {
-  const proj = join(TMP, 'attn3-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn3-bridge');
-  const af = join(inboxRoot, 'session-answers', `${MSG(9)}.json`); const real = JSON.stringify({ text: 'a valid published answer', owner: 'native-B', epoch: 2 }); writeFileSync(af, real);
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
-  const put = ad.store.putDelivery({ msgId: MSG(9), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); writeFileSync(ad.store.dpath(put.rec.key), '{torn');   // unreadable delivery
-  const r = await ad.awaitAnswer({ msgId: MSG(9), timeoutMs: 120 }); assert.equal(r.status, 'timeout'); assert.match(r.error, /UNKNOWN/); assert.equal(readFileSync(af, 'utf-8'), real, 'the answer is untouched (not quarantined, not replaced by a tombstone)');
-  assert.equal(existsSync(join(inboxRoot, 'session-answers', '.quarantine')) ? readdirSync(join(inboxRoot, 'session-answers', '.quarantine')).length : 0, 0);
-  const r2 = await ad.awaitAnswer({ msgId: MSG(9), timeoutMs: 120, delivery: { inc: 1, gen: 1 } }); assert.equal(r2.status, 'timeout', 'a resumed wait with an older tombstone cannot look current either'); ad.close?.();
-});
-await t('ATTN-R6: ONE transient delivery-read failure does not end a healthy wait; a persistent one is UNKNOWN with the window still open (codex resumes it)', async () => {
-  const proj = join(TMP, 'attn4-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn4-bridge');
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
-  const put = ad.store.putDelivery({ msgId: MSG(10), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); const dp = ad.store.dpath(put.rec.key); const good = readFileSync(dp, 'utf-8');
-  writeFileSync(dp, '{torn'); setTimeout(() => writeFileSync(dp, good), 120);   // a transient failure: readable again shortly
-  const af = join(inboxRoot, 'session-answers', `${MSG(10)}.json`); setTimeout(() => writeFileSync(af, JSON.stringify({ text: 'late but valid' })), 400);
-  const r = await ad.awaitAnswer({ msgId: MSG(10), timeoutMs: 3000 }); assert.equal(r.status, 'completed', 'the wait survived the transient failure'); assert.equal(r.text, 'late but valid');
-  writeFileSync(dp, '{torn'); const r2 = await ad.awaitAnswer({ msgId: MSG(10), timeoutMs: 100 }); ad.close?.();
-  assert.equal(r2.status, 'timeout', 'a persistent failure is UNKNOWN'); assert.equal(r2.windowOpen, undefined, 'no resume path (no windowOpen)');
-});
-await t('ATTN-R6: an UNSTAMPED tombstone that survived a requeue (e.g. another harness\'s) never parks the new cycle: only our own close is `unanswered`; reconcile fails closed on unreadable state', async () => {
-  const proj = join(TMP, 'attn5-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn5-bridge');
-  const af = join(inboxRoot, 'session-answers', `${MSG(11)}.json`); writeFileSync(af, JSON.stringify({ tombstone: true }));
-  const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
-  const put = ad.store.putDelivery({ msgId: MSG(11), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' });
-  const r = await ad.awaitAnswer({ msgId: MSG(11), timeoutMs: 100 }); assert.equal(r.status, 'timeout', 'a tombstone we did not write is unprovable'); assert.notEqual(r.status, 'unanswered');
-  writeFileSync(ad.store.dpath(put.rec.key), '{torn'); assert.equal(ad.reconcile({ msgId: MSG(11) }).verified, false, 'unreadable delivery: unknown, never absent');
-  writeFileSync(ad.store.dpath(put.rec.key), JSON.stringify(put.rec)); writeFileSync(af, '{garbage'); const rc = ad.reconcile({ msgId: MSG(11) }); assert.equal(rc.found, true); assert.equal(rc.pending, undefined, 'an unreadable answer file is never "pending"'); ad.close?.();
-});
 await t('R4-7: a stale previous-owner answer never stops the window-close tombstone; the new owner\'s reply after close is REFUSED (never accepted-but-unsent)', async () => {
   const { publishAnswerOnce, answerKind } = await import('../lib/a2a-bridge-lib.mjs');
   const proj = join(TMP, 'win-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'win-bridge');
@@ -469,7 +433,7 @@ await t('R4-7: a stale previous-owner answer never stops the window-close tombst
   writeFileSync(af, JSON.stringify({ text: 'late-from-A', owner: 'native-A', epoch: 1 }));
   const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(HERE, '..', 'lib') });
   const r = await ad.awaitAnswer({ msgId: MSG(1), timeoutMs: 150 });
-  assert.equal(r.status, 'unanswered', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
+  assert.equal(r.status, 'timeout', 'the stale answer does not count as an answer'); assert.equal(answerKind(af, proj), 'tombstone', 'the window-closed marker IS written');
   assert.equal(publishAnswerOnce(af, proj, JSON.stringify({ text: 'B-late', owner: 'native-B', epoch: 2 }), () => true), false, 'the new owner\'s late reply is refused (the CLI says the window closed), never silently accepted');
   assert.ok(readdirSync(join(inboxRoot, 'session-answers', '.quarantine')).some((x) => x.includes('.stale-')), 'the stale answer is kept for the operator (in the quarantine debris directory)');
 });

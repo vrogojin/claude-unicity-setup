@@ -245,7 +245,7 @@ Then verify:
 ```bash
 sleep 5
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"      # "Daemon is running"
-node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok / 4 degraded / 5 ERROR (unanswered peer messages: run a2a-session.mjs pending in the registered session) / 3 down; a2a-wake.sh enable ends in this check and may exit 5
+node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok / 4 degraded / 5 ERROR (unresolved recorded peer messages: review with a2a-session.mjs pending) / 3 down; a2a-wake.sh enable ends in this check and may exit 5
 tail -n 15 "$STATE_DIR/sphere-daemon.log"                          # "Daemon running", "Poll cursor", "subscribed on wss://…"; no new errors after the restart
 ```
 Expected: `live watcher true`, last poll `ok=true`. `DEGRADED` with only `wake_not_configured` is fine (R11). Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice, then re-run the doctor. Old errors above the restart line in the log are history (the log is appended to).
@@ -411,6 +411,3 @@ Wake only ever fires for **authorized, opted-in direct messages** — never grou
 ## Optional file added later: proactive send
 
 `lib/a2a-proactive*.mjs`, `lib/a2a-mcp-send.mjs`, `claude_conf/hooks/a2a-proactive.sh` and the two `schemas/a2a-proactive-*.schema.json` are new, optional and OFF by default: nothing to migrate, nothing changes until the operator runs `a2a-proactive.sh allow` (see `docs/a2a-proactive-send.md`). A worker or MCP server of an older checkout simply has no `a2a_send`.
-
-### Mixed versions and the attention states (unanswered_timeout / dismissed)
-Upgrade the daemon AND the worker (and the bridge) together. An OLD daemon/worker does not know `unanswered_timeout` / `dismissed` as terminal: a delayed stamp from old code (for example the daemon's `classified` stamp) can move a parked record out of its state, which makes its content eligible for retention redaction. The new code protects these states in `Inbox.stage` and the park/dismiss writes are compare-and-set under the record lock; the old code cannot. After a downgrade, parked records are plain records again. Doctor exit 5 (unanswered peer messages) is new: scripts that only know 0/3/4 must treat 5 as "attention needed", not as a crash.

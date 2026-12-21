@@ -144,7 +144,7 @@ await t('R19-2 (adapted for round 21): the staged file lives in .staging (never 
 console.log('== 3. prune removes the message\'s canonical files; debris is left to the sweep ==');
 await t('R19-3 (adapted for round 21): prune removes prompt/answer/marker and the record; quarantine copies and staged files are NOT enumerated by prune (the debris sweep owns them)', () => {
   reset(); const P = mkWorkerProject(); const { id, st, key, af } = ready(P, 220); const dir = dirname(af); const old = new Date(Date.now() - 20 * 86400000).toISOString();
-  st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'replied');
+  st.updateDelivery(key, (r) => { r.createdAt = old; r.deliveredAt = old; r.state = 'delivered'; return r; }); setInboxState(P, id, 'ambiguous');
   mkdirSync(join(dir, '.quarantine'), { recursive: true, mode: 0o700 }); mkdirSync(join(dir, '.staging'), { recursive: true, mode: 0o700 });
   for (let i = 0; i < 25; i++) wf(join(dir, '.quarantine', `${basename(af)}.stale-${1765000000000 + i}-abcd.deadbeef-g1`), 'old answer');
   for (let i = 0; i < 22; i++) wf(join(dir, '.staging', `${basename(af)}.${deadPid()}.${String(i).padStart(12, '0')}`), 'x');
