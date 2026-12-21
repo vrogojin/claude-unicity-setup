@@ -266,6 +266,65 @@ await t('R4-P2 a same-ID replacement (other peer, other route) never reports the
   const again = await w.send({ text: 'first', route: 'ee'.repeat(8) }, 'tf1'); assert.equal(again.ok, false, again.text); const st = await callStatus({ project: w.project, args: { send_id: id }, meta: meta('tf9') }); assert.equal(st.ok, false);
 });
 
+await t('R5-P1 a restored earlier `pending` outbox file never publishes a message the ledger / manifest already says is relay_accepted (held, not sent twice)', async () => {
+  const { writeFileSync: wf } = await import('node:fs'); const w = await world(); const id = idOf(await w.send({ text: 'first' }, 'u1')); await w.consumer().tick(); const i = readIntent(w.project, id);
+  const file = join(w.rt.inbox.dirs.outbox, `${i.outboxIds[0]}.json`); const earlier = readFileSync(file, 'utf-8'); let sends = 0; const counting = async () => { sends++; return relayOk(); };
+  const pump = () => sendOutboxIds({ rt: w.rt, ids: i.outboxIds, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], send: counting, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} });
+  assert.equal((await pump())[0].relayAccepted, true); wf(file, earlier);   // the earlier pending file is restored (backup, replica)
+  const r = await pump(); assert.equal(r[0].relayAccepted, false); assert.equal(sends, 1, 'no second relay submission');
+});
+
+await t('R5-P1 dismissal never strands records: heal does not recreate a record for a dismissed intent; a record heal already recreated is HELD by the dismissal', async () => {
+  const { unlinkSync } = await import('node:fs'); let w = await world(); let id = idOf(await w.send({ text: 'x' }, 'u2')); const orig = w.rt.svc.createMessage.bind(w.rt.svc); let made;
+  w.rt.svc.createMessage = (...a) => { made = orig(...a); unlinkSync(join(w.rt.inbox.dirs.outbox, `${made.outboxIds[0]}.json`)); throw Object.assign(new Error('died'), { crash: true }); };   // manifest + message exist, no outbox record
+  await w.consumer().tick(); assert.equal(w.cli('resolve', '--send-id', id, '--dismiss', '--yes').code, 0); w.rt.svc.heal(); w.rt.svc.heal(); assert.equal(w.rt.inbox.outboxGet(made.outboxIds[0]), null, 'nothing recreated for a closed intent');
+  w = await world(); id = idOf(await w.send({ text: 'x' }, 'u3')); const orig2 = w.rt.svc.createMessage.bind(w.rt.svc); let m2;
+  w.rt.svc.createMessage = (...a) => { m2 = orig2(...a); unlinkSync(join(w.rt.inbox.dirs.outbox, `${m2.outboxIds[0]}.json`)); throw Object.assign(new Error('died'), { crash: true }); }; await w.consumer().tick();
+  w.rt.svc.heal(); assert.equal(w.rt.inbox.outboxGet(m2.outboxIds[0]).state, 'creating', 'open intent: heal recreates it, uncommitted'); assert.equal(w.cli('resolve', '--send-id', id, '--dismiss', '--yes').code, 0);
+  assert.equal(w.rt.inbox.outboxGet(m2.outboxIds[0]).state, 'held'); assert.equal(w.rt.inbox.outboxGet(m2.outboxIds[0]).lastError, 'dismissed_by_operator');
+});
+
+await t('R5-P1 renewal: ANY first message of ours that the manifest says is held (outbox record lost, no proactive provenance) blocks `allow --thread`', async () => {
+  const { unlinkSync } = await import('node:fs'); const w = await world({ noAllow: true }); const m = w.rt.svc.createMessage({ topic: 'plain', participants: [SELF, PEER], to: [PEER], text: 'plain genesis' });
+  w.rt.store.markRecipient(m.tid, m.mid, PEER, 'held'); unlinkSync(join(w.rt.inbox.dirs.outbox, `${m.outboxIds[0]}.json`));
+  const r = w.cli('allow', '--peer', PEER, '--thread', m.tid.slice(0, 12), '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /not delivered/);
+});
+
+await t('R5-P1 revoke --all on an UNREADABLE policy fails loudly (exit 4) yet writes a marker for every known grant, so restoring the policy revives nothing; a failing fsync (EPERM) of the marker or its directory is a failure, also on retry', async () => {
+  const { _setStrictSyncForTest } = await import('../lib/a2a-proactive-store.mjs'); let w = await world(); const original = readFileSync(policyFileOf(w.project), 'utf-8'); const gid = w.grant().grantId; await w.send({ text: 'queued' }, 'u5');
+  writeFileSync(policyFileOf(w.project), '{broken', { mode: 0o600 }); const r = w.cli('revoke', '--all', '--yes'); assert.equal(r.code, 4); assert.match(r.err, /UNREADABLE/); assert.equal(isRevoked(w.project, gid), true);
+  writeFileSync(policyFileOf(w.project), original, { mode: 0o600 }); assert.equal((await w.send({ text: 'again' }, 'u6')).code, 3, 'the restored policy is closed'); await w.consumer().tick(); assert.equal(readIntent(w.project, listIntents(w.project)[0].sendId).reason, 'policy_changed');
+  w = await world(); const fail = () => { throw Object.assign(new Error('not permitted'), { code: 'EPERM' }); }; const old = _setStrictSyncForTest(fail);
+  try { assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 4); assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 4, 'the existing-marker retry syncs too and fails too'); } finally { _setStrictSyncForTest(old); }
+  assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 0);
+});
+
+await t('R5-P2 dismissal cannot lie about a message that is already `sending` / `sent`; a `pending` one is held by compare-and-set', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'x' }, 'u7')); await w.consumer().tick(); const i = readIntent(w.project, id); const oid = i.outboxIds[0];
+  w.rt.inbox.outboxUpdate(oid, (o) => { o.state = 'sending'; return o; }); const r = w.cli('resolve', '--send-id', id, '--dismiss', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /sending/); assert.equal(readIntent(w.project, id).state, 'materialized');
+  w.rt.inbox.outboxUpdate(oid, (o) => { o.state = 'pending'; return o; }); assert.equal(w.cli('resolve', '--send-id', id, '--dismiss', '--yes').code, 0); assert.equal(w.rt.inbox.outboxGet(oid).state, 'held');
+});
+
+await t('R5-P2 follow-ups: a dismissed predecessor is never a causal parent, and a revoke during the final registry check stops a follow-up too', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'g' }, 'u8')); await w.consumer().tick(); await pumpAll(w, readIntent(w.project, id).outboxIds);
+  w.rt.svc.commitHeld = () => { throw new Error('boom'); }; const id2 = idOf(await w.send({ text: 'second' }, 'u9')); await w.consumer().tick().catch(() => {}); delete w.rt.svc.commitHeld;
+  assert.equal(w.cli('resolve', '--send-id', id2, '--dismiss', '--yes').code, 0); const id3 = idOf(await w.send({ text: 'third' }, 'u10')); const spy = w.spy(); await w.consumer().tick();
+  assert.equal(readIntent(w.project, id3).reason, 'predecessor_dismissed'); assert.equal(spy.n, 0);
+  const { markRevoked } = await import('../lib/a2a-proactive-store.mjs'); const w2 = await world(); const g1 = idOf(await w2.send({ text: 'g' }, 'u11')); await w2.consumer().tick(); await pumpAll(w2, readIntent(w2.project, g1).outboxIds);
+  const f = idOf(await w2.send({ text: 'follow' }, 'u12')); const spy2 = w2.spy(); let calls = 0;
+  await w2.consumer({ canSendTo: { check: () => { if (++calls === 2) markRevoked(w2.project, w2.grant().grantId, new Date().toISOString()); return { ok: true, reason: null }; } } }).tick();
+  assert.equal(readIntent(w2.project, f).state, 'refused'); assert.equal(spy2.n, 0);
+});
+
+await t('R5-P2 grant mixing: a hashless (legacy) intent matches NO grant; the fingerprint covers the thread of an ordinary grant and the route', async () => {
+  const { grantFingerprint } = await import('../lib/a2a-proactive.mjs'); const w = await world(); const id = idOf(await w.send({ text: 'x' }, 'u13')); const i = readIntent(w.project, id); const { grantHash, ...legacy } = i;
+  writeFileSync(intentFileOf(w.project, id), JSON.stringify(legacy)); await w.consumer().tick(); assert.equal(readIntent(w.project, id).reason, 'policy_changed'); assert.equal(w.threads().length, 0);
+  const again = await w.send({ text: 'x' }, 'u13'); assert.equal(again.ok, false, 'a retry never reports a hashless intent'); assert.equal(listIntents(w.project).length, 1);
+  const w3 = await world(); const id3 = idOf(await w3.send({ text: 'm' }, 'u14')); await w3.consumer().tick(); const i3 = readIntent(w3.project, id3); const ob3 = () => w3.rt.inbox.outboxGet(i3.outboxIds[0]); assert.equal(publishCheck(w3.project, ob3()).ok, true);
+  const { grantHash: _h, ...lg } = i3; writeFileSync(intentFileOf(w3.project, id3), JSON.stringify(lg)); assert.equal(publishCheck(w3.project, ob3()).reason, 'proactive_policy_changed', 'the gate: a hashless materialized intent matches nothing');
+  const g = { ...w.grant(), genesis: undefined, tid: 'ab'.repeat(32) }; assert.notEqual(grantFingerprint(g), grantFingerprint({ ...g, tid: 'cd'.repeat(32) })); assert.notEqual(grantFingerprint(g), grantFingerprint({ ...g, route: 'ee'.repeat(8) }));
+});
+
 await t('the claim is exactly-once ACROSS PROCESSES: eight racing claimants, one winner, one record', async () => {
   const w = await world(); const gid = w.grant().grantId; mkdirSync(join(w.project, '.claude/agent/a2a/proactive'), { recursive: true });
   const run = (n) => new Promise((res) => { const c = spawn(process.execPath, [join(REPO, 'test/a2a-proactive-genesis.test.mjs'), '--child', w.project, gid, PEER, String(n)], { env: { ...process.env, ...w.env }, stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });
