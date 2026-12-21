@@ -263,50 +263,13 @@ await t('N4: a timed-out peer REPLY (ack only) is never an ERROR; N6: parkUnansw
 
 
 // ---- Astra review fixes ----
-await t('D: a transient parking write failure keeps the fence and retries (never `started` forever); a restart fails closed (ambiguous, never re-run)', async () => {
-  resetFakes(); const P4 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 1, deliveryTimeoutSec: 10 } } }); const id = queue(P4, 70, 'park write fails once');
-  const w4 = await startWorker(P4); let fails = 1; const orig = w4.ib.parkUnanswered.bind(w4.ib); w4.ib.parkUnanswered = (...a) => { if (fails-- > 0) throw new Error('EIO simulated'); return orig(...a); }; w4.resumeRetryBaseMs = 20;
-  await settleAll(w4, P4, 15000); await waitFor(() => P4.ib.get(id).state === 'unanswered_timeout', 10000); w4.stop();
-  assert.equal(P4.ib.get(id).attention.kind, 'message');
-  // restart: the record is `started` with OUR tombstone already on disk
-  const P7 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 1, deliveryTimeoutSec: 10 } } }); const id7 = queue(P7, 71, 'restart finds a tombstone');
-  const w7 = await startWorker(P7); w7.ib.parkUnanswered = () => { throw new Error('EIO simulated'); }; w7.resumeRetryBaseMs = 5; const run7 = w7.drain(); await waitFor(() => pointers().length >= 1 && ['dispatched', 'started'].includes(P7.ib.get(id7).state), 15000);
-  await waitFor(() => existsSync(join(inboxRootFor(P7.project), 'session-answers', `${id7}.json`)), 15000); await sleep(400); w7.stop(); await sleep(200);
-  assert.ok(['dispatched', 'started'].includes(P7.ib.get(id7).state), 'the failed parking left it open (with the durable tombstone)');
-  const rd = cli(['read', id7.slice(0, 20)]); assert.equal(P7.ib.get(id7).sessionReadAt, undefined, 'P2d: a started record whose tombstone already won gets no read stamp'); assert.ok(rd.status === 0 || rd.status === 3);
-  const w8 = await startWorker(P7); await w8.drain(); await sleep(300); w8.stop(); assert.equal(P7.ib.get(id7).state, 'ambiguous', 'FAIL CLOSED: recovery does not park; the unprovable record is flagged for the operator and never re-run'); assert.equal(replies(P7).length, 0);
-});
-
-
-
 // ---- Astra round 3 ----
 const claimOf = (ib, id, token) => ib.update(id, (r) => { r.claim = { token }; return r; });
 const openRec = (ib, id, token = 'T1') => { ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' }); ib.stage(id, 'classified'); ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); ib.stage(id, 'leased'); ib.stage(id, 'dispatched'); ib.stage(id, 'started'); claimOf(ib, id, token); return id; };
-const retryFake = (ib, project) => ({ stopped: false, ib, project, fences: new Map(), log: () => {}, finishFence(id) { this.fences.delete(id); }, armRetry() { this.armed = (this.armed || 0) + 1; }, parkUnanswered: Worker.prototype.parkUnanswered });
-await t('R3 P1-1: a parking retry is bound to the claim captured when the window ended; after a requeue + redispatch (new claim) the old retry parks nothing', () => {
-  const id = openRec(P.ib, hex(9600), 'T-old'); const fk = retryFake(P.ib, P.project); fk.fences.set(id, 'T-old');
-  P.ib.rewind(id, 'queued', 'operator_requeue'); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); claimOf(P.ib, id, 'T-new');   // requeue + redispatch during the backoff
-  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-old', 1), false); assert.equal(P.ib.get(id).state, 'started', 'the NEW cycle is not parked by the old timer');
-  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-new', 0), false); assert.equal(P.ib.get(id).state, 'unanswered_timeout', 'the retry bound to the live claim parks');
-  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
 await t('R3 P1-2: parking under a stale claim fence is a FenceError and writes nothing (recovery passes its adopted claim token)', () => {
   const id = openRec(P.ib, hex(9601), 'T-live'); assert.throws(() => P.ib.parkUnanswered(id, {}, { fence: 'T-stale' }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started');
 
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
-await t('R3 P2a: settle() of an `unanswered` window does not depend on the redundant `started` stamp; exhausted parking retries leave a durable marker the doctor reports', () => {
-  const id = openRec(P.ib, hex(9610), 'T-s'); P.ib.update(id, (r) => { r.state = 'dispatched'; delete r.stages.started; return r; });
-  const ib2 = Object.create(P.ib); ib2.stage = (i, name, ...rest) => { if (name === 'started') throw new Error('lock timeout'); return P.ib.stage(i, name, ...rest); };
-  const fk = { stopped: false, fences: new Map([[id, 'T-s']]), ib: ib2, log: () => {}, parkUnanswered: Worker.prototype.parkUnanswered };
-  return Worker.prototype.settle.call(fk, id, { status: 'unanswered', startedAt: new Date().toISOString(), error: 'x' }).then(() => {
-    assert.equal(P.ib.get(id).state, 'unanswered_timeout', 'parked despite a failing `started` stamp');
-    const id2 = openRec(P.ib, hex(9611), 'T-x'); const failing = Object.create(P.ib); failing.parkUnanswered = () => { throw new Error('EIO'); };
-    const fk2 = { ...retryFake(failing, P.project), armRetry() { throw new Error('must not re-arm after 6 tries'); } }; fk2.fences.set(id2, 'T-x');
-    assert.equal(Worker.prototype.retryPark.call(fk2, id2, 'T-x', 6), false); assert.ok(existsSync(join(inboxRootFor(P.project), 'park-failed', `${id2}.json`)), 'durable marker written');
-    const d = doctor(P.project); assert.ok([...d.rep.degraded, ...d.rep.errors].some((x) => x.code === 'unanswered_park_failed'), 'the doctor reports it');
-    P.ib.stage(id2, 'skipped', { reason: 'x' }, { force: true }); rmSync(join(inboxRootFor(P.project), 'park-failed'), { recursive: true, force: true });
-  });
 });
 await t('R3 P2c: dismissal compares a MONOTONIC generation: a stale dismissal cannot hit a re-parked record even when the wall clock repeats', () => {
   const id = openRec(P.ib, hex(9620)); P.ib.parkUnanswered(id, {}); const g1 = P.ib.get(id).attention.gen; const same = P.ib.get(id).attention.since;
@@ -330,38 +293,14 @@ await t('R4 P1: a parked or dismissed message cannot be rewound/requeued by anyo
   const fk = { ib: P.ib, emit: () => { throw new Error('must not emit'); }, log: () => {} };   // afterFinished never relays for a parked/dismissed record
   return Worker.prototype.afterFinished.call(fk, P.ib.get(id), 'late answer');
 });
-await t('R4 P2: transient get() failures before the parking write are inside the E_PARK handling (settle) and retryPark never throws', async () => {
-  const id = openRec(P.ib, hex(9710), 'T-g'); const ib2 = Object.create(P.ib); let n = 0; ib2.get = (x) => { if (n++ === 0) throw new Error('EIO get'); return P.ib.get(x); };
-  const fk = { stopped: false, fences: new Map([[id, 'T-g']]), ib: ib2, log: () => {}, parkUnanswered: Worker.prototype.parkUnanswered };
-  await assert.rejects(Worker.prototype.settle.call(fk, id, { status: 'unanswered', startedAt: new Date().toISOString(), error: 'x' }), (e) => e.code === 'E_PARK');   // surfaced as E_PARK -> onWaitError retries, never silently dropped
-  const fk2 = retryFake({ get() { throw new Error('EIO get'); } }, P.project); fk2.fences.set(id, 'T-g'); assert.doesNotThrow(() => Worker.prototype.retryPark.call(fk2, id, 'T-g', 0));
-  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
 await t('R4 P2: the read-stamp tombstone check runs INSIDE the record lock (not before it)', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /ib\.update\(msgId, \(r\) => \{ if \(!STAMPABLE\.includes\(r\.state\) \|\| windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'\) return r;/); assert.ok(!/const ended0/.test(src));
 });
-await t('R4 P2: a park-failed marker belongs to ONE dispatch: after a redispatch the doctor does not blame the new healthy window', () => {
-  const id = hex(9720); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started');
-  const dir = join(inboxRootFor(DP), 'park-failed'); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, at: new Date().toISOString(), dispatched: dib.get(id).stages.dispatched }));
-  writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); let d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'));
-  dib.rewind(id, 'queued', 'recovered:x'); dib.stage(id, 'leased'); dib.update(id, (r) => { r.stages.dispatched = new Date(Date.now() + 5000).toISOString(); r.state = 'started'; return r; });   // a later redispatch
-  d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(!d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'stale marker ignored');
-  dib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
-
-
 // ---- Astra round 5 (read failure = unknown, never a tombstone / unanswered) ----
 await t('R5 P2: concurrent dismissals: only the one that won reports success (the second exits 3 and the first reason survives)', () => {
   const id = openRec(P.ib, hex(9800)); P.ib.parkUnanswered(id, {});
   const a = cli(['dismiss', id.slice(0, 20), '--reason', 'first']); const b = cli(['dismiss', id.slice(0, 20), '--reason', 'second']);
   assert.equal(a.status, 0, a.stderr); assert.equal(b.status, 3, 'the loser is told it did not win'); assert.equal(P.ib.get(id).attention.dismissed.reason, 'first');
-});
-await t('R5 P2: the marker writer never re-reads the record (a persistent get() failure still leaves a marker, with the dispatch captured earlier)', () => {
-  const id = openRec(P.ib, hex(9810), 'T-m'); const stamp = P.ib.get(id).stages.dispatched; let calls = 0;
-  const flaky = Object.create(P.ib); flaky.get = (x) => { if (calls++ === 0) return P.ib.get(x); throw new Error('EIO get'); }; flaky.parkUnanswered = () => { throw new Error('EIO'); };
-  const fk = retryFake(flaky, P.project); fk.fences.set(id, 'T-m'); assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-m', 6), false);
-  const mk = JSON.parse(readFileSync(join(inboxRootFor(P.project), 'park-failed', `${id}.json`), 'utf-8')); assert.equal(mk.dispatched, stamp); assert.equal(calls, 1, 'no second get()');
-  rmSync(join(inboxRootFor(P.project), 'park-failed'), { recursive: true, force: true }); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('R5 P2: a transient failure of the redundant `started` stamp does not drop a real outcome (the stamp is best-effort)', async () => {
   const id = openRec(P.ib, hex(9820), 'T-st'); const ib2 = Object.create(P.ib); ib2.stage = (i, name, ...rest) => { if (name === 'started') throw new Error('lock timeout'); return P.ib.stage(i, name, ...rest); };
@@ -375,37 +314,66 @@ await t('R5 P2: a normal read stamps only when the answer path is positively OPE
 
 
 // ---- Astra round 6 ----
-await t('R6 P1: recovery completion/rewind/ambiguous run under the ADOPTED claim: a successor that took the record over is never overwritten', () => {
-  const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.match(src, /const FR = \{ fence: claim\.token \};/); assert.match(src, /'recovered_from_harness_history'[^\n]*\}, FR\);/); assert.match(src, /'recovered:harness_never_saw_it', FR\)/);
-  const id = openRec(P.ib, hex(9900), 'T-succ'); const fk = { ib: P.ib, sha: undefined };   // the record now belongs to a successor's claim: a stale recovery's fenced write is a FenceError
-  assert.throws(() => P.ib.rewind(id, 'queued', 'recovered:harness_never_saw_it', { fence: 'T-stale' }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started', 'the successor record is untouched'); assert.ok(fk);
-  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
-await t('R6 P2: settleRetry retries a transient persistence failure (bounded), passes fence/park errors through at once', async () => {
-  let n = 0; const fk = { stopped: false, log: () => {}, resumeRetryBaseMs: 5, settle: async () => { if (n++ < 2) throw new Error('EIO'); return 'ok'; } }; fk.settleRetry = Worker.prototype.settleRetry;
-  assert.equal(await Worker.prototype.settleRetry.call(fk, 'a'.repeat(64), {}), 'ok'); assert.equal(n, 3);
-  let m = 0; const fk2 = { stopped: false, log: () => {}, resumeRetryBaseMs: 5, settle: async () => { m++; throw Object.assign(new Error('fence'), { code: 'E_FENCE' }); } }; fk2.settleRetry = Worker.prototype.settleRetry;
-  await assert.rejects(Worker.prototype.settleRetry.call(fk2, 'a'.repeat(64), {}), (e) => e.code === 'E_FENCE'); assert.equal(m, 1, 'a fence error is not retried');
-  let k = 0; const fk3 = { stopped: false, log: () => {}, resumeRetryBaseMs: 1, settle: async () => { k++; throw new Error('EIO'); } }; fk3.settleRetry = Worker.prototype.settleRetry;
-  await assert.rejects(Worker.prototype.settleRetry.call(fk3, 'a'.repeat(64), {})); assert.equal(k, 5, 'bounded: 1 + 4 retries');
-});
-await t('R6 P2: a marker without a recorded dispatch counts only when it was written AFTER the current dispatch started', () => {
-  const id = hex(9910); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started');
-  const dir = join(inboxRootFor(DP), 'park-failed'); mkdirSync(dir, { recursive: true }); const disp = Date.parse(dib.get(id).stages.dispatched);
-  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, at: new Date(disp - 60000).toISOString(), dispatched: null }));   // written BEFORE this dispatch: a previous window's marker
-  writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); let d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(!d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'older null marker ignored');
-  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, at: new Date(disp + 1000).toISOString(), dispatched: null })); d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'a later null marker counts');
-  dib.stage(id, 'skipped', { reason: 'x' }, { force: true }); rmSync(dir, { recursive: true, force: true });
-});
-await t('R6 P2: the park-failed marker is written through a verified directory: a symlink planted at park-failed is refused, nothing is written through it', () => {
-  const id = openRec(P.ib, hex(9920), 'T-sl'); const root = inboxRootFor(P.project); const elsewhere = mkdtempSync(join(TMP, 'elsewhere-')); rmSync(join(root, 'park-failed'), { recursive: true, force: true }); symlinkSync(elsewhere, join(root, 'park-failed'));
-  const failing = Object.create(P.ib); failing.parkUnanswered = () => { throw new Error('EIO'); }; const fk = retryFake(failing, P.project); fk.fences.set(id, 'T-sl');
-  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-sl', 6), false); assert.deepEqual(readdirSync(elsewhere), [], 'nothing was written through the symlink');
-  rmSync(join(root, 'park-failed'), { force: true }); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
-});
 await t('R6 P2: the dismissal ownership guard runs INSIDE the record lock (a rebind while waiting for it refuses the dismissal)', () => {
   const id = openRec(P.ib, hex(9930)); P.ib.parkUnanswered(id, {}); const g = P.ib.get(id).attention.gen;
   assert.equal(P.ib.dismiss(id, { gen: g, guard: () => false }).state, 'unanswered_timeout', 'guard refused'); assert.equal(P.ib.dismiss(id, { gen: g, guard: () => true }).state, 'dismissed');
+});
+
+
+// ---- Astra round 7 (converge by REMOVING machinery) ----
+await t('R7 (1)(2): no retry machinery: settleRetry/retryPark are gone; the wait captures its claim token ONCE and settle writes under exactly that token (a stale token is a FenceError no-op)', () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.ok(!/settleRetry|retryPark|E_PARK/.test(src), 'no retry machinery'); assert.match(src, /this\.settle\(id, res, token\)/); assert.match(src, /const token = this\.fences\.get\(id\) \|\| null;/);
+  const id = openRec(P.ib, hex(9950), 'T-live'); const fk = { stopped: false, fences: new Map([[id, 'T-successor']]), ib: P.ib, log: () => {}, parkUnanswered: Worker.prototype.parkUnanswered, writeFailMarker() {} };
+  return assert.rejects(Worker.prototype.settle.call(fk, id, { status: 'unanswered', startedAt: new Date().toISOString(), error: 'x' }, 'T-stale'), (e) => e.code === 'E_FENCE').then(() => { assert.equal(P.ib.get(id).state, 'started', 'a write under a token that no longer matches changes nothing (the CURRENT fence was not reloaded)'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true }); });
+});
+await t('R7 (2): a failed parking write is attempted ONCE: the record stays open, a dispatch-keyed marker is written, the doctor reports it; the restart fails closed (ambiguous)', async () => {
+  resetFakes(); const P4 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 1, deliveryTimeoutSec: 10 } } }); const id = queue(P4, 70, 'park write fails');
+  const w4 = await startWorker(P4); let calls = 0; w4.ib.parkUnanswered = () => { calls++; throw new Error('EIO simulated'); };
+  const run = w4.drain(); await waitFor(() => existsSync(join(inboxRootFor(P4.project), 'park-failed')) && readdirSync(join(inboxRootFor(P4.project), 'park-failed')).length === 1, 20000); await sleep(300); w4.stop(); await Promise.race([run, sleep(500)]);
+  assert.equal(calls, 1, 'ONE attempt, no retry'); assert.ok(['dispatched', 'started'].includes(P4.ib.get(id).state)); const [mf] = readdirSync(join(inboxRootFor(P4.project), 'park-failed')); assert.match(mf, new RegExp(`^${id}\\.[0-9a-f]{12}\\.json$`), 'keyed by (message, dispatch)');
+  const w5 = await startWorker(P4); await w5.drain(); await sleep(300); w5.stop(); assert.equal(P4.ib.get(id).state, 'ambiguous', 'FAIL CLOSED'); assert.equal(replies(P4).length, 0);
+});
+await t('R7 (2): the marker is keyed by dispatch: a second failure after a redispatch is a NEW file (not hidden by the first); an old marker is ignored by the doctor', () => {
+  const id = hex(9960); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started');
+  const root = inboxRootFor(DP); const mk = (d) => Worker.prototype.writeFailMarker.call({ project: DP, ib: dib }, id, d); const disp = dib.get(id).stages.dispatched;
+  mk('2020-01-01T00:00:00.000Z'); mk(disp); mk(disp); const files = readdirSync(join(root, 'park-failed')).filter((f) => f.startsWith(id)); assert.equal(files.length, 2, 'two dispatches = two files; the same dispatch twice = one');
+  writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); const d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.equal(d.rep.degraded.filter((x) => x.code === 'unanswered_park_failed').length, 1);
+  dib.stage(id, 'skipped', { reason: 'x' }, { force: true }); rmSync(join(root, 'park-failed'), { recursive: true, force: true });
+});
+await t('R7 (2): the marker is written through a verified directory: a symlink planted at park-failed is refused', () => {
+  const root = inboxRootFor(P.project); const elsewhere = mkdtempSync(join(TMP, 'elsewhere-')); rmSync(join(root, 'park-failed'), { recursive: true, force: true }); symlinkSync(elsewhere, join(root, 'park-failed'));
+  Worker.prototype.writeFailMarker.call({ project: P.project, ib: P.ib }, hex(9970), 'x'); assert.deepEqual(readdirSync(elsewhere), [], 'nothing written through the symlink'); rmSync(join(root, 'park-failed'), { force: true });
+});
+await t('R7 (3): recovery of a session-harness record whose answer exists does NOT queue it (ambiguous; the answer stays on disk), and a leased rewind is one call under the adopted claim', async () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.match(src, /'recovered:never_dispatched', \{ fence: claim\.token \}/);
+  resetFakes(); const P8 = mkProject({ wake: { timeoutSec: 30, bridge: { answerTimeoutSec: 30, deliveryTimeoutSec: 10 } } }); const id = queue(P8, 80, 'CHALLENGE:recover');
+  const w8 = await startWorker(P8); const run = w8.drain(); await waitFor(() => pointers().length >= 1 && ['dispatched', 'started'].includes(P8.ib.get(id).state), 15000); w8.stop(); await Promise.race([run, sleep(400)]);   // crash with the pointer delivered
+  const rp = cli(['reply', id.slice(0, 20)], { input: 'the answer A' }); assert.equal(rp.status, 0, rp.stderr);   // the session publishes while no worker consumes
+  const w9 = await startWorker(P8); await w9.drain(); await sleep(400); w9.stop();
+  assert.equal(P8.ib.get(id).state, 'ambiguous', 'recovery does not queue the recovered answer'); assert.equal(replies(P8).length, 0); assert.ok(existsSync(join(inboxRootFor(P8.project), 'session-answers', `${id}.json`)), 'the answer is kept');
+});
+await t('R7 (4): the initial delivery read ends with a READ (a 335 ms outage then recovery completes), and an unreadable answer file after the close is bounded then UNKNOWN (never parked/unanswered), the file kept', async () => {
+  const proj = join(TMP, 'r7a-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'r7a-bridge');
+  const { SessionAdapter } = await import('../lib/a2a-adapters/session.mjs'); const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(REPO, 'lib') });
+  const put = ad.store.putDelivery({ msgId: hex(9980), pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); const dp = ad.store.dpath(put.rec.key); const good = readFileSync(dp, 'utf-8');
+  const af = join(inboxRoot, 'session-answers', `${hex(9980)}.json`); writeFileSync(dp, '{torn'); setTimeout(() => writeFileSync(dp, good), 335); setTimeout(() => writeFileSync(af, JSON.stringify({ text: 'published at 370ms' })), 370);
+  const r = await ad.awaitAnswer({ msgId: hex(9980), timeoutMs: 4000 }); assert.equal(r.status, 'completed'); assert.equal(r.text, 'published at 370ms');
+  // answer file unreadable (garbage) for good: the close sees an existing file, the reads stay unreadable -> UNKNOWN
+  const m2 = hex(9981); const af2 = join(inboxRoot, 'session-answers', `${m2}.json`); writeFileSync(af2, '{garbage'); ad.store.putDelivery({ msgId: m2, pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' });
+  const r2 = await ad.awaitAnswer({ msgId: m2, timeoutMs: 100 }); assert.equal(r2.status, 'timeout'); assert.notEqual(r2.status, 'unanswered'); assert.equal(r2.windowOpen, undefined, 'no resume path: every harness records it unprovable'); assert.equal(readFileSync(af2, 'utf-8'), '{garbage'); ad.close?.();
+});
+await t('R7 (5): a delivery record that parses but is not a delivery record ({} / wrong key) is UNREADABLE, never "verified absent"', async () => {
+  const proj = join(TMP, 'r7b-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'r7b-bridge');
+  const { SessionAdapter } = await import('../lib/a2a-adapters/session.mjs'); const ad = new SessionAdapter({}, proj, { project: proj, selfHex: 'b'.repeat(64), inboxRoot, lib: join(REPO, 'lib') });
+  const m = hex(9990); const put = ad.store.putDelivery({ msgId: m, pubkey: 'b'.repeat(64), project: proj, peer: 'aaaaaaaa', kind: 'a2a.message' }); const key = put.rec.key;
+  for (const bad of ['{}', 'null', '[]', JSON.stringify({ ...put.rec, key: 'x'.repeat(64) + '.' + '0'.repeat(16) }), JSON.stringify({ ...put.rec, gen: 'one' }), JSON.stringify({ ...put.rec, state: 7 })]) { writeFileSync(ad.store.dpath(key), bad); assert.equal(ad.store.readDeliveryStrict(key).unreadable, true, bad.slice(0, 30)); const rc = ad.reconcile({ msgId: m }); assert.equal(rc.verified, false); }
+  writeFileSync(ad.store.dpath(key), JSON.stringify(put.rec)); assert.equal(ad.store.readDeliveryStrict(key).unreadable, undefined); ad.close?.();
+});
+await t('R7 (6): the delivery-unknown result carries no windowOpen, so the Codex wrapper cannot resume it through ordinary queue admission (it records ambiguous)', async () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-adapters/session.mjs'), 'utf-8'); assert.match(src, /const UNKNOWN = \(\) => \(\{ \.\.\.out, status: 'timeout', error:/); assert.ok(!/UNKNOWN = .*windowOpen/.test(src));
+});
+await t('R7 P2: the dismissal ownership guard fails closed: the session must STILL be registered (also without a binding)', () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /registry\(\)\.sessions\[pubkey\]/); assert.match(src, /!!r0 && r0\.pid === me\.pid && r0\.sessionId === me\.sessionId/);
 });
 
 w.stop(); bridge.stop(); await sleep(200);

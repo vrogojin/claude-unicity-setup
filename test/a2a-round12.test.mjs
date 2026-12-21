@@ -171,7 +171,7 @@ await t('R12-3a: main-era `sending` delivery recovered to pending: the bridge st
   assert.equal(stateOf(P, id) === 'started' || stateOf(P, id) === 'dispatched', true);
   w = await startWorker(P); const bridge = await startBridge(); await w.drain();   // the bridge starts AFTER recover(): the worker's reconcile sees the stamped-less record as written
   try {
-    await waitFor(() => stateOf(P, id) === 'unanswered_timeout', 60000);   // a clean window close (our tombstone won) is the KNOWN outcome `unanswered_timeout`, no longer an unprovable `ambiguous`
+    await waitFor(() => stateOf(P, id) === 'unanswered_timeout', 60000);   // our own window close won: the KNOWN outcome `unanswered_timeout`, no longer an unprovable `ambiguous`
     assert.equal(P.ib.get(id).attention.kind, 'message'); assert.ok(P.ib.get(id).events.some((e) => e.stage === 'unanswered_timeout'));
     assert.equal(st.getDelivery(key).owner, `sid-${ME}`, 'the bridge stamped the owner without a new cycle');
   } finally { w.stop(); bridge.stop(); }

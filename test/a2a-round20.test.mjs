@@ -135,9 +135,10 @@ const withAnswer = (P, n, text) => {
 const quiet = async (w) => { try { await w.stop?.(); } catch {} };
 
 console.log('== 1. EVERY consumed-answer path records answerSha + cycle (one markConsumed) ==');
-await t('R20-1: recovery from harness history (record `started`, answer already published) -> post-check evidence', async () => {
+await t('R20-1: recovery from harness history (record `started`, answer already published) -> ambiguous, answer kept (never queued by recovery)', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key } = withAnswer(P, 300, 'RECOVERED-1'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started');
-  const w = await startWorker(P); try { await waitFor(() => ['reply_queued', 'replied'].includes(stateOf(P, id)), 15000); confirms(P, id, st, key, 'RECOVERED-1'); } finally { await quiet(w); }
+  // the Claude session harness never QUEUES a recovered answer (a successor may have published its own): ambiguous, the answer stays on disk
+  const w = await startWorker(P); try { await waitFor(() => stateOf(P, id) === 'ambiguous', 15000); assert.ok(existsSync(answerFileOf(P.project, id)), 'the answer is kept'); assert.ok(!['reply_queued', 'replied'].includes(stateOf(P, id))); assert.ok(st && key); } finally { await quiet(w); }
 });
 await t('R20-1: recovery after a held-after-publication dispatch -> post-check evidence', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key } = withAnswer(P, 301, 'RECOVERED-2');
@@ -151,11 +152,12 @@ await t('R20-1: resume after a delivery supersession -> post-check evidence', as
     await w.resumeCurrentCycle(id, 1); await waitFor(() => ['reply_queued', 'replied'].includes(stateOf(P, id)), 15000); const e = lastFinished(json(inboxFile(P, id))); assert.equal(e.reason, 'recovered_after_delivery_supersession'); confirms(P, id, st, key, 'RECOVERED-3');
   } finally { await quiet(w); }
 });
-await t('R20-1: a recorded-answer recovery of an already `finished` record gets the evidence too', async () => {
+await t('R20-1: a recorded-answer recovery of an already `finished` record is NOT queued either (ambiguous)', async () => {
   reset(); const P = mkWorkerProject(); const { id, st, key } = withAnswer(P, 303, 'RECOVERED-4'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); P.ib.stage(id, 'finished', { reason: 'legacy_no_hash' });
   assert.equal(lastFinished(json(inboxFile(P, id))), null, 'no evidence yet'); const f = inboxFile(P, id); const j = json(f); j.answer = 'RECOVERED-4'; wf(f, JSON.stringify(j));
   // a legacy `finished` (no recorded cycle): the cycle is UNKNOWN -> recorded explicitly as null (never looked up from the delivery record), so a STAMPED answer is not confirmed
-  const w = await startWorker(P); try { await waitFor(() => ['reply_queued', 'replied'].includes(stateOf(P, id)), 15000); const e = lastFinished(json(inboxFile(P, id))); assert.ok(e && e.answerSha === sha12('RECOVERED-4')); assert.equal(e.cycle, null); assert.equal(BL.consumedAnswerMatches(json(inboxFile(P, id)), json(answerFileOf(P.project, id))), false); } finally { await quiet(w); }
+  // a recorded-answer recovery under the Claude session harness is NOT queued (a successor may have published its own): ambiguous, nothing relayed
+  const w = await startWorker(P); try { await waitFor(() => stateOf(P, id) === 'ambiguous', 15000); assert.ok(!['reply_queued', 'replied'].includes(stateOf(P, id))); } finally { await quiet(w); }
 });
 await t('R20-1: no other code stamps `finished` for a session answer (grep: only markConsumed + the two text-less recoveries)', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); const hits = src.split('\n').filter((l) => /stage\([^)]*'finished'/.test(l));

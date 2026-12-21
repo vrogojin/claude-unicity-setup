@@ -450,8 +450,8 @@ await t('ATTN-R6: ONE transient delivery-read failure does not end a healthy wai
   writeFileSync(dp, '{torn'); setTimeout(() => writeFileSync(dp, good), 120);   // a transient failure: readable again shortly
   const af = join(inboxRoot, 'session-answers', `${MSG(10)}.json`); setTimeout(() => writeFileSync(af, JSON.stringify({ text: 'late but valid' })), 400);
   const r = await ad.awaitAnswer({ msgId: MSG(10), timeoutMs: 3000 }); assert.equal(r.status, 'completed', 'the wait survived the transient failure'); assert.equal(r.text, 'late but valid');
-  writeFileSync(dp, '{torn'); const r2 = await ad.awaitAnswer({ msgId: MSG(10) + '', timeoutMs: 100 }); ad.close?.();
-  assert.equal(r2.status === 'timeout' || r2.status === 'completed', true);
+  writeFileSync(dp, '{torn'); const r2 = await ad.awaitAnswer({ msgId: MSG(10), timeoutMs: 100 }); ad.close?.();
+  assert.equal(r2.status, 'timeout', 'a persistent failure is UNKNOWN'); assert.equal(r2.windowOpen, undefined, 'no resume path (no windowOpen)');
 });
 await t('ATTN-R6: an UNSTAMPED tombstone that survived a requeue (e.g. another harness\'s) never parks the new cycle: only our own close is `unanswered`; reconcile fails closed on unreadable state', async () => {
   const proj = join(TMP, 'attn5-proj'); const inboxRoot = join(proj, '.claude/agent/a2a'); mkdirSync(join(inboxRoot, 'session-answers'), { recursive: true }); process.env.A2A_BRIDGE_DIR = join(TMP, 'attn5-bridge');
