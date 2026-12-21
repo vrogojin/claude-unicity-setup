@@ -595,19 +595,28 @@ On native Windows the `.claude/agent` and state directories under your user home
 `codexDesktop.codexBin` is a **hint**, tried first. When it is not a usable file (a Desktop auto-update replaced the versioned package directory), the
 installed CLI is discovered at use time (re-resolved at most every 20 s, so no restart is needed) by `lib/a2a-desktop-discover.mjs`:
 
+* **No PATH search, on any platform.** Discovery = the configured hint, then the platform's documented app location only. On Linux there is none: only
+  the hint is used.
 * **Windows:** the hint's own versioned package directory (`<Name>_<version>_<arch>__<publisher>`) names the package family and the packages root; every
-  sibling of the same family/arch/publisher is a candidate, newest numeric version first, the hint's relative tail appended (at most 512 entries read, 8
-  versions probed). With no usable hint, a generic default root/family is tried (UNVERIFIED on a real Windows Desktop).
-* **macOS:** the app bundle location. **Linux/macOS:** then absolute `PATH` directories only (an empty or relative entry, i.e. the cwd, is never searched).
-* A discovered path is untrusted: it must be a regular file (not a symlink; on posix not group/other-writable), inside its package root by real path, and
-  inside a non-symlinked package directory. It is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade;
-  `acceptedVersions` is never widened automatically.
+  sibling of the same family/arch/publisher is a candidate, newest numeric version first, the hint's relative tail appended (at most 512 family matches
+  considered, 8 versions probed). With no usable hint a generic default root/family is tried (UNVERIFIED). A standard user usually CANNOT list the
+  WindowsApps root (EPERM): that is reported as `desktop_cli_discovery_unavailable` (not "missing"); set `codexBin` to the CLI's current path or run the doctor
+  from a context that can list packages. Names are never guessed. **Real (non-admin) Windows verification is still required.**
+* **macOS:** the app bundle location.
+* **Verification (posix):** the file and EVERY directory from the root to it must be owned by root or the current uid and not group/other-writable (a sticky
+  directory owned by root/uid is accepted; on darwin a root:admin directory such as `/Applications` may be group-writable). The REAL path (realpath) is what is
+  spawned, and its identity (dev/ino/size/mtime) is re-checked immediately before every spawn; the doctor/probe `--version`/`--help` runs go through the same
+  verified path. Windows: a regular file, not a symlink, a non-symlinked package directory, real path inside the package.
+* A discovered or hinted path is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade; `acceptedVersions` is
+  never widened automatically. The version is cached per file identity, so an in-place update is re-probed; a version refusal clears when the file identity
+  changes (or after the 20 s resolution window).
 
 Causes (doctor `degraded` / `notes`, probe lines, worker `adapter` status; exit codes unchanged: 3 down, then 4 degraded):
 
 | code | meaning | doctor |
 |---|---|---|
 | `desktop_cli_missing` | hint missing AND discovery found nothing | degraded |
+| `desktop_cli_discovery_unavailable` | hint not usable and the packages directory cannot be listed (permission); messages stay queued | degraded |
 | `desktop_cli_hint_stale` | hint missing, a CLI was discovered and works | note (advice: update `codexBin`) |
 | `desktop_cli_version_not_accepted` | detected version is not in the operator allow-list `acceptedVersions` (detected + accepted listed) | degraded |
 | `desktop_cli_capability_incompatible` | the CLI does not run, has no queue API, or `queue --help` lacks `--thread`/`--message` | degraded |

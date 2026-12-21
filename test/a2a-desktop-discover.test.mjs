@@ -1,13 +1,14 @@
 // a2a-desktop-discover.test.mjs — Codex Desktop CLI discovery (lib/a2a-desktop-discover.mjs) and its explicit causes. Hermetic: an in-memory filesystem for the
-// Windows / macOS layouts (injected platform + fs, so they run anywhere), a real temp tree + fake `codex` script for the posix PATH and adapter paths.
+// Windows / macOS layouts (injected platform + fs + uid, so they run anywhere), a real temp tree + fake `codex` script for the posix and adapter paths.
+// Every guard has a test that FAILS when that guard is removed (mutation-sensitive; each test names its guard).
 //   node test/a2a-desktop-discover.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, chmodSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, chmodSync, realpathSync, symlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import * as nodePath from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { resolveDesktopCli, describeResolution, CAUSE, MAX_TRIES } from '../lib/a2a-desktop-discover.mjs';
+import { resolveDesktopCli, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES } from '../lib/a2a-desktop-discover.mjs';
 import { CodexDesktopAdapter } from '../lib/a2a-adapters/codex-desktop.mjs';
 import { DesktopHarness, desktopDoctor } from '../lib/a2a-desktop-harness.mjs';
 
@@ -17,124 +18,183 @@ let failed = 0; let passed = 0;
 async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n   ${String(e && e.stack || e).slice(0, 700)}`); } }
 const hex = (s) => createHash('sha256').update(String(s)).digest('hex');
 const SELF = hex('self'); const THREAD = '019c0000-0000-7000-8000-0000000000d1';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- in-memory fs over win32 / posix path rules (case-insensitive on win32). entries: path -> 'file' | 'dir' | { link: target } ----
-function memFs(platform, entries) {
+// ---- in-memory fs over win32 / posix path rules (case-insensitive on win32). value: 'file' | 'dir' | { link } | { t, mode?, uid?, gid? } ----
+const F = (mode = 0o755, uid = 0) => ({ t: 'file', mode, uid }); const D = (mode = 0o755, uid = 0, gid = 0) => ({ t: 'dir', mode, uid, gid });
+function memFs(platform, entries, { deny = [] } = {}) {
   const P = platform === 'win32' ? nodePath.win32 : nodePath.posix; const key = (p) => (platform === 'win32' ? P.normalize(p).toLowerCase() : P.normalize(p));
   const m = new Map(Object.entries(entries).map(([k, v]) => [key(k), { p: P.normalize(k), v }]));
   const err = (c) => Object.assign(new Error(c), { code: c });
   const raw = (p) => m.get(key(p));
-  const mkSt = (v) => ({ isFile: () => v === 'file', isDirectory: () => v === 'dir', isSymbolicLink: () => typeof v === 'object', mode: 0o100755 });
-  // resolve every symlink on the way (parents too)
-  const resolve = (p, depth = 0) => {
+  const lk = (v) => (typeof v === 'object' ? v.link : undefined);   // (a string has String.prototype.link)
+  const kind = (v) => (typeof v === 'string' ? v : v.link ? 'link' : v.t);
+  let ino = 0; const inos = new Map();
+  const mkSt = (v, p) => { const k = kind(v); if (!inos.has(p)) inos.set(p, ++ino); return { isFile: () => k === 'file', isDirectory: () => k === 'dir', isSymbolicLink: () => k === 'link', mode: (typeof v === 'object' && v.mode) || 0o755, uid: (typeof v === 'object' && v.uid) || 0, gid: (typeof v === 'object' && v.gid) || 0, dev: 1, ino: inos.get(p), size: 1, mtimeMs: 1 }; };
+  const resolve = (p, depth = 0) => {   // every symlink on the way (parents too)
     if (depth > 20) throw err('ELOOP');
     const n = P.normalize(p); const root = P.parse(n).root; const segs = n.slice(root.length).split(P.sep).filter(Boolean); let cur = root;
-    for (const [i, s] of segs.entries()) { cur = P.join(cur, s); const e = raw(cur); if (!e) { if (i === segs.length - 1) throw err('ENOENT'); continue; } if (typeof e.v === 'object') cur = resolve(P.isAbsolute(e.v.link) ? e.v.link : P.join(P.dirname(cur), e.v.link), depth + 1); }
+    for (const [i, s] of segs.entries()) { cur = P.join(cur, s); const e = raw(cur); if (!e) { if (i === segs.length - 1) throw err('ENOENT'); continue; } if (lk(e.v)) cur = resolve(P.isAbsolute(lk(e.v)) ? lk(e.v) : P.join(P.dirname(cur), lk(e.v)), depth + 1); }
     return cur;
   };
   return {
-    lstatSync: (p) => { const e = raw(p); if (!e) throw err('ENOENT'); return mkSt(e.v); },
-    statSync: (p) => { const e = raw(resolve(p)); if (!e) throw err('ENOENT'); return mkSt(e.v); },
+    lstatSync: (p) => { const e = raw(p); if (!e) { // an implicit ancestor directory
+      const k = key(p); for (const x of m.keys()) if (x.startsWith(k + (platform === 'win32' ? '\\' : '/'))) return mkSt(D(), k); throw err('ENOENT'); } return mkSt(e.v, key(p)); },
+    statSync: (p) => { const r = resolve(p); const e = raw(r); if (!e) throw err('ENOENT'); return mkSt(e.v, key(r)); },
     realpathSync: (p) => resolve(p),
-    readdirSync: (d) => { if (!raw(d)) throw err('ENOENT'); const dk = key(d); const out = []; for (const { p } of m.values()) if (key(P.dirname(p)) === dk && key(p) !== dk) out.push(P.basename(p)); return out; },
+    readdirSync: (d) => { if (deny.some((x) => key(x) === key(d))) throw err('EPERM'); if (!raw(d) && ![...m.keys()].some((x) => x.startsWith(key(d)))) throw err('ENOENT'); const dk = key(d); const out = []; for (const { p } of m.values()) if (key(P.dirname(p)) === dk && key(p) !== dk) out.push(P.basename(p)); return out; },
   };
 }
 const WROOT = 'C:\\Program Files\\WindowsApps'; const PUB = '0123456789abc';
-const pkg = (v, arch = 'x64', name = 'Vendor.Codex') => `${WROOT}\\${name}_${v}_${arch}__${PUB}`;
+const pkg = (v, arch = 'x64', name = 'Vendor.Codex', pub = PUB) => `${WROOT}\\${name}_${v}_${arch}__${pub}`;
 const TAIL = 'app\\resources\\codex.exe';
-const winTree = (versions, extra = {}) => { const e = { [WROOT]: 'dir', ...extra }; for (const v of versions) { e[pkg(v)] = 'dir'; e[`${pkg(v)}\\app`] = 'dir'; e[`${pkg(v)}\\app\\resources`] = 'dir'; e[`${pkg(v)}\\${TAIL}`] = 'file'; } return e; };
-const W = (fs) => ({ platform: 'win32', env: {}, fs });
+const addPkg = (e, dir) => { e[dir] = 'dir'; e[`${dir}\\app`] = 'dir'; e[`${dir}\\app\\resources`] = 'dir'; e[`${dir}\\${TAIL}`] = 'file'; return e; };
+const winTree = (versions) => { const e = { [WROOT]: 'dir' }; for (const v of versions) addPkg(e, pkg(v)); return e; };
+const W = (fs, extra = {}) => ({ platform: 'win32', env: {}, fs, ...extra });
+const HINT = `${pkg('25.0.0.0')}\\${TAIL}`; const GOOD = `${pkg('26.1.0.0')}\\${TAIL}`;
 
 console.log('codex-desktop CLI discovery');
 
 await t('win32: a valid hint wins and nothing is discovered', () => {
-  const fs = memFs('win32', winTree(['26.1.0.0', '26.2.0.0'])); const hint = `${pkg('26.1.0.0')}\\${TAIL}`;
-  const r = resolveDesktopCli(hint, W(fs)); assert.equal(r.path, hint); assert.equal(r.source, 'hint'); assert.equal(r.cause, null);
+  const r = resolveDesktopCli(`${pkg('26.1.0.0')}\\${TAIL}`, W(memFs('win32', winTree(['26.1.0.0', '26.2.0.0'])))); assert.equal(r.path, `${pkg('26.1.0.0')}\\${TAIL}`); assert.equal(r.source, 'hint'); assert.equal(r.cause, null);
 });
-await t('win32: the hint is gone after an upgrade -> the NEWEST installed package is discovered (numeric version order), cause hint_stale', () => {
-  const fs = memFs('win32', winTree(['26.2.0.0', '26.10.0.0', '26.9.0.0'])); const hint = `${pkg('26.1.0.0')}\\${TAIL}`;
-  const r = resolveDesktopCli(hint, W(fs));
-  assert.equal(r.path, `${pkg('26.10.0.0')}\\${TAIL}`, '26.10 > 26.9 numerically, not lexically'); assert.equal(r.source, 'discovered'); assert.equal(r.cause, CAUSE.HINT_STALE);
-  assert.match(describeResolution(r), /desktop_cli_hint_stale/);
+await t('win32: hint gone after an upgrade -> the NEWEST installed package (numeric version order), cause hint_stale', () => {
+  const r = resolveDesktopCli(HINT, W(memFs('win32', winTree(['26.2.0.0', '26.10.0.0', '26.9.0.0']))));
+  assert.equal(r.path, `${pkg('26.10.0.0')}\\${TAIL}`, '26.10 > 26.9 numerically'); assert.equal(r.source, 'discovered'); assert.equal(r.cause, CAUSE.HINT_STALE); assert.match(describeResolution(r), /desktop_cli_hint_stale/);
 });
-await t('win32: other package families, architectures and non-package names are ignored', () => {
-  const e = winTree(['26.1.0.0']); e[`${WROOT}\\Other.App_99.0.0.0_x64__${PUB}`] = 'dir'; e[`${WROOT}\\Vendor.Codex_99.0.0.0_arm64__${PUB}`] = 'dir'; e[`${WROOT}\\junk`] = 'dir'; e[`${WROOT}\\Vendor.Codex_98.0.0.0_x64__${PUB}`] = 'dir';   // the newest has no CLI file
-  const r = resolveDesktopCli(`${pkg('25.0.0.0')}\\${TAIL}`, W(memFs('win32', e))); assert.equal(r.path, `${pkg('26.1.0.0')}\\${TAIL}`);
+await t('GUARD package-family filter: a newer package with another name / arch / publisher (each complete with a CLI) is ignored', () => {
+  const e = winTree(['26.1.0.0']); addPkg(e, pkg('99.0.0.0', 'x64', 'Other.App')); addPkg(e, pkg('98.0.0.0', 'arm64')); addPkg(e, pkg('97.0.0.0', 'x64', 'Vendor.Codex', 'zzzzzzzzzzzzz'));
+  assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
 });
-await t('win32: a non-file or a symlink at the CLI path is refused; a symlinked package directory is refused', () => {
-  const e = winTree(['26.1.0.0', '26.2.0.0', '26.3.0.0']);
-  e[`${pkg('26.3.0.0')}\\${TAIL}`] = 'dir';                                     // not a file
-  e[`${pkg('26.2.0.0')}\\${TAIL}`] = { link: 'C:\\elsewhere\\codex.exe' }; e['C:\\elsewhere'] = 'dir'; e['C:\\elsewhere\\codex.exe'] = 'file';   // symlink escape
-  const r = resolveDesktopCli(`${pkg('25.0.0.0')}\\${TAIL}`, W(memFs('win32', e))); assert.equal(r.path, `${pkg('26.1.0.0')}\\${TAIL}`, 'falls through to the newest TRUSTED one');
-  const e2 = winTree(['26.1.0.0']); e2[pkg('26.9.0.0')] = { link: 'C:\\evil' }; e2['C:\\evil'] = 'dir'; e2['C:\\evil\\app'] = 'dir'; e2['C:\\evil\\app\\resources'] = 'dir'; e2['C:\\evil\\app\\resources\\codex.exe'] = 'file';
-  assert.equal(resolveDesktopCli(`${pkg('25.0.0.0')}\\${TAIL}`, W(memFs('win32', e2))).path, `${pkg('26.1.0.0')}\\${TAIL}`, 'symlinked package dir ignored');
+await t('GUARD version-part cap: a package whose version part has more than 5 digits is not a package name', () => {
+  const e = winTree(['26.1.0.0']); addPkg(e, pkg('123456.0.0.0')); assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
 });
-await t('win32: nothing installed -> desktop_cli_missing; the probe count is bounded', () => {
-  const r = resolveDesktopCli(`${pkg('25.0.0.0')}\\${TAIL}`, W(memFs('win32', { [WROOT]: 'dir' }))); assert.equal(r.path, null); assert.equal(r.cause, CAUSE.MISSING); assert.match(describeResolution(r), /desktop_cli_missing/);
-  const e = { [WROOT]: 'dir' }; for (let i = 1; i <= 50; i++) e[pkg(`26.${i}.0.0`)] = 'dir';   // none has a CLI: only MAX_TRIES packages are probed
+await t('GUARD isDir (symlinked package directory refused): the HIGHEST version is a symlink whose target looks perfect', () => {
+  const e = winTree(['26.1.0.0']); const evil = 'C:\\evil';
+  e[pkg('99.0.0.0')] = { link: evil }; addPkg(e, evil);   // evil\app\resources\codex.exe exists really
+  for (const x of ['app', 'app\\resources', TAIL]) e[`${pkg('99.0.0.0')}\\${x}`] = x === TAIL ? 'file' : 'dir';   // and the literal path under the link name resolves too
+  assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
+});
+await t('GUARD insideRoot: a file whose real path leaves the package directory (symlinked app dir) is refused', () => {
+  const e = winTree(['26.1.0.0']); const d = pkg('99.0.0.0'); e[d] = 'dir'; e[`${d}\\app`] = { link: 'C:\\elsewhere' }; e[`${d}\\${TAIL}`] = 'file';
+  e['C:\\elsewhere'] = 'dir'; e['C:\\elsewhere\\resources'] = 'dir'; e['C:\\elsewhere\\resources\\codex.exe'] = 'file';
+  assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
+});
+await t('win32: a directory at the CLI path is not a file', () => {
+  const e = winTree(['26.1.0.0', '26.3.0.0']); e[`${pkg('26.3.0.0')}\\${TAIL}`] = 'dir'; assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
+});
+await t('GUARD 512-entry bound is applied AFTER the family filter: 600 unrelated entries listed first do not hide the package', () => {
+  assert.ok(MAX_ENTRIES < 600); const e = { [WROOT]: 'dir' }; for (let i = 0; i < 600; i++) e[`${WROOT}\\unrelated-${i}`] = 'dir';
+  addPkg(e, pkg('26.1.0.0')); assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, GOOD);
+});
+await t('bounded: only MAX_TRIES versions are probed; nothing installed -> desktop_cli_missing', () => {
+  assert.equal(resolveDesktopCli(HINT, W(memFs('win32', { [WROOT]: 'dir' }))).cause, CAUSE.MISSING);
+  const e = { [WROOT]: 'dir' }; for (let i = 1; i <= 50; i++) e[pkg(`26.${i}.0.0`)] = 'dir';
   let lstats = 0; const base = memFs('win32', e); const fs = { ...base, lstatSync: (p) => { lstats++; return base.lstatSync(p); } };
-  assert.equal(resolveDesktopCli(`${pkg('25.0.0.0')}\\${TAIL}`, W(fs)).cause, CAUSE.MISSING); assert.ok(lstats <= MAX_TRIES * 4 + 5, `bounded (${lstats})`);
+  assert.equal(resolveDesktopCli(HINT, W(fs)).cause, CAUSE.MISSING); assert.ok(lstats <= MAX_TRIES * 4 + 5, `bounded (${lstats})`);
 });
-await t('win32: a hint outside any versioned package falls back to the default package root, still only trusted files', () => {
-  const d = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0.0.0_x64__0123456789abc';
-  const e = { 'C:\\Program Files\\WindowsApps': 'dir', [d]: 'dir', [`${d}\\app`]: 'dir', [`${d}\\app\\resources`]: 'dir', [`${d}\\app\\resources\\codex.exe`]: 'file' };
-  const r = resolveDesktopCli('C:\\tools\\gone\\codex.exe', { platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, fs: memFs('win32', e) }); assert.equal(r.path, `${d}\\app\\resources\\codex.exe`);
+await t('win32: the packages directory cannot be listed (EPERM) -> desktop_cli_discovery_unavailable, NOT missing', () => {
+  const r = resolveDesktopCli(HINT, W(memFs('win32', winTree(['26.1.0.0']), { deny: [WROOT] }))); assert.equal(r.cause, CAUSE.UNAVAILABLE); assert.equal(r.path, null);
+  assert.match(describeResolution(r), /desktop_cli_discovery_unavailable.*codexDesktop\.codexBin/);
 });
-await t('darwin: the bundle location is used when the hint is gone; a symlinked file is refused', () => {
-  const b = '/Applications/Codex.app/Contents/Resources/codex'; const dirs = { '/Applications': 'dir', '/Applications/Codex.app': 'dir', '/Applications/Codex.app/Contents': 'dir', '/Applications/Codex.app/Contents/Resources': 'dir' };
-  assert.equal(resolveDesktopCli('/old/codex', { platform: 'darwin', env: { PATH: '' }, fs: memFs('darwin', { ...dirs, [b]: 'file' }), home: '' }).path, b);
-  const link = memFs('darwin', { ...dirs, [b]: { link: '/tmp/x' }, '/tmp': 'dir', '/tmp/x': 'file' });
-  assert.equal(resolveDesktopCli('/old/codex', { platform: 'darwin', env: { PATH: '' }, fs: link, home: '' }).cause, CAUSE.MISSING);
+await t('win32: a hint outside any versioned package uses the default root; the default family is only used then', () => {
+  const d = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0.0.0_x64__0123456789abc'; const e = { 'C:\\Program Files\\WindowsApps': 'dir' }; addPkg(e, d);
+  assert.equal(resolveDesktopCli('C:\\tools\\gone\\codex.exe', { platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, fs: memFs('win32', e) }).path, `${d}\\${TAIL}`);
 });
-await t('posix PATH: only absolute entries and a regular executable; an empty or relative PATH entry (the cwd) is never searched', () => {
+
+const MAC = '/Applications/Codex.app/Contents/Resources/codex';
+const macTree = (over = {}) => ({ '/': D(), '/Applications': D(0o775, 0, 80), '/Applications/Codex.app': D(), '/Applications/Codex.app/Contents': D(), '/Applications/Codex.app/Contents/Resources': D(), [MAC]: F(), ...over });
+const MO = (fs) => ({ platform: 'darwin', env: { PATH: '' }, fs, home: '', uid: 501 });
+await t('darwin: the app bundle is used when the hint is gone (root:admin /Applications 0775 is the one tolerated group-writable dir)', () => {
+  const r = resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree()))); assert.equal(r.path, MAC); assert.equal(r.cause, CAUSE.HINT_STALE);
+});
+await t('GUARD file group/other-writable refused (posix)', () => {
+  for (const mode of [0o775, 0o757, 0o777]) assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree({ [MAC]: F(mode) })))).cause, CAUSE.MISSING, mode.toString(8));
+});
+await t('GUARD owner check: a file or a directory owned by another user is refused; the current uid and root are accepted', () => {
+  assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree({ [MAC]: F(0o755, 1234) })))).cause, CAUSE.MISSING, 'file owner');
+  assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree({ '/Applications/Codex.app/Contents': D(0o755, 1234) })))).cause, CAUSE.MISSING, 'dir owner');
+  assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree({ [MAC]: F(0o755, 501) })))).path, MAC, 'current uid');
+});
+await t('GUARD directory chain: a group/other-writable directory ANYWHERE from the root to the file refuses it (parent, grandparent, root)', () => {
+  for (const d of ['/Applications/Codex.app/Contents/Resources', '/Applications/Codex.app', '/Applications', '/']) {
+    const over = { [d]: D(0o777) }; assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree(over)))).cause, CAUSE.MISSING, d);
+    const over2 = { [d]: D(0o775) }; assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree(over2)))).cause, CAUSE.MISSING, `${d} g+w (not the admin exception)`);
+  }
+  assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', macTree({ '/': D(0o1777) })))).path, MAC, 'a sticky root-owned directory is fine');
+});
+await t('darwin: a symlinked bundle file is resolved to its REAL path and that is verified (a link into a writable place is refused)', () => {
+  const link = macTree({ [MAC]: { link: '/tmp/x' }, '/tmp': D(0o1777), '/tmp/x': F(0o777) }); assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', link))).cause, CAUSE.MISSING);
+  const okLink = macTree({ [MAC]: { link: '/opt/real' }, '/opt': D(), '/opt/real': F() }); assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', okLink))).path, '/opt/real', 'the REAL path is returned');
+});
+await t('GUARD no PATH search on any platform: a valid executable on PATH is not found (linux and darwin)', () => {
   const bin = join(TMP, 'pbin'); mkdirSync(bin); const f = join(bin, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755);
-  const r = resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform: 'linux', env: { PATH: bin }, home: '' }); assert.equal(r.path, f); assert.equal(r.cause, CAUSE.HINT_STALE);
-  const cwdBin = join(TMP, 'cwdbin'); mkdirSync(cwdBin); const g = join(cwdBin, 'codex'); writeFileSync(g, '#!/bin/sh\n'); chmodSync(g, 0o755); const old = process.cwd(); process.chdir(cwdBin);
-  try { assert.equal(resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform: 'linux', env: { PATH: ':.:relative/dir:' }, home: '' }).cause, CAUSE.MISSING); } finally { process.chdir(old); }
-  const ww = join(TMP, 'wbin'); mkdirSync(ww); const w = join(ww, 'codex'); writeFileSync(w, 'x'); chmodSync(w, 0o777);
-  assert.equal(resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform: 'linux', env: { PATH: ww }, home: '' }).cause, CAUSE.MISSING, 'world-writable refused');
+  for (const platform of ['linux', 'darwin']) { const r = resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform, env: { PATH: bin }, home: '', fs: undefined }); assert.equal(r.cause, CAUSE.MISSING, platform); assert.equal(r.path, null); }
+});
+await t('posix hint: a real symlink hint resolves to its real path; a writable file or a group-writable directory in the chain is refused', () => {
+  const real = join(TMP, 'h-real'); mkdirSync(real); chmodSync(real, 0o755); const bin = join(real, 'codex'); writeFileSync(bin, '#!/bin/sh\n'); chmodSync(bin, 0o755);
+  const ln = join(TMP, 'h-link'); symlinkSync(bin, ln); const r = resolveDesktopCli(ln, { platform: 'linux', env: {} }); assert.equal(r.path, bin); assert.equal(r.source, 'hint');
+  chmodSync(bin, 0o777); assert.equal(resolveDesktopCli(bin, { platform: 'linux', env: {} }).cause, CAUSE.MISSING, 'file 0777'); chmodSync(bin, 0o755);
+  chmodSync(real, 0o775); assert.equal(resolveDesktopCli(bin, { platform: 'linux', env: {} }).cause, CAUSE.MISSING, 'dir 0775'); chmodSync(real, 0o755);
+  assert.equal(resolveDesktopCli(bin, { platform: 'linux', env: {} }).path, bin, 'restored: accepted');
 });
 
-// ---- adapter / harness / doctor ----
-const mkCli = (dir, version) => { mkdirSync(dir, { recursive: true }); const f = join(dir, 'codex'); writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli ${version}"; exit 0; fi\nif [ "$1" = "queue" ] && [ "$2" = "--help" ]; then echo "--thread --message"; exit 0; fi\nif [ "$1" = "queue" ]; then echo '{"queuedSubmission":{"id":"q1"}}'; exit 0; fi\nexit 64\n`); chmodSync(f, 0o755); return f; };
+// ---- adapter / harness / doctor (real files) ----
 let seq = 0;
+const mkCli = (dir, version) => { mkdirSync(dir, { recursive: true }); chmodSync(dir, 0o755);   // (a 0002 umask would make it group-writable: refused)
+  const f = join(dir, 'codex'); writeCli(f, version); return f; };
+const writeCli = (f, version) => { writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli ${version}"; exit 0; fi\nif [ "$1" = "queue" ] && [ "$2" = "--help" ]; then echo "--thread --message"; exit 0; fi\nif [ "$1" = "queue" ]; then echo '{"queuedSubmission":{"id":"q1"}}'; exit 0; fi\nexit 64\n`); chmodSync(f, 0o755); };
 const mkCfg = (hint, extra = {}) => { const stateDir = join(TMP, `st${++seq}`); mkdirSync(stateDir, { recursive: true }); return { transport: 'bundled-cli', observe: 'receipt', codexBin: hint, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.179.0'], ...extra }; };
-const via = (dir) => ({ platform: 'linux', env: { PATH: dir }, home: '' });
+const sub = (ad, n) => ad.submit({ identity: SELF, delivery_ref: hex(`m${n}`), prompt_ref: 'p' });
 
-await t('the config file is byte-identical after discovery and a submit through the discovered CLI; the stale hint is never rewritten', async () => {
+await t('the config file is byte-identical after discovery-driven use; the hint is never rewritten', async () => {
   const bin = mkCli(join(TMP, 'a-path'), '0.179.0'); const cfgFile = join(TMP, 'wake.json'); const cfg = mkCfg(join(TMP, 'a-gone', 'codex'));
   writeFileSync(cfgFile, JSON.stringify({ codexDesktop: cfg })); const before = readFileSync(cfgFile);
-  const ad = new CodexDesktopAdapter(cfg, { discover: via(join(TMP, 'a-path')) });
-  assert.equal(ad.cliPath(), bin); const r = await ad.submit({ identity: SELF, delivery_ref: hex('m1'), prompt_ref: 'p' }); assert.equal(r.accepted, true, JSON.stringify(r));
-  assert.equal(ad.cfg.codexBin, cfg.codexBin, 'the in-memory config keeps the hint'); assert.ok(readFileSync(cfgFile).equals(before), 'config bytes unchanged');
+  const ad = new CodexDesktopAdapter({ ...cfg, codexBin: join(TMP, 'a-path', 'codex-old') }, {}); assert.equal(ad.resolveCli().cause, CAUSE.MISSING, 'linux: no discovery location, hint gone');
+  const ad2 = new CodexDesktopAdapter({ ...cfg, codexBin: bin }, {}); const r = await sub(ad2, 1); assert.equal(r.accepted, true, JSON.stringify(r));
+  assert.ok(readFileSync(cfgFile).equals(before));
 });
-await t('harness.ready(): stale hint + discovery works (ok, cli discovered); no CLI anywhere -> desktop_cli_missing', () => {
-  mkCli(join(TMP, 'b-path'), '0.179.0'); const cfg = mkCfg(join(TMP, 'b-gone', 'codex'));
-  const h = new DesktopHarness(cfg, { project: TMP, selfHex: SELF }); h.adapter.discoverCtx = via(join(TMP, 'b-path'));
-  const r = h.ready(); assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.cli.source, 'discovered'); assert.equal(r.cli.cause, CAUSE.HINT_STALE);
-  const h2 = new DesktopHarness(mkCfg(join(TMP, 'b-gone', 'codex')), { project: TMP, selfHex: SELF }); h2.adapter.discoverCtx = via('');
-  const r2 = h2.ready(); assert.equal(r2.ok, false); assert.equal(r2.cause, CAUSE.MISSING); assert.match(r2.reason, /desktop_cli_missing/);
+await t('GUARD spawn-uses-real-path: a symlink hint is spawned as its verified REAL path', async () => {
+  const bin = mkCli(join(TMP, 'r-real'), '0.179.0'); const ln = join(TMP, 'r-link'); symlinkSync(bin, ln); const seen = [];
+  const ad = new CodexDesktopAdapter(mkCfg(ln), { spawn: (cmd) => { seen.push(cmd); throw Object.assign(new Error('x'), { code: 'EFAKE' }); } });
+  await ad.runCli(['--version']); assert.deepEqual(seen, [bin]);
 });
-await t('version not in acceptedVersions: explicit desktop_cli_version_not_accepted (runTurn stays queued, ready names it), nothing sent, config not widened', async () => {
-  mkCli(join(TMP, 'c-path'), '0.179.0'); const cfg = mkCfg(join(TMP, 'c-gone', 'codex'), { acceptedVersions: ['0.178.0-alpha.5'] });
-  const h = new DesktopHarness(cfg, { project: TMP, selfHex: SELF }); h.adapter.discoverCtx = via(join(TMP, 'c-path'));
-  const r = await h.runTurn({ msgId: hex('c1'), prompt: 'p' });
-  assert.equal(r.status, 'busy', 'stays queued, no attempt consumed'); assert.match(r.error, /desktop_cli_version_not_accepted/); assert.match(r.error, /0\.179\.0/); assert.match(r.error, /0\.178\.0-alpha\.5/);
-  const rd = h.ready(); assert.equal(rd.ok, false); assert.equal(rd.cause, CAUSE.VERSION_NOT_ACCEPTED); assert.deepEqual(cfg.acceptedVersions, ['0.178.0-alpha.5'], 'never auto-widened');
+await t('GUARD re-verify before spawn: the file is replaced (and made writable) after resolution -> nothing is spawned', async () => {
+  const bin = mkCli(join(TMP, 'v-dir'), '0.179.0'); const seen = []; const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd) => { seen.push(cmd); throw new Error('x'); } });
+  assert.equal(ad.resolveCli().path, bin); await sleep(15); writeFileSync(bin, '#!/bin/sh\nexit 0\n# swapped\n'); chmodSync(bin, 0o777);
+  const r = await ad.runCli(['--version']); assert.equal(r.spawnError, 'desktop_cli_unavailable'); assert.deepEqual(seen, []);
 });
-await t('desktopDoctor: missing / hint_stale (note) / version_not_accepted / capability_incompatible are distinct causes; healthy is clean', () => {
-  const inject = (run, dir) => ({ run, discover: via(dir) });
-  const okRun = (v) => (bin, a) => (a[0] === '--version' ? { code: 0, out: `codex-cli ${v}` } : { code: 0, out: '--thread --message' });
-  let d = desktopDoctor(mkCfg(join(TMP, 'd-gone', 'codex')), {}, 'linux', inject(okRun('0.179.0'), '')); assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.MISSING]);
-  const bin = mkCli(join(TMP, 'd-path'), '0.179.0');
-  d = desktopDoctor(mkCfg(join(TMP, 'd-gone', 'codex')), {}, 'linux', inject(okRun('0.179.0'), join(TMP, 'd-path'))); assert.deepEqual(d.degraded, []); assert.ok(d.notes.some((x) => x.code === CAUSE.HINT_STALE), 'advice only: not degraded');
-  d = desktopDoctor(mkCfg(bin, { acceptedVersions: ['0.178.0-alpha.5'] }), {}, 'linux', inject(okRun('0.179.0'), '')); const vn = d.degraded.find((x) => x.code === CAUSE.VERSION_NOT_ACCEPTED); assert.ok(vn); assert.equal(vn.detail.detected, '0.179.0'); assert.deepEqual(vn.detail.accepted, ['0.178.0-alpha.5']);
-  d = desktopDoctor(mkCfg(bin), {}, 'linux', inject((b, a) => (a[0] === '--version' ? { code: 0, out: 'codex-cli 0.179.0' } : { code: 2, out: 'unknown command' }), '')); assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE));
-  d = desktopDoctor(mkCfg(bin), {}, 'linux', inject(okRun('0.179.0'), '')); assert.deepEqual(d.degraded, [], 'healthy');
+await t('GUARD version cache keyed by file identity: an in-place update to a non-accepted build is re-probed and refused', async () => {
+  const bin = mkCli(join(TMP, 'k-dir'), '0.179.0'); const ad = new CodexDesktopAdapter(mkCfg(bin), {});
+  assert.equal(await ad.cliVersion(), '0.179.0'); await sleep(15); writeCli(bin, '0.180.0');
+  assert.equal(await ad.cliVersion(), '0.180.0', 're-probed after the file changed'); const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.match(r.error, /desktop_cli_version_not_accepted/);
 });
-await t('a valid configured hint is used as is (no discovery); a symlink to a regular file is the operator\'s choice', () => {
-  const bin = mkCli(join(TMP, 'e-real'), '0.179.0'); const ln = join(TMP, 'e-link'); symlinkSync(bin, ln);
-  assert.equal(resolveDesktopCli(ln, { platform: 'linux', env: { PATH: '' } }).source, 'hint');
+await t('GUARD refusal clearing: ready() names the refusal, and clears as soon as the file identity changes to an accepted build (no restart, no wait)', async () => {
+  const bin = mkCli(join(TMP, 'c-dir'), '0.180.0'); const h = new DesktopHarness(mkCfg(bin), { project: TMP, selfHex: SELF });
+  const r = await h.runTurn({ msgId: hex('c1'), prompt: 'p' }); assert.equal(r.status, 'busy'); assert.match(r.error, /desktop_cli_version_not_accepted.*0\.180\.0.*0\.179\.0/);
+  const rd = h.ready(); assert.equal(rd.ok, false); assert.equal(rd.cause, CAUSE.VERSION_NOT_ACCEPTED);
+  await sleep(15); writeCli(bin, '0.179.0'); assert.equal(h.ready().ok, true, 'cleared on identity change'); assert.deepEqual(h.cfg.acceptedVersions, ['0.179.0']);
+  const r2 = await h.runTurn({ msgId: hex('c2'), prompt: 'p' }); assert.equal(r2.status, 'pending', JSON.stringify(r2));
+});
+await t('harness: hint gone and nothing discoverable -> desktop_cli_missing (ready + runTurn busy, queued); win32 listing denied -> desktop_cli_discovery_unavailable', async () => {
+  const h = new DesktopHarness(mkCfg(join(TMP, 'm-gone', 'codex')), { project: TMP, selfHex: SELF }); const r = h.ready(); assert.equal(r.ok, false); assert.equal(r.cause, CAUSE.MISSING); assert.match(r.reason, /desktop_cli_missing/);
+  assert.equal((await h.runTurn({ msgId: hex('m1'), prompt: 'p' })).status, 'busy');
+  const h2 = new DesktopHarness(mkCfg(join(TMP, 'm-gone', 'codex')), { project: TMP, selfHex: SELF });   // (a win32 path cannot pass the posix config validation here: inject the win32 resolution)
+  h2.adapter._res = resolveDesktopCli(HINT, W(memFs('win32', winTree(['26.1.0.0']), { deny: [WROOT] }))); h2.adapter._resAt = Date.now() + 60000;
+  const r2 = h2.ready(); assert.equal(r2.ok, false); assert.equal(r2.cause, CAUSE.UNAVAILABLE); assert.match(r2.reason, /desktop_cli_discovery_unavailable/);
+  const t2 = await h2.runTurn({ msgId: hex('m2'), prompt: 'p' }); assert.equal(t2.status, 'busy'); assert.match(t2.error, /desktop_cli_discovery_unavailable/);
+});
+await t('desktopDoctor: missing / unavailable / hint_stale (note) / version_not_accepted / capability_incompatible are distinct; every run uses the verified real path', () => {
+  const okRun = (v, seen = []) => (bin, a) => { seen.push(bin); return a[0] === '--version' ? { code: 0, out: `codex-cli ${v}` } : { code: 0, out: '--thread --message' }; };
+  const ctx = (run, fs, platform = 'linux') => ({ run, discover: { platform, fs, env: {}, home: '', uid: process.getuid?.() } });
+  let d = desktopDoctor(mkCfg(join(TMP, 'd-gone', 'codex')), {}, 'linux', ctx(okRun('0.179.0'))); assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.MISSING]);
+  d = desktopDoctor(mkCfg(HINT), {}, 'win32', ctx(okRun('0.179.0'), memFs('win32', winTree(['26.1.0.0']), { deny: [WROOT] }), 'win32')); assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.UNAVAILABLE]);
+  d = desktopDoctor(mkCfg(HINT), {}, 'win32', ctx(okRun('0.179.0'), memFs('win32', winTree(['26.1.0.0'])), 'win32')); assert.deepEqual(d.degraded, []); assert.ok(d.notes.some((x) => x.code === CAUSE.HINT_STALE));
+  const real = mkCli(join(TMP, 'd-real'), '0.179.0'); const ln = join(TMP, 'd-link'); symlinkSync(real, ln); const seen = [];
+  d = desktopDoctor(mkCfg(ln, { acceptedVersions: ['0.178.0-alpha.5'] }), {}, 'linux', ctx(okRun('0.179.0', seen))); const vn = d.degraded.find((x) => x.code === CAUSE.VERSION_NOT_ACCEPTED); assert.ok(vn); assert.equal(vn.detail.detected, '0.179.0');
+  assert.ok(seen.length >= 2 && seen.every((x) => x === real), 'runs the real path, not the symlink');
+  d = desktopDoctor(mkCfg(real), {}, 'linux', ctx((b, a) => (a[0] === '--version' ? { code: 0, out: 'codex-cli 0.179.0' } : { code: 2, out: 'unknown command' }))); assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE));
+  d = desktopDoctor(mkCfg(real), {}, 'linux', ctx(okRun('0.179.0'))); assert.deepEqual(d.degraded, [], 'healthy');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

@@ -150,7 +150,7 @@ operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-exper
 
 find the installed Codex Desktop-bundled CLI at USE time (docs/codex-desktop-experimental.md, "CLI discovery").
 
-* exports: `CAUSE`, `MAX_ENTRIES`, `MAX_TRIES`, `describeResolution`, `resolveDesktopCli`, `versionCause`
+* exports: `CAUSE`, `MAX_ENTRIES`, `MAX_TRIES`, `describeResolution`, `idKey`, `resolveDesktopCli`, `verifyIdentity`, `versionCause`
 * imports: (none)
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-desktop-discover.test.mjs`
