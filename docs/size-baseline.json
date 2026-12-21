@@ -15,7 +15,7 @@
   "claude_conf/hooks/agent-registry.sh": 987,
   "claude_conf/hooks/branch-guard.sh": 51,
   "claude_conf/hooks/check-diagnostics.sh": 332,
-  "claude_conf/hooks/classify-inbound.sh": 784,
+  "claude_conf/hooks/classify-inbound.sh": 792,
   "claude_conf/hooks/daemon-session.sh": 200,
   "claude_conf/hooks/dep-update-check.sh": 148,
   "claude_conf/hooks/jq-real.sh": 6,

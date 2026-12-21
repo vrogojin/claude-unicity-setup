@@ -554,10 +554,12 @@ while IFS= read -r MSG <&3; do
               # the NEW wake below needs a real verdict: a guard that exited without one (crash/timeout) must not authorize a model turn
               printf '%s' "$SIF_OUT" | jq -e '(.decision | type) == "string" and (.decision | length) > 0' >/dev/null 2>&1 && SIF_VOK=1
               [ -n "$SIF_OUT" ] || SIF_OUT='{}'
-              [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
+              SIF_DEC="$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" || SIF_VOK=0   # a failed second read is never a "pass"
+              [ "$SIF_DEC" = "quarantine" ] && SIF_Q=1
             fi
             if [ "$SIF_Q" = "1" ]; then
-              quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
+              # a failed quarantine write must not be stamped `quarantined` (the daemon could then no longer retry it from `received`)
+              if quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID"; then ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1; else CLS_FAIL=1; fi
             else
               # A bare-DM consult.request is a question that needs an answer: besides the consult-event record (the coordinator review path
               # stays), hand it to the worker's normal dispatch/wake path when wake is on, so it is never left silently `classified`
@@ -565,18 +567,24 @@ while IFS= read -r MSG <&3; do
               # well-formed peer allowlist. EVERY precondition is evaluated BEFORE any side effect: if one is indeterminate the whole
               # classification aborts (CLS_FAIL: no event, no stage, the daemon retries); a definite "not eligible" just stays record-only.
               WAKE_NEW=0; WAKE_ABORT=0
-              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]] \
-                 && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; then
-                PMODE="$(jq -r 'if (.peers|type)=="null" then "none" elif (.peers|type)=="array" then (if length==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)"
-                WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)"
-                if [ "$SIF_VOK" != "1" ] || [ -z "$WVERDICT" ]; then WAKE_ABORT=1
-                else
-                  case "$PMODE" in
-                    none) WAKE_NEW=1 ;;
-                    list) jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1; case $? in 0) WAKE_NEW=1 ;; 1) ;; *) WAKE_ABORT=1 ;; esac ;;
-                    *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
-                  esac
-                fi
+              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
+                # jq -e: 0 = has chat, 1 = definitely not (record-only), anything else = the lookup itself failed -> abort
+                echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; CHATRC=$?
+                case "$CHATRC" in
+                  0)
+                    PMODE="$(jq -r 'if (.peers|type)=="null" then "none" elif (.peers|type)=="array" then (if (.peers|length)==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
+                    WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
+                    if [ "$SIF_VOK" != "1" ] || [ -z "$WVERDICT" ]; then WAKE_ABORT=1; fi
+                    if [ "$WAKE_ABORT" != "1" ]; then
+                      case "$PMODE" in
+                        none) WAKE_NEW=1 ;;
+                        list) jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1; case $? in 0) WAKE_NEW=1 ;; 1) ;; *) WAKE_ABORT=1 ;; esac ;;
+                        *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
+                      esac
+                    fi ;;
+                  1) ;;
+                  *) WAKE_ABORT=1 ;;
+                esac
               fi
               if [ "$WAKE_ABORT" = "1" ]; then CLS_FAIL=1
               else
