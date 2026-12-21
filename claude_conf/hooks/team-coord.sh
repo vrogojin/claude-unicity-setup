@@ -28,16 +28,17 @@
 # a skill the localhost session runs.
 set -uo pipefail
 
-TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && CDPATH= cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { unset -f _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; echo "ERROR(team-coord): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # --- Shared transport-helper-path + outbound-guard primitives (moved to a2a-common.sh, seam S6) ---
 # Defines _tc_agent_dir, team_identity_path, _tc_sif_required_enabled, _tc_sif_outbound_allows, _tc_dm_verdict, _tc_sphere_helper.
 # Inherited (exported) copies are discarded first and the load is verified, so a missing/partial a2a-common.sh fails closed.
-unset BASH_ENV ENV 2>/dev/null; _acl_team_coord=0
+[ "${BASH_SOURCE[0]:-$0}" = "${0}" ] && unset BASH_ENV ENV 2>/dev/null   # only when RUN as a script: sourcing this library must never unset the caller's BASH_ENV/ENV
+_acl_team_coord=0
 for _acf_team_coord in $(compgen -A function); do case "$_acf_team_coord" in _tc_*|team_*|_team_*) unset -f "$_acf_team_coord" 2>/dev/null; if declare -F "$_acf_team_coord" >/dev/null 2>&1; then _acl_team_coord=1; fi;; esac; done
 if [ "$_acl_team_coord" = 0 ]; then . "$TC_HOOK_DIR/a2a-common.sh" 2>/dev/null || _acl_team_coord=1; fi
 for _acf_team_coord in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_team_coord" >/dev/null 2>&1 || _acl_team_coord=1; done
-case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*) _acl_team_coord=1;; esac
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr _ar_"*|*"declare -fr registry_"*|*"declare -fr _pflock"*) _acl_team_coord=1;; esac
 if [ "$_acl_team_coord" != 0 ]; then for _acf_team_coord in $(compgen -A function); do case "$_acf_team_coord" in _tc_*|team_*|_team_*) unset -f "$_acf_team_coord" 2>/dev/null;; esac; done; echo "ERROR(team-coord): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_team_coord _acf_team_coord; return 3 2>/dev/null || exit 3; fi; unset _acl_team_coord _acf_team_coord
 
 # --- Runtime state dir (per-repo), shared with the rest of the A2A pipeline -----------
@@ -46,6 +47,7 @@ TEAM_EVENTS_DIR="$STATE_DIR/agent-team-events"
 
 # --- Registry helpers (npub<->pubkey resolution, capability checks) --------------------
 # Guarded CLI: sourcing only defines functions.
+for _acf_pre in $(compgen -A function); do case "$_acf_pre" in _ar_*|registry_*|_pflock*) unset -f "$_acf_pre" 2>/dev/null;; esac; done; unset _acf_pre   # discard INHERITED registry/lock definitions before the real ones load (a failed load must leave them undefined, never attacker-supplied)
 . "$TC_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
 TC_REGISTRY="$TC_HOOK_DIR/agent-registry.sh"
 TC_SIF="$TC_HOOK_DIR/sif-guard.sh"
@@ -127,7 +129,7 @@ team_root() {
   if [ -n "${TEAM_ROOT:-}" ]; then printf '%s' "$TEAM_ROOT"; return; fi
   local proj="${CLAUDE_PROJECT_DIR:-}"
   if [ -z "$proj" ]; then
-    proj="$(cd "$TC_HOOK_DIR/../.." 2>/dev/null && pwd || true)"
+    proj="$(CDPATH= cd "$TC_HOOK_DIR/../.." 2>/dev/null && pwd || true)"
   fi
   if [ -n "$proj" ]; then
     local slug; slug="$(printf '%s' "$proj" | sed 's#/#-#g')"
@@ -806,7 +808,7 @@ team_emit() {
   # Point NODE_PATH at the framework clone's node_modules (helper dir → ../node_modules) so
   # the transport helper can load @unicitylabs/sphere-sdk even when invoked from outside the
   # clone (mirrors sphere-daemon.mjs, which sets NODE_PATH the same way).
-  local nodepath=""; [ -n "$helper" ] && nodepath="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
+  local nodepath=""; [ -n "$helper" ] && nodepath="$(CDPATH= cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
   # Transport preflight: a MISSING helper or identity must FAIL LOUD — never masquerade as a
   # successful DRY-RUN. Only an explicit TEAM_DRY_RUN=1 suppresses real sending. A fresh peer
   # whose helper is unresolved otherwise "sends" every verb into the void (#20).

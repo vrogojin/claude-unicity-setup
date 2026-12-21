@@ -61,7 +61,7 @@ fi
 
 # --- Remote sync check ---
 # Source per-repo STATE_DIR helper (namespaces coordination files; see state-dir.sh).
-. "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 SYNC_STATE="$STATE_DIR/remote-sync.json"
 if [ -f "$SYNC_STATE" ]; then
   PENDING=$(jq -r '.pending // false' "$SYNC_STATE" 2>/dev/null)
@@ -127,7 +127,7 @@ fi
 # --- Inbound agent authorization gate (owner-in-the-loop, DEFAULT-DENY) ---------
 # Agent coordination: unknown agents that have made contact must be
 # authorized (or denied) by the owner before anything they ask is acted upon.
-DIAG_HOOK_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo .)"
+DIAG_HOOK_DIR="$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd || echo .)"
 # Refresh the pending surface from the registry so /authorize-agent · /deny-agent
 # decisions clear the gate immediately (also classifies any not-yet-routed messages).
 if [ -f "$DIAG_HOOK_DIR/classify-inbound.sh" ]; then

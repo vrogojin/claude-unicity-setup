@@ -9,7 +9,7 @@
 #   3. Claude addresses each point, revises if needed → calls ExitPlanMode again
 #   4. Hook sees recent state file → allows through
 
-. "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 STATE_FILE="$STATE_DIR/steelman-done"
 
 if [ -f "$STATE_FILE" ]; then

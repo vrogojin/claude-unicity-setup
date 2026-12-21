@@ -52,7 +52,7 @@
 # mutation is driven by a skill the localhost session runs.
 set -uo pipefail
 
-RC_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+RC_HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
 # --- Runtime state dir (per-repo), shared with the rest of the A2A pipeline -----------
 . "$RC_HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
@@ -62,12 +62,14 @@ CONSULT_EVENTS_DIR="$STATE_DIR/agent-consult-events"
 # Guarded CLIs: sourcing only defines functions. team-coord.sh gives us the identity
 # helpers (team_self_npub/team_self_name/team_identity_path) and _tc_sphere_helper so
 # both engines resolve self + transport identically.
+for _acf_pre in $(compgen -A function); do case "$_acf_pre" in _ar_*|registry_*|_pflock*) unset -f "$_acf_pre" 2>/dev/null;; esac; done; unset _acf_pre   # discard INHERITED registry/lock definitions before the real ones load (a failed load must leave them undefined, never attacker-supplied)
 . "$RC_HOOK_DIR/agent-registry.sh" 2>/dev/null || true
-unset BASH_ENV ENV 2>/dev/null; _acl_remote_coord=0
+[ "${BASH_SOURCE[0]:-$0}" = "${0}" ] && unset BASH_ENV ENV 2>/dev/null   # only when RUN as a script: sourcing this library must never unset the caller's BASH_ENV/ENV
+_acl_remote_coord=0
 for _acf_remote_coord in $(compgen -A function); do case "$_acf_remote_coord" in rc_*|_rc_*|coord_*|_tc_*|team_*|_team_*) unset -f "$_acf_remote_coord" 2>/dev/null; if declare -F "$_acf_remote_coord" >/dev/null 2>&1; then _acl_remote_coord=1; fi;; esac; done
 if [ "$_acl_remote_coord" = 0 ]; then . "$RC_HOOK_DIR/team-coord.sh" 2>/dev/null || _acl_remote_coord=1; fi
 for _acf_remote_coord in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper team_is_verb team_emit; do declare -F "$_acf_remote_coord" >/dev/null 2>&1 || _acl_remote_coord=1; done
-case "$(declare -Fr 2>/dev/null)" in *"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*|*"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*) _acl_remote_coord=1;; esac
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr rc_"*|*"declare -fr _rc_"*|*"declare -fr coord_"*|*"declare -fr _tc_"*|*"declare -fr team_"*|*"declare -fr _team_"*|*"declare -fr _ar_"*|*"declare -fr registry_"*|*"declare -fr _pflock"*) _acl_remote_coord=1;; esac
 if [ "$_acl_remote_coord" != 0 ]; then for _acf_remote_coord in $(compgen -A function); do case "$_acf_remote_coord" in rc_*|_rc_*|coord_*|_tc_*|team_*|_team_*) unset -f "$_acf_remote_coord" 2>/dev/null;; esac; done; echo "ERROR(remote-coord): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_remote_coord _acf_remote_coord; return 3 2>/dev/null || exit 3; fi; unset _acl_remote_coord _acf_remote_coord
 RC_REGISTRY="$RC_HOOK_DIR/agent-registry.sh"
 RC_SIF="$RC_HOOK_DIR/sif-guard.sh"
@@ -101,7 +103,7 @@ coord_root() {
     printf '%s' "$(dirname "$(team_root)")/coord"; return
   fi
   local proj="${CLAUDE_PROJECT_DIR:-}"
-  [ -n "$proj" ] || proj="$(cd "$RC_HOOK_DIR/../.." 2>/dev/null && pwd || true)"
+  [ -n "$proj" ] || proj="$(CDPATH= cd "$RC_HOOK_DIR/../.." 2>/dev/null && pwd || true)"
   if [ -n "$proj" ]; then
     local slug; slug="$(printf '%s' "$proj" | sed 's#/#-#g')"
     printf '%s/.claude/projects/%s/memory/coord' "${HOME:-/tmp}" "$slug"
@@ -932,7 +934,7 @@ rc_emit() {
   # Point NODE_PATH at the framework clone's node_modules (helper dir → ../node_modules) so
   # the transport helper loads @unicitylabs/sphere-sdk even when invoked from outside the
   # clone (mirrors sphere-daemon.mjs).
-  local nodepath=""; [ -n "$helper" ] && nodepath="$(cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
+  local nodepath=""; [ -n "$helper" ] && nodepath="$(CDPATH= cd "$(dirname "$helper")/.." 2>/dev/null && pwd)/node_modules:${NODE_PATH:-}"
   # Transport preflight: a MISSING helper or identity must FAIL LOUD — never masquerade as a
   # successful DRY-RUN. Folding "no transport" into the DRY-RUN branch made a fresh peer's
   # every consult/claim/intent silently vanish while reporting success (#20). Only an explicit

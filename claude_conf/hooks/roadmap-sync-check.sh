@@ -37,7 +37,7 @@ CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 [ "$CURRENT_BRANCH" = "HEAD" ] && exit 0
 [ "$CURRENT_BRANCH" = "$BASE_REF" ] && exit 0
 
-. "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+. "$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 STATE_FILE="$STATE_DIR/roadmap-sync.json"
 NOTIFIED_FILE="$STATE_DIR/roadmap-sync-notified"
 mkdir -p "$STATE_DIR" 2>/dev/null || true

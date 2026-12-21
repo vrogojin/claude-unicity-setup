@@ -22,7 +22,7 @@
 # when the heartbeat goes stale).
 set -uo pipefail
 
-WATCH_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+WATCH_HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$WATCH_HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 
 INTERVAL="${A2A_QUEUE_WATCH_INTERVAL:-3}"; case "$INTERVAL" in ''|0|*[!0-9]*) INTERVAL=3;; esac

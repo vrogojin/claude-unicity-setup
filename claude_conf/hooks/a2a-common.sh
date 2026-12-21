@@ -8,8 +8,10 @@
 # (moved verbatim) so every existing caller and test keeps working. team-coord.sh sources
 # this file, so sourcing team-coord.sh still defines all of them.
 #
-# Sourcing only defines functions (no side effects, no `set` changes, no state dir).
-TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { echo "ERROR(a2a-common): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
+# Sourcing only defines functions (no side effects, no `set` changes, no state dir; it never touches the caller's BASH_ENV/ENV).
+# Threat model (docs/a2a-hook-threat-model.md): the hook environment is trusted like the user's shell; the sealed loads that source this file defend
+# against stale/inherited definitions of OUR names and half-deployed hooks, not against an adversary who writes the environment. Node spawns hooks under `bash -p`.
+TC_HOOK_DIR="$(_d="$(dirname -- "${BASH_SOURCE[0]:-$0}")" && [ -n "$_d" ] && CDPATH= cd -- "$_d" 2>/dev/null && pwd)" && [ -n "$TC_HOOK_DIR" ] || { echo "ERROR(a2a-common): cannot resolve the hooks directory - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 # ============================================================================
 # Helper path, outbound guard, send verdict
