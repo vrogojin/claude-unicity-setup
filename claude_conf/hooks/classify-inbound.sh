@@ -548,9 +548,11 @@ while IFS= read -r MSG <&3; do
           # reconcile/commit) are made by /coordinator-advise with the admin in the loop.
           REQ_CAP="$(rc_verb_cap "$ENV_KIND")"
           if echo "$CAPS" | jq -e --arg c "$REQ_CAP" 'index($c)' >/dev/null 2>&1; then
-            SIF_Q=0
+            SIF_Q=0; SIF_VOK=1
             if [ -f "$SIF_GUARD" ]; then
               SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
+              # the NEW wake below needs a real verdict: a guard that exited without one (crash/timeout) must not authorize a model turn
+              printf '%s' "$SIF_OUT" | jq -e '(.decision | type) == "string"' >/dev/null 2>&1 || SIF_VOK=0
               [ -n "$SIF_OUT" ] || SIF_OUT='{}'
               [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
             fi
@@ -564,12 +566,20 @@ while IFS= read -r MSG <&3; do
               # checked above and is re-checked by the worker (verdict.skill). Other peer verbs stay record-only.
               # `consult` alone never buys a model turn: waking needs `chat` too (the plain-DM wake rule), on top of the consult gate above.
               if [ "$CLS_FAIL" != "1" ] && [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1 && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
-                PEER_OK=1
-                if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
-                  jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
+                # Fail closed for THIS wake only: an indeterminate guard verdict, an unreadable allowlist or an unbuildable verdict leaves the message
+                # unclassified (CLS_FAIL) so the daemon retries it, and never stages `queued`.
+                PEER_OK=1; PLEN=""
+                if [ "$SIF_VOK" != "1" ]; then PEER_OK=0; CLS_FAIL=1
+                else
+                  PLEN="$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null)"
+                  case "$PLEN" in ''|*[!0-9]*) PEER_OK=0; CLS_FAIL=1 ;; esac
+                  if [ "$PEER_OK" = "1" ] && [ "$PLEN" -gt 0 ]; then
+                    jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
+                  fi
                 fi
                 if [ "$PEER_OK" = "1" ]; then
-                  ledger_stage "$MSGID" queued "$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}')" || CLS_FAIL=1
+                  WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}')" && [ -n "$WVERDICT" ] || { WVERDICT=""; CLS_FAIL=1; }
+                  [ -n "$WVERDICT" ] && { ledger_stage "$MSGID" queued "$WVERDICT" || CLS_FAIL=1; }
                 fi
               fi
             fi

@@ -48,10 +48,14 @@ inbox() { node "$L/a2a-inbox.mjs" "$@" --project "$P"; }
 state() { inbox state "$(hex "$1")"; }
 deliver() { # <idnum> <from> <body> [type] [raw-id override]
   local m rid; rid="${5:-$(hex "$1")}"; m="$(jq -nc --arg id "$rid" --arg ty "${4:-dm}" --arg from "$2" --arg body "$3" --arg to "$SELF" '{id:$id,type:$ty,from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
-  echo "$m" | inbox put >/dev/null; if [ "${4:-dm}" = dm ]; then echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1; else echo "$m" | bash "$HK/on-group-message.sh" >/dev/null 2>&1; fi
-  # the daemon stamps `classified` after a successful hook run (sphere-daemon.mjs); emulate it for records the hook left at `received`
-  [ "$(state "$1")" = received ] && inbox stage "$(hex "$1")" classified >/dev/null
+  local rc=0; echo "$m" | inbox put >/dev/null
+  if [ "${4:-dm}" = dm ]; then echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1 || rc=$?; else echo "$m" | bash "$HK/on-group-message.sh" >/dev/null 2>&1 || rc=$?; fi
+  HOOKRC=$rc
+  [ "$rc" = 0 ] || [ "${EXPECT_HOOK_FAIL:-0}" = 1 ] || fail "hook exited $rc for fixture $1"
+  # the daemon stamps `classified` after a SUCCESSFUL hook run (sphere-daemon.mjs); emulate it for records the hook left at `received`
+  if [ "$rc" = 0 ] && [ "$(state "$1")" = received ]; then inbox stage "$(hex "$1")" classified >/dev/null; fi
 }
+evn() { find "$SD/agent-consult-events" -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }   # the consult-event queue only (not agent-messages.json)
 
 verdict() { inbox get "$(hex "$1")" | jq -r "$2"; }
 # consult.request envelope: kind + id + text, no thread header
@@ -71,10 +75,11 @@ echo "=============================================================="
 echo " CONSULT.REQUEST WAKE + STUCK-CLASSIFIED DOCTOR (hermetic)"
 echo "=============================================================="
 echo; echo "── 1. authorized consult peer: wake queued ──"
+EV0="$(evn)"
 deliver 1 "$CONSULTER" "$(cenv consult.request)"
 chk "bare-DM consult.request -> ledger queued for the worker" '[ "$(state 1)" = queued ]'
 chk "  ... verdict wake:true, required skill = consult (the worker re-checks it)" '[ "$(verdict 1 .verdict.wake)" = true ] && [ "$(verdict 1 .verdict.skill)" = consult ] && [ "$(verdict 1 .verdict.peerVerb)" = consult.request ]'
-chk "  ... the consult-event record for the coordinator path is still written" '[ -n "$(grep -rl "which area" "$SD" 2>/dev/null | head -1)" ]'
+chk "  ... the consult-event record for the coordinator path is still written (event queue grew by one)" '[ "$(evn)" = "$((EV0 + 1))" ]'
 
 echo; echo "── 2. authorization unchanged (default-deny) ──"
 deliver 2 "$NOCONSULT" "$(cenv consult.request)"
@@ -96,9 +101,10 @@ chk "wake disabled -> unchanged legacy behaviour, not queued" '[ "$(state 7)" = 
 wakecfg true
 
 echo; echo "── 2b. consult alone / quarantine / group / malformed id never wake ──"
+EV0="$(evn)"
 deliver 8 "$CONSULTONLY" "$(cenv consult.request)"
 chk "consult-only peer (no chat) -> record-only, NOT woken" '[ "$(state 8)" = classified ]'
-chk "  ... but the consult-event record is still written (coordinator path unchanged)" '[ -n "$(grep -rl "which area" "$SD" 2>/dev/null | head -1)" ]'
+chk "  ... but the consult-event record is still written (coordinator path unchanged)" '[ "$(evn)" = "$((EV0 + 1))" ]'
 deliver 9 "$CONSULTER" "$(cenv consult.request | jq -c '.text="EVIL"')"
 chk "SIF-quarantined consult.request from a consult+chat peer -> quarantined, NOT queued" '[ "$(state 9)" = quarantined ]'
 deliver 10 "$CONSULTER" "$(cenv consult.request)" group
@@ -107,6 +113,28 @@ deliver 11 "$CONSULTER" "$(cenv consult.request)" dm "not-a-canonical-id"
 chk "malformed message id -> NOT queued" '[ "$(inbox state not-a-canonical-id 2>/dev/null)" != queued ]'
 deliver 12 "$CONSULTER" "$(cenv consult.request)"
 chk "consult+chat peer -> woken (queued)" '[ "$(state 12)" = queued ]'
+
+
+echo; echo "── 2c. fail closed (new wake only) ──"
+# (the worker-side dispatch of a queued record is covered by the worker suites; the contract tested here is the ledger record + hook exit code)
+cp "$HK/sif-guard.sh" "$TMP/sif-guard.ok"
+cat > "$HK/sif-guard.sh" <<'SH'
+#!/bin/bash
+cat >/dev/null; exit 1
+SH
+EXPECT_HOOK_FAIL=1 deliver 13 "$CONSULTER" "$(cenv consult.request)"
+chk "guard exits without a verdict -> hook fails (retry), message NOT queued" '[ "$HOOKRC" != 0 ] && [ "$(state 13)" = received ]'
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+jq -nc --arg ws "$TMP/ws" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:true}' > "$P/.claude/agent/a2a-wake.json"
+EXPECT_HOOK_FAIL=1 deliver 14 "$CONSULTER" "$(cenv consult.request)"
+chk "allowlist unreadable -> hook fails (retry), message NOT queued" '[ "$HOOKRC" != 0 ] && [ "$(state 14)" = received ]'
+wakecfg true
+EV0="$(evn)"; chmod 500 "$SD/agent-consult-events"
+EXPECT_HOOK_FAIL=1 deliver 15 "$CONSULTER" "$(cenv consult.request)"
+chmod 700 "$SD/agent-consult-events"
+chk "consult-event enqueue fails -> hook fails (retry), message NOT queued, no event written" '[ "$HOOKRC" != 0 ] && [ "$(state 15)" = received ] && [ "$(evn)" = "$EV0" ]'
+deliver 16 "$CONSULTER" "$(cenv consult.request)"
+chk "after the fault clears, a fresh consult.request is woken again" '[ "$(state 16)" = queued ]'
 
 echo; echo "── 3. doctor: stuck classified message ──"
 # a plain DM from a chat peer that arrived while wake was off, and record-only verbs from a consult+chat peer, all end up classified
