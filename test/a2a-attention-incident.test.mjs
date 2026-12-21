@@ -126,8 +126,6 @@ const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) 
 
 import { readdirSync } from 'node:fs';
 
-import { mkAgent, mkPeer } from './lib/thread-fixture.mjs';
-import { buildMessage } from '../lib/a2a-thread.mjs';
 const fileHash = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
 const spoolHash = (P) => { const d = join(inboxRootFor(P.project), 'inbox'); return readdirSync(d).sort().map((f) => `${f}:${fileHash(join(d, f))}`).join('|'); };
 const doctor = (project, env = {}) => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', project, '--json'], { encoding: 'utf-8', env: { ...process.env, ...env }, timeout: 60000 }); return { code: r.status, rep: JSON.parse(r.stdout) }; };
@@ -294,7 +292,7 @@ await t('R3 P1-1: a parking retry is bound to the claim captured when the window
 });
 await t('R3 P1-2: parking under a stale claim fence is a FenceError and writes nothing (recovery passes its adopted claim token)', () => {
   const id = openRec(P.ib, hex(9601), 'T-live'); assert.throws(() => P.ib.parkUnanswered(id, {}, { fence: 'T-stale' }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started');
- 
+
   P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('R3 P2a: settle() of an `unanswered` window does not depend on the redundant `started` stamp; exhausted parking retries leave a durable marker the doctor reports', () => {
@@ -373,6 +371,41 @@ await t('R5 P2: a transient failure of the redundant `started` stamp does not dr
 });
 await t('R5 P2: a normal read stamps only when the answer path is positively OPEN (an unreadable answer/tombstone file is unknown: no stamp)', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /windowVerdict\(answerFile, entry\.project, dl\)\.status !== 'open'\) return r;/);
+});
+
+
+// ---- Astra round 6 ----
+await t('R6 P1: recovery completion/rewind/ambiguous run under the ADOPTED claim: a successor that took the record over is never overwritten', () => {
+  const src = readFileSync(join(REPO, 'lib/a2a-worker.mjs'), 'utf-8'); assert.match(src, /const FR = \{ fence: claim\.token \};/); assert.match(src, /'recovered_from_harness_history'[^\n]*\}, FR\);/); assert.match(src, /'recovered:harness_never_saw_it', FR\)/);
+  const id = openRec(P.ib, hex(9900), 'T-succ'); const fk = { ib: P.ib, sha: undefined };   // the record now belongs to a successor's claim: a stale recovery's fenced write is a FenceError
+  assert.throws(() => P.ib.rewind(id, 'queued', 'recovered:harness_never_saw_it', { fence: 'T-stale' }), (e) => e.code === 'E_FENCE'); assert.equal(P.ib.get(id).state, 'started', 'the successor record is untouched'); assert.ok(fk);
+  P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R6 P2: settleRetry retries a transient persistence failure (bounded), passes fence/park errors through at once', async () => {
+  let n = 0; const fk = { stopped: false, log: () => {}, resumeRetryBaseMs: 5, settle: async () => { if (n++ < 2) throw new Error('EIO'); return 'ok'; } }; fk.settleRetry = Worker.prototype.settleRetry;
+  assert.equal(await Worker.prototype.settleRetry.call(fk, 'a'.repeat(64), {}), 'ok'); assert.equal(n, 3);
+  let m = 0; const fk2 = { stopped: false, log: () => {}, resumeRetryBaseMs: 5, settle: async () => { m++; throw Object.assign(new Error('fence'), { code: 'E_FENCE' }); } }; fk2.settleRetry = Worker.prototype.settleRetry;
+  await assert.rejects(Worker.prototype.settleRetry.call(fk2, 'a'.repeat(64), {}), (e) => e.code === 'E_FENCE'); assert.equal(m, 1, 'a fence error is not retried');
+  let k = 0; const fk3 = { stopped: false, log: () => {}, resumeRetryBaseMs: 1, settle: async () => { k++; throw new Error('EIO'); } }; fk3.settleRetry = Worker.prototype.settleRetry;
+  await assert.rejects(Worker.prototype.settleRetry.call(fk3, 'a'.repeat(64), {})); assert.equal(k, 5, 'bounded: 1 + 4 retries');
+});
+await t('R6 P2: a marker without a recorded dispatch counts only when it was written AFTER the current dispatch started', () => {
+  const id = hex(9910); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started');
+  const dir = join(inboxRootFor(DP), 'park-failed'); mkdirSync(dir, { recursive: true }); const disp = Date.parse(dib.get(id).stages.dispatched);
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, at: new Date(disp - 60000).toISOString(), dispatched: null }));   // written BEFORE this dispatch: a previous window's marker
+  writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); let d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(!d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'older null marker ignored');
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, at: new Date(disp + 1000).toISOString(), dispatched: null })); d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '999999' }); assert.ok(d.rep.degraded.some((x) => x.code === 'unanswered_park_failed'), 'a later null marker counts');
+  dib.stage(id, 'skipped', { reason: 'x' }, { force: true }); rmSync(dir, { recursive: true, force: true });
+});
+await t('R6 P2: the park-failed marker is written through a verified directory: a symlink planted at park-failed is refused, nothing is written through it', () => {
+  const id = openRec(P.ib, hex(9920), 'T-sl'); const root = inboxRootFor(P.project); const elsewhere = mkdtempSync(join(TMP, 'elsewhere-')); rmSync(join(root, 'park-failed'), { recursive: true, force: true }); symlinkSync(elsewhere, join(root, 'park-failed'));
+  const failing = Object.create(P.ib); failing.parkUnanswered = () => { throw new Error('EIO'); }; const fk = retryFake(failing, P.project); fk.fences.set(id, 'T-sl');
+  assert.equal(Worker.prototype.retryPark.call(fk, id, 'T-sl', 6), false); assert.deepEqual(readdirSync(elsewhere), [], 'nothing was written through the symlink');
+  rmSync(join(root, 'park-failed'), { force: true }); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('R6 P2: the dismissal ownership guard runs INSIDE the record lock (a rebind while waiting for it refuses the dismissal)', () => {
+  const id = openRec(P.ib, hex(9930)); P.ib.parkUnanswered(id, {}); const g = P.ib.get(id).attention.gen;
+  assert.equal(P.ib.dismiss(id, { gen: g, guard: () => false }).state, 'unanswered_timeout', 'guard refused'); assert.equal(P.ib.dismiss(id, { gen: g, guard: () => true }).state, 'dismissed');
 });
 
 w.stop(); bridge.stop(); await sleep(200);
