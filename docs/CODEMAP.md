@@ -9,7 +9,7 @@ Summary lines are each file's own header comment; the hand-written module guide 
 
 the vendor-neutral ADAPTER CONTRACT between the A2A delivery layer and a session harness (Claude interactive/headless, Codex CLI/Desktop, ...).
 
-* exports: `CAPABILITY_KEYS`, `CAPABILITY_VALUES`, `DEFAULT_CLAIM_LEASE_MS`, `MAX_REF`, `RECONCILE_RESULTS`, `SHIM_DEFAULT_TIMEOUT_MS`, `STATUSES`, `deliveryRefOf`, `durableObserve`, `durableRecordProblem`, `durableStateProblem`, `durableSubmit`, `fileState`, `isRef`, `legacyShim`, `refProblems`, `submitWithReconcile`, `validateAdapter`, `validateCapabilities`, `validateReconcileResult`, `validateStatusResult`, `validateSubmitArgs`, `validateSubmitResult`
+* exports: `DEFAULT_CLAIM_LEASE_MS`, `SHIM_DEFAULT_TIMEOUT_MS`, `deliveryRefOf`, `durableObserve`, `durableRecordProblem`, `durableStateProblem`, `durableSubmit`, `fileState`, `isRef`, `legacyShim`, `refProblems`, `submitWithReconcile`, `validateAdapter`, `validateCapabilities`, `validateReconcileResult`, `validateStatusResult`, `validateSubmitArgs`, `validateSubmitResult`
 * imports: `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-harnesses.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
@@ -27,7 +27,7 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 
 EXPERIMENTAL, opt-in adapter that wakes ONE existing Codex Desktop thread (docs/codex-desktop-experimental.md).
 
-* exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUED_NOTE`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `markerFor`, `pointerText`, `receiptOf`, `threadBusy`, `validateConfig`, `versionDecision`
+* exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `markerFor`, `pointerText`, `validateConfig`, `versionDecision`
 * imports: `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
@@ -53,7 +53,7 @@ Codex adapter over the Codex App Server (JSON-RPC, newline-delimited, stdio).
 
 how an authenticated-but-UNTRUSTED peer message is presented to a harness.
 
-* exports: `THREAD_RULES`, `buildPrompt`, `markerFor`, `rulesFor`, `safeLabelOf`, `textOf`, `uuidFor`
+* exports: `THREAD_RULES`, `buildPrompt`, `markerFor`, `rulesFor`, `textOf`, `uuidFor`
 * imports: (none)
 * imported by: `a2a-adapters/codex.mjs`, `a2a-desktop-receipt.mjs`, `a2a-harnesses.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-thread-prompt.test.mjs`
@@ -98,7 +98,7 @@ one A2A bridge per host.
 
 the `bin/a2a` front door: ONE argument-mapping table from the frozen M1 verbs to the existing CLIs (lib/*.mjs, hooks/*.sh).
 
-* exports: `ROOT`, `TABLE`, `VERBS`, `helpText`, `planCommand`, `resolveBash`, `resolveHooksDir`, `runCli`
+* exports: `ROOT`, `TABLE`, `VERBS`, `planCommand`, `resolveBash`, `runCli`
 * imports: (none)
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-cli-contract.test.mjs`
@@ -107,7 +107,7 @@ the `bin/a2a` front door: ONE argument-mapping table from the frozen M1 verbs to
 
 THE delivery-transition interface of the interactive Codex wake (docs/a2a-codex-session.md, "Delivery state / evidence transition table").
 
-* exports: `CODEX`, `EVENTS`, `READABLE`, `STATES`, `UNRESOLVED`, `applyCodexEvent`, `claimDelivery`, `codexPolicy`, `codexStep`, `cuidFor`, `isCodexDelivery`, `listOwnDeliveries`, `makeCtx`, `observeDelivery`, `ownerGate`, `readDelivery`, `registeredThread`, `retractAllQueued`, `retractQueued`, `sha256`
+* exports: `CODEX`, `EVENTS`, `READABLE`, `STATES`, `UNRESOLVED`, `applyCodexEvent`, `claimDelivery`, `codexPolicy`, `codexStep`, `cuidFor`, `isCodexDelivery`, `listOwnDeliveries`, `observeDelivery`, `ownerGate`, `readDelivery`, `registeredThread`, `retractAllQueued`, `retractQueued`, `sha256`
 * imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-codex-rpc.mjs`
 * imported by: `a2a-adapters/codex-session.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-receipt.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`, `a2a-plugin-codex.mjs`
 
@@ -115,7 +115,7 @@ THE delivery-transition interface of the interactive Codex wake (docs/a2a-codex-
 
 bridge-CLI side of the interactive Codex wake (docs/a2a-codex-session.md): register a loaded Codex thread, report whether it is live, and take back its queued pointers on unregister.
 
-* exports: `codexLive`, `codexPin`, `readWakeCfg`, `registerCodex`, `registryProblem`, `replaceJson`, `retractOnUnregister`, `wakeFileOf`
+* exports: `codexLive`, `readWakeCfg`, `registerCodex`, `registryProblem`, `replaceJson`, `retractOnUnregister`, `wakeFileOf`
 * imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-codex-rpc.mjs`, `a2a-inbox.mjs`, `a2a-json-replace.mjs`, `a2a-peers.mjs`, `a2a-platform.mjs`, `a2a-worker.mjs`
 * imported by: (entry point or run directly)
 
@@ -141,7 +141,7 @@ worker-side consumer of the answer a Codex DESKTOP thread wrote through `a2a_rep
 
 operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-experimental.md).
 
-* exports: `JQ_FIX`, `PINNED_VERSION`, `classifyReach`, `desktopWakeConfig`, `mcpBlock`, `mcpSendBlock`, `resolveDeliveryId`, `sendServerName`, `shq`, `tomlStr`, `unattendedToolTable`
+* exports: `PINNED_VERSION`, `classifyReach`, `mcpSendBlock`, `resolveDeliveryId`, `shq`, `tomlStr`
 * imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
 * imported by: `a2a-plugin-codex.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
@@ -150,7 +150,7 @@ operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-exper
 
 EXPERIMENTAL, opt-in worker harness `codex-desktop` (docs/codex-desktop-experimental.md): wakes ONE bound Codex Desktop thread.
 
-* exports: `DesktopHarness`, `HEX64`, `PROTO_VERSION`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `unattendedEntryFindings`, `validateDesktopHarnessConfig`
+* exports: `DesktopHarness`, `HEX64`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `unattendedEntryFindings`, `validateDesktopHarnessConfig`
 * imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-plugin-codex.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
@@ -177,7 +177,7 @@ EXPERIMENTAL "claim receipt" read and answer path of the opt-in Codex Desktop ha
 
 the durable files of the Codex Desktop claim-receipt backend (docs/codex-desktop-experimental.md), all under the adapter's stateDir: cdx-<marker>.json         the adapter's delivery record (written by the adapter; rea...
 
-* exports: `HEX_ID`, `IN_FLIGHT`, `REC_STATES`, `claimReceipt`, `dropMid`, `dropReceipt`, `heldFor`, `holdFile`, `isDelivered`, `isDesktopNonce`, `issueNonce`, `midFile`, `nonceFile`, `outstandingPointer`, `pickupReceipt`, `publish`, `readJsonStrict`, `readNonce`, `readRec`, `receiptByTurn`, `receiptFile`, `revokeNonce`, `scanRecords`, `sha`, `turnTouched`, `writeHold`, `writeMid`, `writeReceipt`
+* exports: `HEX_ID`, `IN_FLIGHT`, `REC_STATES`, `claimReceipt`, `dropMid`, `dropReceipt`, `heldFor`, `isDelivered`, `isDesktopNonce`, `issueNonce`, `outstandingPointer`, `pickupReceipt`, `publish`, `readNonce`, `readRec`, `receiptByTurn`, `revokeNonce`, `scanRecords`, `sha`, `turnTouched`, `writeHold`, `writeMid`, `writeReceipt`
 * imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-mcp-send.mjs`, `a2a-mcp.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-receipt.test.mjs`
@@ -221,7 +221,7 @@ run ONE daemon hook (on-dm.sh / on-group-message.sh) as a child process and repo
 
 the operator's explicit exit from a frozen intake, and the safe access to the hook-lock directory it needs.
 
-* exports: `entryProblemAt`, `hookHash`, `hookLockFileOf`, `hookRelease`, `lockEntryProblem`, `markerMatches`, `markerNameOf`, `readMarker`, `removeMarker`, `safeLocksDir`, `writeMarker`
+* exports: `entryProblemAt`, `hookHash`, `hookLockFileOf`, `hookRelease`, `lockEntryProblem`, `markerMatches`, `readMarker`, `removeMarker`, `safeLocksDir`, `writeMarker`
 * imports: `a2a-inbox.mjs`, `a2a-safe-dir.mjs`
 * imported by: `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-release.test.mjs`
@@ -239,7 +239,7 @@ run one hook for one spool record UNDER its per-record lock, and keep that lock 
 
 THE termination protocol of a daemon hook run (spec: docs/a2a-wake.md "Hook pipeline").
 
-* exports: `HELD_REPROBE_MS`, `TERM_BACKOFF_MS`, `TERM_MAX_ATTEMPTS`, `execFromLockRecord`, `makeOps`, `terminateExecution`, `watchHeld`
+* exports: `execFromLockRecord`, `makeOps`, `terminateExecution`, `watchHeld`
 * imports: `a2a-platform.mjs`
 * imported by: `a2a-hook-exec.mjs`, `a2a-hook-run.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-daemon-races.test.mjs`, `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`
@@ -266,7 +266,7 @@ durable inbound A2A spool + lifecycle ledger.
 
 the daemon's ONE intake scheduler: durable admission is decoupled from classification, and classification (a hook run per spool record) happens one at a time here.
 
-* exports: `AGE_MAX_MS`, `AGE_MIN_MS`, `H_BURST`, `IntakeLog`, `IntakeScheduler`, `RECEIPT_HINT_MAX_BYTES`, `SCHED_MAX_QUEUE`, `quantile`, `receiptHint`, `verdictTime`
+* exports: `H_BURST`, `IntakeLog`, `IntakeScheduler`, `SCHED_MAX_QUEUE`, `receiptHint`, `verdictTime`
 * imports: `a2a-thread.mjs`
 * imported by: `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-term.test.mjs`, `a2a-intake-sched.test.mjs`
@@ -291,7 +291,7 @@ the lock primitives of Inbox.withLock (a2a-inbox.mjs), extracted so other locks 
 
 the tool handlers of the proactive send front end (`a2a_send`, `a2a_send_status`; docs/a2a-proactive-send.md).
 
-* exports: `callSend`, `callStatus`, `waitMsOf`
+* exports: `callSend`, `callStatus`
 * imports: `a2a-codex-delivery.mjs`, `a2a-desktop-receipt.mjs`, `a2a-desktop-state.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-store.mjs`
 * imported by: (entry point or run directly)
 
@@ -299,7 +299,7 @@ the tool handlers of the proactive send front end (`a2a_send`, `a2a_send_status`
 
 stdio MCP server through which a registered INTERACTIVE Codex thread reads and answers A2A messages (docs/a2a-codex-session.md).
 
-* exports: `TOOLS`, `authorizeCall`, `callTool`, `handle`, `loadDesktopPath`, `loadSendPath`, `readMessage`, `replyMessage`, `toolsFor`
+* exports: `TOOLS`, `callTool`, `handle`, `loadDesktopPath`, `loadSendPath`
 * imports: `a2a-bridge-lib.mjs`, `a2a-codex-delivery.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-proactive.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-receipt.test.mjs`
@@ -325,7 +325,7 @@ the ONE parser of a `--peers` value (docs/a2a-codex-session.md "--peers"): which
 
 the few platform differences the durable layer must know about (native Windows: Node + Git Bash).
 
-* exports: `JQ_PROBE_EXPECT`, `JQ_PROBE_PROGRAM`, `PS_ENV`, `PS_FIND_SCRIPT`, `PS_KILL_SCRIPT`, `PS_STATE_SCRIPT`, `PS_TICKS_SCRIPT`, `RENAME_BACKOFF_MS`, `RENAME_RETRY_CODES`, `START_TOLERANCE_MS`, `defaultRunAsync`, `findRealJq`, `findTaggedAsync`, `helperPathProblem`, `installJqReal`, `installJqShim`, `isAbsPath`, `killTree`, `killVerifiedAsync`, `nativePath`, `procStartToken`, `processCmdlineAsync`, `processCreationTicks`, `processCreationTicksAsync`, `processIdentityAsync`, `processStartToken`, `processState`, `processStateAsync`, `renameRetry`, `sphereHelperOf`, `withJqShim`
+* exports: `JQ_PROBE_EXPECT`, `PS_ENV`, `PS_FIND_SCRIPT`, `PS_KILL_SCRIPT`, `PS_STATE_SCRIPT`, `PS_TICKS_SCRIPT`, `RENAME_BACKOFF_MS`, `defaultRunAsync`, `findRealJq`, `findTaggedAsync`, `helperPathProblem`, `installJqReal`, `installJqShim`, `isAbsPath`, `killTree`, `killVerifiedAsync`, `nativePath`, `procStartToken`, `processCreationTicks`, `processCreationTicksAsync`, `processIdentityAsync`, `processStartToken`, `processState`, `processStateAsync`, `renameRetry`, `sphereHelperOf`, `withJqShim`
 * imports: (none)
 * imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-hook-run.mjs`, `a2a-hook-term.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-json-replace.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-intake-scheduler.test.mjs`, `windows-portability.test.mjs`, `windows-real-smoke.test.mjs`
@@ -538,7 +538,7 @@ zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids.
 
 wires the thread service to a real project: identity, signing key, registry adapter, config, stores.
 
-* exports: `BINDING_RETRY_MS`, `CLAIM_HARD_MS`, `CLAIM_STALE_MS`, `HOLD_LOCK_TIMEOUT`, `HOLD_RETRY_MS`, `MAX_SEND_ATTEMPTS_KEPT`, `REARMABLE_HOLDS`, `THREAD_DEFAULTS`, `claimOutbox`, `clearClaim`, `defaultHelper`, `finalizeOutbox`, `holdOutbox`, `isThreadOutbox`, `lastAttemptExtra`, `ledgerStateOf`, `makeCanSendTo`, `makeRegistry`, `mergeSendAttempts`, `npubToHex`, `openStores`, `openThreadRuntime`, `outboxClaimable`, `outboxDueAt`, `plainSendPolicy`, `projectSendGate`, `readSelfHex`, `readThreadConfig`, `rearmAfterHoldTimeout`, `recordInFlight`, `relaySend`, `relaysFor`, `releaseForBinding`, `resolvePeer`, `runThreadSend`, `sendOutboxIds`, `sendOutboxRecord`, `touchClaim`
+* exports: `CLAIM_HARD_MS`, `CLAIM_STALE_MS`, `HOLD_LOCK_TIMEOUT`, `REARMABLE_HOLDS`, `claimOutbox`, `clearClaim`, `finalizeOutbox`, `holdOutbox`, `isThreadOutbox`, `lastAttemptExtra`, `ledgerStateOf`, `makeCanSendTo`, `makeRegistry`, `mergeSendAttempts`, `npubToHex`, `openStores`, `openThreadRuntime`, `outboxClaimable`, `outboxDueAt`, `plainSendPolicy`, `projectSendGate`, `readSelfHex`, `readThreadConfig`, `rearmAfterHoldTimeout`, `recordInFlight`, `relaySend`, `relaysFor`, `releaseForBinding`, `resolvePeer`, `runThreadSend`, `sendOutboxIds`, `sendOutboxRecord`, `touchClaim`
 * imports: `a2a-binding.mjs`, `a2a-hook-env.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-proactive-cli.mjs`, `a2a-proactive-worker.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-service.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-core-races.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-snapshot.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker.test.mjs`
@@ -583,7 +583,7 @@ wakes a real Claude Code / Codex turn for each queued, authorized A2A DM and ret
 
 minimal RFC 6455 WebSocket client over a UNIX socket, node built-ins only (no `ws` dependency).
 
-* exports: `MAX_FRAGMENTS`, `MAX_MESSAGE`, `wsConnect`
+* exports: `MAX_MESSAGE`, `wsConnect`
 * imports: (none)
 * imported by: `a2a-codex-rpc.mjs`
 * imported by tests: `a2a-codex-rpc.test.mjs`
@@ -618,7 +618,7 @@ ratcheting file-size lint: docs/size-baseline.json records the line count of eve
 
 Background daemon that polls for Nostr messages and triggers hook scripts for the Claude Code agent.
 
-* exports: `BACKFILL_MAX_AGE_S`, `BACKFILL_MAX_BACKOFF_MS`, `BACKFILL_MIN_GAP_MS`, `HOOK_TIMEOUT_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquireHookLockAsync`, `acquirePidfile`, `atomicWrite`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookHash`, `hookLockFileOf`, `hookLockState`, `inflightHookCount`, `initOwnStart`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `lockOwnerAlive`, `makePidIdentity`, `markStopping`, `nextCursor`, `parsePidfile`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readGenerational`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `removeLockIfUnchanged`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirFor`, `winOwnerGone`, `writeGenerational`
+* exports: `HOOK_TIMEOUT_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquireHookLockAsync`, `acquirePidfile`, `atomicWrite`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookHash`, `hookLockFileOf`, `hookLockState`, `inflightHookCount`, `initOwnStart`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `makePidIdentity`, `markStopping`, `nextCursor`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `removeLockIfUnchanged`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirFor`, `winOwnerGone`
 * imports: `a2a-hook-exec.mjs`, `a2a-hook-release.mjs`, `a2a-hook-run.mjs`, `a2a-hook-term.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-intake-sched.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`, `poller-nip59.test.mjs`
@@ -627,7 +627,7 @@ Background daemon that polls for Nostr messages and triggers hook scripts for th
 
 CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag ownership comes only from pickBindingOwner (exact `d` match, one claimant per key, several claimants = no owner) over a COMPLETED relay query.
 
-* exports: `GIFTWRAP_LOOKBACK_SECONDS`, `awaitPublishAck`, `fetchEventsRaw`, `giftwrapSince`, `pickBindingOwner`, `publishEventRaw`, `verifyNostrEvent`
+* exports: `GIFTWRAP_LOOKBACK_SECONDS`, `fetchEventsRaw`, `giftwrapSince`, `pickBindingOwner`, `publishEventRaw`, `verifyNostrEvent`
 * imports: `a2a-thread-crypto.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 * imported by tests: `nostr-event-verify.test.mjs`, `poller-nip59.test.mjs`, `sphere-helper-nametag.test.mjs`

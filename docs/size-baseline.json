@@ -44,7 +44,7 @@
   "lib/a2a-adapters/codex-desktop.mjs": 227,
   "lib/a2a-adapters/codex-session.mjs": 282,
   "lib/a2a-adapters/codex.mjs": 244,
-  "lib/a2a-adapters/prompt.mjs": 157,
+  "lib/a2a-adapters/prompt.mjs": 156,
   "lib/a2a-adapters/session.mjs": 245,
   "lib/a2a-binding.mjs": 54,
   "lib/a2a-bridge-lib.mjs": 1219,
