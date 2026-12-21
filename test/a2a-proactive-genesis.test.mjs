@@ -171,6 +171,51 @@ await t('P2 sent but not stamped: outbox `sent` with a relay event id (crash bef
   w.rt.inbox.outboxUpdate(i.outboxIds[0], (o) => { o.state = 'sent'; o.relayEventId = 'e'.repeat(64); return o; }); assert.equal(effectiveGrant(w.project, w.grant()).mode, 'normal');
 });
 
+await t('P1 concurrent HEAL (another worker) during creation: heal never commits a proactive record; after a crash it stays `creating` until the operator adopts (which commits it)', async () => {
+  let w = await world(); const id = idOf(await w.send({ text: 'first' }, 'th1')); const orig = w.rt.svc.createMessage.bind(w.rt.svc); let during = null;
+  w.rt.svc.createMessage = (...a) => { const m = orig(...a); w.rt.svc.heal(); during = m.outboxIds.map((x) => w.rt.inbox.outboxGet(x).state); return m; };   // a second process heals exactly between createMessage and the commit
+  await w.consumer().tick(); assert.deepEqual(during, ['creating'], 'heal left it alone'); const i = readIntent(w.project, id); assert.equal(i.state, 'materialized'); assert.equal((await pumpAll(w, i.outboxIds))[0].relayAccepted, true, 'delivered, never held as unreconciled');
+  w = await world(); const id2 = idOf(await w.send({ text: 'crash' }, 'th2')); const orig2 = w.rt.svc.createMessage.bind(w.rt.svc); let made;
+  w.rt.svc.createMessage = (...a) => { made = orig2(...a); throw Object.assign(new Error('died'), { crash: true }); }; await w.consumer().tick(); w.rt.svc.heal(); w.rt.svc.heal();
+  assert.equal(w.rt.inbox.outboxGet(made.outboxIds[0]).state, 'creating', 'a restart / heal does not commit it'); assert.equal((await pumpAll(w, made.outboxIds))[0].relayAccepted, false);
+  const r = w.cli('resolve', '--send-id', id2, '--adopt', made.mid, '--yes'); assert.equal(r.code, 0, r.err); assert.equal(w.rt.inbox.outboxGet(made.outboxIds[0]).state, 'pending'); assert.equal((await pumpAll(w, made.outboxIds))[0].relayAccepted, true);
+});
+
+await t('P1 renewing after a revoke cannot cite an undelivered genesis: `allow --thread <tid>` is refused while the thread\'s first (proactive / held) message is not delivered', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'first' }, 'tr1')); await w.consumer().tick(); const i = readIntent(w.project, id);
+  assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 0); const r0 = await pumpAll(w, i.outboxIds); assert.equal(r0[0].held, true, 'revoked before publication: the genesis is held for good');
+  const r = w.cli('allow', '--peer', PEER, '--thread', i.tid.slice(0, 12), '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /not delivered/); assert.equal(readPolicyFile(w.project).policy.grants[0].tid, null, 'no grant was written');
+});
+
+await t('P1 a revoked grant never revives: restoring the old policy file or flipping `enabled` back changes nothing (tombstone outside the policy), queued intents and materialized records stay closed', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'queued' }, 'tv1')); const original = readFileSync(policyFileOf(w.project), 'utf-8'); assert.equal(w.cli('revoke', '--grant', w.grant().grantId, '--yes').code, 0);
+  writeFileSync(policyFileOf(w.project), original, { mode: 0o600 }); assert.equal(w.grant().enabled, true, 'the ORIGINAL policy is back'); assert.equal((await w.send({ text: 'again' }, 'tv2')).code, 3);
+  await w.consumer().tick(); assert.equal(readIntent(w.project, id).reason, 'policy_changed'); assert.equal(w.threads().length, 0);
+  const f = JSON.parse(original); f.grants[0].revokedAt = new Date().toISOString(); writeFileSync(policyFileOf(w.project), JSON.stringify(f), { mode: 0o600 }); assert.equal((await w.send({ text: 'again2' }, 'tv3')).code, 3, 'enabled flipped back with revokedAt kept');
+  const w2 = await world(); const id2 = idOf(await w2.send({ text: 'm' }, 'tv4')); await w2.consumer().tick(); const o2 = readFileSync(policyFileOf(w2.project), 'utf-8'); const i2 = readIntent(w2.project, id2);
+  assert.equal(w2.cli('revoke', '--grant', w2.grant().grantId, '--yes').code, 0); writeFileSync(policyFileOf(w2.project), o2, { mode: 0o600 }); assert.equal(publishCheck(w2.project, w2.rt.inbox.outboxGet(i2.outboxIds[0])).reason, 'proactive_policy_changed');
+});
+
+await t('P2 relay confirmation survives the resend timer: a `sent` proactive record (crash before the ledger stamp) is not re-armed to pending, so the route stays open', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'first' }, 'tt1')); await w.consumer().tick(); const i = readIntent(w.project, id);
+  w.rt.inbox.outboxUpdate(i.outboxIds[0], (o) => { o.state = 'sent'; o.relayEventId = 'e'.repeat(64); return o; }); const svc = w.rt.svc; svc.heal();   // heal reconciles the manifest to relay_accepted
+  const real = svc.now; svc.now = () => Date.now() + 10 * 86400000; svc.canSendTo = () => true; svc._capable = () => true; svc._tickResend({});   // the resend timer fires
+  svc.now = real; assert.equal(w.rt.inbox.outboxGet(i.outboxIds[0]).state, 'sent', 'never re-armed'); assert.equal(effectiveGrant(w.project, w.grant()).mode, 'normal');
+});
+
+await t('P2 policy replaced during materialization: the claim is taken only for the grant as ADMITTED (topic and fingerprint), a mixed grant creates nothing', async () => {
+  const w = await world(); const id = idOf(await w.send({ text: 'x' }, 'tm1')); const g = w.grant(); const spy = w.spy();
+  let calls = 0; const c = w.consumer({ canSendTo: { check: () => { if (++calls === 2) w.writePolicy({ ...g, genesis: { topic: 'swapped' } }); return { ok: true, reason: null }; } } }); await c.tick();   
+  assert.equal(readIntent(w.project, id).state, 'refused'); assert.equal(spy.n, 0); assert.equal(w.threads().length, 0); assert.equal(readGenesis(w.project, g.grantId).kind, 'missing', 'no claim for the replacement');
+});
+
+await t('P2 a short write cannot defeat the claim: a claim that reads back damaged creates NO message (claim_unreadable), `--dismiss` ends it', async () => {
+  const w = await world(); const spy = w.spy(); const id = idOf(await w.send({ text: 'x' }, 'tw1')); const { genesisFileOf } = await import('../lib/a2a-proactive-genesis.mjs');
+  await w.consumer({ claim: (p, g) => { writeFileSync(genesisFileOf(p, g.grantId), '{"v":1,"gra'); return { created: true, durable: true }; } }).tick();
+  assert.equal(readIntent(w.project, id).heldReason, 'manual_reconcile:claim_unreadable'); assert.equal(spy.n, 0); assert.equal(w.threads().length, 0);
+  const r = w.cli('resolve', '--send-id', id, '--dismiss', '--yes'); assert.equal(r.code, 0, r.err); assert.equal(readIntent(w.project, id).state, 'refused');
+});
+
 await t('the claim is exactly-once ACROSS PROCESSES: eight racing claimants, one winner, one record', async () => {
   const w = await world(); const gid = w.grant().grantId; mkdirSync(join(w.project, '.claude/agent/a2a/proactive'), { recursive: true });
   const run = (n) => new Promise((res) => { const c = spawn(process.execPath, [join(REPO, 'test/a2a-proactive-genesis.test.mjs'), '--child', w.project, gid, PEER, String(n)], { env: { ...process.env, ...w.env }, stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => { o += d; }); c.on('close', () => res(o.trim())); });

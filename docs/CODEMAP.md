@@ -402,7 +402,7 @@ the ONE-SHOT create-thread record of the proactive send (docs/a2a-proactive-send
 
 the INTENT store, budget, audit log and health of the proactive send (docs/a2a-proactive-send.md).
 
-* exports: `INTENT_STATES`, `PUBLISHED`, `appendAudit`, `auditFields`, `auditIntent`, `budgetState`, `deliveryStage`, `intentFileOf`, `lastInboundMs`, `listIntents`, `proactiveDirOf`, `proactiveHealth`, `readAudit`, `readIntent`, `replaceStateFile`, `retainIntents`, `scanIntents`, `sendIdOf`, `submitIntent`, `withIntentLock`, `writeIntent`
+* exports: `INTENT_STATES`, `PUBLISHED`, `appendAudit`, `auditFields`, `auditIntent`, `budgetState`, `deliveryStage`, `intentFileOf`, `isRevoked`, `lastInboundMs`, `listIntents`, `markRevoked`, `proactiveDirOf`, `proactiveHealth`, `readAudit`, `readIntent`, `replaceStateFile`, `retainIntents`, `revokedFileOf`, `scanIntents`, `sendIdOf`, `submitIntent`, `withIntentLock`, `writeIntent`
 * imports: `a2a-bridge-lib.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`, `a2a-safe-dir.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-gate.mjs`, `a2a-proactive-genesis.mjs`, `a2a-proactive-worker.mjs`
 * imported by tests: `a2a-private-state.test.mjs`, `a2a-proactive-policy.test.mjs`
