@@ -562,7 +562,8 @@ while IFS= read -r MSG <&3; do
               # review path stays), hand it to the worker's normal dispatch/wake path when wake is on, so it is never left silently
               # `classified` (issue #140). Same gates as a plain wake: dm + canonical id + peer allowlist; the capability (consult) was
               # checked above and is re-checked by the worker (verdict.skill). Other peer verbs stay record-only.
-              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
+              # `consult` alone never buys a model turn: waking needs `chat` too (the plain-DM wake rule), on top of the consult gate above.
+              if [ "$CLS_FAIL" != "1" ] && [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1 && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
                 PEER_OK=1
                 if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
                   jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0

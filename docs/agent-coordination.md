@@ -391,3 +391,5 @@ Debug the effective config with `bash .claude/hooks/sif-guard.sh config`.
 `agent-messages.json` (messages + `.authz` stamps), `agent-authz-pending.json`
 (owner-facing pending surface), `agent-workitems/<id>.json` (authorized request queue),
 `agent-quarantine/<id>.json` (SIF-quarantined messages awaiting owner review).
+
+**Wake note:** with A2A wake enabled, a bare-DM `consult.request` from a peer holding `consult` AND `chat` is also queued for the worker (besides the open-consult record); `consult` alone stays record-only. See `docs/a2a-wake.md` (Authorization & safety).

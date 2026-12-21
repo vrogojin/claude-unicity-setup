@@ -15,12 +15,14 @@ STATE_DIRS=""
 cleanup() { rm -rf "$TMP"; [ -n "${STATE_DIRS:-}" ] && rm -rf $STATE_DIRS; }
 trap cleanup EXIT
 
-hex() { printf '%064x' "$1"; }
+hex() { printf '%02x%s' "$1" "$(printf 'e%.0s' $(seq 1 62))"; }   # distinct high-order bytes: id prefixes never collide
 SELF="$(printf 'b%.0s' $(seq 1 64))"
 CONSULTER="$(printf 'a%.0s' $(seq 1 63))1"
 NOCONSULT="$(printf 'a%.0s' $(seq 1 63))2"
 STRANGER="$(printf 'a%.0s' $(seq 1 63))3"
 OFFLIST="$(printf 'a%.0s' $(seq 1 63))4"
+CONSULTONLY="$(printf 'a%.0s' $(seq 1 63))5"
+CHATPEER="$(printf 'a%.0s' $(seq 1 63))6"
 
 P="$TMP/project"; L="$TMP/lib"
 mkdir -p "$P/.claude/agent" "$L"
@@ -34,12 +36,19 @@ SD="$(. "$HK/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR")"
 rm -rf "$SD"; mkdir -p "$SD"; STATE_DIRS="$SD"
 export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-registry.json" TEAM_SPHERE_HELPER="$L/sphere-helper.mjs"
 
+# SIF stub: quarantines anything containing EVIL (exit 10), exactly the sif-guard contract.
+cat > "$HK/sif-guard.sh" <<'SH'
+#!/bin/bash
+B="$(cat)"
+case "$B" in *EVIL*) echo '{"status":"flagged","decision":"quarantine","reasons":["stub"]}'; exit 10;; esac
+echo '{"status":"clean","decision":"pass"}'; exit 0
+SH
 authorize() { bash "$HK/agent-registry.sh" upsert-pending --pubkey "$1" --name "peer-${1:0:4}-${1: -1}" --intro hi >/dev/null 2>&1; bash "$HK/agent-registry.sh" authorize "$1" "$2" >/dev/null 2>&1; }
 inbox() { node "$L/a2a-inbox.mjs" "$@" --project "$P"; }
 state() { inbox state "$(hex "$1")"; }
-deliver() { # <idnum> <from> <body>
-  local m; m="$(jq -nc --arg id "$(hex "$1")" --arg from "$2" --arg body "$3" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
-  echo "$m" | inbox put >/dev/null; echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1
+deliver() { # <idnum> <from> <body> [type] [raw-id override]
+  local m rid; rid="${5:-$(hex "$1")}"; m="$(jq -nc --arg id "$rid" --arg ty "${4:-dm}" --arg from "$2" --arg body "$3" --arg to "$SELF" '{id:$id,type:$ty,from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
+  echo "$m" | inbox put >/dev/null; if [ "${4:-dm}" = dm ]; then echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1; else echo "$m" | bash "$HK/on-group-message.sh" >/dev/null 2>&1; fi
   # the daemon stamps `classified` after a successful hook run (sphere-daemon.mjs); emulate it for records the hook left at `received`
   [ "$(state "$1")" = received ] && inbox stage "$(hex "$1")" classified >/dev/null
 }
@@ -54,6 +63,8 @@ mkdir -p "$TMP/ws"
 wakecfg() { jq -nc --argjson e "$1" --arg ws "$TMP/ws" --arg p "${2:-}" '{version:1,enabled:$e,harness:"claude",workspace:$ws} + (if $p=="" then {} else {peers:[$p]} end)' > "$P/.claude/agent/a2a-wake.json"; }
 authorize "$CONSULTER" "chat,consult"
 authorize "$NOCONSULT" "chat"
+authorize "$CONSULTONLY" "consult"
+authorize "$CHATPEER" "chat"
 wakecfg true
 
 echo "=============================================================="
@@ -84,12 +95,38 @@ deliver 7 "$CONSULTER" "$(cenv consult.request)"
 chk "wake disabled -> unchanged legacy behaviour, not queued" '[ "$(state 7)" = classified ]'
 wakecfg true
 
+echo; echo "── 2b. consult alone / quarantine / group / malformed id never wake ──"
+deliver 8 "$CONSULTONLY" "$(cenv consult.request)"
+chk "consult-only peer (no chat) -> record-only, NOT woken" '[ "$(state 8)" = classified ]'
+chk "  ... but the consult-event record is still written (coordinator path unchanged)" '[ -n "$(grep -rl "which area" "$SD" 2>/dev/null | head -1)" ]'
+deliver 9 "$CONSULTER" "$(cenv consult.request | jq -c '.text="EVIL"')"
+chk "SIF-quarantined consult.request from a consult+chat peer -> quarantined, NOT queued" '[ "$(state 9)" = quarantined ]'
+deliver 10 "$CONSULTER" "$(cenv consult.request)" group
+chk "group-message consult.request -> NOT queued" '[ "$(state 10)" != queued ]'
+deliver 11 "$CONSULTER" "$(cenv consult.request)" dm "not-a-canonical-id"
+chk "malformed message id -> NOT queued" '[ "$(inbox state not-a-canonical-id 2>/dev/null)" != queued ]'
+deliver 12 "$CONSULTER" "$(cenv consult.request)"
+chk "consult+chat peer -> woken (queued)" '[ "$(state 12)" = queued ]'
+
 echo; echo "── 3. doctor: stuck classified message ──"
+# a plain DM from a chat peer that arrived while wake was off, and record-only verbs from a consult+chat peer, all end up classified
+wakecfg false
+deliver 20 "$CHATPEER" "hello there"
+deliver 21 "$CONSULTER" "$(cenv consult.advise)"
+deliver 22 "$CONSULTER" "$(cenv peer.announce)"
+wakecfg true
 sleep 1
-chk "doctor reports classified_not_dispatched for old classified DMs" '[ -n "$(stuck_ids)" ]'
-chk "  ... it does not name the queued (woken) consult message" '! stuck_ids | grep -q "^$(hex 1 | cut -c1-10)$"'
-doctor_json >/dev/null; node "$REPO/lib/a2a-doctor.mjs" --project "$P" >/dev/null 2>&1; RC=$?
+P20="$(hex 20 | cut -c1-10)"
+SI="$(stuck_ids)"
+chk "classified plain DM that SHOULD have woken (chat peer, wake now enabled) is reported" 'grep -qx "$P20" <<<"$SI"'
+chk "  ... consult.advise / peer.announce (record-only verbs) are NOT counted" '! grep -qx "$(hex 21 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 22 | cut -c1-10)" <<<"$SI"'
+chk "  ... a woken (queued) consult is not counted" '! grep -qx "$(hex 1 | cut -c1-10)" <<<"$SI"'
+chk "  ... consult-only peer and no-consult peer consult.requests are not counted" '! grep -qx "$(hex 8 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 2 | cut -c1-10)" <<<"$SI"'
+chk "  ... a quarantined message is not counted" '! grep -qx "$(hex 9 | cut -c1-10)" <<<"$SI"'
+node "$REPO/lib/a2a-doctor.mjs" --project "$P" >/dev/null 2>&1; RC=$?
 chk "  ... exit code is degraded (4) or down (3), never 0" '[ "$RC" = 4 ] || [ "$RC" = 3 ]'
+wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
+chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'
 wakecfg false
 chk "wake disabled (manual mode) -> no stuck warning" '[ -z "$(stuck_ids)" ]'
 wakecfg true
