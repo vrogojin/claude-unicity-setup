@@ -1,6 +1,6 @@
 # Test runtime
 
-How long the hermetic CI list takes, why, and how to run it fast. The list is `test/suites.list` (82 suites + `test/suites-list.test.mjs`); the runner is `test/run-suites.mjs`.
+How long the hermetic CI list takes, why, and how to run it fast. The list is `test/suites.list` (124 entries, including `test/suites-list.test.mjs`); the runner is `test/run-suites.mjs`.
 
 ## Run it
 
@@ -46,7 +46,7 @@ The "hours" the fix agents see are not the suites' inherent cost: it is the sequ
 | test/a2a-intake-durability.test.sh | ~62 | 62 | lock holders (4 s), real lease races |
 | test/a2a-thread-service.test.mjs | ~62 | 62 | service rounds with real BIP-340 signing |
 
-Everything else is under 55 s; 40 of 83 suites finish in under 10 s. No suite uses a long fixed `sleep` for correctness that dwarfs its work: the waits are seconds, not minutes. The cost is process spawning (shell hooks run bash + jq + node per call), fsync-heavy stores and real-time lock/TTL semantics.
+Everything else is under 55 s; most of the 124 suites finish in under 10 s. No suite uses a long fixed `sleep` for correctness that dwarfs its work: the waits are seconds, not minutes. The cost is process spawning (shell hooks run bash + jq + node per call), fsync-heavy stores and real-time lock/TTL semantics.
 
 ## Collisions audit (concurrent runs)
 
