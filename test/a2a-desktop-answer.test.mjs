@@ -31,7 +31,8 @@ const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { co
 const ARGV = join(TMP, 'argv.jsonl'); const FAKE = join(TMP, 'fakecodex.mjs');
 writeFileSync(FAKE, `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
-const a = process.argv.slice(2); appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
+const a = process.argv.slice(2); if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <MESSAGE>'); process.exit(0); }   // the capability probe is not a queue call: not logged
+appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
 if (a[0] === '--version') { console.log('codex-cli 0.163.0'); process.exit(0); }
 if (a[0] === 'queue') console.log(JSON.stringify({ queuedSubmission: { id: 'sub' + Date.now() } }));
 `); chmodSync(FAKE, 0o755);

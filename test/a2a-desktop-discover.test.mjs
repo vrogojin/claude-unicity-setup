@@ -7,9 +7,10 @@ import { join } from 'node:path';
 import * as nodePath from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { spawn as nodeSpawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { resolveDesktopCli, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES } from '../lib/a2a-desktop-discover.mjs';
-import { CodexDesktopAdapter } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { resolveDesktopCli, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
+import { CodexDesktopAdapter, versionDecision, parseCodexVersion, queueHelpOk } from '../lib/a2a-adapters/codex-desktop.mjs';
 import { DesktopHarness, desktopDoctor } from '../lib/a2a-desktop-harness.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-ddisc-')));
@@ -195,6 +196,51 @@ await t('desktopDoctor: missing / unavailable / hint_stale (note) / version_not_
   assert.ok(seen.length >= 2 && seen.every((x) => x === real), 'runs the real path, not the symlink');
   d = desktopDoctor(mkCfg(real), {}, 'linux', ctx((b, a) => (a[0] === '--version' ? { code: 0, out: 'codex-cli 0.179.0' } : { code: 2, out: 'unknown command' }))); assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE));
   d = desktopDoctor(mkCfg(real), {}, 'linux', ctx(okRun('0.179.0'))); assert.deepEqual(d.degraded, [], 'healthy');
+});
+
+// ---- round 2 (Astra) ----
+await t('GUARD publisher case: an UPPERCASE stale x64 hint keeps its family (never falls through to a newer arm64 package)', () => {
+  const e = winTree(['26.1.0.0']); addPkg(e, pkg('99.0.0.0', 'arm64'));
+  const hint = `${WROOT}\\Vendor.Codex_25.0.0.0_X64__${PUB.toUpperCase()}\\${TAIL}`; assert.equal(resolveDesktopCli(hint, W(memFs('win32', e))).path, GOOD);
+});
+await t('GUARD strict version form: a 3-part `26.3` directory is not a package and cannot outrank 26.2.0.0', () => {
+  const e = winTree(['26.2.0.0']); addPkg(e, `${WROOT}\\Vendor.Codex_26.3_x64__${PUB}`); assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, `${pkg('26.2.0.0')}\\${TAIL}`);
+});
+await t('GUARD streamed listing: at most RAW_CAP entries are read from a huge directory', () => {
+  const e = { [WROOT]: 'dir' }; for (let i = 0; i < 6000; i++) e[`${WROOT}\\junk-${i}`] = 'dir'; addPkg(e, pkg('26.1.0.0'));
+  const base = memFs('win32', e); let reads = 0; const names = base.readdirSync(WROOT);
+  const fs = { ...base, opendirSync: () => { let i = 0; return { readSync: () => { if (i >= names.length) return null; reads++; return { name: names[i++] }; }, closeSync() {} }; } };
+  resolveDesktopCli(HINT, W(fs)); assert.ok(reads <= RAW_CAP + 1, `read ${reads}`); assert.ok(RAW_CAP < 6000);
+});
+await t('GUARD macOS bundle directory symlink: /Applications/Codex.app as a symlink to an otherwise perfect bundle is refused', () => {
+  const t2 = macTree({ '/Applications/Codex.app': { link: '/opt/Codex.app' }, '/opt': D(), '/opt/Codex.app': D(), '/opt/Codex.app/Contents': D(), '/opt/Codex.app/Contents/Resources': D(), '/opt/Codex.app/Contents/Resources/codex': F() });
+  assert.equal(resolveDesktopCli('/old/codex', MO(memFs('darwin', t2))).cause, CAUSE.MISSING);
+});
+await t('GUARD exact-build matching: a bare core pins that core only; 0.179.0.1 is not 0.179.0; a pre-release is its own pin', () => {
+  assert.equal(versionDecision('0.179.0', { acceptedVersions: ['0.179.0'] }).ok, true);
+  assert.equal(versionDecision('0.179.0-alpha.1', { acceptedVersions: ['0.179.0'] }).ok, false, 'no pre-release under a bare-core pin');
+  assert.equal(versionDecision('0.179.0-alpha.1', { acceptedVersions: ['0.179.0-alpha.1'] }).ok, true);
+  assert.equal(parseCodexVersion('codex-cli 0.179.0.1'), null); assert.equal(parseCodexVersion('codex-cli 0.179.0\n'), '0.179.0'); assert.equal(parseCodexVersion('codex-cli 0.174.0-alpha.17'), '0.174.0-alpha.17');
+});
+await t('GUARD exact flags: `--thread-id --message-file` is not `--thread --message` (helper, adapter refusal and doctor agree)', async () => {
+  assert.equal(queueHelpOk('--thread-id <ID> --message-file <F>'), false); assert.equal(queueHelpOk('--thread-id <ID> --message <M>'), false); assert.equal(queueHelpOk('--thread <T> --message-file <F>'), false); assert.equal(queueHelpOk('--thread <T> --message <M> --message-file <F>'), true);
+  const f = join(TMP, 'cap-dir'); mkdirSync(f); chmodSync(f, 0o755); const bin = join(f, 'codex');
+  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\nif [ "$2" = "--help" ]; then echo "--thread-id --message-file"; exit 0; fi\nexit 0\n'); chmodSync(bin, 0o755);
+  const ad = new CodexDesktopAdapter(mkCfg(bin), {}); const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.match(r.error, /desktop_cli_capability_incompatible/);
+  const d = desktopDoctor(mkCfg(bin), {}, 'linux', { run: (b, a) => (a[0] === '--version' ? { code: 0, out: 'codex-cli 0.179.0' } : { code: 0, out: '--thread-id --message-file' }), discover: { platform: 'linux', env: {}, home: '' } });
+  assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE));
+});
+await t('GUARD same-file binding: the file is swapped between the capability check and the queue call -> nothing is queued', async () => {
+  const bin = mkCli(join(TMP, 'sw-dir'), '0.179.0'); const seen = [];
+  const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } }); const real = ad.cliCapable.bind(ad);
+  ad.cliCapable = async (cli) => { const ok = await real(cli); await sleep(15); writeCli(bin, '0.179.0'); writeFileSync(bin, `${readFileSync(bin, 'utf-8')}# swapped\n`); chmodSync(bin, 0o755); return ok; };
+  const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.equal(r.cliCause, 'desktop_cli_changed'); assert.ok(!seen.some((a) => a[0] === 'queue' && a[1] === '--thread'), 'no queue call');
+});
+await t('upgrade transitions: an in-place update to an unlisted build is refused on the next submit; rolling back to the accepted build clears it (ready + submit)', async () => {
+  const bin = mkCli(join(TMP, 'up-dir'), '0.179.0'); const h = new DesktopHarness(mkCfg(bin), { project: TMP, selfHex: SELF });
+  assert.equal(await h.adapter.cliVersion(), '0.179.0');
+  await sleep(15); writeCli(bin, '0.180.0'); const r = await h.runTurn({ msgId: hex('u2'), prompt: 'p' }); assert.equal(r.status, 'busy'); assert.match(r.error, /0\.180\.0/); assert.equal(h.ready().ok, false);
+  await sleep(15); writeCli(bin, '0.179.0'); assert.equal(h.ready().ok, true, 'cleared by the identity change'); assert.equal((await h.runTurn({ msgId: hex('u3'), prompt: 'p' })).status, 'pending', 'submit works again on the accepted build');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

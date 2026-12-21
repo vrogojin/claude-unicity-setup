@@ -27,7 +27,7 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 
 EXPERIMENTAL, opt-in adapter that wakes ONE existing Codex Desktop thread (docs/codex-desktop-experimental.md).
 
-* exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUED_NOTE`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `markerFor`, `pointerText`, `receiptOf`, `threadBusy`, `validateConfig`, `versionDecision`
+* exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUED_NOTE`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `markerFor`, `parseCodexVersion`, `pointerText`, `queueHelpOk`, `receiptOf`, `threadBusy`, `validateConfig`, `versionDecision`
 * imports: `a2a-desktop-discover.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-discover.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
@@ -150,7 +150,7 @@ operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-exper
 
 find the installed Codex Desktop-bundled CLI at USE time (docs/codex-desktop-experimental.md, "CLI discovery").
 
-* exports: `CAUSE`, `MAX_ENTRIES`, `MAX_TRIES`, `describeResolution`, `idKey`, `resolveDesktopCli`, `verifyIdentity`, `versionCause`
+* exports: `CAUSE`, `MAX_ENTRIES`, `MAX_TRIES`, `RAW_CAP`, `describeResolution`, `idKey`, `resolveDesktopCli`, `verifyIdentity`, `versionCause`
 * imports: (none)
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-desktop-discover.test.mjs`

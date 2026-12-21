@@ -33,7 +33,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ARGV = join(TMP, 'argv.jsonl'); const CODEX = join(TMP, 'codex'); const MODE = join(TMP, 'mode');
 writeFileSync(CODEX, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs';
-const a = process.argv.slice(2); appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
+const a = process.argv.slice(2); if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <MESSAGE>'); process.exit(0); }   // the capability probe is not a queue call: not logged
+appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
 let m = 'ok'; try { m = readFileSync(${JSON.stringify(MODE)}, 'utf-8').trim(); } catch {}
 if (a[0] === '--version') { console.log('codex-cli ' + (m.startsWith('version:') ? m.slice(8) : '0.174.0-alpha.17')); process.exit(0); }
 if (a[0] === 'queue') {
@@ -403,7 +404,7 @@ const recState = (sd, id) => JSON.parse(readFileSync(join(sd, `cdx-${markerFor(S
 await t('bundled CLI: exit 0 WITHOUT a printed receipt is still accepted (note says so); a definite spawn failure is not sent (rejected, reconcile absent); an unsupported version is refused before any queue call', async () => {
   { const { ad, stateDir } = mk(); writeFileSync(MODE, 'noreceipt'); const r = await sub(ad, 1); assert.equal(r.accepted, true); assert.match(r.note, /printed no receipt/); assert.match(r.queue_receipt, /:q:cli:/); assert.equal(recState(stateDir, hex('m1')), 'accepted'); }
   { const { spawn } = await import('node:child_process'); const { stateDir } = mk();
-    const ad = new CodexDesktopAdapter({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'] }, { spawn: (cmd, args, opts) => { if (args[0] === 'queue') throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }); return spawn(cmd, args, opts); } });
+    const ad = new CodexDesktopAdapter({ transport: 'bundled-cli', observe: 'receipt', codexBin: CODEX, stateDir, bindings: { [SELF]: THREAD }, acceptedVersions: ['0.174.0-alpha.17'] }, { spawn: (cmd, args, opts) => { if (args[0] === 'queue' && args[1] !== '--help') throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }); return spawn(cmd, args, opts); } });
     const r = await sub(ad, 2); assert.equal(r.accepted, false); assert.equal(r.ambiguous, undefined); assert.match(r.error, /cli_spawn_failed:ENOENT \(nothing sent\)/);
     assert.equal(recState(stateDir, hex('m2')), 'rejected'); assert.equal((await ad.reconcile({ identity: SELF, delivery_ref: hex('m2') })).result, 'absent'); }
   { const { ad } = mk(); writeFileSync(MODE, 'version:0.174.0-alpha.18');

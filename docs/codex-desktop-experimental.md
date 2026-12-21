@@ -51,7 +51,7 @@ project guard for enable/disable); `setup.sh` gains `SETUP_SKIP_GROUP` / `SETUP_
 * **Pointer names the unique project-local MCP server** (`codexDesktop.mcpServerName`, `a2a_proto_<8hex>` in the runbook); `user-mcp-check` fails closed
   when the user Codex config defines any a2a* server.
 * **`a2a_send` (optional, default off).** Only on the prompt-mode `<name>_send` server entry (`--surface send`; the auto-approve entry refuses it as an unknown tool), to the ONE peer and ONE thread the operator wrote with `a2a-proactive.sh allow`, never from a turn that holds a claim, one send per turn, capped; the MCP server stays key-free and network-free and the worker signs (`docs/a2a-proactive-send.md`).
-* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`.
+* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`. Matching is **exact-build**: `0.179.0` admits that release only (never a pre-release of it, never `0.179.0.1`); a pre-release entry admits that pre-release only. A `--version` output with a fourth numeric component is read as no version.
 
 ## Windows portability (PR #120, merged)
 
@@ -609,7 +609,13 @@ installed CLI is discovered at use time (re-resolved at most every 20 s, so no r
   verified path. Windows: a regular file, not a symlink, a non-symlinked package directory, real path inside the package.
 * A discovered or hinted path is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade; `acceptedVersions` is
   never widened automatically. The version is cached per file identity, so an in-place update is re-probed; a version refusal clears when the file identity
-  changes (or after the 20 s resolution window).
+  changes (or after the 20 s resolution window). The queue capability is checked exactly once per file identity before the first queue call
+  (`queue --help` must list `--thread` and `--message`; `--thread-id` / `--message-file` do not count), the version probe, the capability probe and the
+  queue call are bound to the SAME verified file (a swap in between queues nothing), and the doctor/probe apply the same checks.
+* A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
+* **Worker behaviour (deferral):** a refusal for one of these causes keeps the message queued and gives the dispatch attempt back; once the adapter is
+  known not ready the worker defers WITHOUT a claim/rewind cycle, records one `defer:<cause>` event per cause (with a counter), and picks the next record by
+  next-eligible time so a repeatedly deferred record cannot starve younger ones.
 
 Causes (doctor `degraded` / `notes`, probe lines, worker `adapter` status; exit codes unchanged: 3 down, then 4 degraded):
 

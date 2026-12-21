@@ -40,7 +40,7 @@ const VERSION = '0.174.0-alpha.17';
 const RELAY = join(TMP, 'relay.jsonl'); const FAKE_CODEX = join(TMP, 'codex');
 writeFileSync(FAKE_CODEX, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs';
-const a = process.argv.slice(2); appendFileSync(process.env.FAKE_DESKTOP_ARGV, JSON.stringify(a) + '\\n');
+const a = process.argv.slice(2); if (!(a[0] === 'queue' && a[1] === '--help')) appendFileSync(process.env.FAKE_DESKTOP_ARGV, JSON.stringify(a) + '\\n');   // the capability probe is not a queue call: not logged
 let mode = 'ok'; try { mode = readFileSync(process.env.FAKE_DESKTOP_MODE, 'utf-8').trim() || 'ok'; } catch {}
 if (a[0] === '--version') { console.log('codex-cli ${VERSION}'); process.exit(0); }
 if (a[0] === 'app-server') { console.error('proxy: An address incompatible with the requested protocol was used. (os error 10050)'); process.exit(1); }
