@@ -65,15 +65,22 @@ assert.ok(!plan('read', 'abc123').args.includes('--project'), 'session verbs der
 assert.deepEqual(plan('--project=/q', 'doctor').args.slice(-2), ['--project', '/q'], '--project=DIR form before the verb');
 assert.deepEqual(plan('--project', '/q', '--', 'doctor').args.slice(-2), ['--project', '/q'], '-- ends front-door options');
 {
-  const a = plan('authorize', 'bob', 'chat', '--note', '--project=/victim');
-  assert.equal(a.env.CLAUDE_PROJECT_DIR, '/w', 'an option VALUE that looks like --project never switches the project');
-  assert.deepEqual(a.args.slice(1), ['authorize', 'bob', 'chat', '--note', '--project=/victim']);
+  // P2-B: a post-verb --project on a HOOK verb is refused (exit 2), even as an option value: put it before the verb
+  for (const argv of [['authorize', 'bob', 'chat', '--note', '--project=/victim'], ['identity', 'create', '--project', '/p'], ['whoami', '--project=/p']]) { const r = plan(...argv); assert.equal(r.code, 2, argv.join(' ')); assert.match(r.err, /BEFORE the verb/); assert.ok(!r.cmd); }
   const s = plan('send', '--to', 'bob', '--text', '--project=/other');
   assert.equal(s.env.CLAUDE_PROJECT_DIR, '/w'); assert.deepEqual(s.args.slice(1), ['--project', '/w', '--to', 'bob', '--text', '--project=/other']);
   const t = plan('send', '--text', '--help'); assert.ok(t.cmd, '--help as a VALUE is not intercepted');
 }
 for (const bad of [['--project='], ['--project', ''], ['--project', '-x', 'doctor'], ['--project', '/a', '--project', '/b', 'doctor'], ['install', 'x'], ['install', '--dry-run'], ['install', '--project=']]) assert.equal(plan(...bad).code, 2, bad.join(' '));
 assert.ok(plan('install', '--project', '/p').cmd, 'install with an explicit project is planned');
+// P2-A: after the install --project only setup.sh's own flags are accepted: nothing may retarget the install
+for (const bad of [['install', '--project', '/p', '--project', '/q'], ['install', '--project', '/p', '--project=/q'], ['install', '--project', '/p', '/q'], ['install', '--project', '/p', '--dry-run', 'other'], ['install', '--project', '/p', '--ticket'], ['install', '--project', '/p', '--bogus']]) assert.equal(plan(...bad).code, 2, bad.join(' '));
+assert.equal(plan('install', '--project', '/p', '--yes', '--ticket', 'ut2_x', '--serena-only').args.slice(1).join(' '), '/p --yes --ticket ut2_x --serena-only');
+assert.equal(plan('install', '--project', '/p', '--ticket=ut2_x').code, undefined);
+// nit: `a2a --project P` with no verb is a usage error (2); bare `a2a` / --help stay 0
+assert.equal(plan('--project', '/p').code, 2);
+// nit: an explicitly set but invalid A2A_HOOKS_DIR is an error (3), never a silent fallback to the project hooks
+{ const r = planCommand(['whoami'], { env: { A2A_HOOKS_DIR: '/bad' }, platform: 'linux', cwd: '/x', exists: (p) => p.startsWith('/x/.claude/hooks') || /\.mjs$/.test(p) }); assert.equal(r.code, 3); assert.match(r.err, /A2A_HOOKS_DIR/); }
 assert.equal(plan('install', '--project', '/p', '--dry-run').args.slice(1).join(' '), `/p --dry-run`);
 {   // P1-1: the TARGET PROJECT's deployed hooks run, never the clone's claude_conf/hooks
   const e = (p) => (/\.sh$/.test(p) ? p.startsWith('/proj/.claude/hooks/') : true);
@@ -128,7 +135,7 @@ ok('exit codes pass through unchanged (node target and hook target)');
   assert.equal(resolveBash(env, 'win32', exists), GB);
   assert.equal(resolveBash({ ...env, A2A_BASH: 'D:\\g\\bash.exe' }, 'win32', exists), 'D:\\g\\bash.exe');
   assert.equal(resolveBash({}, 'win32', () => false), null, 'no Git Bash found: null, never a bare bash');
-  for (const bad of ['bash', 'bash.exe', '.\\bash.exe', 'C:\\Windows\\System32\\bash.exe', 'c:/windows/system32/bash.exe', 'C:\\WINDOWS\\Sysnative\\bash.exe', '\\bash.exe'])
+  for (const bad of ['bash', 'bash.exe', '.\\bash.exe', 'C:\\Windows\\System32\\bash.exe', 'c:/windows/system32/bash.exe', 'C:\\WINDOWS\\Sysnative\\bash.exe', '\\bash.exe', '\\\\?\\C:\\Windows\\System32\\bash.exe', '\\\\.\\D:\\g\\bash.exe', 'C:\\WINDOW~1\\System32\\bash.exe', '\\\\wsl.localhost\\Ubuntu\\bin\\bash', '\\\\wsl$\\Ubuntu\\bin\\bash'])
     assert.equal(resolveBash({ ...env, A2A_BASH: bad }, 'win32', exists), null, 'A2A_BASH refused: ' + bad);
   assert.equal(resolveBash({}, 'linux', () => false), 'bash');
   const wp = planCommand(['wake', 'status'], { env: { ...env, CLAUDE_PROJECT_DIR: 'C:\\proj' }, platform: 'win32', cwd: 'C:\\elsewhere', exists });

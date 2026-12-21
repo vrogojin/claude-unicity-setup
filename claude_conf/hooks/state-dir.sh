@@ -4,10 +4,10 @@
 # Key derives from THIS hooks dir's location (../.. = repo root) rather than
 # CLAUDE_PROJECT_DIR, because some daemon-invoked hooks (on-dm.sh, on-group-message.sh)
 # lack CLAUDE_PROJECT_DIR — but all hooks in a repo share the same .claude/hooks path.
-# Source it:  . "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
+# Source it:  . "$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 # Guarded with `|| true` so it's safe to source under callers' `set -euo pipefail`.
 _csd_src="${BASH_SOURCE[0]:-$0}"
-_csd_root="$(cd "$(dirname "$_csd_src")/../.." 2>/dev/null && pwd || true)"
+_csd_root="$(CDPATH= cd "$(dirname "$_csd_src")/../.." 2>/dev/null && pwd || true)"
 [ -n "$_csd_root" ] || _csd_root="${CLAUDE_PROJECT_DIR:-/tmp}"
 # sha1sum is GNU-only (absent on macOS); shasum is the BSD/perl equivalent. Without a hasher the key used to silently become "default" while the Node
 # daemon/worker (lib/sphere-daemon.mjs stateDirFor) always use the hashed dir — shell hooks and Node then read/write DIFFERENT state dirs on macOS.

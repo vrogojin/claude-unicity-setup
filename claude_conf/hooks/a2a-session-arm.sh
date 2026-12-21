@@ -46,7 +46,7 @@ set -uo pipefail
 # IS the drain) — that would recurse. Same skip contract as daemon-session.sh.
 [ "${A2A_DAEMON_SESSION_SKIP:-0}" = "1" ] && exit 0
 
-ARM_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+ARM_HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 . "$ARM_HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 
 # --- Read the SessionStart payload (stdin JSON: {session_id, source, cwd}) ---
@@ -57,7 +57,7 @@ _arm_field() { printf '%s' "$ARM_STDIN" | jq -r "$1 // \"\"" 2>/dev/null || echo
 # Project dir: env first (always set for hooks), else the payload cwd, else derive.
 PROJ="${CLAUDE_PROJECT_DIR:-}"
 [ -n "$PROJ" ] || PROJ="$(_arm_field '.cwd')"
-[ -n "$PROJ" ] || PROJ="$(cd "$ARM_HOOK_DIR/../.." 2>/dev/null && pwd || echo .)"
+[ -n "$PROJ" ] || PROJ="$(CDPATH= cd "$ARM_HOOK_DIR/../.." 2>/dev/null && pwd || echo .)"
 
 # Only nudge where the A2A framework is actually installed (mirror agent-comms-check.sh).
 [ -f "$PROJ/.claude/agent/config.json" ] || exit 0

@@ -21,12 +21,23 @@
 # pidfile (/tmp/claude/<key>/sphere-daemon.pid) and start/stop/status commands remain the
 # source of truth for the process itself; this script only decides WHEN to start/stop it.
 #
-# Never blocks a session (SessionStart/SessionEnd can't block anyway) and always exits 0.
+# Never blocks a session (SessionStart/SessionEnd can't block anyway) and exits 0 on every verb, EXCEPT exit 3 when the shared a2a-common.sh cannot be
+# loaded completely (half-deployed or tampered hooks): then NO process is launched (not even `status`, which also runs the resolved daemon script).
 set -uo pipefail
 
-DS_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
-# team-coord.sh provides _tc_sphere_helper (the helper→daemon resolver); source-guarded.
-. "$DS_HOOK_DIR/team-coord.sh" 2>/dev/null || true
+DS_HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+# a2a-common.sh provides _tc_sphere_helper (the helper->daemon resolver), which decides WHICH sphere-daemon.mjs `node` executes: sealed load, the
+# same discipline as every other wrapper. Inherited/stale definitions are unset BEFORE the load, the load is never `|| true`, and an incomplete or
+# readonly result fails closed (exit 3, nothing launched). Exit 3 is non-blocking for a Claude Code session hook, so a half-deployed install is loud, never a hang.
+unset BASH_ENV ENV 2>/dev/null; _acl_ds=0
+for _acf_ds in $(compgen -A function); do case "$_acf_ds" in _tc_*|team_identity_path) unset -f "$_acf_ds" 2>/dev/null; if declare -F "$_acf_ds" >/dev/null 2>&1; then _acl_ds=1; fi;; esac; done
+if [ "$_acl_ds" = 0 ]; then . "$DS_HOOK_DIR/a2a-common.sh" 2>/dev/null || _acl_ds=1; fi
+for _acf_ds in _tc_agent_dir team_identity_path _tc_sif_required_enabled _tc_sif_outbound_allows _tc_dm_verdict _tc_sphere_helper; do declare -F "$_acf_ds" >/dev/null 2>&1 || _acl_ds=1; done
+case "$(declare -Fr 2>/dev/null)" in *"declare -fr _tc_"*|*"declare -fr team_identity_path"*) _acl_ds=1;; esac
+if [ "$_acl_ds" != 0 ]; then for _acf_ds in $(compgen -A function); do case "$_acf_ds" in _tc_*|team_identity_path) unset -f "$_acf_ds" 2>/dev/null;; esac; done; echo "ERROR(daemon-session): a2a-common.sh not loaded or incomplete (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; unset _acl_ds _acf_ds; return 3 2>/dev/null || exit 3; fi; unset _acl_ds _acf_ds
+# the start lock (_pflock) used to arrive transitively via the team engine; it now comes from pflock.sh directly (inherited copies discarded first, never `|| true`)
+for _acf_ds in $(compgen -A function); do case "$_acf_ds" in _pflock*) unset -f "$_acf_ds" 2>/dev/null;; esac; done; unset _acf_ds
+. "$DS_HOOK_DIR/pflock.sh" 2>/dev/null && declare -F _pflock >/dev/null 2>&1 && case "$(declare -Fr 2>/dev/null)" in *"declare -fr _pflock"*) false;; esac || { echo "ERROR(daemon-session): pflock.sh not loaded (half-deployed or tampered hooks): re-run setup.sh - failing closed" >&2; return 3 2>/dev/null || exit 3; }
 
 A2A_SESSION_TTL_HOURS="${A2A_SESSION_TTL_HOURS:-24}"   # reap session marks older than this (crashed sessions)
 A2A_DAEMON_RESTART_ON_START="${A2A_DAEMON_RESTART_ON_START:-0}"  # 1 = restart an already-running daemon to pick up fresh config
@@ -43,7 +54,7 @@ _ds_field() { printf '%s' "$DS_STDIN" | jq -r "$1 // \"\"" 2>/dev/null || echo "
 _ds_project() {
   local p="${CLAUDE_PROJECT_DIR:-}"
   [ -n "$p" ] || p="$(_ds_field '.cwd')"
-  [ -n "$p" ] || p="$(cd "$DS_HOOK_DIR/../.." 2>/dev/null && pwd || echo .)"
+  [ -n "$p" ] || p="$(CDPATH= cd -- "$DS_HOOK_DIR/../.." 2>/dev/null && pwd || echo .)"
   printf '%s' "$p"
 }
 # A stable session key: the runtime session_id, or a fallback tied to this shell if absent
@@ -58,7 +69,7 @@ _ds_session_id() {
 # Resolve helper → daemon script + the clone's node_modules (for the spawned helper's sdk).
 _ds_helper() { local h=""; type _tc_sphere_helper >/dev/null 2>&1 && h="$(_tc_sphere_helper)"; printf '%s' "$h"; }
 _ds_daemon() { local h; h="$(_ds_helper)"; [ -n "$h" ] && printf '%s/sphere-daemon.mjs' "$(dirname "$h")"; }
-_ds_nodepath() { local h; h="$(_ds_helper)"; [ -n "$h" ] && printf '%s/node_modules:%s' "$(cd "$(dirname "$h")/.." 2>/dev/null && pwd)" "${NODE_PATH:-}"; }
+_ds_nodepath() { local h; h="$(_ds_helper)"; [ -n "$h" ] && printf '%s/node_modules:%s' "$(CDPATH= cd -- "$(dirname "$h")/.." 2>/dev/null && pwd)" "${NODE_PATH:-}"; }
 
 _ds_state_dir() {
   local sd=""; . "$DS_HOOK_DIR/state-dir.sh" 2>/dev/null && sd="${STATE_DIR:-}"

@@ -10,7 +10,7 @@
 # recorded progress while nothing had been persisted/classified. Notification stays best-effort.
 set -euo pipefail
 
-HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+HOOK_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 A2A_EXEC_ARG=""; case "${1:-}" in --a2a-exec=*) [[ "$1" =~ ^--a2a-exec=[A-Za-z0-9._-]{8,128}$ ]] && A2A_EXEC_ARG="$1" ;; esac   # the daemon's execution tag, passed down as one validated word
 . "$HOOK_DIR/state-dir.sh" 2>/dev/null || STATE_DIR="/tmp/claude"
 . "$HOOK_DIR/jq-real.sh" 2>/dev/null || :
