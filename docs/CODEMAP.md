@@ -445,7 +445,7 @@ send a correlated A2A message and track what actually happened to it.
 what a registered INTERACTIVE session runs when the bridge points it at a message.
 
 * exports: (none; script)
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-attention.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-attention.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-thread.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-share-backends/gdrive.mjs`
@@ -575,7 +575,7 @@ PURE protocol core for A2A threads (design: docs/a2a-threads-design.md v2).
 
 * exports: `LIMITS`, `ThreadGraph`, `buildMessage`, `commitOf`, `midOf`, `outboxIdFor`, `planParents`, `strictParse`, `validateControl`, `validateEnvelope`, `wireBytes`
 * imports: `a2a-thread-crypto.mjs`
-* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
+* imported by: `a2a-desktop-ledger.mjs`, `a2a-desktop-receipt.mjs`, `a2a-intake-sched.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-session.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`
 * imported by tests: `a2a-desktop-receipt.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-core.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-service.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`
 
 ### `lib/a2a-worker.mjs`
