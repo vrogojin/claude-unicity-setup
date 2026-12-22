@@ -413,6 +413,10 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
     SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: null, error: 'x' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 1, 'refund when nothing started');
     SB.ib.stage(hex(1), 'dispatched'); SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: new Date().toISOString(), error: 'y' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 2, 'no refund for a started turn'); wB.stop();
   });
+  await t('an idle worker refreshes a stale not-ready adapter status (repaired CLI is noticed without a message)', async () => {
+    const IW = mkProject({ harness: 'codex' }); const wI = new Worker({ project: IW.project, cfg: loadWakeConfig(IW.project).cfg }); await wI.start();
+    wI.status.adapter = { ok: false, reason: 'old refusal' }; wI.adapter.ready = async () => ({ ok: true, version: 'x' }); await wI.drain(); assert.equal(wI.status.adapter.ok, true); wI.stop();
+  });
   await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
     const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
     const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);

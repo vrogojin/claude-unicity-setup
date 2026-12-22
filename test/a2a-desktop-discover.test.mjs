@@ -10,8 +10,8 @@ import { createHash } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
 import * as realFs from 'node:fs';
 import assert from 'node:assert/strict';
-import { resolveDesktopCli, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
-import { CodexDesktopAdapter, versionDecision, parseCodexVersion, queueHelpOk } from '../lib/a2a-adapters/codex-desktop.mjs';
+import { resolveDesktopCli, verifyIdentity, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
+import { CodexDesktopAdapter, versionDecision, parseCodexVersion, queueHelpOk, judgeCli } from '../lib/a2a-adapters/codex-desktop.mjs';
 import { DesktopHarness, desktopDoctor } from '../lib/a2a-desktop-harness.mjs';
 
 const LIN = { platform: 'linux', env: {} };
@@ -382,6 +382,56 @@ await t('GUARD no hint write-back after a SUCCESSFUL submit through a discovered
   const ad = new LinAdapter(cfg, { discover: { platform: 'darwin', env: {}, fs: vfs, home: '', uid: process.getuid() } });
   const r = await sub(ad, 1); assert.equal(r.accepted, true, JSON.stringify(r)); assert.equal(ad.cfg.codexBin, '/old/gone/codex'); assert.ok(readFileSync(wake).equals(before));
   assert.equal(ad.resolveCli().cause, CAUSE.HINT_STALE);
+});
+
+// ---- round 5 (Astra) ----
+await t('GUARD byte caps (stdout + stderr together): version stderr and multi-byte help are refused identically by the shared judge, the adapter and the doctor', async () => {
+  const cfg = mkCfg(join(TMP, 'x'), { cliMaxOutputBytes: 1024 }); const okHelp = '  --thread <T>\n  --message <M>';
+  assert.equal(judgeCli(cfg, { vcode: 0, vstdout: 'codex-cli 0.179.0\n', vstderr: 'x'.repeat(1500), hcode: 0, hstdout: okHelp }).ok, false, 'version stderr counts');
+  const wide = `${okHelp}\n${'€'.repeat(500)}`;   // 500 three-byte characters = 1500 bytes, 500 chars
+  assert.equal(judgeCli(cfg, { vcode: 0, vstdout: 'codex-cli 0.179.0\n', vstderr: '', hcode: 0, hstdout: wide }).ok, false, 'bytes, not characters');
+  const dir = join(TMP, 'bc-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex');
+  writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\nprintf '  --thread <T>\\n  --message <M>\\n'; i=0; while [ $i -lt 500 ]; do printf '\\342\\202\\254'; i=$((i+1)); done; echo\nexit 0\n`); chmodSync(f, 0o755);
+  const r = await sub(new LinAdapter(mkCfg(f, { cliMaxOutputBytes: 1024 }), {}), 1); assert.equal(r.accepted, false); assert.equal(r.cliCause, CAUSE.INCOMPATIBLE);
+  const d = desktopDoctor(mkCfg(f, { cliMaxOutputBytes: 1024 }), {}, 'linux', { discover: { platform: 'linux', env: {}, home: '' } }); assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.INCOMPATIBLE]);
+});
+await t('GUARD usable BY THIS USER: a root-owned 0744 hint (owner-execute only) falls through to the working bundle', () => {
+  const t2 = macTree({ '/opt': D(), '/opt/hint': F(0o744) }); const r = resolveDesktopCli('/opt/hint', MO(memFs('darwin', t2))); assert.equal(r.path, MAC); assert.equal(r.cause, CAUSE.HINT_STALE);
+  const own = macTree({ '/opt': D(), '/opt/hint': F(0o744, 501) }); assert.equal(resolveDesktopCli('/opt/hint', MO(memFs('darwin', own))).path, '/opt/hint', 'the owner may execute her own 0744 file');
+});
+await t('GUARD queue command usage: `Usage: codex send --thread <T> --message <M>` and separate usage alternatives do not satisfy the capability', () => {
+  assert.equal(queueHelpOk('Usage: codex send --thread <T> --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue --thread <T>\n       codex queue --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue [OPTIONS] --thread <THREAD> --message <MESSAGE>'), true);
+});
+await t('GUARD probe cooldown: a failing probe is not re-run for 30 s (three probes, one spawn)', async () => {
+  const bin = mkCli(join(TMP, 'cd-dir'), '0.179.0'); const seen = []; const ad = new LinAdapter(mkCfg(bin), { spawn: (cmd, args) => { seen.push(args[0]); throw Object.assign(new Error('x'), { code: 'EFAKE' }); } });
+  const cli = ad.verifiedCli(); for (let i = 0; i < 3; i++) assert.ok((await ad.cliProbe(cli)).transient); assert.equal(seen.length, 1);
+});
+await t('GUARD one probe per file identity: submit, ready and repeated probes spawn `--version` exactly once', async () => {
+  const bin = mkCli(join(TMP, 'op-dir'), '0.179.0'); const seen = []; const h = new LinHarness(mkCfg(bin), { project: TMP, selfHex: SELF, spawn: (cmd, args, o) => { seen.push(args[0]); return nodeSpawn(cmd, args, o); } });
+  await h.ready(); await h.ready(); await h.adapter.cliProbe(h.adapter.verifiedCli()); assert.equal(seen.filter((a) => a === '--version').length, 1);
+});
+await t('GUARD ready is not reported for a file replaced DURING the probe', async () => {
+  const bin = mkCli(join(TMP, 'rp-dir'), '0.179.0'); const h = new LinHarness(mkCfg(bin), { project: TMP, selfHex: SELF }); const real = h.adapter.cliProbe.bind(h.adapter);
+  h.adapter.cliProbe = async (cli) => { const r = await real(cli); await sleep(15); writeCli(bin, '0.179.0'); writeFileSync(bin, `${readFileSync(bin, 'utf-8')}# swapped\n`); chmodSync(bin, 0o755); return r; };
+  const r = await h.ready(); assert.equal(r.ok, false); assert.equal(r.cause, 'desktop_cli_changed');
+});
+await t('GUARD readiness is checked for a DISCOVERED CLI too: a stale hint falling back to an unlisted bundle is not ready', async () => {
+  const root = join(TMP, 'vroot2'); const res = join(root, 'Applications', 'Codex.app', 'Contents', 'Resources'); mkdirSync(res, { recursive: true });
+  for (const d of [root, join(root, 'Applications'), join(root, 'Applications', 'Codex.app'), join(root, 'Applications', 'Codex.app', 'Contents'), res]) chmodSync(d, 0o755);
+  writeCli(join(res, 'codex'), '0.180.0'); const mp = (q) => (typeof q === 'string' && q.startsWith('/Applications') ? root + q : q);
+  const vfs = { lstatSync: (q) => realFs.lstatSync(mp(q)), statSync: (q) => realFs.statSync(mp(q)), realpathSync: (q) => realFs.realpathSync(mp(q)), readdirSync: (q) => realFs.readdirSync(mp(q)) };
+  const h = new LinHarness(mkCfg('/old/gone/codex'), { project: TMP, selfHex: SELF }); h.adapter.discoverCtx = { platform: 'darwin', env: {}, fs: vfs, home: '', uid: process.getuid() };
+  const r = await h.ready(); assert.equal(r.ok, false); assert.equal(r.cause, CAUSE.VERSION_NOT_ACCEPTED);
+});
+await t('GUARD identity covers ctime, mode and owner: each alone makes the file a different file', async () => {
+  const dir = join(TMP, 'id-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755);
+  const r = resolveDesktopCli(f, { platform: 'linux', env: {} }); assert.equal(verifyIdentity(r, { platform: 'linux' }), true);
+  await sleep(20); chmodSync(f, 0o755); assert.equal(verifyIdentity(r, { platform: 'linux' }), false, 'ctime alone (same mode, size, mtime)');
+  const fs1 = memFs('darwin', macTree()); const r1 = resolveDesktopCli(MAC, MO(fs1)); assert.equal(verifyIdentity(r1, MO(fs1)), true);
+  fs1.set(MAC, F(0o700)); assert.equal(verifyIdentity(r1, MO(fs1)), false, 'mode alone');
+  const fs2 = memFs('darwin', macTree()); const r2 = resolveDesktopCli(MAC, MO(fs2)); fs2.set(MAC, F(0o755, 1234)); assert.equal(verifyIdentity(r2, MO(fs2)), false, 'owner alone');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
