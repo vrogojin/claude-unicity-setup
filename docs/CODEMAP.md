@@ -67,6 +67,14 @@ worker adapter for an INTERACTIVE Claude Code session reached through the per-ho
 * imported by: `a2a-adapters/codex-session.mjs`, `a2a-plugin-claude.mjs`, `a2a-session.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-adapter-contract.test.mjs`, `a2a-harnesses.test.mjs`, `a2a-round8.test.mjs`, `a2a-round9.test.mjs`
 
+### `lib/a2a-attention.mjs`
+
+the ONE parser of the attention threshold (visibility slice).
+
+* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionThresholdS`
+* imports: (none)
+* imported by: `a2a-doctor.mjs`, `a2a-session.mjs`
+
 ### `lib/a2a-binding.mjs`
 
 the ONE reader/validator of an identity profile's `binding.json` (design: docs/a2a-identity-model.md).
@@ -187,7 +195,7 @@ the durable files of the Codex Desktop claim-receipt backend (docs/codex-desktop
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-plugins.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-attention.mjs`, `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-plugins.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -437,7 +445,7 @@ send a correlated A2A message and track what actually happened to it.
 what a registered INTERACTIVE session runs when the bridge points it at a message.
 
 * exports: (none; script)
-* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/prompt.mjs`, `a2a-adapters/session.mjs`, `a2a-attention.mjs`, `a2a-bridge-lib.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-share-backends/gdrive.mjs`
