@@ -40,6 +40,10 @@ export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-regis
 mkdir -p "$TMP/fakebin"; REALJQ="$(command -v jq)"
 cat > "$TMP/fakebin/jq" <<SH
 #!/bin/bash
+if [ -n "\${JQCOUNT:-}" ]; then
+  n=\$(( \$(cat "\$JQCOUNT" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$JQCOUNT"
+  if [ -n "\${JQFAIL_AT:-}" ] && [ "\$n" = "\$JQFAIL_AT" ]; then echo "\$n \$*" | cut -c1-200 >> "\$JQCOUNT.log"; exit 5; fi
+fi
 if [ -n "\${JQFAIL_PAT:-}" ]; then case "\$*" in *"\$JQFAIL_PAT"*)
   case "\${JQFAIL_MODE:-fail}" in
     garbage) echo "garbage-not-a-verdict"; exit 0 ;;
@@ -92,7 +96,7 @@ echo; echo "── 1. authorized consult peer: wake queued ──"
 EV0="$(evn)"
 deliver 1 "$CONSULTER" "$(cenv consult.request)"
 chk "bare-DM consult.request -> ledger queued for the worker" '[ "$(state 1)" = queued ]'
-chk "  ... verdict wake:true, required skill = consult (the worker re-checks it)" '[ "$(verdict 1 .verdict.wake)" = true ] && [ "$(verdict 1 .verdict.skill)" = consult ] && [ "$(verdict 1 .verdict.peerVerb)" = consult.request ]'
+chk "  ... verdict wake:true, required skill = consult (the worker re-checks it)" '[ "$(verdict 1 .verdict.wake)" = true ] && [ "$(verdict 1 .verdict.skill)" = consult ] && [ "$(verdict 1 .verdict.peerVerb)" = consult.request ] && [ "$(verdict 1 .verdict.kind)" = a2a.message ] && [ "$(verdict 1 .verdict.noReply)" = false ]'
 chk "  ... the consult-event record for the coordinator path is still written (event queue grew by one)" '[ "$(evn)" = "$((EV0 + 1))" ]'
 
 echo; echo "── 2. authorization unchanged (default-deny) ──"
@@ -162,7 +166,7 @@ deliver 16 "$CONSULTER" "$(cenv consult.request)"
 chk "after the fault clears, a fresh consult.request is woken again" '[ "$(state 16)" = queued ]'
 
 echo; echo "── 2d. round-3 fail-closed cases ──"
-EV0="$(evn)"; export JQFAIL_PAT='// "pass"'
+EV0="$(evn)"; export JQFAIL_PAT='length == 1'
 EXPECT_HOOK_FAIL=1 deliver 27 "$CONSULTER" "$(cenv consult.request | jq -c '.text="EVIL"')"
 unset JQFAIL_PAT
 chk "second guard-decision read fails on a quarantine verdict -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 27)" != queued ] && [ "$(evn)" = "$EV0" ]'
@@ -170,7 +174,7 @@ EV0="$(evn)"; export JQFAIL_PAT='index("chat")'
 EXPECT_HOOK_FAIL=1 deliver 28 "$CONSULTER" "$(cenv consult.request)"
 unset JQFAIL_PAT
 chk "chat-capability lookup itself fails -> hook fails, NOT queued, NO event published" '[ "$HOOKRC" != 0 ] && [ "$(state 28)" != queued ] && [ "$(evn)" = "$EV0" ]'
-EV0="$(evn)"; export JQFAIL_PAT='(.peers|type)'
+EV0="$(evn)"; export JQFAIL_PAT='has("peers")'
 EXPECT_HOOK_FAIL=1 deliver 29 "$CONSULTER" "$(cenv consult.request)"
 unset JQFAIL_PAT
 chk "allowlist-mode read fails -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 29)" != queued ] && [ "$(evn)" = "$EV0" ]'
@@ -223,7 +227,11 @@ EV0="$(evn)"; export JQFAIL_PAT='peerVerb:$v' JQFAIL_MODE=after
 EXPECT_HOOK_FAIL=1 deliver 48 "$CONSULTER" "$(cenv consult.request)"
 unset JQFAIL_PAT JQFAIL_MODE
 chk "verdict builder prints a verdict then exits nonzero -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 48)" = received ] && [ "$(evn)" = "$EV0" ]'
-for bad in 'null' '["'"$CONSULTER"'",false]' '"not-a-list"'; do
+EV0="$(evn)"; export JQFAIL_PAT='peerVerb:$v' JQFAIL_MODE=garbage
+EXPECT_HOOK_FAIL=1 deliver 51 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT JQFAIL_MODE
+chk "verdict builder prints nonempty garbage with exit 0 -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 51)" != queued ] && [ "$(evn)" = "$EV0" ]'
+for bad in '["'"$CONSULTER"'","'"$CONSULTER"'\n"]' 'null' '["'"$CONSULTER"'",false]' '"not-a-list"'; do
   jq -nc --arg ws "$TMP/ws" --argjson p "$bad" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:$p}' > "$P/.claude/agent/a2a-wake.json"
   EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 49 "$CONSULTER" "$(cenv consult.request)"
   chk "malformed peers $bad -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 49)" != queued ] && [ "$(evn)" = "$EV0" ]'
@@ -233,6 +241,43 @@ jq -nc --arg ws "$TMP/ws" --arg c "$CONSULTER" '{version:1,enabled:true,harness:
 deliver 50 "$CONSULTER" "$(cenv consult.request)"
 chk "well-formed non-empty allowlist that LISTS the sender -> woken (positive control)" '[ "$(state 50)" = queued ]'
 wakecfg true
+
+echo; echo "── 2f. fault injected at EVERY jq call of one classification (loop over the call index) ──"
+# For each call index n, the n-th jq invocation of ONE hook run fails (exit 5, no output). Invariants, for a consult.request:
+#   * never queued as a plain DM (a queued record always carries wake:true + peerVerb:consult.request + skill:consult)
+#   * a chat-only sender is never queued, whatever fails
+#   * a consult+chat sender that gets exit 0 from the hook IS queued (a clean exit with the wake lost = a silent loss the daemon would never retry)
+export JQCOUNT="$TMP/jqcount"
+fault_run() { # <idnum> <from> <fail-at|"">
+  rm -f "$SD/agent-messages.json" "$JQCOUNT" "$JQCOUNT.log"
+  local m; m="$(jq -nc --arg id "$(hex "$1")" --arg from "$2" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
+  echo "$m" | inbox put >/dev/null
+  FRC=0; echo "$m" | JQFAIL_AT="$3" bash "$HK/on-dm.sh" >/dev/null 2>&1 || FRC=$?
+  FCALLS="$(cat "$JQCOUNT" 2>/dev/null || echo 0)"
+}
+fault_run 100 "$CONSULTER" ""
+K="$FCALLS"
+chk "fault loop baseline: the unfaulted run queues the wake and makes a plausible number of jq calls ($K)" '[ "$FRC" = 0 ] && [ "$(state 100)" = queued ] && [ "$K" -gt 10 ] && [ "$K" -lt 150 ]'
+BAD=""; n=1
+while [ "$n" -le "$K" ]; do
+  fault_run $((100 + n)) "$CONSULTER" "$n"
+  S="$(state $((100 + n)))"
+  if [ "$S" = queued ]; then
+    [ "$(verdict $((100 + n)) '[.verdict.wake,.verdict.peerVerb,.verdict.skill]|join(",")')" = "true,consult.request,consult" ] || BAD="$BAD plain-queue@$n"
+  elif [ "$FRC" = 0 ]; then BAD="$BAD lost-wake@$n($(head -1 "$JQCOUNT.log" 2>/dev/null))"; fi
+  n=$((n + 1))
+done
+chk "chat+consult sender, fault at each of $K jq calls: never queued wrongly, never a clean exit without the wake" '[ -z "$BAD" ]'
+[ -z "$BAD" ] || echo "     violations:$BAD" >&2
+BAD=""; n=1
+while [ "$n" -le "$K" ]; do
+  fault_run $((170 + n)) "$NOCONSULT" "$n"
+  [ "$(state $((170 + n)))" = queued ] && BAD="$BAD queued@$n"
+  n=$((n + 1))
+done
+chk "chat-only sender (no consult), fault at each of $K jq calls: NEVER queued" '[ -z "$BAD" ]'
+unset JQCOUNT
+rm -f "$SD/agent-messages.json"
 
 echo; echo "── 3. doctor: stuck classified message ──"
 # a plain DM from a chat peer that arrived while wake was off, and record-only verbs from a consult+chat peer, all end up classified
@@ -245,7 +290,7 @@ for(const b of bytes){acc=(acc<<8)|b;bits+=8;while(bits>=5){bits-=5;d.push((acc>
 const ex=[...hrp].map(c=>c.charCodeAt(0)>>5).concat([0],[...hrp].map(c=>c.charCodeAt(0)&31));
 const m=pm([...ex,...d,0,0,0,0,0,0])^1;const cs=[0,1,2,3,4,5].map(i=>(m>>>(5*(5-i)))&31);
 console.log(hrp+"1"+[...d,...cs].map(x=>CH[x]).join(""));' "$OWNERHEX")"
-authorize "$OWNERHEX" "chat"; authorize "$DESTR" "chat,review-merge-pr"
+authorize "$SELF" "chat"; authorize "$OWNERHEX" "chat"; authorize "$DESTR" "chat,review-merge-pr"
 printf '{"agent_nametag":"me","owner_npub":"%s","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' "$ONPUB" > "$P/.claude/agent/config.json"
 wakecfg false
 deliver 24 "$OWNERHEX" "hello from the owner"
@@ -253,6 +298,7 @@ deliver 25 "$DESTR" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"d1",skill:"review-m
 deliver 26 "$CONSULTER" "$(cenv consult.request | jq -c '.skill="dev-advice"')"
 DELIVER_PRIORITY=1 deliver 32 "$CHATPEER" "urgent from a priority-flagged DM"
 deliver 33 "$SELF" "self probe"
+deliver 35 "$CHATPEER" "$(jq -nc '{a2a:1,kind:42,id:"k42",text:"numeric kind"}')"
 deliver 34 "$CHATPEER" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"n42",skill:42,text:"numeric skill"}')"
 deliver 20 "$CHATPEER" "hello there"
 deliver 21 "$CONSULTER" "$(cenv consult.advise)"
@@ -265,6 +311,7 @@ chk "classified plain DM that SHOULD have woken (chat peer, wake now enabled) is
 chk "  ... consult.advise / peer.announce (record-only verbs) are NOT counted" '! grep -qx "$(hex 21 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 22 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner whose owner_npub is bech32 (sender is hex) is NOT counted" '[ -n "$ONPUB" ] && ! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI"'
 chk "  ... a self-probe and a numeric skill:42 ask (classifier routes it manually) are NOT counted" '! grep -qx "$(hex 33 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 34 | cut -c1-10)" <<<"$SI"'
+chk "  ... a numeric kind:42 message (classifier routes it manually) is NOT counted" '! grep -qx "$(hex 35 | cut -c1-10)" <<<"$SI"'
 chk "  ... a priority-flagged DM is NOT counted" '! grep -qx "$(hex 32 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner DM and a destructive-skill ask (manual approval) are NOT counted" '! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 25 | cut -c1-10)" <<<"$SI"'
 chk "  ... a consult.request carrying an extra ungranted skill IS counted (the classifier ignores that skill)" 'grep -qx "$(hex 26 | cut -c1-10)" <<<"$SI"'
@@ -283,6 +330,17 @@ mv "$AGENT_REGISTRY_FILE" "$TMP/default-registry.moved"
 SI3="$(AGENT_REGISTRY_FILE="$TMP/upper-registry.json" stuck_ids)"
 mv "$TMP/default-registry.moved" "$AGENT_REGISTRY_FILE"
 chk "registry keys are matched case-insensitively (upper-case key still authorizes)" 'grep -qx "$P20" <<<"$SI3"'
+jq --arg k "$CHATPEER" '.agents[($k | ascii_upcase)] = (.agents[$k] | .status = "denied")' "$TMP/alt-registry.json" > "$TMP/conflict-registry.json"
+mv "$AGENT_REGISTRY_FILE" "$TMP/default-registry.moved"
+SI4="$(AGENT_REGISTRY_FILE="$TMP/conflict-registry.json" stuck_ids)"
+mv "$TMP/default-registry.moved" "$AGENT_REGISTRY_FILE"
+chk "conflicting upper/lower-case registry entries (authorized vs denied) -> ambiguous, NOT reported" '! grep -qx "$P20" <<<"$SI4"'
+for badp in 'null' '["'"$CONSULTER"'",false]'; do
+  jq -nc --arg ws "$TMP/ws" --argjson p "$badp" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:$p}' > "$P/.claude/agent/a2a-wake.json"
+  SIP="$(stuck_ids)"
+  chk "malformed peers $badp: a consult.request the worker would reject is NOT reported" '! grep -qx "$(hex 26 | cut -c1-10)" <<<"$SIP"'
+done
+wakecfg true
 chk "AGENT_REGISTRY_FILE override is honoured (peer authorized only in the override registry is still reported)" 'grep -qx "$P20" <<<"$SI2"'
 wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'

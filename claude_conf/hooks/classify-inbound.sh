@@ -76,8 +76,8 @@ A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json
 A2A_WAKE_ON=0; A2A_WAKE_ERR=0
 if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ]; then
   # a failed read is NOT "disabled": the consult wake aborts (CLS_FAIL, retry) instead of silently recording only
-  A2A_WAKE_EN="$(jq -r '.enabled // false' "$A2A_WAKE_CFG" 2>/dev/null)" || A2A_WAKE_ERR=1
-  [ "$A2A_WAKE_ERR" = "0" ] && [ "$A2A_WAKE_EN" = "true" ] && A2A_WAKE_ON=1
+  jq -e '.enabled == true' "$A2A_WAKE_CFG" >/dev/null 2>&1; A2A_WAKE_RC=$?   # 0 enabled (boolean true, like the worker), 1 definitely not, else (empty/garbage file, jq failure) indeterminate
+  case "$A2A_WAKE_RC" in 0) A2A_WAKE_ON=1 ;; 1) ;; *) A2A_WAKE_ERR=1 ;; esac
 fi
 
 # ledger_stage <msgid> <stage> [verdict-json]
@@ -348,7 +348,8 @@ if [ ! -f "$STATE_FILE" ]; then
   exit 0
 fi
 
-UNCLASSIFIED="$(jq '[.messages[]? | select(.authz == null)] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
+# a failed read of the state file is a FAILURE (exit 1: the daemon retries), never "nothing to classify" (exit 0 would let the daemon stamp the message classified)
+UNCLASSIFIED="$(jq '[.messages[]? | select(.authz == null)] | length' "$STATE_FILE" 2>/dev/null)" || { echo "classify-inbound: cannot read $STATE_FILE" >&2; exit 1; }
 if ! [ "$UNCLASSIFIED" -gt 0 ] 2>/dev/null; then
   rebuild_pending_surface || exit 74
   exit 0
@@ -378,23 +379,26 @@ CLS_BUDGET_S="${CLASSIFY_BUDGET_S:-25}"; CLS_START="$(date +%s)"; CLS_LEFT=0; PE
 # on the small single-message JSON, so the authorization logic below is byte-for-byte unchanged.
 # The message stream is fed on fd 3 (not the loop's stdin) so body commands that read stdin
 # (sif-guard, ticket.sh, …) keep the caller's stdin, exactly as under the old C-style loop.
-REEVAL_IDS="$(jq -r '.messages[]? | select(.authz == null and .reeval == true) | (.id // "")' "$STATE_FILE" 2>/dev/null | tr '\n' ' ')"
-UNCLASSIFIED_MSGS="$(jq -c '[.messages[]? | select(.authz == null)] | reverse | .[]' "$STATE_FILE" 2>/dev/null)"   # newest first
+REEVAL_IDS="$(jq -r '.messages[]? | select(.authz == null and .reeval == true) | (.id // "")' "$STATE_FILE" 2>/dev/null)" || { echo "classify-inbound: cannot read $STATE_FILE" >&2; exit 1; }
+REEVAL_IDS="$(printf '%s' "$REEVAL_IDS" | tr '\n' ' ')"
+UNCLASSIFIED_MSGS="$(jq -c '[.messages[]? | select(.authz == null)] | reverse | .[]' "$STATE_FILE" 2>/dev/null)" || { echo "classify-inbound: cannot read $STATE_FILE" >&2; exit 1; }   # newest first
 
 while IFS= read -r MSG <&3; do
   [ -n "$MSG" ] || continue
   # time budget: stop taking new messages once it is spent; the rest stays unclassified for the next run (NOT a failure)
   if [ $(( $(date +%s) - CLS_START )) -ge "$CLS_BUDGET_S" ]; then CLS_LEFT=$((CLS_LEFT + 1)); continue; fi
 
-  FROM="$(echo "$MSG" | jq -r '.from // ""')"
-  FROMNAME="$(echo "$MSG" | jq -r '.from_name // ""')"
-  BODY="$(echo "$MSG" | jq -r '.body // ""')"
-  MSGID="$(echo "$MSG" | jq -r '.id // ""')"
-  TS="$(echo "$MSG" | jq -r '.timestamp // ""')"
-  TYPE="$(echo "$MSG" | jq -r '.type // ""')"
-  GROUP="$(echo "$MSG" | jq -r '.group.name // ""')"
+  # EVERY read that feeds a routing decision is tri-state: a failed read (KIND_FAIL) aborts the classification (CLS_FAIL, nothing routed, the daemon retries)
+  KIND_FAIL=0
+  FROM="$(echo "$MSG" | jq -r '.from // ""')" || KIND_FAIL=1
+  FROMNAME="$(echo "$MSG" | jq -r '.from_name // ""')" || KIND_FAIL=1
+  BODY="$(echo "$MSG" | jq -r '.body // ""')" || KIND_FAIL=1
+  MSGID="$(echo "$MSG" | jq -r '.id // ""')" || KIND_FAIL=1
+  TS="$(echo "$MSG" | jq -r '.timestamp // ""')" || KIND_FAIL=1
+  TYPE="$(echo "$MSG" | jq -r '.type // ""')" || KIND_FAIL=1
+  GROUP="$(echo "$MSG" | jq -r '.group.name // ""')" || KIND_FAIL=1
   GROUP="${GROUP:0:256}"; FROMNAME="${FROMNAME:0:200}"; FROM="${FROM:0:256}"
-  PRI="$(echo "$MSG" | jq -r '.priority // false')"
+  PRI="$(echo "$MSG" | jq -r '.priority // false')" || KIND_FAIL=1
   CLS_FAIL_T=0   # a TRANSIENT failure (registry lock timeout, rc 75): retried like CLS_FAIL but never counted against CLASSIFY_MAX_FAILS
   CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
 
@@ -415,31 +419,35 @@ while IFS= read -r MSG <&3; do
       else CLS_FAIL_T=1; fi
     fi; } ;; esac
   REQ_SKILL=""
-  KIND_FAIL=0
   ENV_KIND=""
   ENV_TEAM=""
   ENV_NPUB=""
   ENV_REPLYTO=""
   ENV_TOPIC=""
   DISPLAY_BODY="$BODY"
-  if echo "$BODY" | jq -e 'type=="object"' >/dev/null 2>&1; then
+  # jq exits 5 for BOTH a parse error (plain-text body) and an internal failure, so the exit code cannot tell them apart: ask for the JSON type
+  # as DATA (`try fromjson catch "text"`); only a jq failure is a failure here.
+  BODYTYPE="$(printf '%s' "$BODY" | jq -Rsr 'try (fromjson | type) catch "text"' 2>/dev/null)" || KIND_FAIL=1
+  if [ "$BODYTYPE" = "object" ]; then
     ENV_NAME="$(echo "$BODY" | jq -r '(.from // .agentCard.name // .agent.name // .name // "") | tostring' 2>/dev/null)"
     # A thread envelope (has a `thread` object) carries its SIGNED skill in thread.skill; a top-level `skill` is rejected by the strict
     # thread schema, so for those envelopes ONLY thread.skill counts (never a top-level alias, never the empty top-level).
-    if echo "$BODY" | jq -e '(.thread | type) == "object"' >/dev/null 2>&1; then
-      REQ_SKILL="$(echo "$BODY" | jq -r '(.thread.skill // "") | if type=="string" then . else "" end' 2>/dev/null)"
+    echo "$BODY" | jq -e '(.thread | type) == "object"' >/dev/null 2>&1; THRC=$?
+    case "$THRC" in 0|1) ;; *) KIND_FAIL=1 ;; esac
+    if [ "$THRC" = "0" ]; then
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.thread.skill // "") | if type=="string" then . else "" end' 2>/dev/null)" || KIND_FAIL=1
       # the genesis topic enters every later prompt: it must pass the same content guard as the text
-      ENV_TOPIC="$(echo "$BODY" | jq -r '(.thread.topic // "") | if type=="string" then . else "" end' 2>/dev/null)"
+      ENV_TOPIC="$(echo "$BODY" | jq -r '(.thread.topic // "") | if type=="string" then . else "" end' 2>/dev/null)" || KIND_FAIL=1
     else
-      REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
+      REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)" || KIND_FAIL=1
     fi
     # Team-coordination envelope verb (kind) — routed capability-gated to the team queue.
     ENV_KIND="$(echo "$BODY" | jq -r '(.kind // "") | tostring' 2>/dev/null)" || KIND_FAIL=1   # a failed read must not turn a consult.request into a plain DM
-    ENV_TEAM="$(echo "$BODY" | jq -r '(.team // "") | tostring' 2>/dev/null)"
+    ENV_TEAM="$(echo "$BODY" | jq -r '(.team // "") | tostring' 2>/dev/null)" || KIND_FAIL=1
     # A self-declared npub in the envelope — display/hint only (identity is the pubkey);
     # used to seed a pending/deferred entry so a later authorize can key it correctly.
-    ENV_NPUB="$(echo "$BODY" | jq -r '(.fromNpub // "") | tostring' 2>/dev/null)"
-    ENV_REPLYTO="$(echo "$BODY" | jq -r '(.inReplyTo // "") | tostring' 2>/dev/null)"
+    ENV_NPUB="$(echo "$BODY" | jq -r '(.fromNpub // "") | tostring' 2>/dev/null)" || KIND_FAIL=1
+    ENV_REPLYTO="$(echo "$BODY" | jq -r '(.inReplyTo // "") | tostring' 2>/dev/null)" || KIND_FAIL=1
     [ "$ENV_REPLYTO" = "null" ] && ENV_REPLYTO=""
     # inReplyTo is a peer-controlled correlation label: it later becomes a ledger key and appears in a prompt
     # header, so only a safe token alphabet is accepted (a crafted "../x" or multi-line value is dropped).
@@ -502,8 +510,10 @@ while IFS= read -r MSG <&3; do
     AUTHZJSON="$(jq -nc --arg kind "$ENV_KIND" --argjson q "$SIF_Q" '{role:"agent", ticketVerb:$kind, sifQuarantined:($q==1), classified:true}')"
   else
     # $FROM is non-empty here: the unattributable branch above claims that case.
-    ST="$(bash "$REGISTRY" status "$FROM" 2>/dev/null || echo unknown)"
+    ST="$(bash "$REGISTRY" status --strict "$FROM" 2>/dev/null)" || ST="__failed__"   # --strict: an unreadable registry is exit 5, never "unknown"
     case "$ST" in
+      __failed__|registry-unavailable)
+        CLS_FAIL=1; AUTHZJSON='{"role":"agent","status":"indeterminate","classified":false}' ;;
       authorized)
         REG_FAIL=0
         ENTRY="$(bash "$REGISTRY" get "$FROM" 2>/dev/null)" || REG_FAIL=1
@@ -562,16 +572,23 @@ while IFS= read -r MSG <&3; do
           if [ "$REQCAP_RC" -gt 1 ]; then
             CLS_FAIL=1; AUTHZJSON='{"role":"agent","status":"indeterminate","classified":false}'
           elif [ "$REQCAP_RC" = "0" ]; then
-            SIF_Q=0; SIF_VOK=0
+            SIF_Q=0; SIF_VOK=0; SIF_BAD=0
             if [ -f "$SIF_GUARD" ]; then
               SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"; SIF_RC=$?
-              # the NEW wake below needs exactly one valid PASS verdict from a guard that exited 0 (a crash, timeout, error decision or garbage never authorizes a model turn)
-              [ "$SIF_RC" = "0" ] && printf '%s' "$SIF_OUT" | jq -e '.decision == "pass"' >/dev/null 2>&1 && SIF_VOK=1
-              [ -n "$SIF_OUT" ] || SIF_OUT='{}'
-              SIF_DEC="$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" || SIF_VOK=0   # a failed second read is never a "pass"
-              [ "$SIF_DEC" = "quarantine" ] && SIF_Q=1
+              # ONE unambiguous verdict: a single JSON object (no second document), exactly one "decision" key, whose value is exactly
+              # "pass" (guard exit 0) or "quarantine". Anything else (error, garbage, duplicates, a crash) aborts the classification.
+              SIF_DEC="$(printf '%s' "$SIF_OUT" | jq -s -r 'if length == 1 and (.[0] | type) == "object" then (.[0].decision // "") else "" end' 2>/dev/null)" || SIF_BAD=1
+              SIF_KEYS="$(printf '%s' "$SIF_OUT" | grep -o '"decision"' | wc -l | tr -d ' ')"; [ "$SIF_KEYS" = "1" ] || SIF_BAD=1
+              case "$SIF_DEC" in
+                pass) if [ "$SIF_RC" = "0" ]; then SIF_VOK=1; else SIF_BAD=1; fi ;;
+                quarantine) SIF_Q=1 ;;
+                *) SIF_BAD=1 ;;
+              esac
+              [ "$SIF_BAD" = "1" ] && { SIF_Q=0; SIF_VOK=0; }
             fi
-            if [ "$SIF_Q" = "1" ]; then
+            if [ "$SIF_BAD" = "1" ]; then
+              CLS_FAIL=1
+            elif [ "$SIF_Q" = "1" ]; then
               # a failed quarantine write must not be stamped `quarantined` (the daemon could then no longer retry it from `received`)
               SIF_META="${SIF_OUT:-}"; [ -n "$SIF_META" ] || SIF_META='{}'
               if quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_META" "$MSGID"; then ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1; else CLS_FAIL=1; fi
@@ -588,13 +605,15 @@ while IFS= read -r MSG <&3; do
                 echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; CHATRC=$?
                 case "$CHATRC" in
                   0)
-                    PMODE="$(jq -r 'if has("peers") | not then "none" elif (.peers|type)=="array" and (.peers | all(type=="string" and test("^[0-9a-f]{64}$"))) then (if (.peers|length)==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
+                    # ONE read decides the allowlist: "none" (absent/empty) | "member" | "nonmember" | "bad" (not a list of exactly-64-lowercase-hex strings)
+                    PMODE="$(jq -r --arg f "$FROM" 'def hex64: type == "string" and length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))); if has("peers") | not then "none" elif (.peers | type) == "array" and (.peers | all(.[]; hex64)) then (if (.peers | length) == 0 then "none" elif (.peers | index($f)) != null then "member" else "nonmember" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
                     WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
-                    if [ "$SIF_VOK" != "1" ] || [ -z "$WVERDICT" ]; then WAKE_ABORT=1; fi
+                    printf '%s' "$WVERDICT" | jq -e --arg skill "$REQ_CAP" '.wake == true and .kind == "a2a.message" and .skill == $skill and .peerVerb == "consult.request" and .noReply == false' >/dev/null 2>&1 || WAKE_ABORT=1
+                    if [ "$SIF_VOK" != "1" ]; then WAKE_ABORT=1; fi
                     if [ "$WAKE_ABORT" != "1" ]; then
                       case "$PMODE" in
-                        none) WAKE_NEW=1 ;;
-                        list) jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1; case $? in 0) WAKE_NEW=1 ;; 1) ;; *) WAKE_ABORT=1 ;; esac ;;
+                        none|member) WAKE_NEW=1 ;;
+                        nonmember) ;;
                         *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
                       esac
                     fi ;;

@@ -357,6 +357,15 @@ registry_status() {
   _ar_read -r --arg k "$key" '.agents[$k].status // "unknown"'
 }
 
+# Same answer, but a FAILED jq read (key resolution or status lookup) is exit 5 + "registry-unavailable", never "unknown" (`status --strict`).
+registry_status_strict() {
+  local key krc st; key="$(_ar_resolve_key "$1")"; krc=$?
+  if [ "$krc" = 5 ]; then echo "registry-unavailable"; return 5; fi
+  if [ -z "$key" ] || [ "$key" = "__AMBIGUOUS__" ]; then echo "unknown"; return 0; fi
+  st="$(_ar_read -r --arg k "$key" '.agents[$k].status // "unknown"')" || { echo "registry-unavailable"; return 5; }
+  printf '%s\n' "$st"
+}
+
 # 0 iff the registry file exists but cannot be read / parsed as the expected shape (an absent file is an empty registry, not an error).
 _ar_file_unreadable() {
   [ -e "$AGENT_REGISTRY_FILE" ] || [ -L "$AGENT_REGISTRY_FILE" ] || return 1
@@ -634,7 +643,7 @@ _ar_cli() {
     status)  # status [--strict] <query>: --strict exits 5 (no answer printed) when the registry cannot be read, instead of "unknown"
       if [ "${1:-}" = "--strict" ]; then
         shift
-        local sst; sst="$(registry_status "${1:-}")"
+        local sst; sst="$(registry_status_strict "${1:-}")" || { echo "registry-unavailable"; return 5; }
         if [ "$sst" != authorized ] && _ar_file_unreadable; then echo "registry-unavailable"; return 5; fi
         printf '%s\n' "$sst"
       else registry_status "${1:-}"; fi
