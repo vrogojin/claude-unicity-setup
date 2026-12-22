@@ -122,6 +122,8 @@ const settleAll = async (w, P, ms = 20000) => { const t0 = Date.now(); for (;;) 
 import { readdirSync } from 'node:fs';
 
 const deliverTo = (P, id, sessionId = `sid-${ME}`) => { const st = new BridgeStore(); const put = st.putDelivery({ msgId: id, pubkey: P.selfHex, project: P.project, peer: 'aaaaaaaa', kind: 'a2a.message' }); st.updateDelivery(put.rec.key, (d) => { d.state = 'delivered'; d.sessionId = sessionId; d.attempts = 1; return d; }); return put.rec.key; };
+import { mkPeer } from './lib/thread-fixture.mjs';
+import { buildMessage } from '../lib/a2a-thread.mjs';
 const fileHash = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
 const spoolHash = (P) => { const d = join(inboxRootFor(P.project), 'inbox'); return readdirSync(d).sort().map((f) => `${f}:${fileHash(join(d, f))}`).join('|'); };
 const doctor = (project, env = {}) => { const r = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', project, '--json'], { encoding: 'utf-8', env: { ...process.env, ...env }, timeout: 60000 }); return { code: r.status, rep: JSON.parse(r.stdout) }; };
@@ -291,6 +293,48 @@ await t('L nits: oldest-first ORDER, the offset-past-the-end footer, the rounded
   const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /Math\.round\(\(Date\.now\(\) - Date\.parse\(since\)\) \/ 1000\) > OVERDUE_S/);
   for (const [extra, label] of [[{ kind: 'a2a.reply' }, 'kind only'], [{ noReply: true }, 'noReply only']]) { for (const f of readdirSync(join(inboxRootFor(DP), 'inbox'))) rmSync(join(inboxRootFor(DP), 'inbox', f), { force: true }); amb(40 + (label === 'kind only' ? 0 : 1), 5 * 3600 * 1000, extra); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); assert.equal(doctor(DP).rep.errors.length, 0, label); }
   for (const f of readdirSync(join(inboxRootFor(DP), 'inbox'))) rmSync(join(inboxRootFor(DP), 'inbox', f), { force: true }); amb(50, 5 * 3600 * 1000); const inf = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: 'Infinity' }); assert.ok(inf.rep.errors.some((x) => x.code === 'unattended_aged'), 'Infinity = default 3600: an aged record still alerts');
+});
+
+
+// ---- review m ----
+await t('M P1: a MISSING / empty session identity never proves ownership: neither `--force-closed` nor the `pending` topic is disclosed (legacy projects with no sessionId on either side)', () => {
+  const X = mkPeer('XM'); const g = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 'VALID-SIGNED-TOPIC', participants: [P.selfHex, X.hex], to: [P.selfHex], text: 'q', ts: Date.now() });
+  const id = hex(9800); P.ib.put({ id, type: 'dm', from: X.hex, to: P.selfHex, content: g.json, wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'ambiguous', { reason: 'timeout:an excerpt of the message text' });
+  const key = deliverTo(P, id);   // 1. matching ownership: the topic IS shown (mutation sensitivity: the valid envelope + matching delivery shows it)
+  assert.ok(cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC'), 'owner sees the valid signed topic');
+  const st = new BridgeStore(); const setSid = (v) => st.updateDelivery(key, (d) => { if (v === undefined) delete d.sessionId; else d.sessionId = v; return d; });
+  setSid('sid-someone-else'); assert.ok(!cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC'), 'a DIFFERENT delivery session: no topic');
+  setSid(undefined); assert.ok(!cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC'), 'a MISSING delivery session id: no topic'); assert.notEqual(cli(['read', id.slice(0, 20), '--force-closed']).status, 0, 'forced read refuses without an affirmative id');
+  setSid(`sid-${ME}`); assert.ok(cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC')); assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0);
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /const sidOk = \(x\) => typeof x === 'string' && x\.length > 0;/); assert.ok((src.match(/sidOk\(/g) || []).length >= 4);
+  // the listing carries only the diagnostic CODE, never the free text after it
+  const out = cli(['pending']).stdout; assert.ok(!out.includes('an excerpt of the message text')); assert.match(out, /\[timeout\]/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('M P2: unsupported options are refused (exit 2) so `--x=y` cannot swallow `--force-closed`; a forced read never enters the stamping path', () => {
+  const id = hex(9801); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: '{"a2a":1,"text":"t"}', wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'classified'); P.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); P.ib.stage(id, 'leased'); P.ib.stage(id, 'dispatched'); P.ib.stage(id, 'started'); deliverTo(P, id);
+  mkdirSync(join(inboxRootFor(P.project), 'session-prompts'), { recursive: true }); writeFileSync(join(inboxRootFor(P.project), 'session-prompts', `${id}.txt`), 'PROMPT');
+  const before = spoolHash(P); const r = cli(['read', id.slice(0, 20), '--project=/p', '--force-closed']); assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /unsupported option/); assert.equal(spoolHash(P), before, 'nothing stamped'); assert.equal(P.ib.get(id).sessionReadAt, undefined);
+  assert.equal(cli(['pending', '--bogus', '1']).status, 2); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('M P2: a malformed spool record cannot suppress the listing (one {"state":"ambiguous"} without an id), and a record whose own id differs from its file name is ignored everywhere', () => {
+  const dir = join(inboxRootFor(P.project), 'inbox'); const other = hex(9803); const named = hex(9802);
+  writeFileSync(join(dir, `${hex(9804)}.json`), JSON.stringify({ state: 'ambiguous' }));   // no id
+  writeFileSync(join(dir, `${named}.json`), JSON.stringify({ id: other, state: 'ambiguous', from: PEER, receivedAt: new Date().toISOString(), body: '{"text":"WRONG-RECORD"}', stages: { ambiguous: new Date(Date.now() - 9e6).toISOString() } }));
+  const j = cli(['pending', '--json']); assert.equal(j.status, 0, j.stderr); assert.ok(JSON.parse(j.stdout).count >= 4, 'valid entries still listed'); assert.ok(!j.stdout.includes(named.slice(0, 20)) && !j.stdout.includes(other.slice(0, 20)));
+  deliverTo(P, named); assert.notEqual(cli(['read', named.slice(0, 20), '--force-closed']).status, 0, 'mismatched record: not displayed under the file name\'s authorization');
+  rmSync(join(dir, `${hex(9804)}.json`), { force: true }); rmSync(join(dir, `${named}.json`), { force: true });
+});
+await t('M P2: the hook is SILENT on an UNPARSEABLE timestamp (never a silently discarded record = partial count); the doctor survives a huge backlog (no spread overflow)', () => {
+  const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0);
+  if (haveTimeout) {
+    const proj = mkdtempSync(join(TMP, 'hook3-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
+    cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`);
+    const ib2 = new Inbox(inboxRootFor(proj)); const old = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); const ids2 = [1, 2, 3].map((n) => { const id = hex(9820 + n); ib2.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); ib2.stage(id, 'ambiguous', { reason: 'x' }); ib2.update(id, (x) => { x.stages.ambiguous = old; return x; }); return id; });
+    ib2.update(ids2.sort()[1], (x) => { x.stages.ambiguous = 'not-a-timestamp'; return x; });
+    const r = spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: 'k1', cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0' } }); assert.equal(r.stdout.trim(), '', 'an unparseable timestamp = uncertain = silent');
+  }
+  const src = readFileSync(join(REPO, 'lib/a2a-doctor.mjs'), 'utf-8'); const blk = src.slice(src.indexOf('// Unresolved recorded messages:'), src.indexOf('// Contacts the pending cap held out')); assert.ok(blk.length > 200 && !/Math\.max\(\.\.\./.test(blk), 'no argument-spread over the backlog in the attention block'); assert.match(src, /for \(const m of aged\) oldestAgeS = Math\.max\(oldestAgeS, age\(m\)\)/);
+  const big = Array.from({ length: 150000 }, (_, i) => i); assert.doesNotThrow(() => { let o = 0; for (const x of big) o = Math.max(o, x); });
 });
 
 w.stop(); bridge.stop(); await sleep(200);
