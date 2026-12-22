@@ -73,9 +73,12 @@ if type _tc_sphere_helper >/dev/null 2>&1; then
   [ -n "$_h" ] && [ -f "$(dirname "$_h")/a2a-inbox.mjs" ] && A2A_INBOX_CLI="$(dirname "$_h")/a2a-inbox.mjs"
 fi
 A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json"
-A2A_WAKE_ON=0
-if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ] \
-   && [ "$(jq -r '.enabled // false' "$A2A_WAKE_CFG" 2>/dev/null)" = "true" ]; then A2A_WAKE_ON=1; fi
+A2A_WAKE_ON=0; A2A_WAKE_ERR=0
+if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ]; then
+  # a failed read is NOT "disabled": the consult wake aborts (CLS_FAIL, retry) instead of silently recording only
+  A2A_WAKE_EN="$(jq -r '.enabled // false' "$A2A_WAKE_CFG" 2>/dev/null)" || A2A_WAKE_ERR=1
+  [ "$A2A_WAKE_ERR" = "0" ] && [ "$A2A_WAKE_EN" = "true" ] && A2A_WAKE_ON=1
+fi
 
 # ledger_stage <msgid> <stage> [verdict-json]
 #   rc 0  = stamped, OR nothing to stamp (no id / no ledger / no spool record for this id — then
@@ -412,6 +415,7 @@ while IFS= read -r MSG <&3; do
       else CLS_FAIL_T=1; fi
     fi; } ;; esac
   REQ_SKILL=""
+  KIND_FAIL=0
   ENV_KIND=""
   ENV_TEAM=""
   ENV_NPUB=""
@@ -430,7 +434,7 @@ while IFS= read -r MSG <&3; do
       REQ_SKILL="$(echo "$BODY" | jq -r '(.skill // .capability // .skillId // .method // "") | tostring' 2>/dev/null)"
     fi
     # Team-coordination envelope verb (kind) — routed capability-gated to the team queue.
-    ENV_KIND="$(echo "$BODY" | jq -r '(.kind // "") | tostring' 2>/dev/null)"
+    ENV_KIND="$(echo "$BODY" | jq -r '(.kind // "") | tostring' 2>/dev/null)" || KIND_FAIL=1   # a failed read must not turn a consult.request into a plain DM
     ENV_TEAM="$(echo "$BODY" | jq -r '(.team // "") | tostring' 2>/dev/null)"
     # A self-declared npub in the envelope — display/hint only (identity is the pubkey);
     # used to seed a pending/deferred entry so a later authorize can key it correctly.
@@ -462,7 +466,9 @@ while IFS= read -r MSG <&3; do
   # claim, so such a message has no identity and cannot be authorized. It used to be filed as
   # FROM="unknown" and queued as a pending peer that could never be resolved (rebuilt every
   # poll). Stamp it classified+denied: it stays readable in the inbox, nothing is acted upon. ---
-  if [ -z "$FROM" ]; then
+  if [ "$KIND_FAIL" = "1" ]; then
+    CLS_FAIL=1; AUTHZJSON='{"role":"agent","status":"indeterminate","classified":false}'   # envelope kind unreadable: nothing is routed, the daemon retries
+  elif [ -z "$FROM" ]; then
     AUTHZJSON='{"role":"unattributable","status":"denied","classified":true,"note":"no transport pubkey; identity is the signing key, so this cannot be authorized"}'
   elif [ -n "$SELF_HEX" ] && [ "$FROM" = "$SELF_HEX" ]; then
     AUTHZJSON='{"role":"self","status":"self","classified":true}'
@@ -499,17 +505,22 @@ while IFS= read -r MSG <&3; do
     ST="$(bash "$REGISTRY" status "$FROM" 2>/dev/null || echo unknown)"
     case "$ST" in
       authorized)
-        ENTRY="$(bash "$REGISTRY" get "$FROM" 2>/dev/null || echo '{}')"
-        NAME="$(echo "$ENTRY" | jq -r '.unicityName // ""')"
-        NPUB="$(echo "$ENTRY" | jq -r '.npub // ""')"
-        CAPS="$(echo "$ENTRY" | jq -c '.capabilities // []')"
+        REG_FAIL=0
+        ENTRY="$(bash "$REGISTRY" get "$FROM" 2>/dev/null)" || REG_FAIL=1
+        NAME="$(echo "$ENTRY" | jq -r '.unicityName // ""')" || REG_FAIL=1
+        NPUB="$(echo "$ENTRY" | jq -r '.npub // ""')" || REG_FAIL=1
+        CAPS="$(echo "$ENTRY" | jq -c '.capabilities // []')" || REG_FAIL=1
+        echo "$CAPS" | jq -e 'type == "array"' >/dev/null 2>&1 || REG_FAIL=1
 
         # --- Team-coordination verb? Route to the team-event queue (capability-gated) ---
         # A team A2A envelope (kind ∈ team.*/task.*/coord.*/kb.publish) is handled by the
         # team engine, NOT the 1:1 request dispatcher. Same three guards apply: the SENDER
         # must hold the capability this verb requires (default-deny), SIF-clean, and — to
         # stay opt-in/inert — we only act on an INVITE or an event for a team we belong to.
-        if [ -n "$ENV_KIND" ] && type team_is_verb >/dev/null 2>&1 && team_is_verb "$ENV_KIND"; then
+        if [ "$REG_FAIL" = "1" ]; then
+          # the registry entry / capabilities could not be read: that is a FAILURE, not a missing grant (no stash, no event; the daemon retries)
+          CLS_FAIL=1; AUTHZJSON='{"role":"agent","status":"indeterminate","classified":false}'
+        elif [ -n "$ENV_KIND" ] && type team_is_verb >/dev/null 2>&1 && team_is_verb "$ENV_KIND"; then
           REQ_CAP="$(team_verb_cap "$ENV_KIND")"
           if echo "$CAPS" | jq -e --arg c "$REQ_CAP" 'index($c)' >/dev/null 2>&1; then
             if [ "$ENV_KIND" = "team.invite" ] || { type team_exists >/dev/null 2>&1 && team_exists "$ENV_TEAM"; }; then
@@ -547,19 +558,23 @@ while IFS= read -r MSG <&3; do
           # must be SIF-clean. Ingest only RECORDS; decisions (advise/ack/split/
           # reconcile/commit) are made by /coordinator-advise with the admin in the loop.
           REQ_CAP="$(rc_verb_cap "$ENV_KIND")"
-          if echo "$CAPS" | jq -e --arg c "$REQ_CAP" 'index($c)' >/dev/null 2>&1; then
+          echo "$CAPS" | jq -e --arg c "$REQ_CAP" 'index($c)' >/dev/null 2>&1; REQCAP_RC=$?   # 0 granted, 1 definitely not granted, else lookup failure
+          if [ "$REQCAP_RC" -gt 1 ]; then
+            CLS_FAIL=1; AUTHZJSON='{"role":"agent","status":"indeterminate","classified":false}'
+          elif [ "$REQCAP_RC" = "0" ]; then
             SIF_Q=0; SIF_VOK=0
             if [ -f "$SIF_GUARD" ]; then
-              SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
-              # the NEW wake below needs a real verdict: a guard that exited without one (crash/timeout) must not authorize a model turn
-              printf '%s' "$SIF_OUT" | jq -e '(.decision | type) == "string" and (.decision | length) > 0' >/dev/null 2>&1 && SIF_VOK=1
+              SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"; SIF_RC=$?
+              # the NEW wake below needs exactly one valid PASS verdict from a guard that exited 0 (a crash, timeout, error decision or garbage never authorizes a model turn)
+              [ "$SIF_RC" = "0" ] && printf '%s' "$SIF_OUT" | jq -e '.decision == "pass"' >/dev/null 2>&1 && SIF_VOK=1
               [ -n "$SIF_OUT" ] || SIF_OUT='{}'
               SIF_DEC="$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" || SIF_VOK=0   # a failed second read is never a "pass"
               [ "$SIF_DEC" = "quarantine" ] && SIF_Q=1
             fi
             if [ "$SIF_Q" = "1" ]; then
               # a failed quarantine write must not be stamped `quarantined` (the daemon could then no longer retry it from `received`)
-              if quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID"; then ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1; else CLS_FAIL=1; fi
+              SIF_META="${SIF_OUT:-}"; [ -n "$SIF_META" ] || SIF_META='{}'
+              if quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_META" "$MSGID"; then ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1; else CLS_FAIL=1; fi
             else
               # A bare-DM consult.request is a question that needs an answer: besides the consult-event record (the coordinator review path
               # stays), hand it to the worker's normal dispatch/wake path when wake is on, so it is never left silently `classified`
@@ -567,12 +582,13 @@ while IFS= read -r MSG <&3; do
               # well-formed peer allowlist. EVERY precondition is evaluated BEFORE any side effect: if one is indeterminate the whole
               # classification aborts (CLS_FAIL: no event, no stage, the daemon retries); a definite "not eligible" just stays record-only.
               WAKE_NEW=0; WAKE_ABORT=0
-              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
+              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ERR" = "1" ]; then WAKE_ABORT=1   # wake config unreadable: indeterminate, never "disabled"
+              elif [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
                 # jq -e: 0 = has chat, 1 = definitely not (record-only), anything else = the lookup itself failed -> abort
                 echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; CHATRC=$?
                 case "$CHATRC" in
                   0)
-                    PMODE="$(jq -r 'if (.peers|type)=="null" then "none" elif (.peers|type)=="array" then (if (.peers|length)==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
+                    PMODE="$(jq -r 'if has("peers") | not then "none" elif (.peers|type)=="array" and (.peers | all(type=="string" and test("^[0-9a-f]{64}$"))) then (if (.peers|length)==0 then "none" else "list" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
                     WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
                     if [ "$SIF_VOK" != "1" ] || [ -z "$WVERDICT" ]; then WAKE_ABORT=1; fi
                     if [ "$WAKE_ABORT" != "1" ]; then

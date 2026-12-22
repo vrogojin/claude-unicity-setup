@@ -154,6 +154,14 @@ console.log('\n── consult.request wake: dispatch-time recheck needs consult 
   B.reg('authorize', PEER, 'consult', '--owner');                 // chat revoked after intake, consult kept
   await run(B);
   await t('chat revoked between intake and dispatch -> skipped, harness never invoked', () => { assert.equal(state(B, 1), 'skipped'); assert.equal(B.invokes(), 0); assert.ok(B.ib.get(hex(1)).events.some((e) => /capability_revoked\(chat\)/.test(e.reason || ''))); });
+  for (const bad of [null, [PEER, false]]) {
+    const D = mkProject({ authorize: 'chat,consult', wake: { peers: bad } }); D.ctl({}); cq(D, 1);
+    await run(D);
+    await t(`malformed peers ${JSON.stringify(bad)} -> a consult wake is skipped (explicit null / mixed list is not a well-formed allowlist)`, () => { assert.equal(state(D, 1), 'skipped'); assert.equal(D.invokes(), 0); });
+  }
+  const E = mkProject({ authorize: 'chat,consult', wake: { peers: [PEER] } }); E.ctl({}); cq(E, 1);
+  await run(E);
+  await t('well-formed allowlist listing the sender -> consult wake dispatched (positive control)', () => { assert.equal(E.invokes(), 1); });
   const C = mkProject({ authorize: 'chat,consult', wake: { peers: {} } }); C.ctl({}); cq(C, 1);
   await run(C);
   await t('malformed `peers: {}` -> a consult wake is skipped (never treated as unrestricted)', () => { assert.equal(state(C, 1), 'skipped'); assert.equal(C.invokes(), 0); assert.ok(C.ib.get(hex(1)).events.some((e) => /peers_malformed/.test(e.reason || ''))); });

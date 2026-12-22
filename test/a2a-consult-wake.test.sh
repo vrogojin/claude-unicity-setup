@@ -38,7 +38,17 @@ export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-regis
 
 # jq fault injection: a PATH wrapper that exits 5 when the argv of a jq call contains $JQFAIL_PAT (unset = transparent)
 mkdir -p "$TMP/fakebin"; REALJQ="$(command -v jq)"
-printf '#!/bin/bash\nif [ -n "${JQFAIL_PAT:-}" ]; then case "$*" in *"$JQFAIL_PAT"*) exit 5 ;; esac; fi\nexec "%s" "$@"\n' "$REALJQ" > "$TMP/fakebin/jq"; chmod +x "$TMP/fakebin/jq"
+cat > "$TMP/fakebin/jq" <<SH
+#!/bin/bash
+if [ -n "\${JQFAIL_PAT:-}" ]; then case "\$*" in *"\$JQFAIL_PAT"*)
+  case "\${JQFAIL_MODE:-fail}" in
+    garbage) echo "garbage-not-a-verdict"; exit 0 ;;
+    after) "$REALJQ" "\$@"; exit 5 ;;
+    *) exit 5 ;;
+  esac ;; esac; fi
+exec "$REALJQ" "\$@"
+SH
+chmod +x "$TMP/fakebin/jq"
 export PATH="$TMP/fakebin:$PATH"
 # SIF stub: quarantines anything containing EVIL (exit 10), exactly the sif-guard contract.
 cat > "$HK/sif-guard.sh" <<'SH'
@@ -178,6 +188,52 @@ SID="$(echo "$SM" | inbox put | jq -r .id)"
 echo "$SM" | jq -c --arg id "$SID" '.id=$id' | bash "$HK/on-dm.sh" >/dev/null 2>&1; SRC=$?
 chk "synthetic canonical id (daemon replay of a non-canonical id): hook ok, record queued like any plain DM" '[ "$SRC" = 0 ] && [ "$(inbox state "$SID")" = queued ] && [ "$(inbox get "$SID" | jq -r .synthetic)" = true ]'
 
+echo; echo "── 2e. round-4 tri-state cases ──"
+cp "$HK/sif-guard.sh" "$TMP/sif-guard.ok"
+guardcase() { # <n> <label> <guard-script-body>
+  printf '#!/bin/bash\ncat >/dev/null\n%s\n' "$3" > "$HK/sif-guard.sh"
+  GN="$1"; EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver "$1" "$CONSULTER" "$(cenv consult.request)"
+  chk "guard: $2 -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state $GN)" = received ] && [ "$(evn)" = "$EV0" ]'
+}
+guardcase 40 'decision "error"' 'echo "{\"decision\":\"error\"}"; exit 0'
+guardcase 41 'a pass verdict but exit 1' 'echo "{\"decision\":\"pass\"}"; exit 1'
+guardcase 42 'nonempty garbage' 'echo "not json at all"; exit 0'
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+EV0="$(evn)"; export JQFAIL_PAT='(.kind // "")'
+EXPECT_HOOK_FAIL=1 deliver 43 "$NOCONSULT" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "envelope-kind read fails (chat-only sender) -> hook fails, NOT woken as a plain DM, nothing recorded" '[ "$HOOKRC" != 0 ] && [ "$(state 43)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='.enabled'
+EXPECT_HOOK_FAIL=1 deliver 44 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "wake .enabled read fails -> hook fails (not 'disabled'), no event" '[ "$HOOKRC" != 0 ] && [ "$(state 44)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='.capabilities'
+EXPECT_HOOK_FAIL=1 deliver 45 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "registry capabilities read fails -> hook fails (not 'no grant'), no event" '[ "$HOOKRC" != 0 ] && [ "$(state 45)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='index($c)'
+EXPECT_HOOK_FAIL=1 deliver 46 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "consult-capability lookup fails -> hook fails (not 'missing grant'), no event" '[ "$HOOKRC" != 0 ] && [ "$(state 46)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='has("peers")' JQFAIL_MODE=garbage
+EXPECT_HOOK_FAIL=1 deliver 47 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT JQFAIL_MODE
+chk "allowlist-mode read returns nonempty garbage -> hook fails, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 47)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='peerVerb:$v' JQFAIL_MODE=after
+EXPECT_HOOK_FAIL=1 deliver 48 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT JQFAIL_MODE
+chk "verdict builder prints a verdict then exits nonzero -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 48)" = received ] && [ "$(evn)" = "$EV0" ]'
+for bad in 'null' '["'"$CONSULTER"'",false]' '"not-a-list"'; do
+  jq -nc --arg ws "$TMP/ws" --argjson p "$bad" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:$p}' > "$P/.claude/agent/a2a-wake.json"
+  EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 49 "$CONSULTER" "$(cenv consult.request)"
+  chk "malformed peers $bad -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 49)" != queued ] && [ "$(evn)" = "$EV0" ]'
+  node "$L/a2a-inbox.mjs" rewind "$(hex 49)" received --project "$P" >/dev/null 2>&1
+done
+jq -nc --arg ws "$TMP/ws" --arg c "$CONSULTER" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:[$c]}' > "$P/.claude/agent/a2a-wake.json"
+deliver 50 "$CONSULTER" "$(cenv consult.request)"
+chk "well-formed non-empty allowlist that LISTS the sender -> woken (positive control)" '[ "$(state 50)" = queued ]'
+wakecfg true
+
 echo; echo "── 3. doctor: stuck classified message ──"
 # a plain DM from a chat peer that arrived while wake was off, and record-only verbs from a consult+chat peer, all end up classified
 OWNERHEX="$(printf 'a%.0s' $(seq 1 63))7"; DESTR="$(printf 'a%.0s' $(seq 1 63))8"
@@ -196,6 +252,8 @@ deliver 24 "$OWNERHEX" "hello from the owner"
 deliver 25 "$DESTR" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"d1",skill:"review-merge-pr",text:"merge it"}')"
 deliver 26 "$CONSULTER" "$(cenv consult.request | jq -c '.skill="dev-advice"')"
 DELIVER_PRIORITY=1 deliver 32 "$CHATPEER" "urgent from a priority-flagged DM"
+deliver 33 "$SELF" "self probe"
+deliver 34 "$CHATPEER" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"n42",skill:42,text:"numeric skill"}')"
 deliver 20 "$CHATPEER" "hello there"
 deliver 21 "$CONSULTER" "$(cenv consult.advise)"
 deliver 22 "$CONSULTER" "$(cenv peer.announce)"
@@ -206,6 +264,7 @@ SI="$(stuck_ids)"
 chk "classified plain DM that SHOULD have woken (chat peer, wake now enabled) is reported" 'grep -qx "$P20" <<<"$SI"'
 chk "  ... consult.advise / peer.announce (record-only verbs) are NOT counted" '! grep -qx "$(hex 21 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 22 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner whose owner_npub is bech32 (sender is hex) is NOT counted" '[ -n "$ONPUB" ] && ! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI"'
+chk "  ... a self-probe and a numeric skill:42 ask (classifier routes it manually) are NOT counted" '! grep -qx "$(hex 33 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 34 | cut -c1-10)" <<<"$SI"'
 chk "  ... a priority-flagged DM is NOT counted" '! grep -qx "$(hex 32 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner DM and a destructive-skill ask (manual approval) are NOT counted" '! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 25 | cut -c1-10)" <<<"$SI"'
 chk "  ... a consult.request carrying an extra ungranted skill IS counted (the classifier ignores that skill)" 'grep -qx "$(hex 26 | cut -c1-10)" <<<"$SI"'
@@ -219,6 +278,11 @@ chk "  ... exit code: 3 when anything is down (daemon not running here), else ex
 cp "$AGENT_REGISTRY_FILE" "$TMP/alt-registry.json"; mv "$AGENT_REGISTRY_FILE" "$TMP/default-registry.moved"
 SI2="$(AGENT_REGISTRY_FILE="$TMP/alt-registry.json" stuck_ids)"
 mv "$TMP/default-registry.moved" "$AGENT_REGISTRY_FILE"
+jq '.agents |= with_entries(.key |= ascii_upcase)' "$TMP/alt-registry.json" > "$TMP/upper-registry.json"
+mv "$AGENT_REGISTRY_FILE" "$TMP/default-registry.moved"
+SI3="$(AGENT_REGISTRY_FILE="$TMP/upper-registry.json" stuck_ids)"
+mv "$TMP/default-registry.moved" "$AGENT_REGISTRY_FILE"
+chk "registry keys are matched case-insensitively (upper-case key still authorizes)" 'grep -qx "$P20" <<<"$SI3"'
 chk "AGENT_REGISTRY_FILE override is honoured (peer authorized only in the override registry is still reported)" 'grep -qx "$P20" <<<"$SI2"'
 wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'
