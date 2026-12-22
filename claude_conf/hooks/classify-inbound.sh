@@ -74,10 +74,11 @@ if type _tc_sphere_helper >/dev/null 2>&1; then
 fi
 A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json"
 A2A_WAKE_ON=0; A2A_WAKE_ERR=0
-if [ -f "$A2A_WAKE_CFG" ] && [ -n "$A2A_INBOX_CLI" ]; then
+if [ -f "$A2A_WAKE_CFG" ]; then
   # a failed read is NOT "disabled": the consult wake aborts (CLS_FAIL, retry) instead of silently recording only
   jq -e '.enabled == true' "$A2A_WAKE_CFG" >/dev/null 2>&1; A2A_WAKE_RC=$?   # 0 enabled (boolean true, like the worker), 1 definitely not, else (empty/garbage file, jq failure) indeterminate
-  case "$A2A_WAKE_RC" in 0) A2A_WAKE_ON=1 ;; 1) ;; *) A2A_WAKE_ERR=1 ;; esac
+  # wake enabled but the ledger CLI could not be located (a failed transport.helper_path read, a half-deployed clone) is indeterminate too
+  case "$A2A_WAKE_RC" in 0) if [ -n "$A2A_INBOX_CLI" ]; then A2A_WAKE_ON=1; else A2A_WAKE_ERR=1; fi ;; 1) ;; *) A2A_WAKE_ERR=1 ;; esac
 fi
 
 # ledger_stage <msgid> <stage> [verdict-json]
@@ -117,10 +118,10 @@ fi
 # `a2a verify` with no --peer round-trips a probe DM to our OWN npub as a liveness self-test.
 # That self-DM is not a peer and not an authorization request, so it must be dropped before
 # the authz pipeline — otherwise every self-test raises a phantom unknown-agent gate.
-SELF_HEX=""
+SELF_HEX=""; SELF_FAIL=0
 IDENTITY_FILE="$(dirname "$CONFIG_FILE")/identity.json"
 if [ -f "$IDENTITY_FILE" ]; then
-  SELF_HEX=$(jq -r '.public_key // ""' "$IDENTITY_FILE" 2>/dev/null || echo "")
+  SELF_HEX=$(jq -r '.public_key // ""' "$IDENTITY_FILE" 2>/dev/null) || SELF_FAIL=1   # an unreadable identity makes the consult wake indeterminate (below)
   # x-only (Nostr) pubkey = drop the 33-byte compressed-secp256k1 prefix (02/03) if present
   [ "${#SELF_HEX}" -eq 66 ] && SELF_HEX="${SELF_HEX:2}"
 fi
@@ -577,11 +578,12 @@ while IFS= read -r MSG <&3; do
               SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"; SIF_RC=$?
               # ONE unambiguous verdict: a single JSON object (no second document), exactly one "decision" key, whose value is exactly
               # "pass" (guard exit 0) or "quarantine". Anything else (error, garbage, duplicates, a crash) aborts the classification.
-              SIF_DEC="$(printf '%s' "$SIF_OUT" | jq -s -r 'if length == 1 and (.[0] | type) == "object" then (.[0].decision // "") else "" end' 2>/dev/null)" || SIF_BAD=1
-              SIF_KEYS="$(printf '%s' "$SIF_OUT" | grep -o '"decision"' | wc -l | tr -d ' ')"; [ "$SIF_KEYS" = "1" ] || SIF_BAD=1
+              # jq alone classifies the verdict into a fixed token (never a shell string of peer-influenced text): exactly ONE top-level document, whose
+              # top-level "decision" key occurs exactly once (the stream shows decoded keys, so escaped duplicates count) with the string value pass/quarantine.
+              SIF_DEC="$(printf '%s' "$SIF_OUT" | jq -n --stream -r '[inputs] as $e | ([$e[] | select(length == 1 and (.[0] | length) == 1)] | length) as $docs | [$e[] | select(length == 2 and .[0] == ["decision"])] as $d | if $docs == 1 and ($d | length) == 1 and $d[0][1] == "pass" then "PASS" elif $docs == 1 and ($d | length) == 1 and $d[0][1] == "quarantine" then "QUARANTINE" else "BAD" end' 2>/dev/null)" || SIF_BAD=1
               case "$SIF_DEC" in
-                pass) if [ "$SIF_RC" = "0" ]; then SIF_VOK=1; else SIF_BAD=1; fi ;;
-                quarantine) SIF_Q=1 ;;
+                PASS) if [ "$SIF_RC" = "0" ]; then SIF_VOK=1; else SIF_BAD=1; fi ;;
+                QUARANTINE) SIF_Q=1 ;;
                 *) SIF_BAD=1 ;;
               esac
               [ "$SIF_BAD" = "1" ] && { SIF_Q=0; SIF_VOK=0; }
@@ -599,7 +601,7 @@ while IFS= read -r MSG <&3; do
               # well-formed peer allowlist. EVERY precondition is evaluated BEFORE any side effect: if one is indeterminate the whole
               # classification aborts (CLS_FAIL: no event, no stage, the daemon retries); a definite "not eligible" just stays record-only.
               WAKE_NEW=0; WAKE_ABORT=0
-              if [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ERR" = "1" ]; then WAKE_ABORT=1   # wake config unreadable: indeterminate, never "disabled"
+              if [ "$ENV_KIND" = "consult.request" ] && { [ "$A2A_WAKE_ERR" = "1" ] || [ "$SELF_FAIL" = "1" ]; }; then WAKE_ABORT=1   # wake config unreadable: indeterminate, never "disabled"
               elif [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
                 # jq -e: 0 = has chat, 1 = definitely not (record-only), anything else = the lookup itself failed -> abort
                 echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; CHATRC=$?
@@ -608,7 +610,7 @@ while IFS= read -r MSG <&3; do
                     # ONE read decides the allowlist: "none" (absent/empty) | "member" | "nonmember" | "bad" (not a list of exactly-64-lowercase-hex strings)
                     PMODE="$(jq -r --arg f "$FROM" 'def hex64: type == "string" and length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))); if has("peers") | not then "none" elif (.peers | type) == "array" and (.peers | all(.[]; hex64)) then (if (.peers | length) == 0 then "none" elif (.peers | index($f)) != null then "member" else "nonmember" end) else "bad" end' "$A2A_WAKE_CFG" 2>/dev/null)" || WAKE_ABORT=1
                     WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
-                    printf '%s' "$WVERDICT" | jq -e --arg skill "$REQ_CAP" '.wake == true and .kind == "a2a.message" and .skill == $skill and .peerVerb == "consult.request" and .noReply == false' >/dev/null 2>&1 || WAKE_ABORT=1
+                    printf '%s' "$WVERDICT" | jq -s -e --arg skill "$REQ_CAP" 'length == 1 and (.[0] | .wake == true and .kind == "a2a.message" and .skill == $skill and .peerVerb == "consult.request" and .noReply == false)' >/dev/null 2>&1 || WAKE_ABORT=1
                     if [ "$SIF_VOK" != "1" ]; then WAKE_ABORT=1; fi
                     if [ "$WAKE_ABORT" != "1" ]; then
                       case "$PMODE" in

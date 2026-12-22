@@ -35,14 +35,16 @@ if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE/.claude/agent/config.json" ]; the
 else
   CONFIG_FILE="$HOOK_DIR/../agent/config.json"
 fi
-_cfg() { [ -f "$CONFIG_FILE" ] && jq -r "$1 // empty" "$CONFIG_FILE" 2>/dev/null || true; }
+# a config read that FAILS (unreadable/garbage file, jq error) is not "disabled / not required": CFG_FAIL makes the check fail closed (quarantine) below
+CFG_FAIL=0
+_cfg() { [ -f "$CONFIG_FILE" ] || return 0; jq -r "$1 // empty" "$CONFIG_FILE" 2>/dev/null; }
 
-SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}"
-SIF_URL="${SIF_GUARD_URL:-$(_cfg '.sif.url')}"
-SIF_TOKEN="${SIF_GUARD_TOKEN:-$(_cfg '.sif.token')}"
-SIF_REQUIRED="${SIF_REQUIRED:-$(_cfg '.sif.required')}"
-SIF_HOST="${SIF_GUARD_HOST:-$(_cfg '.sif.host_header')}"
-SIF_TIMEOUT_MS="${SIF_GUARD_TIMEOUT_MS:-$(_cfg '.sif.timeout_ms')}"
+SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}" || CFG_FAIL=1
+SIF_URL="${SIF_GUARD_URL:-$(_cfg '.sif.url')}" || CFG_FAIL=1
+SIF_TOKEN="${SIF_GUARD_TOKEN:-$(_cfg '.sif.token')}" || CFG_FAIL=1
+SIF_REQUIRED="${SIF_REQUIRED:-$(_cfg '.sif.required')}" || CFG_FAIL=1
+SIF_HOST="${SIF_GUARD_HOST:-$(_cfg '.sif.host_header')}" || CFG_FAIL=1
+SIF_TIMEOUT_MS="${SIF_GUARD_TIMEOUT_MS:-$(_cfg '.sif.timeout_ms')}" || CFG_FAIL=1
 [ -n "$SIF_TIMEOUT_MS" ] || SIF_TIMEOUT_MS=4000
 
 _verdict() { # status decision reasons(pipe-joined) detail
@@ -73,6 +75,7 @@ if [ "$CMD" = "config" ]; then
 fi
 
 BODY="$(cat)"
+[ "$CFG_FAIL" = "0" ] || _quarantine "error" "sif_config_unreadable" "the guard configuration could not be read"
 
 # Disabled → inert pass-through (default; dev-safe).
 case "$SIF_ENABLED" in

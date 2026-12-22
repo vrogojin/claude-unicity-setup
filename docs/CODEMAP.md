@@ -187,7 +187,7 @@ the durable files of the Codex Desktop claim-receipt backend (docs/codex-desktop
 READ-ONLY health/status for the A2A wake pipeline.
 
 * exports: (none; script)
-* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-inbox.mjs`, `a2a-plugins.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
+* imports: `a2a-binding.mjs`, `a2a-bridge-lib.mjs`, `a2a-harnesses.mjs`, `a2a-hook-env.mjs`, `a2a-inbox.mjs`, `a2a-plugins.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-worker.mjs`, `exit-flush.mjs`, `sphere-daemon.mjs`
 * imported by: (entry point or run directly)
 
 ### `lib/a2a-harnesses.mjs`
@@ -205,7 +205,7 @@ how Node spawns OUR hook scripts: `bash -p` with an environment scrubbed of the 
 
 * exports: `HOOK_BASH_FLAGS`, `hookBashArgs`, `hookSpawnEnv`, `isScrubbedName`
 * imports: (none)
-* imported by: `a2a-hook-exec.mjs`, `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
+* imported by: `a2a-doctor.mjs`, `a2a-hook-exec.mjs`, `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-hook-env.test.mjs`
 
 ### `lib/a2a-hook-exec.mjs`

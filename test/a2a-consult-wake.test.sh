@@ -247,13 +247,13 @@ echo; echo "── 2f. fault injected at EVERY jq call of one classification (lo
 #   * never queued as a plain DM (a queued record always carries wake:true + peerVerb:consult.request + skill:consult)
 #   * a chat-only sender is never queued, whatever fails
 #   * a consult+chat sender that gets exit 0 from the hook IS queued (a clean exit with the wake lost = a silent loss the daemon would never retry)
-export JQCOUNT="$TMP/jqcount"
+JQC="$TMP/jqcount"   # the call counter is enabled ONLY around the hook run (fixture-building jq calls are not counted)
 fault_run() { # <idnum> <from> <fail-at|"">
-  rm -f "$SD/agent-messages.json" "$JQCOUNT" "$JQCOUNT.log"
+  rm -f "$SD/agent-messages.json" "$JQC" "$JQC.log"
   local m; m="$(jq -nc --arg id "$(hex "$1")" --arg from "$2" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
   echo "$m" | inbox put >/dev/null
-  FRC=0; echo "$m" | JQFAIL_AT="$3" bash "$HK/on-dm.sh" >/dev/null 2>&1 || FRC=$?
-  FCALLS="$(cat "$JQCOUNT" 2>/dev/null || echo 0)"
+  FRC=0; echo "$m" | JQCOUNT="$JQC" JQFAIL_AT="$3" bash "$HK/on-dm.sh" >/dev/null 2>&1 || FRC=$?
+  FCALLS="$(cat "$JQC" 2>/dev/null || echo 0)"
 }
 fault_run 100 "$CONSULTER" ""
 K="$FCALLS"
@@ -262,21 +262,70 @@ BAD=""; n=1
 while [ "$n" -le "$K" ]; do
   fault_run $((100 + n)) "$CONSULTER" "$n"
   S="$(state $((100 + n)))"
+  [ -s "$JQC.log" ] || BAD="$BAD nofire@$n"   # the intended fault must actually have fired
   if [ "$S" = queued ]; then
     [ "$(verdict $((100 + n)) '[.verdict.wake,.verdict.peerVerb,.verdict.skill]|join(",")')" = "true,consult.request,consult" ] || BAD="$BAD plain-queue@$n"
-  elif [ "$FRC" = 0 ]; then BAD="$BAD lost-wake@$n($(head -1 "$JQCOUNT.log" 2>/dev/null))"; fi
+  elif [ "$FRC" = 0 ]; then BAD="$BAD lost-wake@$n($(head -1 "$JQC.log" 2>/dev/null))"; fi
   n=$((n + 1))
 done
 chk "chat+consult sender, fault at each of $K jq calls: never queued wrongly, never a clean exit without the wake" '[ -z "$BAD" ]'
 [ -z "$BAD" ] || echo "     violations:$BAD" >&2
+fault_run 169 "$NOCONSULT" ""; K2="$FCALLS"   # the chat-only path makes its own number of jq calls
 BAD=""; n=1
-while [ "$n" -le "$K" ]; do
+while [ "$n" -le "$K2" ]; do
   fault_run $((170 + n)) "$NOCONSULT" "$n"
+  [ -s "$JQC.log" ] || BAD="$BAD nofire@$n"
   [ "$(state $((170 + n)))" = queued ] && BAD="$BAD queued@$n"
   n=$((n + 1))
 done
-chk "chat-only sender (no consult), fault at each of $K jq calls: NEVER queued" '[ -z "$BAD" ]'
-unset JQCOUNT
+chk "chat-only sender (no consult), fault at each of $K2 jq calls: NEVER queued" '[ -z "$BAD" ]'
+[ -z "$BAD" ] || echo "     violations:$BAD" >&2
+rm -f "$SD/agent-messages.json"
+
+echo; echo "── 2g. round-6: guard verdict shapes, real-guard config faults, after-output faults, identity/helper ──"
+cp "$HK/sif-guard.sh" "$TMP/sif-guard.ok"
+guardshape() { # <n> <expect: queued|abort> <label> <guard output printf-format>
+  printf '#!/bin/bash\ncat >/dev/null\nprintf %%s %s\nexit 0\n' "$(printf '%q' "$4")" > "$HK/sif-guard.sh"
+  EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver "$1" "$CONSULTER" "$(cenv consult.request)"
+  if [ "$2" = queued ]; then chk "guard $3 -> accepted, woken" '[ "$(state '"$1"')" = queued ]'
+  else chk "guard $3 -> rejected: hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state '"$1"')" = received ] && [ "$(evn)" = "$EV0" ]'; fi
+}
+guardshape 60 abort 'escaped duplicate decision key (quarantine then pass)' '{"decisi\u006fn":"quarantine","decision":"pass"}'
+guardshape 61 abort 'two JSON documents' '{"decision":"quarantine"}{"decision":"pass"}'
+guardshape 62 abort 'decision "pass\n" (trailing newline inside the string)' '{"decision":"pass\n"}'
+guardshape 63 abort 'decision key nested only' '{"a":{"decision":"pass"}}'
+guardshape 64 queued 'valid pass whose reasons mention the word "decision"' '{"status":"clean","decision":"pass","reasons":["decision"],"detail":"decision"}'
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+# the REAL guard script (not the stub): a failed read of .sif.enabled / .sif.required must not look like "disabled"
+cp "$REPO/claude_conf/hooks/sif-guard.sh" "$HK/sif-guard.sh"
+deliver 65 "$CONSULTER" "$(cenv consult.request)"
+chk "real guard, SIF not configured (disabled) -> pass, woken" '[ "$(state 65)" = queued ]'
+for pat in '.sif.enabled' '.sif.required'; do
+  EV0="$(evn)"; export JQFAIL_PAT="$pat"
+  EXPECT_HOOK_FAIL=1 deliver $((66 + ${#pat} % 2)) "$CONSULTER" "$(cenv consult.request)"
+  unset JQFAIL_PAT
+  chk "real guard, failed read of $pat -> quarantine/abort, never a pass: NOT queued" '[ "$(state $((66 + ${#pat} % 2)))" != queued ]'
+done
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+# failure AFTER correct output (jq prints the right answer, then exits nonzero)
+EV0="$(evn)"; export JQFAIL_PAT='has("peers")' JQFAIL_MODE=after
+EXPECT_HOOK_FAIL=1 deliver 68 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT JQFAIL_MODE
+chk "allowlist read prints a valid answer then exits nonzero -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 68)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='--stream' JQFAIL_MODE=after
+EXPECT_HOOK_FAIL=1 deliver 69 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT JQFAIL_MODE
+chk "guard-verdict read prints PASS then exits nonzero -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 69)" = received ] && [ "$(evn)" = "$EV0" ]'
+EV0="$(evn)"; export JQFAIL_PAT='.public_key'
+EXPECT_HOOK_FAIL=1 deliver 70 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "identity read fails -> consult wake aborts (hook fails, NOT queued, no event)" '[ "$HOOKRC" != 0 ] && [ "$(state 70)" = received ] && [ "$(evn)" = "$EV0" ]'
+# wake enabled but the ledger CLI cannot be located: indeterminate, never "wake off"
+EV0="$(evn)"; mv "$L/a2a-inbox.mjs" "$L/a2a-inbox.mjs.away"
+m="$(jq -nc --arg id "$(hex 71)" --arg from "$CONSULTER" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
+HRC=0; echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1 || HRC=$?
+mv "$L/a2a-inbox.mjs.away" "$L/a2a-inbox.mjs"
+chk "wake enabled but the inbox CLI is not found -> hook fails (no silent legacy record), no event" '[ "$HRC" != 0 ] && [ "$(evn)" = "$EV0" ]'
 rm -f "$SD/agent-messages.json"
 
 echo; echo "── 3. doctor: stuck classified message ──"
@@ -297,6 +346,7 @@ deliver 24 "$OWNERHEX" "hello from the owner"
 deliver 25 "$DESTR" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"d1",skill:"review-merge-pr",text:"merge it"}')"
 deliver 26 "$CONSULTER" "$(cenv consult.request | jq -c '.skill="dev-advice"')"
 DELIVER_PRIORITY=1 deliver 32 "$CHATPEER" "urgent from a priority-flagged DM"
+deliver 36 "$CHATPEER" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"th0",thread:[],skill:"review-merge-pr",text:"x"}')"
 deliver 33 "$SELF" "self probe"
 deliver 35 "$CHATPEER" "$(jq -nc '{a2a:1,kind:42,id:"k42",text:"numeric kind"}')"
 deliver 34 "$CHATPEER" "$(jq -nc '{a2a:1,kind:"a2a.message",id:"n42",skill:42,text:"numeric skill"}')"
@@ -311,6 +361,7 @@ chk "classified plain DM that SHOULD have woken (chat peer, wake now enabled) is
 chk "  ... consult.advise / peer.announce (record-only verbs) are NOT counted" '! grep -qx "$(hex 21 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 22 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner whose owner_npub is bech32 (sender is hex) is NOT counted" '[ -n "$ONPUB" ] && ! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI"'
 chk "  ... a self-probe and a numeric skill:42 ask (classifier routes it manually) are NOT counted" '! grep -qx "$(hex 33 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 34 | cut -c1-10)" <<<"$SI"'
+chk "  ... thread:[] with a destructive top-level skill (manual approval) is NOT counted" '! grep -qx "$(hex 36 | cut -c1-10)" <<<"$SI"'
 chk "  ... a numeric kind:42 message (classifier routes it manually) is NOT counted" '! grep -qx "$(hex 35 | cut -c1-10)" <<<"$SI"'
 chk "  ... a priority-flagged DM is NOT counted" '! grep -qx "$(hex 32 | cut -c1-10)" <<<"$SI"'
 chk "  ... a registered owner DM and a destructive-skill ask (manual approval) are NOT counted" '! grep -qx "$(hex 24 | cut -c1-10)" <<<"$SI" && ! grep -qx "$(hex 25 | cut -c1-10)" <<<"$SI"'
@@ -342,6 +393,10 @@ for badp in 'null' '["'"$CONSULTER"'",false]'; do
 done
 wakecfg true
 chk "AGENT_REGISTRY_FILE override is honoured (peer authorized only in the override registry is still reported)" 'grep -qx "$P20" <<<"$SI2"'
+wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
+jq -nc --arg ws "$TMP/ws" --arg o "$OFFLIST" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:[$o,false]}' > "$P/.claude/agent/a2a-wake.json"
+SIM="$(stuck_ids)"
+chk "malformed off-list peers [other,false]: a plain DM from an unlisted sender is NOT reported" '! grep -qx "$P20" <<<"$SIM"'
 wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'
 wakecfg false

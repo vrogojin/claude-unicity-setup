@@ -162,6 +162,10 @@ console.log('\n── consult.request wake: dispatch-time recheck needs consult 
   const E = mkProject({ authorize: 'chat,consult', wake: { peers: [PEER] } }); E.ctl({}); cq(E, 1);
   await run(E);
   await t('well-formed allowlist listing the sender -> consult wake dispatched (positive control)', () => { assert.equal(E.invokes(), 1); });
+  const F = mkProject({ authorize: 'chat,consult' }); F.ctl({}); cq(F, 1);
+  writeFileSync(join(F.project, '.claude/agent/agent-registry.json'), '{not json');   // the registry becomes unreadable after intake (transient)
+  await run(F);
+  await t('registry unreadable at dispatch -> NOT terminally skipped as authorization_revoked(unknown); stays queued for retry', () => { assert.notEqual(state(F, 1), 'skipped'); assert.equal(F.invokes(), 0); assert.ok(!F.ib.get(hex(1)).events.some((e) => /authorization_revoked/.test(e.reason || ''))); });
   const C = mkProject({ authorize: 'chat,consult', wake: { peers: {} } }); C.ctl({}); cq(C, 1);
   await run(C);
   await t('malformed `peers: {}` -> a consult wake is skipped (never treated as unrestricted)', () => { assert.equal(state(C, 1), 'skipped'); assert.equal(C.invokes(), 0); assert.ok(C.ib.get(hex(1)).events.some((e) => /peers_malformed/.test(e.reason || ''))); });
