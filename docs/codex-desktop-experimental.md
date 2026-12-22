@@ -608,14 +608,18 @@ installed CLI is discovered at use time (re-resolved at most every 20 s, so no r
   spawned, and its identity (dev/ino/size/mtime) is re-checked immediately before every spawn; the doctor/probe `--version`/`--help` runs go through the same
   verified path. Windows: a regular file, not a symlink, a non-symlinked package directory, real path inside the package.
 * A discovered or hinted path is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade; `acceptedVersions` is
-  never widened automatically. The version is cached per file identity, so an in-place update is re-probed; a version refusal clears when the file identity
-  changes (or after the 20 s resolution window). The queue capability is checked exactly once per file identity before the first queue call
-  (`queue --help` must list `--thread` and `--message`; `--thread-id` / `--message-file` do not count), the version probe, the capability probe and the
-  queue call are bound to the SAME verified file (a swap in between queues nothing), and the doctor/probe apply the same checks.
+  never widened automatically. The version is cached per file identity, so an in-place update is re-probed; a refusal (version, capability) is judged ONCE per file
+  identity by one function (`judgeCli`, shared by the worker, `ready()`, the doctor and the probe: same cause codes, same output cap `cliMaxOutputBytes`, default
+  64 KB) and is permanent for that file: it clears only when the file identity (path, size, mtime, ctime, owner, mode) changes, so a permanently incompatible
+  CLI does not flap between ready and degraded. Only a probe that did not complete (timeout, changed file) is a short (20 s) marker. `queue --help` must show
+  `--thread <..>` and `--message <..>` on option lines or the `Usage:` line (prose such as `--thread was removed`, `--thread-id`, `--message-file` do not count).
+  The version probe, the capability probe and the queue call are bound to the SAME verified file (a swap in between queues nothing). The whole directory
+  chain is re-verified on every use, not only at first resolution; a configured Windows package directory that is a symlink is refused.
 * The configured Windows path must really live inside its own package directory and the REAL path is what runs; a configured path inside a symlinked macOS `Codex.app` is refused like a discovered one. The version/capability/queue identity includes owner, mode and ctime, so a `chmod` in between is a different file. Known limit: a pathname swap in the instant between the last check and the OS `exec` cannot be closed without `fexecve`; the directory-ownership rules are what bound it. A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
 * **Worker behaviour (deferral):** a refusal for one of these causes keeps the message queued and gives the dispatch attempt back; once the adapter is
-  known not ready the worker defers WITHOUT a claim/rewind cycle, records one `defer:<cause>` event per cause (with a counter), and picks the next record by
-  next-eligible time so a repeatedly deferred record cannot starve younger ones.
+  known not ready the worker defers WITHOUT a claim/rewind cycle, keeps ONE `defer:` event per run of deferrals (it carries the latest cause and a counter; alternating causes do not add events), writes nothing onto a record
+  that is no longer `queued` (e.g. rolled back to `review`), and picks the oldest DUE record (retry time for a deferred one, queue time for a fresh one) so
+  neither retries nor fresh arrivals starve.
 
 Causes (doctor `degraded` / `notes`, probe lines, worker `adapter` status; exit codes unchanged: 3 down, then 4 degraded):
 

@@ -133,7 +133,7 @@ await t('darwin: a symlinked bundle file is resolved to its REAL path and that i
 });
 await t('GUARD no PATH search on any platform: a valid executable on PATH is not found (linux and darwin)', () => {
   const bin = join(TMP, 'pbin'); mkdirSync(bin); const f = join(bin, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755);
-  for (const platform of ['linux', 'darwin']) { const r = resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform, env: { PATH: bin }, home: '', fs: undefined }); assert.equal(r.cause, CAUSE.MISSING, platform); assert.equal(r.path, null); }
+  for (const platform of ['linux', 'darwin']) { const r = resolveDesktopCli(join(TMP, 'gone', 'codex'), { platform, env: { PATH: bin }, home: '', fs: memFs(platform, {}) }); assert.equal(r.cause, CAUSE.MISSING, platform); assert.equal(r.path, null); }
 });
 await t('posix hint: a real symlink hint resolves to its real path; a writable file or a group-writable directory in the chain is refused', () => {
   const real = join(TMP, 'h-real'); mkdirSync(real); chmodSync(real, 0o755); const bin = join(real, 'codex'); writeFileSync(bin, '#!/bin/sh\n'); chmodSync(bin, 0o755);
@@ -154,7 +154,7 @@ const sub = (ad, n) => ad.submit({ identity: SELF, delivery_ref: hex(`m${n}`), p
 await t('the config file is byte-identical after discovery-driven use; the hint is never rewritten', async () => {
   const bin = mkCli(join(TMP, 'a-path'), '0.179.0'); const cfgFile = join(TMP, 'wake.json'); const cfg = mkCfg(join(TMP, 'a-gone', 'codex'));
   writeFileSync(cfgFile, JSON.stringify({ codexDesktop: cfg })); const before = readFileSync(cfgFile);
-  const ad = new CodexDesktopAdapter({ ...cfg, codexBin: join(TMP, 'a-path', 'codex-old') }, {}); assert.equal(ad.resolveCli().cause, CAUSE.MISSING, 'linux: no discovery location, hint gone');
+  const ad = new CodexDesktopAdapter({ ...cfg, codexBin: join(TMP, 'a-path', 'codex-old') }, { discover: { platform: 'linux', env: {} } }); assert.equal(ad.resolveCli().cause, CAUSE.MISSING, 'linux: no discovery location, hint gone');
   const ad2 = new CodexDesktopAdapter({ ...cfg, codexBin: bin }, {}); const r = await sub(ad2, 1); assert.equal(r.accepted, true, JSON.stringify(r));
   assert.ok(readFileSync(cfgFile).equals(before));
 });
@@ -181,7 +181,7 @@ await t('GUARD refusal clearing: ready() names the refusal, and clears as soon a
   const r2 = await h.runTurn({ msgId: hex('c2'), prompt: 'p' }); assert.equal(r2.status, 'pending', JSON.stringify(r2));
 });
 await t('harness: hint gone and nothing discoverable -> desktop_cli_missing (ready + runTurn busy, queued); win32 listing denied -> desktop_cli_discovery_unavailable', async () => {
-  const h = new DesktopHarness(mkCfg(join(TMP, 'm-gone', 'codex')), { project: TMP, selfHex: SELF }); const r = h.ready(); assert.equal(r.ok, false); assert.equal(r.cause, CAUSE.MISSING); assert.match(r.reason, /desktop_cli_missing/);
+  const h = new DesktopHarness(mkCfg(join(TMP, 'm-gone', 'codex')), { project: TMP, selfHex: SELF }); h.adapter.discoverCtx = { platform: 'linux', env: {} }; const r = h.ready(); assert.equal(r.ok, false); assert.equal(r.cause, CAUSE.MISSING); assert.match(r.reason, /desktop_cli_missing/);
   assert.equal((await h.runTurn({ msgId: hex('m1'), prompt: 'p' })).status, 'busy');
   const h2 = new DesktopHarness(mkCfg(join(TMP, 'm-gone', 'codex')), { project: TMP, selfHex: SELF });   // (a win32 path cannot pass the posix config validation here: inject the win32 resolution)
   h2.adapter._res = resolveDesktopCli(HINT, W(memFs('win32', winTree(['26.1.0.0']), { deny: [WROOT] }))); h2.adapter._resAt = Date.now() + 60000;
@@ -227,10 +227,10 @@ await t('GUARD exact-build matching: a bare core pins that core only; 0.179.0.1 
   assert.equal(versionDecision('0.179.0', { acceptedVersions: ['0.179.0'] }).ok, true);
   assert.equal(versionDecision('0.179.0-alpha.1', { acceptedVersions: ['0.179.0'] }).ok, false, 'no pre-release under a bare-core pin');
   assert.equal(versionDecision('0.179.0-alpha.1', { acceptedVersions: ['0.179.0-alpha.1'] }).ok, true);
-  assert.equal(parseCodexVersion('codex-cli 0.179.0.1'), null); assert.equal(parseCodexVersion('codex-cli 0.179.0\nUpdate available: 0.180.0'), '0.179.0'); assert.equal(parseCodexVersion('Update available: 0.180.0\ncodex-cli 0.179.0'), null, 'only the first line counts'); assert.equal(parseCodexVersion('codex-cli 0.179.0\n'), '0.179.0'); assert.equal(parseCodexVersion('codex-cli 0.174.0-alpha.17'), '0.174.0-alpha.17');
+  assert.equal(parseCodexVersion('Latest 0.179.0\ncodex-cli 0.178.0'), null, 'a stray first line is no version'); assert.equal(parseCodexVersion('Notice codex 0.179.0'), null); assert.equal(parseCodexVersion('codex-cli 0.179.0.1'), null); assert.equal(parseCodexVersion('codex-cli 0.179.0\nUpdate available: 0.180.0'), '0.179.0'); assert.equal(parseCodexVersion('Update available: 0.180.0\ncodex-cli 0.179.0'), null, 'only the first line counts'); assert.equal(parseCodexVersion('codex-cli 0.179.0\n'), '0.179.0'); assert.equal(parseCodexVersion('codex-cli 0.174.0-alpha.17'), '0.174.0-alpha.17');
 });
 await t('GUARD exact flags: `--thread-id --message-file` is not `--thread --message` (helper, adapter refusal and doctor agree)', async () => {
-  assert.equal(queueHelpOk('--thread-id <ID> --message-file <F>'), false); assert.equal(queueHelpOk('--thread-id <ID> --message <M>'), false); assert.equal(queueHelpOk('--thread <T> --message-file <F>'), false); assert.equal(queueHelpOk('  --thread <T>\n  --message <M>\n  --message-file <F>'), true); assert.equal(queueHelpOk('Usage: codex queue --thread <T> --message <M>'), true); assert.equal(queueHelpOk('--thread was removed and --message too; see docs'), false, 'prose is not an option line');
+  assert.equal(queueHelpOk('--thread-id <ID> --message-file <F>'), false); assert.equal(queueHelpOk('--thread-id <ID> --message <M>'), false); assert.equal(queueHelpOk('--thread <T> --message-file <F>'), false); assert.equal(queueHelpOk('  --thread <T>\n  --message <M>\n  --message-file <F>'), true); assert.equal(queueHelpOk('Usage: codex queue --thread <T> --message <M>'), true); assert.equal(queueHelpOk('--thread was removed and --message too; see docs'), false, 'prose is not an option line'); assert.equal(queueHelpOk('  --thread was removed\n  --message was removed'), false, 'a removed flag is no support');
   const f = join(TMP, 'cap-dir'); mkdirSync(f); chmodSync(f, 0o755); const bin = join(f, 'codex');
   writeFileSync(bin, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\nif [ "$2" = "--help" ]; then echo "--thread-id --message-file"; exit 0; fi\nexit 0\n'); chmodSync(bin, 0o755);
   const ad = new CodexDesktopAdapter(mkCfg(bin), {}); const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.match(r.error, /desktop_cli_capability_incompatible/);
@@ -239,8 +239,8 @@ await t('GUARD exact flags: `--thread-id --message-file` is not `--thread --mess
 });
 await t('GUARD same-file binding: the file is swapped between the capability check and the queue call -> nothing is queued', async () => {
   const bin = mkCli(join(TMP, 'sw-dir'), '0.179.0'); const seen = [];
-  const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } }); const real = ad.cliCapable.bind(ad);
-  ad.cliCapable = async (cli) => { const ok = await real(cli); await sleep(15); writeCli(bin, '0.179.0'); writeFileSync(bin, `${readFileSync(bin, 'utf-8')}# swapped\n`); chmodSync(bin, 0o755); return ok; };
+  const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } }); const real = ad.cliProbe.bind(ad);
+  ad.cliProbe = async (cli) => { const ok = await real(cli); await sleep(15); writeCli(bin, '0.179.0'); writeFileSync(bin, `${readFileSync(bin, 'utf-8')}# swapped\n`); chmodSync(bin, 0o755); return ok; };
   const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.equal(r.cliCause, 'desktop_cli_changed'); assert.ok(!seen.some((a) => a[0] === 'queue' && a[1] === '--thread'), 'no queue call');
 });
 await t('upgrade transitions: an in-place update to an unlisted build is refused on the next submit; rolling back to the accepted build clears it (ready + submit)', async () => {
@@ -252,12 +252,12 @@ await t('upgrade transitions: an in-place update to an unlisted build is refused
 
 await t('GUARD version approval cannot cross identities: the file changes to an UNLISTED build right after the version check -> nothing is queued', async () => {
   const bin = mkCli(join(TMP, 'xv-dir'), '0.179.0'); const seen = []; const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } });
-  const real = ad.cliVersion.bind(ad); ad.cliVersion = async (cli) => { const v = await real(cli); await sleep(15); writeCli(bin, '0.180.0'); return v; };   // approved 0.179.0, then upgraded in place
+  const real = ad.cliProbe.bind(ad); ad.cliProbe = async (cli) => { const v = await real(cli); await sleep(15); writeCli(bin, '0.180.0'); return v; };   // approved 0.179.0, then upgraded in place
   const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.ok(!seen.some((a) => a[0] === 'queue' && a[1] === '--thread'), 'no queue call for the new file');
 });
 await t('GUARD identity includes mode: the file becomes group-writable (0775) between the capability check and the queue call -> nothing is queued', async () => {
   const bin = mkCli(join(TMP, 'xm-dir'), '0.179.0'); const seen = []; const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } });
-  const real = ad.cliCapable.bind(ad); ad.cliCapable = async (cli) => { const ok = await real(cli); chmodSync(bin, 0o775); return ok; };
+  const real = ad.cliProbe.bind(ad); ad.cliProbe = async (cli) => { const ok = await real(cli); chmodSync(bin, 0o775); return ok; };
   const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.ok(r.cliCause); assert.ok(!seen.some((a) => a[0] === 'queue' && a[1] === '--thread'));
 });
 await t('readiness == diagnostics: a permanent version refusal never reports ready again (no 20 s expiry); stderr-only version output is no version', async () => {
@@ -271,7 +271,7 @@ await t('readiness == diagnostics: a permanent version refusal never reports rea
 await t('caches are bounded (16 identities)', async () => {
   const bin = mkCli(join(TMP, 'cb-dir'), '0.179.0'); const ad = new CodexDesktopAdapter(mkCfg(bin), {});
   for (let i = 0; i < 25; i++) { await sleep(3); writeCli(bin, '0.179.0'); writeFileSync(bin, `${readFileSync(bin, 'utf-8')}# ${i}\n`); chmodSync(bin, 0o755); ad._res = null; await ad.cliVersion(); }
-  assert.ok(ad._cliVers.size <= 16, `size ${ad._cliVers.size}`);
+  assert.ok(ad._probes.size <= 16, `size ${ad._probes.size}`);
 });
 
 await t('GUARD cliVersion is bound to the file it was GIVEN: the file changed after resolution -> null, never the new file\'s (or an old) version', async () => {
@@ -281,6 +281,45 @@ await t('GUARD cliVersion is bound to the file it was GIVEN: the file changed af
 await t('GUARD real path: a symlinked directory INSIDE the package is followed and the REAL path is returned (win32)', () => {
   const e = winTree(['26.1.0.0']); const d = pkg('26.1.0.0'); e[`${d}\\app`] = { link: `${d}\\app2` }; e[`${d}\\app2`] = 'dir'; e[`${d}\\app2\\resources`] = 'dir'; e[`${d}\\app2\\resources\\codex.exe`] = 'file';
   assert.equal(resolveDesktopCli(HINT, W(memFs('win32', e))).path, `${d}\\app2\\resources\\codex.exe`);
+});
+
+// ---- round 3 (Astra) ----
+await t('GUARD configured Windows package directory that is itself a symlink is refused like a discovered one', () => {
+  const e = { [WROOT]: 'dir', [pkg('26.1.0.0')]: { link: 'C:\\real\\pkg' } }; addPkg(e, 'C:\\real\\pkg');
+  for (const x of ['app', 'app\\resources', TAIL]) e[`${pkg('26.1.0.0')}\\${x}`] = x === TAIL ? 'file' : 'dir';   // the literal path under the link name exists too: only the symlink refusal can stop it
+  assert.equal(resolveDesktopCli(`${pkg('26.1.0.0')}\\${TAIL}`, W(memFs('win32', e))).cause, CAUSE.MISSING);
+});
+await t('GUARD directory chain is re-verified on EVERY use: the parent directory becomes group-writable after resolution -> verifyIdentity fails', async () => {
+  const { verifyIdentity } = await import('../lib/a2a-desktop-discover.mjs');
+  const d = join(TMP, 'ch-dir'); mkdirSync(d); chmodSync(d, 0o755); const f = join(d, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755);
+  const r = resolveDesktopCli(f, { platform: 'linux', env: {} }); assert.equal(r.path, f); assert.equal(verifyIdentity(r, { platform: 'linux' }), true);
+  chmodSync(d, 0o775); assert.equal(verifyIdentity(r, { platform: 'linux' }), false); chmodSync(d, 0o755);
+});
+await t('GUARD strict version line: a multi-line output whose first line is not the version is refused by submit (nothing queued)', async () => {
+  const dir = join(TMP, 'sv-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex');
+  writeFileSync(f, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Latest 0.179.0"; echo "codex-cli 0.178.0"; exit 0; fi\nexit 0\n'); chmodSync(f, 0o755);
+  const r = await sub(new CodexDesktopAdapter(mkCfg(f), {}), 1); assert.equal(r.accepted, false); assert.equal(r.cliCause, CAUSE.INCOMPATIBLE);
+});
+await t('GUARD submit-time binding: the version probe runs ONLY on the file that was verified (resolution flips to a new file right after cli0) -> no spawn of the new file', async () => {
+  const bin = mkCli(join(TMP, 'sb-dir'), '0.179.0'); const seen = []; const ad = new CodexDesktopAdapter(mkCfg(bin), { spawn: (cmd, args, o) => { seen.push(args); return nodeSpawn(cmd, args, o); } });
+  const real = ad.verifiedCli.bind(ad); let n = 0;
+  ad.verifiedCli = () => { const cli = real(); if (++n === 1) { setTimeout(() => {}, 0); writeCli(bin, '0.180.0'); ad._res = null; } return cli; };   // cli0 is the OLD identity; every later resolution sees the NEW file
+  const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.equal(seen.length, 0, 'nothing was spawned for the swapped file');
+});
+await t('GUARD no hint write-back on a SUCCESSFUL fallback: a frozen config with a stale hint is used through the discovered CLI and stays untouched', async () => {
+  const MACB = '/Applications/Codex.app/Contents/Resources/codex'; const fs = memFs('darwin', macTree()); const seen = [];
+  const cfg = Object.freeze({ ...mkCfg('/old/gone/codex') }); const before = JSON.stringify(cfg);
+  const ad = new CodexDesktopAdapter(cfg, { discover: { platform: 'darwin', env: {}, fs, home: '', uid: 501 }, spawn: (cmd) => { seen.push(cmd); throw new Error('stop'); } });
+  await ad.runCli(['--version']); assert.deepEqual(seen, [MACB], 'the discovered CLI ran'); assert.equal(JSON.stringify(cfg), before); assert.equal(ad.cfg.codexBin, '/old/gone/codex');
+});
+await t('a permanently incompatible CLI is judged once and stays refused (no ready/degraded flapping); doctor, probe cap and worker share the cause and the cap', async () => {
+  const dir = join(TMP, 'pi-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex');
+  writeFileSync(f, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\necho "  --thread was removed"; echo "  --message was removed"; exit 0\n'); chmodSync(f, 0o755);
+  const h = new DesktopHarness(mkCfg(f), { project: TMP, selfHex: SELF }); assert.equal((await h.runTurn({ msgId: hex('pi1'), prompt: 'p' })).status, 'busy');
+  const real = Date.now; Date.now = () => real() + 600000; try { assert.equal(h.ready().ok, false); assert.equal(h.ready().cause, CAUSE.INCOMPATIBLE); } finally { Date.now = real; }
+  const big = `  --thread <T>\n  --message <M>\n${'x'.repeat(2048)}\n`; const cfg2 = mkCfg(f, { cliMaxOutputBytes: 1024 });
+  const d = desktopDoctor(cfg2, {}, 'linux', { run: (b, a) => (a[0] === '--version' ? { code: 0, stdout: 'codex-cli 0.179.0\n', out: 'codex-cli 0.179.0\n' } : { code: 0, stdout: big, out: big }), discover: { platform: 'linux', env: {}, home: '' } });
+  assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.INCOMPATIBLE], 'oversized help: refused by the doctor exactly as by the worker');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);

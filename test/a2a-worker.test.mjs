@@ -408,7 +408,15 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   const U = mkProject({ harness: 'codex' }); U.ctl({ busy: true }); queue(U, 1, env('c6', 'hi'));
   const lc = loadWakeConfig(U.project); const w = new Worker({ project: U.project, cfg: lc.cfg }); await w.start(); await w.drain();
   await t('thread busy → message stays durable+queued, no turn/start sent (waits for the next safe boundary)', () => { assert.equal(state(U, 1), 'queued'); assert.equal(U.log().filter((e) => e.ev === 'turn/start').length, 0); });
-  await t('a busy refusal gives the dispatch attempt back (a harness deferral never burns the retry budget)', () => { assert.equal(U.ib.get(hex(1)).attempts.dispatch || 0, 0); });
+  await t('a busy refusal gives the dispatch attempt back, but a turn that STARTED keeps its count (settle, counter asserted exactly)', async () => {
+    const SB = mkProject({ harness: 'codex' }); queue(SB, 1, env('sb1', 'hi')); const wB = new Worker({ project: SB.project, cfg: loadWakeConfig(SB.project).cfg }); await wB.start();
+    SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: null, error: 'x' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 1, 'refund when nothing started');
+    SB.ib.stage(hex(1), 'dispatched'); SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: new Date().toISOString(), error: 'y' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 2, 'no refund for a started turn'); wB.stop();
+  });
+  await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
+    const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
+    const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);
+  });
   await t('setRetry keeps ONE defer event per run of deferrals (counted, latest cause), alternating causes do not grow the event list', () => {
     const n0 = U.ib.get(hex(1)).events.length; for (let i = 0; i < 6; i++) w.setRetry(hex(1), 10, i % 2 ? 'cause_a' : 'cause_b');
     const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].n >= 6 || ev[ev.length - 1].stage.startsWith('defer:'));
@@ -421,6 +429,10 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   FA.ib.update(hex(2), (r) => { r.stages.queued = new Date(Date.now() - 5000).toISOString(); return r; });   // record 2 has been waiting (queued) longer than record 1 has been overdue
   await run(FA);
   await t('oldest DUE first: due = the retry time for a deferred record, the queue time for a fresh one (an overdue retry and a fresh arrival are ordered by when each became due)', () => { const a = FA.ib.get(hex(1)).stages.dispatched; const b = FA.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && b < a, `the longer-waiting (earlier DUE) record first (${b} < ${a})`); });
+  const FB = mkProject({ harness: 'codex' }); FB.ctl({}); queue(FB, 1, env('g1', 'retry')); queue(FB, 2, env('g2', 'fresh'));
+  FB.ib.update(hex(1), (r) => { r.nextAttemptAt = Date.now() - 5000; return r; });   // record 1: an OVERDUE retry (due 5 s ago); record 2: a fresh arrival (never tried)
+  await run(FB);
+  await t('an overdue retry is served before a fresh arrival (fresh-first would starve it under continuous arrivals)', () => { const a = FB.ib.get(hex(1)).stages.dispatched; const b = FB.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && a < b, `overdue retry first (${a} < ${b})`); });
   const V = mkProject({ harness: 'codex' }); V.ctl({}); V.ib.sessionPut('a2a-test', { harness: 'codex', threadId: 'thr_missing' }); queue(V, 1, env('c7', 'hi'));
   await run(V);
   await t('persisted thread missing → surfaced as failure, NEVER silently replaced by a new thread', () => {
