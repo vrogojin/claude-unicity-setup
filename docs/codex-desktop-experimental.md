@@ -614,7 +614,10 @@ installed CLI is discovered at use time (re-resolved at most every 20 s, so no r
   CLI does not flap between ready and degraded. Only a probe that did not complete (timeout, changed file) is a short (20 s) marker. `queue --help` must show
   `--thread <..>` and `--message <..>` on option lines or the `Usage:` line (prose such as `--thread was removed`, `--thread-id`, `--message-file` do not count).
   The version probe, the capability probe and the queue call are bound to the SAME verified file (a swap in between queues nothing). The whole directory
-  chain is re-verified on every use, not only at first resolution; a configured Windows package directory that is a symlink is refused.
+  chain is re-verified on every use, not only at first resolution (posix: owner/mode of every directory; Windows: no ancestor is a link and each still resolves to
+  itself); a configured Windows package directory that is a symlink is refused. A hint or discovered file must be executable (a non-executable hint falls through to
+  discovery, cause `desktop_cli_hint_stale`); the macOS `.app` bundle check is case-insensitive. `ready()` probes the CLI (one cached probe per file identity)
+  before reporting ready, so an unlisted fallback is never reported ready; output past the cap is a deterministic refusal, not a retried timeout.
 * The configured Windows path must really live inside its own package directory and the REAL path is what runs; a configured path inside a symlinked macOS `Codex.app` is refused like a discovered one. The version/capability/queue identity includes owner, mode and ctime, so a `chmod` in between is a different file. Known limit: a pathname swap in the instant between the last check and the OS `exec` cannot be closed without `fexecve`; the directory-ownership rules are what bound it. A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
 * **Worker behaviour (deferral):** a refusal for one of these causes keeps the message queued and gives the dispatch attempt back; once the adapter is
   known not ready the worker defers WITHOUT a claim/rewind cycle, keeps ONE `defer:` event per run of deferrals (it carries the latest cause and a counter; alternating causes do not add events), writes nothing onto a record

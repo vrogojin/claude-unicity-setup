@@ -419,7 +419,7 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   });
   await t('setRetry keeps ONE defer event per run of deferrals (counted, latest cause), alternating causes do not grow the event list', () => {
     const n0 = U.ib.get(hex(1)).events.length; for (let i = 0; i < 6; i++) w.setRetry(hex(1), 10, i % 2 ? 'cause_a' : 'cause_b');
-    const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].n >= 6 || ev[ev.length - 1].stage.startsWith('defer:'));
+    const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].n >= 6, `counter n=${ev[ev.length - 1].n}`);
   });
   U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)).length; i++) { await sleep(60); await w.pump(); }
   await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });
