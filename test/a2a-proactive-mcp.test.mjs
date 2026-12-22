@@ -107,7 +107,7 @@ await t('budget: perHour, perDay, minInterval and maxUnanswered (a peer message 
   let w = await world({}, { limits: { maxChars: 1000, perHour: 2, perDay: 12, minIntervalSec: 0, maxUnanswered: 2 } });
   for (const k of [1, 2]) assert.equal((await send(w, { text: `m${k}` }, `t${k}`)).ok, true);
   const r = await send(w, { text: 'm3' }, 't3'); assert.equal(r.ok, false); assert.match(r.error, /per hour/); assert.equal(listIntents(w.project).length, 2);
-  w.writePolicy(w.policy({ limits: { maxChars: 1000, perHour: 6, perDay: 12, minIntervalSec: 600, maxUnanswered: 2 }, budgetResetAt: undefined })); assert.match((await send(w, { text: 'm4' }, 't4')).error, /too soon/);
+  { const w0 = await world({}, { limits: { maxChars: 1000, perHour: 6, perDay: 12, minIntervalSec: 600, maxUnanswered: 2 } }); assert.equal((await send(w0, { text: 'm1' }, 't1')).ok, true); assert.match((await send(w0, { text: 'm4' }, 't4')).error, /too soon/); }   // a replacement grant under the same id would be a NEW generation with its own budget
   w = await world({}, { limits: { maxChars: 1000, perHour: 6, perDay: 12, minIntervalSec: 0, maxUnanswered: 1 } });
   assert.equal((await send(w, { text: 'a' }, 't1')).ok, true); assert.match((await send(w, { text: 'b' }, 't2')).error, /unanswered/);
   const pol = JSON.parse(readFileSync(policyFileOf(w.project), 'utf-8')).grants[0]; const open = submitIntent({ project: w.project, grant: pol, caller: { harness: 'codex-desktop', threadId: DESKTOP_THREAD, turnId: 'zz' }, text: 'c', inboundMs: () => Date.now() + 5000 });

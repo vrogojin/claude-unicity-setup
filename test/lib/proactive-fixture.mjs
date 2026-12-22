@@ -9,6 +9,9 @@ import { makePrivateWin } from './win-private-dir.mjs';
 import { pubkeyXOnly } from '../../lib/a2a-thread-crypto.mjs';
 import { openThreadRuntime } from '../../lib/a2a-thread-runtime.mjs';
 import { policyFileOf } from '../../lib/a2a-proactive.mjs';
+import { createJournal, journalFileOf } from '../../lib/a2a-proactive-genesis.mjs';
+import { outboxIdFor } from '../../lib/a2a-thread.mjs';
+import { unlinkSync, existsSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); export const REPO = join(HERE, '..', '..');
 export const SELF_PRIV = '11'.repeat(32); export const SELF = pubkeyXOnly(SELF_PRIV);
@@ -36,14 +39,18 @@ export async function proactiveWorld(base, { thread = { enabled: true }, authori
   let rt = null; let tid = null;
   if (withThread) {
     Object.assign(process.env, env); rt = await openRt();
-    tid = (await rt.svc.createMessage({ topic: 'proactive', participants: [SELF, PEER], to: [PEER], text: 'genesis' })).tid;
+    const g0 = await rt.svc.createMessage({ topic: 'proactive', participants: [SELF, PEER], to: [PEER], text: 'genesis' }); tid = g0.tid;
+    rt.inbox.outboundStage(outboxIdFor(g0.mid, PEER), 'relay_accepted', { relayEventId: 'e'.repeat(64), outcome: 'accepted' });   // the fixture thread's first message counts as delivered (the dependency rule needs positive evidence)
   }
   const policy = (over = {}) => {   // ONE GRANT (the name is historic: tests say policy())
     const t = Date.now();
     return { grantId: 'ab'.repeat(8), route: 'cd'.repeat(8), label: 'dream', enabled: true, self: SELF, bindingId: null, peer: PEER, tid, caller: { harness, threadId: DESKTOP_THREAD },
       limits: { maxChars: 1000, perHour: 6, perDay: 12, minIntervalSec: 0, maxUnanswered: 2 }, expiresAt: new Date(t + 4 * 3600000).toISOString(), createdAt: new Date(t).toISOString(), createdBy: 'test', ...over };
   };
-  const writeFile = (file) => { writeFileSync(policyFileOf(project), JSON.stringify(file), { mode: 0o600 }); chmodSync(policyFileOf(project), 0o600); };
+  const writeFile = (file) => {   // as the operator verb does: the journal (the authority) is re-created for what is written, then the policy
+    for (const g of file.grants || []) { try { if (existsSync(journalFileOf(project, g.grantId))) unlinkSync(journalFileOf(project, g.grantId)); createJournal(project, g); } catch { /* an invalid grant written on purpose: no journal, no authority */ } }
+    writeFileSync(policyFileOf(project), JSON.stringify(file), { mode: 0o600 }); chmodSync(policyFileOf(project), 0o600);
+  };
   const writeGrants = (grants) => writeFile({ v: 2, grants });
   const writePolicy = (g) => writeGrants([g]);
   return { self: SELF, deskThread: DESKTOP_THREAD, priv, base, project, stateDir, env, stub, rt, tid, policy, writePolicy, writeGrants, writeFile, reg, authorizePeer, openRt };

@@ -511,10 +511,10 @@ CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # not
 ```bash
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # thread = the new TID, genesis.state = bound
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" status    # materialized -> relay_accepted -> receipt_received, with the tid
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, materialized, a `genesis` line with the full tid
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, genesis_built, genesis_permit (with the full tid and mid)
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" show "<tid prefix>"   # exactly two participants, topic odin-canary
 ```
-From here the grant is an ordinary single-thread grant on that thread (`reply_to` allowed, same caps). A `materializing` intent or a doctor finding `proactive_intent_manual_reconcile` is NEVER retried: `a2a-proactive.sh resolve --send-id X --adopt <mid>|--dismiss --yes` (docs/a2a-proactive-send.md).
+The new-thread grant is ONE message: after `sent` it is spent. A journal in `unknown` / `rejected` is never retried (revoke it and `allow` again if you want another attempt); `publishing` after a restart becomes `unknown`. For follow-ups run an ORDINARY `a2a-proactive.sh allow --peer "$PEER_HEX" --thread <tid> --expires 2h --yes` once `status` shows `journal:sent` and the relay-confirmed delivery (docs/a2a-proactive-send.md, "Journal and fault model").
 4. Revoke: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --grant <grant id> --yes`; then remove the `_send` block (step 8). A revoked or expired grant sends nothing and creates no thread, including an intent written before the revoke.
 
 ### 6c. OPTIONAL unattended pilot (only after 6b passed; the coordinator must ask for it; default stays prompt)
