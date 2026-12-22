@@ -13,16 +13,15 @@ const TMP = tmpRoot(); process.env.XDG_STATE_HOME = join(TMP, 'xdg'); process.en
 const { proactiveWorld, meta, PEER, OTHER, SELF, DESKTOP_THREAD, REPO } = await import('./lib/proactive-fixture.mjs');
 const { runCli } = await import('../lib/a2a-proactive-cli.mjs');
 const { callSend, callStatus } = await import('../lib/a2a-mcp-send.mjs');
-const { policyFileOf, readPolicyFile, grantProblems, policyProblems, GRANT_KEYS, MAX_GENESIS_EXPIRY_MS } = await import('../lib/a2a-proactive.mjs');
+const { sha, policyFileOf, readPolicyFile, grantProblems, policyProblems, GRANT_KEYS, MAX_GENESIS_EXPIRY_MS } = await import('../lib/a2a-proactive.mjs');
 const { readAudit, listIntents, readIntent } = await import('../lib/a2a-proactive-store.mjs');
-const { readJournal, journalFileOf, advance, createJournal, authorityProblem, revokeJournal, STATES } = await import('../lib/a2a-proactive-genesis.mjs');
-const { GenesisDriver } = await import('../lib/a2a-genesis-driver.mjs');
-const { publishCheck, dependencyProblem } = await import('../lib/a2a-proactive-gate.mjs');
+const { readJournal, journalFileOf, advance, createJournal, authorityProblem, revokeJournal, retainJournals, endedFileOf, STATES } = await import('../lib/a2a-proactive-genesis.mjs');
+const { GenesisDriver, permitNonce } = await import('../lib/a2a-genesis-driver.mjs');
+const { buildMessage } = await import('../lib/a2a-thread.mjs');
 const { outboxIdFor } = await import('../lib/a2a-thread.mjs');
-const { sendOutboxIds } = await import('../lib/a2a-thread-runtime.mjs');
 const { _setDirSyncForTest } = await import('../lib/a2a-bridge-lib.mjs');
 if (process.argv[2] === '--child') {   // one racing writer of the multi-process test
-  const [, , , project, gid, n] = process.argv; try { advance(project, gid, 'granted', 'submitted', { submitted: { sendId: String(n).repeat(32), text: 'x', textSha: 'ab'.repeat(32), turnId: `t${n}`, pin: null, at: new Date().toISOString() } }); console.log('won'); } catch { console.log('lost'); } process.exit(0);
+  const [, , , project, gid, n] = process.argv; try { advance(project, gid, 'granted', 'submitted', { submitted: { sendId: String(n).repeat(32), text: 'x', textSha: sha('x'), turnId: `t${n}`, pin: null, ts: Date.now(), at: new Date().toISOString() } }); console.log('won'); } catch (e) { console.log('lost'); void e; } process.exit(0);
 }
 
 let failed = 0; let seq = 0;
@@ -52,7 +51,7 @@ async function world({ allow = ['--topic', 'canary', '--expires', '1h'], authori
     if (w.mode === 'ok') return { ok: true, eventId: EVENT, relay: 'ws://x', ts: new Date().toISOString(), evidence: 'ok', attempts: [] };
     return { ok: false, outcome: w.mode, error: w.mode, attempts: [] };
   };
-  w.drv = (over = {}) => new GenesisDriver({ project: w.project, hooksDir: join(w.project, '.claude/hooks'), rt: w.rt, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], log: (m) => w.logs.push(m), send: w.fake, guard: okGuard, canSendTo: ALLOW, ...over });
+  w.drv = (over = {}) => new GenesisDriver({ project: w.project, hooksDir: join(w.project, '.claude/hooks'), rt: w.rt, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], log: (m) => w.logs.push(m), send: w.fake, guard: okGuard, canSendTo: ALLOW, alive: () => false, ...over });
   w.send = (args = {}, turn = `turn-${++seq}`) => callSend({ project: w.project, args: { text: 'hello', ...args }, meta: meta(turn), stateDir: w.stateDir, waitMs: 0 });
   w.run = async (d = w.drv(), n = 3) => { for (let k = 0; k < n; k++) { try { await d.tick(); } catch (e) { if (!(e && e.crash)) throw e; } } return d; };   // a crash is the process dying: the next tick is a restart
   w.threads = () => w.rt.store.listThreads(); w.file = () => journalFileOf(w.project, w.gid);
@@ -71,7 +70,7 @@ await t('happy path: allow -> a2a_send -> build -> permit -> sent -> projection;
   const tid = rec.built.tid; const th = w.rt.store.getThread(tid); assert.deepEqual([...th.participants].sort(), [SELF, PEER].sort()); assert.equal(th.topic, 'canary'); assert.equal(th.author, SELF);
   assert.deepEqual(w.rt.store.listMessages(tid).map((m) => m.msg.text), ['hello from the canary']); assert.equal(w.rt.inbox.outboxGet(outboxIdFor(rec.built.mid, PEER)), null, 'no generic outbox record'); assert.equal(w.rt.store.getOutManifest(tid, rec.built.mid), null, 'no manifest');
   assert.ok(w.rt.inbox.outboundGet(outboxIdFor(rec.built.mid, PEER)).stages.relay_accepted); assert.ok(w.rt.inbox.outboundGet(outboxIdFor(rec.built.mid, PEER)).stages.publish_attempted);
-  assert.equal(JSON.parse(JSON.stringify(readAudit(w.project))).filter((e) => e.ev === 'genesis_built' || e.ev === 'genesis_permit').length, 2);
+  assert.equal(readAudit(w.project).filter((e) => e.ev === 'genesis_built').length, 1, 'ONE signed envelope was recorded'); assert.equal(rec.publishing.nonce, permitNonce(w.gid), 'the nonce is derived from the grant id');
   assert.equal(JSON.parse((await w.send({ text: 'hello from the canary' }, 'tA')).text).state, 'relay_accepted', 'the retry of the same call answers with the stage'); const again = await w.send({ text: 'second' }, 'tB'); assert.equal(again.ok, false); assert.match(again.error, /ONE message/);
   assert.equal(JSON.parse((await callStatus({ project: w.project, args: { send_id: rec.submitted.sendId }, meta: meta('tS') })).text).state, 'relay_accepted'); inv(w);
   const shown = JSON.parse(w.cli('show', '--json').out[0]).grants[0]; assert.match(shown.thread, new RegExp(tid)); assert.equal(shown.journal.state, 'sent');
@@ -109,15 +108,15 @@ await t('single-file faults x state: a restored OLDER journal, a missing journal
     assert.ok(['closed', 'granted', 'submitted'].includes(w.state()), `${s}: ${w.state()}`); { const b = w.j().rec.built; assert.ok(!b || b.json === bytes, `${s}: no second envelope was signed`); } void sendAttempt;
   }
   writeFileSync(w.file(), snaps.sent, { mode: 0o600 });
-  unlinkSync(w.file()); assert.equal((await w.send({ text: 'x' }, 'fm')).ok, false); await w.run(w.drv(), 2); assert.equal(w.sends.length, 1); assert.equal(w.j().kind, 'missing'); assert.equal(authorityProblem(w.project, w.grant()), 'journal_missing');   // missing = NO authority, never "fresh"
+  unlinkSync(w.file()); assert.equal((await w.send({ text: 'x' }, 'fm')).ok, false); await w.run(w.drv(), 2); assert.equal(w.sends.length, 1); assert.equal(w.j().kind, 'missing'); assert.match(authorityProblem(w.project, w.grant()), /^journal_(missing|ended)$/);   // missing = NO authority, never "fresh"
   writeFileSync(w.file(), snaps.sent.slice(0, 40)); assert.equal(w.j().kind, 'corrupt'); assert.equal((await w.send({ text: 'x' }, 'fc')).ok, false); await w.run(w.drv(), 2); assert.equal(w.sends.length, 1);
-  writeFileSync(w.file(), snaps.sent); const g = w.grant(); writeFileSync(policyFileOf(w.project), JSON.stringify({ v: 2, grants: [{ ...g, route: 'ee'.repeat(8) }] }), { mode: 0o600 }); assert.equal(authorityProblem(w.project, readPolicyFile(w.project).policy.grants[0]), 'journal_terms'); inv(w);
+  writeFileSync(w.file(), snaps.sent); const g = w.grant(); writeFileSync(policyFileOf(w.project), JSON.stringify({ v: 2, grants: [{ ...g, route: 'ee'.repeat(8) }] }), { mode: 0o600 }); inv(w); { const tw = await world(); const g2 = tw.grant(); writeFileSync(policyFileOf(tw.project), JSON.stringify({ v: 2, grants: [{ ...g2, route: 'ee'.repeat(8) }] }), { mode: 0o600 }); assert.equal(authorityProblem(tw.project, readPolicyFile(tw.project).policy.grants[0]), 'journal_terms'); }
   // the same faults BEFORE the build: nothing is signed
   const x = await world(); await x.send({}, 'f2'); unlinkSync(x.file()); await x.run(x.drv(), 3); assert.equal(x.threads().length, 0); assert.equal(x.sends.length, 0); const y = await world(); await y.send({}, 'f3'); truncateSync(y.file(), 30); await y.run(y.drv(), 3); assert.equal(y.sends.length, 0); inv(y);
 });
 
 await t('stale writers: two drivers and two callers race; the transition table is a compare-and-set (one winner, one envelope, one publication); terminal states never move', async () => {
-  const w = await world(); const [a, b] = await Promise.all([w.send({}, 'sw1'), w.send({}, 'sw2')]); assert.equal([a, b].filter((x) => x.ok).length, 2 - [a, b].filter((x) => !x.ok).length); assert.equal([a, b].filter((x) => x.ok && JSON.parse(x.text).state !== undefined).length >= 1, true);
+  const w = await world(); const res2 = await Promise.all([w.send({}, 'sw1'), w.send({}, 'sw2')]); const won = res2.filter((x) => x.ok); assert.equal(won.length, 1, 'exactly ONE caller creates the submission; the other is refused as spent'); assert.equal(w.j().rec.submitted.sendId, idOf(won[0]));
   assert.equal(w.j().rec.submitted.sendId.length, 32); const [d1, d2] = [w.drv(), w.drv()]; await Promise.all([d1.tick(), d2.tick()]); await Promise.all([d1.tick(), d2.tick()]); assert.equal(w.sends.length, 1); inv(w);
   for (const to of STATES) assert.throws(() => advance(w.project, w.gid, 'built', to, {}), /state_sent|illegal/, 'no transition leaves a terminal state'); assert.throws(() => advance(w.project, w.gid, 'sent', 'unknown', {}), /illegal/);
   const x = await world(); const n = 8; const res = await Promise.all(Array.from({ length: n }, (_, i) => new Promise((resolve) => { const c = spawn(process.execPath, [join(REPO, 'test/a2a-proactive-genesis.test.mjs'), '--child', x.project, x.gid, String(i + 1)], { env: { ...process.env, ...x.env }, stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (dd) => { o += dd; }); c.on('close', () => resolve(o.trim())); })));
@@ -142,12 +141,10 @@ await t('revoke enumerates the journals, not the policy: a missing or corrupt po
   w = await world(); assert.equal(w.cli('revoke', '--grant', 'ab', '--yes').code, 2, 'no such grant');
 });
 
-await t('strict durability: a journal that cannot be made durable is no grant (allow fails, nothing written); an unreadable / mismatching journal is NO authority for an ORDINARY grant too', async () => {
+await t('strict durability: a journal that cannot be made durable is no grant (allow fails, nothing written)', async () => {
   const w = await world({ noAllow: true }); const old = _setDirSyncForTest(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }); let r; try { r = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); } finally { _setDirSyncForTest(old); }
   assert.equal(r.code, 4); assert.match(r.err, /nothing was allowed/); assert.equal(readPolicyFile(w.project).kind, 'missing', 'no policy was written');
   const p = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); assert.equal(p.code, 0, p.err); assert.throws(() => createJournal(w.project, w.grant()), /exists/, 'a grant id is never re-initialized');
-  const w2 = await proactiveWorld(join(TMP, `w${++seq}`)); Object.assign(process.env, w2.env); w2.writePolicy(w2.policy()); const ok = await callSend({ project: w2.project, args: { text: 'x' }, meta: meta('o1'), stateDir: w2.stateDir, waitMs: 0 }); assert.equal(ok.ok, true, ok.error);
-  unlinkSync(journalFileOf(w2.project, w2.policy().grantId)); const no = await callSend({ project: w2.project, args: { text: 'y' }, meta: meta('o2'), stateDir: w2.stateDir, waitMs: 0 }); assert.equal(no.ok, false); assert.equal(no.code, 3);
 });
 
 await t('refusals close the journal and send nothing: expired, peer without chat, binding held, guard quarantine, secret material; a guard / registry outage only WAITS', async () => {
@@ -160,23 +157,72 @@ await t('refusals close the journal and send nothing: expired, peer without chat
   w = await world(); await w.send({}, 'xu'); const u = w.cli('unattended-on', '--expires', '1h', '--workspace', join(w.base, 'ws'), '--yes'); assert.equal(u.code, 2); assert.match(u.err, /never has an unattended window/);
 });
 
-await t('dependencies (invariant 5): an ordinary follow-up is published only when every message of ours that it cites has positive delivery evidence; `allow --thread` refuses our own unconfirmed first message', async () => {
-  const w = await world({ noAllow: true }); const g0 = w.rt.svc.createMessage({ topic: 'plain', participants: [SELF, PEER], to: [PEER], text: 'unconfirmed genesis' });
-  const r = w.cli('allow', '--peer', PEER, '--thread', g0.tid.slice(0, 12), '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /no relay-confirmed delivery/);
-  w.rt.inbox.outboundStage(outboxIdFor(g0.mid, PEER), 'relay_accepted', { relayEventId: EVENT, outcome: 'accepted' }); assert.equal(w.cli('allow', '--peer', PEER, '--thread', g0.tid.slice(0, 12), '--expires', '1h', '--yes').code, 0);
-  const m1 = w.rt.svc.createMessage({ tid: g0.tid, to: [PEER], text: 'first follow-up' }); const m2 = w.rt.svc.createMessage({ tid: g0.tid, to: [PEER], text: 'second follow-up' }); const rec2 = w.rt.inbox.outboxGet(m2.outboxIds[0]);
-  assert.equal(JSON.parse(rec2.body).thread.parents.includes(m1.mid), true, 'the second cites the first'); assert.equal(dependencyProblem(w.project, rec2), 'dependency_unconfirmed'); assert.equal(dependencyProblem(w.project, w.rt.inbox.outboxGet(m1.outboxIds[0])), null);
-  w.rt.inbox.outboundStage(outboxIdFor(m1.mid, PEER), 'relay_accepted', { relayEventId: EVENT, outcome: 'accepted' }); assert.equal(dependencyProblem(w.project, rec2), null); assert.equal(dependencyProblem(w.project, { ...rec2, body: '{not json' }), 'dependency_unreadable');
-  const live = await sendOutboxIds({ rt: w.rt, ids: [m2.outboxIds[0]], helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], send: async () => ({ ok: true, eventId: EVENT, relay: 'x', attempts: [] }), canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} }); assert.equal(live[0].relayAccepted, true);
+await t('hash chain: a journal whose terms, submitted text or signed bytes were altered is corrupt = NO authority; nothing is signed or published, even to another AUTHORIZED peer', async () => {
+  const tamper = (w, f) => { const r = JSON.parse(readFileSync(w.file(), 'utf-8')); f(r); writeFileSync(w.file(), JSON.stringify(r)); };
+  let w = await world({ authorize: [PEER, OTHER] }); await w.send({}, 'h1'); tamper(w, (r) => { r.terms.peer = OTHER; }); assert.equal(w.j().kind, 'corrupt'); assert.match(w.j().problem, /terms_hash/); await w.run(w.drv(), 3); assert.equal(w.sends.length, 0); assert.equal(w.threads().length, 0); assert.equal(authorityProblem(w.project, w.grant()), 'journal_corrupt');
+  w = await world(); await w.send({}, 'h2'); tamper(w, (r) => { r.submitted.text = 'something else'; }); assert.match(w.j().problem, /submitted/); await w.run(w.drv(), 3); assert.equal(w.sends.length, 0);
+  w = await world(); await w.send({}, 'h3'); w.preSend = () => { throw Object.assign(new Error('stop'), { crash: true }); }; await w.run(w.drv(), 1); assert.equal(w.state(), 'built');   // signed, not yet published
+  tamper(w, (r) => { const e = JSON.parse(r.built.json); e.text = 'forged'; r.built.json = JSON.stringify(e); }); assert.match(w.j().problem, /built/); w.preSend = null; await w.run(w.drv(), 3); assert.equal(w.sends.length, 0, 'a corrupt envelope never reaches the helper'); assert.equal(w.threads().length, 0);
 });
 
-await t('resend never flips a LIVE `sending` proactive record to held', async () => {
-  const { proactiveWorld: pw } = await import('./lib/proactive-fixture.mjs'); const w = await pw(join(TMP, `w${++seq}`)); Object.assign(process.env, w.env); w.writePolicy(w.policy());
-  const r = await callSend({ project: w.project, args: { text: 'x' }, meta: meta('s1'), stateDir: w.stateDir, waitMs: 0 }); assert.equal(r.ok, true, r.error);
-  const { ProactiveSendConsumer } = await import('../lib/a2a-proactive-worker.mjs'); await new ProactiveSendConsumer({ project: w.project, hooksDir: join(w.project, '.claude/hooks'), rt: w.rt, guard: okGuard, canSendTo: ALLOW }).tick();
-  const i = listIntents(w.project)[0]; w.rt.inbox.outboxUpdate(i.outboxIds[0], (o) => { o.state = 'sending'; o.claimToken = 'live'; return o; });
-  const res = await sendOutboxIds({ rt: w.rt, ids: i.outboxIds, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), relays: ['ws://127.0.0.1:1'], send: async () => { throw new Error('must not send'); }, canSendTo: ALLOW, guard: () => ({ allow: true }), gate: null, log: () => {} });
-  assert.equal(res[0].queued, true); assert.equal(w.rt.inbox.outboxGet(i.outboxIds[0]).state, 'sending');
+await t('ended marker: revoke writes it BEFORE the journal; a restored older journal, a journal that vanished and one that comes back, and a closed journal restored to `built` all lose to it (exit 4 when the journal was gone)', async () => {
+  let w = await world(); const granted = readFileSync(w.file(), 'utf-8'); await w.send({}, 'e1'); assert.equal(w.cli('revoke', '--all', '--yes').code, 0); assert.ok(readFileSync(endedFileOf(w.project, w.gid), 'utf-8'));
+  writeFileSync(w.file(), granted); assert.equal(authorityProblem(w.project, w.grant()), 'journal_ended'); assert.equal((await w.send({}, 'e2')).code, 3); await w.run(w.drv(), 3); assert.equal(w.sends.length, 0); assert.equal(w.j().rec.state, 'granted');
+  w = await world(); await w.send({}, 'e3'); const submitted = readFileSync(w.file(), 'utf-8'); unlinkSync(w.file()); const r = w.cli('revoke', '--all', '--yes'); assert.equal(r.code, 4); assert.match(r.err, /existed once/); assert.equal(w.grant().enabled, false);
+  writeFileSync(w.file(), submitted); await w.run(w.drv(), 3); assert.equal(w.sends.length, 0); assert.equal(authorityProblem(w.project, readPolicyFile(w.project).policy.grants[0]), 'journal_ended');
+  w = await world(); await w.send({}, 'e4'); const sub = readFileSync(w.file(), 'utf-8'); w.preSend = () => { throw Object.assign(new Error('stop'), { crash: true }); }; await w.run(w.drv(), 1); const built = readFileSync(w.file(), 'utf-8'); w.preSend = null;
+  await w.run(w.drv({ guard: async () => ({ allow: false, reason: 'content_guard_quarantine' }) }), 2); assert.equal(w.state(), 'closed'); writeFileSync(w.file(), built); await w.run(w.drv(), 3); assert.equal(w.sends.length, 0, 'a closed journal restored to built stays closed (the marker)'); void sub;
+});
+
+await t('permit witness: after the permit began, a journal restored to `built` can never be granted a second permit (the ledger stamp comes first, the nonce is derived from the grant id)', async () => {
+  let w = await world(); await w.send({}, 'p1'); const snap = {}; w.preSend = () => { snap.built = readFileSync(w.file(), 'utf-8'); }; w.mode = 'die-before'; await w.run(w.drv(), 1); assert.equal(w.state(), 'publishing'); await w.run(w.drv(), 1); assert.equal(w.state(), 'unknown');
+  writeFileSync(w.file(), snap.built); w.mode = 'ok'; await w.run(w.drv(), 3); assert.equal(w.sends.length, 0, 'no second permit, no publication'); assert.notEqual(w.state(), 'publishing');
+  w = await world(); await w.send({}, 'p2'); const sub = readFileSync(w.file(), 'utf-8'); await w.run(w.drv(), 1); assert.equal(w.sends.length, 1); writeFileSync(w.file(), sub); await w.run(w.drv(), 3); assert.equal(w.sends.length, 1, 'restored to submitted after the publication');
+  assert.deepEqual([...new Set(w.sends.map((x) => x.nonce))], [permitNonce(w.gid)]);
+});
+
+await t('signing is deterministic: two workers racing on `submitted` derive the SAME message id (the stored timestamp), one `built` persists, and the envelope equals the independent derivation', async () => {
+  const w = await world(); await w.send({}, 'd1'); const rec = w.j().rec; const [d1, d2] = [w.drv(), w.drv()];
+  const rs = await Promise.allSettled([d1.build(rec), d2.build(rec)]); assert.ok(rs.some((r) => r.status === 'fulfilled' && r.value === true)); const b = w.j().rec.built;
+  const again = buildMessage({ privHex: w.rt.privHex, kind: 'a2a.message', tid: null, topic: 'canary', participants: [SELF, PEER].sort(), to: [PEER], ts: rec.submitted.ts, text: rec.submitted.text, receipts: true }); assert.equal(again.mid, b.mid, 'the same inputs, the same message id');
+  await w.run(w.drv(), 2); assert.equal(w.sends.length, 1); assert.equal(readAudit(w.project).filter((e) => e.ev === 'genesis_built').length >= 1, true); assert.equal(new Set(w.rt.store.listMessages(w.threads()[0]).map((m) => m.msg.mid)).size, 1);
+});
+
+await t('strict ledger stamp: a failing directory sync, an unreadable stamp or a ledger that cannot show its stages means NO ACK and no publication; `publishing` is only reached after the stamp', async () => {
+  let w = await world(); await w.send({}, 's1'); await w.run(w.drv({ syncDir: () => { throw Object.assign(new Error('not permitted'), { code: 'EPERM' }); } }), 2); assert.equal(w.sends.length, 0, 'EPERM on the ledger directory'); assert.notEqual(w.state(), 'sent');
+  w = await world(); await w.send({}, 's2'); w.preSend = () => { const l = w.rt.inbox.dirs.outbound; const f = join(l, `${outboxIdFor(w.j().rec.built.mid, PEER)}.json`); writeFileSync(f, JSON.stringify({ v: 1, id: outboxIdFor(w.j().rec.built.mid, PEER), stages: [], events: [] })); };
+  await w.run(w.drv(), 3); assert.equal(w.sends.length, 0, 'a ledger with stages [] never ACKs'); assert.equal(w.state(), 'closed');
+  w = await world(); await w.send({}, 's3'); await w.run(w.drv({ send: async (o) => { const at = w.j().rec; assert.equal(at.state, 'built'); const ok = o.onAttempt({ eventId: EVENT, relay: 'x', ts: 't', outcome: 'unknown' }); assert.equal(ok, true); const l = w.rt.inbox.outboundGet(outboxIdFor(at.built.mid, PEER)); assert.ok(l.stages.publish_attempted, 'the stamp is on disk when the permit is granted'); return { ok: true, eventId: EVENT, relay: 'x', ts: 't', attempts: [] }; } }), 1); assert.equal(w.state(), 'sent');
+});
+
+await t('mutation-sensitive edges: expiry INSIDE the permit window, an unreadable stamp, and another worker\'s outcome', async () => {
+  let w = await world(); await w.send({}, 'q1'); let clock = Date.now(); w.preSend = () => { clock += 3 * 3600000; }; await w.run(w.drv({ now: () => clock }), 1); assert.equal(w.sends.length, 0, 'the grant expired between build and permit'); assert.equal(w.state(), 'built');
+  w = await world(); await w.send({}, 'q2'); const real = w.rt.inbox.outboundStage.bind(w.rt.inbox); w.rt.inbox.outboundStage = (id, stage, ...r) => (stage === 'publish_attempted' ? {} : real(id, stage, ...r)); await w.run(w.drv(), 1); assert.equal(w.sends.length, 0, 'a stamp that does not read back is no permit'); assert.equal(w.state(), 'built');
+  w = await world(); await w.send({}, 'q3'); await w.run(w.drv({ send: async () => { throw Object.assign(new Error('stop'), { crash: true }); } }), 1); const stale = w.j().rec; assert.equal(stale.state, 'built');
+  const dB = w.drv({ send: async () => ({ ok: false, outcome: 'unknown', error: 'x', attempts: [] }) }); dB.attempted = () => false; let mid = null;
+  const dA = w.drv({ send: async (o) => { const r = await w.fake(o); await dB.publish(stale); mid = w.state(); return r; } }); await w.run(dA, 1); assert.equal(mid, 'publishing', 'B did not finalize A\'s attempt'); assert.equal(w.state(), 'sent');
+});
+
+await t('workers: a competing worker never finalizes another worker\'s ACTIVE publication; a permit loser changes nothing; a dead owner is `unknown`; an expired grant ends and its journal is retained away', async () => {
+  let w = await world(); await w.send({}, 'k1'); const other = w.drv({ alive: () => true }); let during = null; w.preSend = null;
+  const base = w.fake; w.fake = async (o) => { const r = await base(o); during = await other.tick(); return r; };   // another worker ticks while ours is publishing... after the helper answered, before ours finalizes
+  await w.run(w.drv({ send: w.fake }), 1); assert.equal(w.state(), 'sent'); assert.ok(w.j().rec.projectedAt); assert.equal(w.threads().length, 1); assert.equal(during, 0, 'the other worker did nothing');
+  const stale = readJournal(w.project, w.gid).rec; await w.drv().publish({ ...stale, state: 'built', built: stale.built }); assert.equal(w.sends.length, 1); assert.equal(w.state(), 'sent', 'a loser of the permit does not touch the winner\'s record');
+  w = await world({ allow: ['--topic', 'canary', '--expires', '1h'] }); await w.send({}, 'k2'); w.mode = 'die-before'; await w.run(w.drv(), 1); await w.run(w.drv({ alive: () => true }), 2); assert.equal(w.state(), 'publishing', 'a LIVE owner is never finalized'); await w.run(w.drv({ alive: () => false }), 1); assert.equal(w.state(), 'unknown');
+  w = await world(); await w.send({}, 'k3'); const later = Date.now() + 3 * 3600000; await w.run(w.drv({ now: () => later }), 1); assert.equal(w.state(), 'closed'); assert.equal(w.j().rec.reason, 'grant_expired');
+  assert.equal(retainJournals(w.project, { now: later + 70 * 86400000, days: 30 }), 1); assert.equal(w.j().kind, 'missing'); assert.equal(retainJournals(w.project, { now: later + 70 * 86400000, days: 30 }), 0);
+});
+
+await t('projection: the projected message has no manifest but the thread-sync serving path (own message must have left the building) accepts the ledger evidence; before the relay accepted it is NOT served', async () => {
+  const w = await world(); await w.send({}, 'm1'); w.preSend = () => { throw Object.assign(new Error('stop'), { crash: true }); }; await w.run(w.drv(), 1); const tid = w.j().rec.built.tid;
+  w.rt.svc.projectPublished(w.j().rec.built.json, PEER, { eventId: EVENT }); const l = w.rt.inbox.dirs.outbound; unlinkSync(join(l, `${outboxIdFor(tid, PEER)}.json`)); assert.equal(w.rt.svc._leftTheBuilding(tid, tid), false, 'projected but not accepted: not served');
+  w.rt.inbox.outboundStage(outboxIdFor(tid, PEER), 'relay_accepted', { relayEventId: EVENT, outcome: 'accepted' }, { to: PEER, convId: tid }); assert.equal(w.rt.svc._leftTheBuilding(tid, tid), true);
+});
+
+await t('`allow --thread` after a new-thread grant needs delivery evidence that belongs to THAT message (the ledger record id), not any ledger with a stage', async () => {
+  const w = await world(); await w.send({}, 'a1'); await w.run(w.drv(), 1); const tid = w.j().rec.built.tid; const f = join(w.rt.inbox.dirs.outbound, `${outboxIdFor(tid, PEER)}.json`); const good = readFileSync(f, 'utf-8');
+  writeFileSync(f, JSON.stringify({ ...JSON.parse(good), id: 'ab'.repeat(16) })); const r = w.cli('allow', '--peer', PEER, '--thread', tid.slice(0, 12), '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /no relay-confirmed delivery/);
+  writeFileSync(f, good); assert.equal(w.cli('allow', '--peer', PEER, '--thread', tid.slice(0, 12), '--expires', '1h', '--yes').code, 0);
 });
 
 await t('schema and validator: the new-thread grant shape is strict; the JSON schema lists the same keys and (checked on real instances) rejects the combinations the validator rejects', async () => {

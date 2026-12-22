@@ -500,7 +500,7 @@ Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send
 
 #### 6b-genesis. Odin canary steps: the bound Desktop session creates the thread itself (optional replacement of the "orchestrator starts the thread" part of 6b)
 
-Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`. NO existing thread, no unattended window (6c), no other peer or topic is possible.
+Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`. NOT available on native Windows (the journal needs a directory flush, which Windows cannot do: `allow --new-thread` fails there). NO existing thread, no unattended window (6c), no other peer or topic is possible.
 ```bash
 # 1. operator CLI on the Desktop identity's project (one grant, <= 2h, topic fixed here, the model can choose neither peer nor topic)
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PEER_HEX" --new-thread --topic odin-canary --label odin --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 2h --yes
@@ -509,9 +509,9 @@ CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # not
 2. In the bound Desktop test thread (a turn YOU start, no unread pointer): `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"ODIN-1 <marker>"}` and allow once. Only `route` and `text` are accepted on this first call. A second create attempt is refused.
 3. Read afterwards (the worker creates the thread within seconds):
 ```bash
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # thread = the new TID, genesis.state = bound
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" status    # materialized -> relay_accepted -> receipt_received, with the tid
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, genesis_built, genesis_permit (with the full tid and mid)
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # thread = the new TID, journal.state = sent
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" status    # journal:submitted -> journal:built -> journal:sent, with the tid
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, genesis_built (with the full tid and mid)
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" show "<tid prefix>"   # exactly two participants, topic odin-canary
 ```
 The new-thread grant is ONE message: after `sent` it is spent. A journal in `unknown` / `rejected` is never retried (revoke it and `allow` again if you want another attempt); `publishing` after a restart becomes `unknown`. For follow-ups run an ORDINARY `a2a-proactive.sh allow --peer "$PEER_HEX" --thread <tid> --expires 2h --yes` once `status` shows `journal:sent` and the relay-confirmed delivery (docs/a2a-proactive-send.md, "Journal and fault model").

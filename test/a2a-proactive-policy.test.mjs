@@ -96,7 +96,7 @@ await t('show / status / reset-budget / revoke: shortened view, tombstone keeps 
   assert.equal(cli(w, 'reset-budget').code, 2); assert.equal(cli(w, 'reset-budget', '--yes').code, 0); assert.ok(file(w).grants[0].budgetResetAt); assert.equal(cli(w, 'status').out[0], 'no proactive sends');
   assert.equal(cli(w, 'revoke', '--all').code, 2); assert.equal(cli(w, 'revoke', '--all', '--yes').code, 0);
   const g = file(w).grants[0]; assert.equal(g.enabled, false); assert.ok(g.revokedAt); assert.equal(g.peer, PEER, 'tombstone keeps the record'); assert.equal(reasonOf(w.project), 'disabled'); assert.match(cli(w, 'show').out.join(' '), /disabled/);
-  writeFileSync(policyFileOf(w.project), '{broken', { mode: 0o600 }); assert.equal(cli(w, 'show').code, 4); assert.equal(cli(w, 'revoke', '--grant', 'abcd', '--yes').code, 2, 'no such grant (the journals are enumerated, not the policy file)');
+  writeFileSync(policyFileOf(w.project), '{broken', { mode: 0o600 }); assert.equal(cli(w, 'show').code, 4); assert.equal(cli(w, 'revoke', '--grant', 'abcd', '--yes').code, 4, 'per-grant revoke is impossible on an unusable file');
   assert.equal(cli(w, 'revoke', '--all', '--yes').code, 0); assert.equal(existsSync(policyFileOf(w.project)), false); assert.ok(readdirSync(join(w.project, '.claude/agent')).some((n) => n.startsWith('a2a-proactive.json.corrupt-'))); assert.equal(cli(w, 'bogus').code, 2);
 });
 
