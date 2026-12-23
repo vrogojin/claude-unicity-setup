@@ -426,6 +426,11 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
     const NR = mkProject({ harness: 'codex' }); queue(NR, 1, env('nr1', 'hi')); const wN = new Worker({ project: NR.project, cfg: loadWakeConfig(NR.project).cfg }); await wN.start(); wN.status.adapter = { ok: true };
     await wN.settle(hex(1), { status: 'busy', startedAt: null, error: 'desktop_cli_changed', notReady: true }); assert.equal(wN.status.adapter.ok, false); wN.stop();
   });
+  await t('a REJECTED idle readiness promise still goes through the stop/lease/binding checks (nothing runs after stop)', async () => {
+    const RJ = mkProject({ harness: 'codex' }); const wJ = new Worker({ project: RJ.project, cfg: loadWakeConfig(RJ.project).cfg }); await wJ.start();
+    wJ.adapter.refreshReady = true; let ran = false; wJ.applyInboundControl = () => { ran = true; }; wJ.adapter.ready = async () => { wJ.stop(); throw new Error('boom'); }; await wJ.drain();
+    assert.equal(ran, false, 'the drain stopped before touching anything');
+  });
   await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
     const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
     const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);

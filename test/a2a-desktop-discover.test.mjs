@@ -12,7 +12,7 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import * as realFs from 'node:fs';
 import assert from 'node:assert/strict';
-import { resolveDesktopCli, verifyIdentity, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
+import { resolveDesktopCli, verifyIdentity, idKey, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
 import { CodexDesktopAdapter, versionDecision, parseCodexVersion, queueHelpOk, judgeCli } from '../lib/a2a-adapters/codex-desktop.mjs';
 import { DesktopHarness, desktopDoctor } from '../lib/a2a-desktop-harness.mjs';
 
@@ -476,12 +476,50 @@ const pinMtime = (f) => utimesSync(f, FIXED, FIXED);
 const swapSameMtime = async (f, content) => { await sleep(20); writeFileSync(f, content); chmodSync(f, 0o755); pinMtime(f); };
 await t('GUARD probe cache key is the full identity: a same-size replacement with the SAME mtime (ctime/ino differ) is re-probed and refused', async () => {
   const bin = mkCli(join(TMP, 'ck1-dir'), '0.179.0'); pinMtime(bin); const ad = new LinAdapter(mkCfg(bin), {}); assert.equal(await ad.cliVersion(), '0.179.0');
-  await swapSameMtime(bin, readFileSync(bin, 'utf-8').replace('0.179.0', '0.180.0')); assert.equal(statSync(bin).size, statSync(bin).size);
+  const size0 = statSync(bin).size; await swapSameMtime(bin, readFileSync(bin, 'utf-8').replace('0.179.0', '0.180.0')); assert.equal(statSync(bin).size, size0, 'a same-size replacement');
   assert.equal(await ad.cliVersion(), '0.180.0', 'not the cached 0.179.0'); assert.equal((await sub(ad, 1)).accepted, false);
 });
 await t('GUARD probe cache key: a different-SIZE replacement with the SAME mtime is re-probed', async () => {
   const bin = mkCli(join(TMP, 'ck2-dir'), '0.179.0'); pinMtime(bin); const ad = new LinAdapter(mkCfg(bin), {}); assert.equal(await ad.cliVersion(), '0.179.0');
   await swapSameMtime(bin, `${readFileSync(bin, 'utf-8').replace('0.179.0', '0.180.0')}# padding padding\n`); assert.equal(await ad.cliVersion(), '0.180.0');
+});
+
+// ---- round 7 (Astra) ----
+await t('GUARD usage line is anchored to `<program> queue`: `codex debug queue --thread --message` does not satisfy the capability', () => {
+  assert.equal(queueHelpOk('Usage: codex debug queue --thread <T> --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: /opt/codex/bin/codex queue [OPTIONS] --thread <T> --message <M>'), true);
+});
+await t('GUARD idKey: every identity field alone changes the key (path, dev, ino, size, mtime, ctime, mode, uid)', () => {
+  const base = { path: '/p', id: { dev: 1, ino: 2, size: 3, mtimeMs: 4, ctimeMs: 5, mode: 6, uid: 7 } }; const k0 = idKey(base);
+  assert.notEqual(idKey({ ...base, path: '/q' }), k0);
+  for (const f of ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'mode', 'uid']) assert.notEqual(idKey({ ...base, id: { ...base.id, [f]: 99 } }), k0, f);
+});
+await t('GUARD chunks are collected and decoded ONCE: 8192 small chunks cause no per-chunk concatenation', async () => {
+  const bin = mkCli(join(TMP, 'ch3-dir'), '0.179.0'); const buf = Buffer.from('a'.repeat(64 * 1024));
+  const child = () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setTimeout(() => { c.emit('spawn'); for (let i = 0; i < buf.length; i += 8) c.stdout.emit('data', buf.subarray(i, i + 8)); c.emit('close', 0, null); }, 5); return c; };
+  const ad = new LinAdapter(mkCfg(bin), { spawn: child }); const real = Buffer.concat; let n = 0; Buffer.concat = (...a) => { n++; return real(...a); };
+  try { const r = await ad.runCli(['--version']); assert.equal(r.stdout.length, 64 * 1024); } finally { Buffer.concat = real; }
+  assert.ok(n <= 6, `Buffer.concat called ${n} times`);
+});
+await t('GUARD hint_stale advice is announced only AFTER the discovered CLI is judged usable (never next to version_not_accepted)', () => {
+  const run = (b, a) => (a[0] === '--version' ? { code: 0, stdout: 'codex-cli 0.180.0\n', out: '' } : { code: 0, stdout: '  --thread <T>\n  --message <M>', out: '' });
+  const d = desktopDoctor(mkCfg('/old/gone/codex'), {}, 'darwin', { run, discover: { platform: 'darwin', env: {}, fs: memFs('darwin', macTree()), home: '', uid: 501 } });
+  assert.deepEqual(d.degraded.map((x) => x.code), [CAUSE.VERSION_NOT_ACCEPTED]); assert.deepEqual(d.notes.map((x) => x.code), [], 'no hint_stale advice for a refused fallback');
+});
+const probeProject = (name, cd) => { const proj = join(TMP, name); mkdirSync(join(proj, '.claude', 'agent'), { recursive: true }); writeFileSync(join(proj, '.claude', 'agent', 'a2a-wake.json'), JSON.stringify({ codexDesktop: cd })); return proj; };
+const cliJs2 = join(fileURLToPath(import.meta.url), '..', '..', 'lib', 'a2a-desktop-cli.mjs');
+const probeRun = (f, proj) => spawnSync(process.execPath, [cliJs2, 'probe', '--codex-bin', f, '--project', proj], { encoding: 'utf-8' }).stdout;
+const mkProbeCli = (name, body, ver = '0.174.0') => { const dir = join(TMP, name); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then ${body.version || ''} echo "codex-cli ${ver}"; exit 0; fi\n${body.help}\n`); chmodSync(f, 0o755); return f; };
+await t('GUARD probe judges help against the REAL version line and the CONFIGURED byte cap (exactly-at-cap help passes; a >1 MiB help under a larger cap passes)', () => {
+  const f = mkProbeCli('pc1', { help: "printf '%s\\n%s' '--thread <T>' '--message <M>'; exit 0" });   // 26 bytes
+  const p1 = probeProject('pc1p', { codexBin: f, cliMaxOutputBytes: 26, acceptedVersions: ['0.174.0'] }); { const o1 = probeRun(f, p1); assert.match(o1, /^PASS codex queue --help/m, o1.split('\n').filter((l) => /--help|--version/.test(l)).join(' | ')); }
+  const g = mkProbeCli('pc2', { help: "printf '  --thread <T>\\n  --message <M>\\n'; head -c 1500000 /dev/zero | tr '\\0' x; echo; exit 0" });
+  const p2 = probeProject('pc2p', { codexBin: g, cliMaxOutputBytes: 4194304, acceptedVersions: ['0.174.0'] }); { const o2 = probeRun(g, p2); assert.match(o2, /^PASS codex queue --help/m, o2.split('\n').filter((l) => /--help|--version/.test(l)).join(' | ').slice(0, 300)); }
+});
+await t('GUARD probe pre-spawn identity check: a binary that rewrites itself during `--version` is never asked for `--help`', () => {
+  const dir = join(TMP, 'pc3'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); const mark = join(dir, 'help-ran');
+  writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "# x" >> "$0"; echo "codex-cli 0.174.0"; exit 0; fi\ntouch "${mark}"\necho "  --thread <T>"; echo "  --message <M>"; exit 0\n`); chmodSync(f, 0o755);
+  const out = probeRun(f, probeProject('pc3p', { codexBin: f, acceptedVersions: ['0.174.0'] })); assert.ok(!realFs.existsSync(mark), 'help never ran'); assert.match(out, /^FAIL codex queue --help/m);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
