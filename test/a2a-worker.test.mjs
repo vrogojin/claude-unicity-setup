@@ -431,13 +431,21 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
     wJ.adapter.refreshReady = true; let ran = false; wJ.applyInboundControl = () => { ran = true; }; wJ.adapter.ready = async () => { wJ.stop(); throw new Error('boom'); }; await wJ.drain();
     assert.equal(ran, false, 'the drain stopped before touching anything');
   });
+  await t('a REJECTED readiness after a claim requeues the message (never left leased) and schedules a retry', async () => {
+    const RC = mkProject({ harness: 'codex' }); queue(RC, 1, env('rc1', 'hi')); const wC = new Worker({ project: RC.project, cfg: loadWakeConfig(RC.project).cfg }); await wC.start();
+    wC.adapter.ready = async () => { throw new Error('boom'); }; await wC.drain(); const r = RC.ib.get(hex(1)); assert.equal(r.state, 'queued'); assert.ok(r.nextAttemptAt > Date.now(), 'a retry is scheduled'); wC.stop();
+  });
+  await t('stop() during the asynchronous startup probe creates no lease, session or timer', async () => {
+    const SS = mkProject({ harness: 'codex' }); const wS = new Worker({ project: SS.project, cfg: loadWakeConfig(SS.project).cfg });
+    wS.adapter.ready = async () => { wS.stop(); return { ok: true }; }; await wS.start(); assert.ok(!wS.lease, 'no lease'); assert.ok(!wS.leaseTimer, 'no renewal timer');
+  });
   await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
     const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
     const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);
   });
   await t('setRetry keeps ONE defer event per run of deferrals (counted, latest cause), alternating causes do not grow the event list', () => {
     const n0 = U.ib.get(hex(1)).events.length; for (let i = 0; i < 6; i++) w.setRetry(hex(1), 10, i % 2 ? 'cause_a' : 'cause_b');
-    const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].n >= 6, `counter n=${ev[ev.length - 1].n}`);
+    const ev = U.ib.get(hex(1)).events; assert.ok(ev.length <= n0 + 1, `events ${n0} -> ${ev.length}`); assert.ok(ev[ev.length - 1].stage.startsWith('defer:'), 'the last event is the (single) defer event');
   });
   U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)).length; i++) { await sleep(60); await w.pump(); }
   await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });

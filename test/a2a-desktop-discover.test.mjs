@@ -522,4 +522,39 @@ await t('GUARD probe pre-spawn identity check: a binary that rewrites itself dur
   const out = probeRun(f, probeProject('pc3p', { codexBin: f, acceptedVersions: ['0.174.0'] })); assert.ok(!realFs.existsSync(mark), 'help never ran'); assert.match(out, /^FAIL codex queue --help/m);
 });
 
+// ---- round 8 (Astra) ----
+await t('GUARD queue usage shape: a sub-command usage with option lines, mutually exclusive flags and a bare [OPTIONS] usage do not satisfy the invocation', () => {
+  assert.equal(queueHelpOk('Usage: codex queue add [OPTIONS]\n  --thread <T>\n  --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue --thread <A> | --message <B>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue [OPTIONS]\n  --thread <T>\n  --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue (--thread <A> | --message <B>)'), false);
+  assert.equal(queueHelpOk('Usage: codex queue [OPTIONS] --thread <T> --message <M>'), true);
+});
+await t('GUARD diagnostics are hard-bounded: a child that ignores SIGTERM is SIGKILLed at the deadline (doctor)', () => {
+  const dir = join(TMP, 'hb-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, '#!/bin/sh\ntrap "" TERM\nexec sleep 20\n'); chmodSync(f, 0o755);
+  const t0 = Date.now(); const d = desktopDoctor(mkCfg(f, { cliTimeoutMs: 300 }), {}, 'linux', { discover: { platform: 'linux', env: {}, home: '' } });
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`); assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE));
+});
+await t('GUARD submit on a failed re-verification reports desktop_cli_changed, not hint_stale', async () => {
+  const bin = mkCli(join(TMP, 'rv-dir'), '0.179.0'); const ad = new LinAdapter(mkCfg(bin), {}); ad.resolveCli(); ad.verifiedCli = () => null;   // verification of the (resolved) file fails
+  const r = await sub(ad, 1); assert.equal(r.accepted, false); assert.equal(r.cliCause, 'desktop_cli_changed'); assert.doesNotMatch(r.error, /hint_stale/);
+});
+await t('GUARD a MISSING resolution is not cached forever: once the CLI appears (after the 20 s window) it is found', () => {
+  const dir = join(TMP, 'mc-dir'); const f = join(dir, 'codex'); const ad = new LinAdapter(mkCfg(f), {}); assert.equal(ad.resolveCli().cause, CAUSE.MISSING);
+  mkCli(dir, '0.179.0'); const real = Date.now; Date.now = () => real() + 25000; try { assert.equal(ad.resolveCli().path, f); } finally { Date.now = real; }
+});
+await t('GUARD probe cooldown EXPIRES: after 30 s the failing probe is run again', async () => {
+  const bin = mkCli(join(TMP, 'ce-dir'), '0.179.0'); const seen = []; const ad = new LinAdapter(mkCfg(bin), { spawn: (cmd, args) => { seen.push(args[0]); throw Object.assign(new Error('x'), { code: 'EFAKE' }); } });
+  const cli = ad.verifiedCli(); await ad.cliProbe(cli); await ad.cliProbe(cli); assert.equal(seen.length, 1);
+  const real = Date.now; Date.now = () => real() + 31000; try { await ad.cliProbe(cli); } finally { Date.now = real; } assert.equal(seen.length, 2);
+});
+await t('GUARD a deterministic refusal (unlisted version) is probed ONCE: ready, runTurn and repeated probes spawn `--version` once', async () => {
+  const bin = mkCli(join(TMP, 'dr-dir'), '0.180.0'); const seen = []; const h = new LinHarness(mkCfg(bin), { project: TMP, selfHex: SELF, spawn: (cmd, args, o) => { seen.push(args[0]); return nodeSpawn(cmd, args, o); } });
+  await h.ready(); await h.ready(); await h.runTurn({ msgId: hex('dr1'), prompt: 'p' }); await h.ready(); assert.equal(seen.filter((a) => a === '--version').length, 1);
+});
+await t('GUARD a configured Windows hint through an in-package link returns the REAL path', () => {
+  const d = pkg('26.1.0.0'); const e = winTree(['26.1.0.0']); e[`${d}\\app`] = { link: `${d}\\app2` }; e[`${d}\\app2`] = 'dir'; e[`${d}\\app2\\resources`] = 'dir'; e[`${d}\\app2\\resources\\codex.exe`] = 'file'; e[`${d}\\app\\resources\\codex.exe`] = 'file';
+  const r = resolveDesktopCli(`${d}\\app\\resources\\codex.exe`, W(memFs('win32', e))); assert.equal(r.source, 'hint'); assert.equal(r.path, `${d}\\app2\\resources\\codex.exe`);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
