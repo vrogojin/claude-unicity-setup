@@ -20,6 +20,8 @@ const { GenesisDriver, permitNonce } = await import('../lib/a2a-genesis-driver.m
 const { buildMessage } = await import('../lib/a2a-thread.mjs');
 const { outboxIdFor } = await import('../lib/a2a-thread.mjs');
 const { _setDirSyncForTest } = await import('../lib/a2a-bridge-lib.mjs');
+const { _setPlatformForTest, fsyncDirStrict } = await import('../lib/a2a-inbox.mjs');
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 if (process.argv[2] === '--child') {   // one racing writer of the multi-process test
   const [, , , project, gid, n] = process.argv; try { advance(project, gid, 'granted', 'submitted', { submitted: { sendId: String(n).repeat(32), text: 'x', textSha: sha('x'), turnId: `t${n}`, pin: null, ts: Date.now(), at: new Date().toISOString() } }); console.log('won'); } catch (e) { console.log('lost'); void e; } process.exit(0);
 }
@@ -142,7 +144,7 @@ await t('revoke enumerates the journals, not the policy: a missing or corrupt po
 });
 
 await t('strict durability: a journal that cannot be made durable is no grant (allow fails, nothing written)', async () => {
-  const w = await world({ noAllow: true }); const old = _setDirSyncForTest(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }); let r; try { r = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); } finally { _setDirSyncForTest(old); }
+  const w = await world({ noAllow: true }); const oldP = _setPlatformForTest('linux'); const old = _setDirSyncForTest(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }); let r; try { r = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); } finally { _setDirSyncForTest(old); _setPlatformForTest(oldP); }
   assert.equal(r.code, 4); assert.match(r.err, /nothing was allowed/); assert.equal(readPolicyFile(w.project).kind, 'missing', 'no policy was written');
   const p = w.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); assert.equal(p.code, 0, p.err); assert.throws(() => createJournal(w.project, w.grant()), /exists/, 'a grant id is never re-initialized');
 });
@@ -223,6 +225,30 @@ await t('`allow --thread` after a new-thread grant needs delivery evidence that 
   const w = await world(); await w.send({}, 'a1'); await w.run(w.drv(), 1); const tid = w.j().rec.built.tid; const f = join(w.rt.inbox.dirs.outbound, `${outboxIdFor(tid, PEER)}.json`); const good = readFileSync(f, 'utf-8');
   writeFileSync(f, JSON.stringify({ ...JSON.parse(good), id: 'ab'.repeat(16) })); const r = w.cli('allow', '--peer', PEER, '--thread', tid.slice(0, 12), '--expires', '1h', '--yes'); assert.equal(r.code, 2); assert.match(r.err, /no relay-confirmed delivery/);
   writeFileSync(f, good); assert.equal(w.cli('allow', '--peer', PEER, '--thread', tid.slice(0, 12), '--expires', '1h', '--yes').code, 0);
+});
+
+await t('win32 durable commit: a directory that cannot be flushed (EPERM / open failure) never blocks a transition, but a failing FILE fsync or RENAME is fatal and advances nothing; POSIX stays strict', async () => {
+  const missing = join(TMP, 'no-such-dir'); const o1 = _setPlatformForTest('win32'); try { fsyncDirStrict(missing); } finally { _setPlatformForTest(o1); }
+  const o2 = _setPlatformForTest('linux'); try { assert.throws(() => fsyncDirStrict(missing), /ENOENT/); } finally { _setPlatformForTest(o2); }
+  // the whole lifecycle with a directory that cannot be flushed anywhere (best effort on win32): allow, submit, build, permit, publish, project
+  const oldP = _setPlatformForTest('win32'); const oldD = _setDirSyncForTest(() => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); });
+  try { const w = await world(); await w.send({}, 'wd1'); await w.run(w.drv(), 2); assert.equal(w.state(), 'sent'); assert.ok(w.j().rec.projectedAt); assert.equal(w.sends.length, 1); inv(w); } finally { _setDirSyncForTest(oldD); _setPlatformForTest(oldP); }
+  // a failing file fsync / rename fails closed: the transition throws, the journal is exactly what it was (no torn file), and the next unfaulted attempt works (nothing wedged)
+  const fsm = createRequire(import.meta.url)('node:fs'); const real = { fsyncSync: fsm.fsyncSync, renameSync: fsm.renameSync, linkSync: fsm.linkSync }; let armed = false;
+  const patch = (name, f) => { fsm[name] = f; syncBuiltinESMExports(); };
+  const sub = () => ({ submitted: { sendId: 'a'.repeat(32), text: 'x', textSha: sha('x'), turnId: 't', pin: null, ts: Date.now(), at: new Date().toISOString() } });
+  const oldW = _setPlatformForTest('win32');
+  try {
+    for (const name of ['fsyncSync', 'renameSync']) {
+      const w = await world(); patch(name, (...a) => { if (armed) throw Object.assign(new Error('injected'), { code: 'EIO' }); return real[name](...a); });
+      try { assert.throws(() => advance(w.project, w.gid, 'granted', 'submitted', sub(), { pre: () => { armed = true; return null; } }), /injected|EIO/, name); } finally { armed = false; patch(name, real[name]); }
+      assert.equal(w.state(), 'granted', `${name}: no state advance`); assert.equal(w.j().rec.seq, 0); advance(w.project, w.gid, 'granted', 'submitted', sub()); assert.equal(w.state(), 'submitted');
+    }
+    // the create-once of the journal itself: a failing file fsync means NO grant and no journal
+    const w2 = await world({ noAllow: true }); patch('fsyncSync', (...a) => { if (armed) throw Object.assign(new Error('injected'), { code: 'EIO' }); return real.fsyncSync(...a); }); armed = true;
+    let r = { code: 99 }; try { r = w2.cli('allow', '--peer', PEER, '--new-thread', '--yes', '--expires', '1h'); } catch { /* the fault surfaced as an exception: still no grant */ } finally { armed = false; patch('fsyncSync', real.fsyncSync); }
+    assert.notEqual(r.code, 0); assert.equal(readPolicyFile(w2.project).kind, 'missing', 'no policy'); const { listJournals } = await import('../lib/a2a-proactive-genesis.mjs'); assert.deepEqual(listJournals(w2.project), [], 'no journal');
+  } finally { patch('fsyncSync', real.fsyncSync); patch('renameSync', real.renameSync); _setPlatformForTest(oldW); }
 });
 
 await t('schema and validator: the new-thread grant shape is strict; the JSON schema lists the same keys and (checked on real instances) rejects the combinations the validator rejects', async () => {

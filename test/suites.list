@@ -4,7 +4,7 @@
 # @ci-only: runs in the real CI job but not in the macOS-emulation container (size-lint is a repo-layout check; the soak is CPU
 #           heavy, run at a reduced size (--n 60) in CI).
 # @no-win=<reason>: skipped by --profile win (the windows-latest job: native Node + Git Bash). The reason names what the suite needs that native Windows lacks
-#           (symlinks, posix-signals = process groups/kill, posix-file-modes = mode bits/getuid and directory fsync (the proactive journal needs a directory flush), posix-ipc = flock/AF_UNIX/proc, posix-shebang-fakes = fake
+#           (symlinks, posix-signals = process groups/kill, posix-file-modes = mode bits/getuid, posix-ipc = flock/AF_UNIX/proc, posix-shebang-fakes = fake
 #           harness binaries that are shebang scripts: native Windows cannot spawn them). Assigned by static inspection and then corrected against real windows-latest runs: a tagged suite that would now pass natively should lose its tag.
 # A leading NAME=value runs the same file as parallel shards (a file listed several times with different env; a test checks the
 # shards together cover every test of the file).
@@ -51,7 +51,7 @@ test/a2a-proactive-policy.test.mjs
 test/a2a-proactive-mcp.test.mjs
 test/a2a-proactive-worker.test.mjs
 test/a2a-proactive-unattended.test.mjs
-test/a2a-proactive-genesis.test.mjs @no-win=posix-file-modes
+test/a2a-proactive-genesis.test.mjs
 test/a2a-codex-bridge.test.mjs @no-win=posix-ipc
 test/a2a-bugfixes.test.mjs @no-win=symlinks
 test/codemap-fresh.test.mjs @no-win=symlinks

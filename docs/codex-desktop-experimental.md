@@ -500,7 +500,7 @@ Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send
 
 #### 6b-genesis. Odin canary steps: the bound Desktop session creates the thread itself (optional replacement of the "orchestrator starts the thread" part of 6b)
 
-Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`. NOT available on native Windows (the journal needs a directory flush, which Windows cannot do: `allow --new-thread` fails there). NO existing thread, no unattended window (6c), no other peer or topic is possible.
+Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`.  On native Windows the journal's directory entry is made durable by NTFS only (best effort, see the fault model): REAL Windows verification on the Odin host is still required before relying on it. NO existing thread, no unattended window (6c), no other peer or topic is possible.
 ```bash
 # 1. operator CLI on the Desktop identity's project (one grant, <= 2h, topic fixed here, the model can choose neither peer nor topic)
 CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PEER_HEX" --new-thread --topic odin-canary --label odin --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 2h --yes
