@@ -49,7 +49,7 @@ ok('every test file is listed or deliberately excluded');
 const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 2';
 const WIN_RUN = '        run: node test/run-suites.mjs --profile win --jobs 2 --retry-flaky 1 --max-flaky 2';
 const EMU_RUN = 'node test/run-suites.mjs --profile emu --jobs "${SUITES_JOBS:-4}" --retry-flaky 1 --max-flaky 2 </dev/null || rc=1';
-for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', [CI_RUN, WIN_RUN], /--only|--changed|--list|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', [EMU_RUN],
+for (const [file, exact, forbidden] of [['.github/workflows/ci.yml', [CI_RUN, WIN_RUN], /--only|--changed|--list|\|\|\s*true/], ['.github/workflows/ci-macos.yml', [CI_RUN], /--only|--changed|--list|\|\|\s*true/], ['test/ci-macos-emulation/run-ci.sh', [EMU_RUN],
   /--only|--changed|--list|\|\|\s*true/]]) {
   const lines = read(file).split('\n').filter((l) => !/^\s*#/.test(l)); const src = lines.join('\n'); // comments may name the divergence test
   assert.equal(lines.filter((l) => l.includes('run-suites.mjs')).length, exact.length, `${file} must invoke the runner exactly ${exact.length} time(s)`);

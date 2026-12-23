@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest ]   # ubuntu-24.04-arm = the hermetic Linux ARM column (same list as ubuntu)
+        os: [ ubuntu-latest, ubuntu-24.04-arm ]   # ubuntu-24.04-arm = the hermetic Linux ARM column (same list as ubuntu)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45 # macOS is unmeasured: raise or lower once a real run is timed
     steps:
