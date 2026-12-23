@@ -125,9 +125,11 @@ _attention_run() {
   printf '%s' "$out"
 }
 ATT_OUT="$(_attention_run 2>/dev/null)"
-case "$ATT_OUT" in
-  [0-9]*" "[0-9]*) ATT="${ATT_OUT%% *}"; ATT_THR="${ATT_OUT##* }"; case "$ATT$ATT_THR" in *[!0-9]*) ATT=0; ATT_THR=3600;; esac;;
-esac
+# EXACT parse of "<digits> <digits>": the count is everything before the FIRST space, the threshold EVERYTHING after it (so garbage, an extra field or a newline in between is a non-digit and rejects the whole answer)
+ATT_A="${ATT_OUT%% *}"; ATT_B="${ATT_OUT#* }"
+if [ -n "$ATT_OUT" ] && [ "$ATT_OUT" = "$ATT_A $ATT_B" ] && [ -n "$ATT_A" ] && [ -n "$ATT_B" ]; then
+  case "$ATT_A" in *[!0-9]*) ;; *) case "$ATT_B" in *[!0-9]*) ;; *) ATT="$ATT_A"; ATT_THR="$ATT_B";; esac;; esac
+fi
 
 # --- Should THIS session arm the event-driven watcher? ---
 # Normally exactly ONE watcher runs per repo: it refreshes a heartbeat every tick, and a

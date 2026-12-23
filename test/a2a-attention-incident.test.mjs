@@ -2,7 +2,7 @@
 // `a2a-session pending`, `read --force-closed`, the doctor ERROR (exit 5) and a session-start reminder. Read-side only; no lifecycle writes. It does NOT prove nobody answered.
 //   node test/a2a-attention-incident.test.mjs
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -542,6 +542,48 @@ await t('S: pending sorts by PARSED epoch (a timestamp with milliseconds sorts a
   const items = JSON.parse(cli(['pending', '--json', '--limit', '500']).stdout).items.map((i) => i.id); assert.ok(items.indexOf(b.slice(0, 20)) < items.indexOf(a.slice(0, 20)), '10:00:00Z sorts BEFORE 10:00:00.500Z');
   const r = cli(['read', b.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.ok(!/[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/.test(r.stdout), 'zero-width / bidi / BOM stripped'); assert.match(r.stdout, /ZWABCDE/);
   for (const x of [a, b]) rmSync(join(dir, `${x}.json`), { force: true });
+});
+
+
+// ---- review t: the five round-10 P2s ----
+const whichBin = (b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).stdout.trim();
+// a PATH that has the tools the hook needs but NO `timeout`/`gtimeout` (the macOS-emulation shape), with an optional `node` shim
+const noTimeoutPath = (nodeShimBody) => { const d = mkdtempSync(join(TMP, 'nopath-')); for (const b of ['bash', 'sh', 'env', 'cat', 'date', 'dirname', 'mkdir', 'find', 'tr', 'rm', 'jq', 'sed', 'grep', 'ls', 'head', 'wc', 'sort', 'basename', 'mktemp', 'awk', 'cut', 'pwd', 'printf', 'sleep']) { const w = whichBin(b); if (w) { try { symlinkSync(w, join(d, b)); } catch { /* dup */ } } }
+  if (nodeShimBody !== undefined) { writeFileSync(join(d, 'node'), `#!/bin/sh\n${nodeShimBody}\n`); chmodSync(join(d, 'node'), 0o755); } else symlinkSync(process.execPath, join(d, 'node')); return d; };
+const hookRun = (h, pathDir, extraEnv = {}) => spawnSync('bash', [join(h.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `u${Math.random()}`, cwd: h.proj }), encoding: 'utf-8', env: { ...process.env, ...(pathDir ? { PATH: pathDir } : {}), CLAUDE_PROJECT_DIR: h.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs'), ...extraEnv } });
+await t('T1 hook: the answer is parsed EXACTLY ("<digits> <digits>"): garbage between the fields, extra fields, double spaces, embedded newlines or a trailing space are all silence', () => {
+  const h = mkHookProj(); agedAmb(h, 51); const shimDir = (body) => { const d = mkdtempSync(join(TMP, 'ns-')); writeFileSync(join(d, 'node'), `#!/bin/sh\n${body}\n`); chmodSync(join(d, 'node'), 0o755); return `${d}:${process.env.PATH}`; };
+  for (const body of ['echo "5 garbage 3600"', 'echo "5  3600"', 'echo "5 3600 "', 'printf "5 36\\n00"', 'echo "5 3600 7"', 'echo "5x 3600"', 'echo " 5 3600"']) assert.equal(hookRun(h, shimDir(body)).stdout.trim(), '', `silent for: ${body}`);
+  assert.match(JSON.parse(hookRun(h, shimDir('echo "5 3600"')).stdout).hookSpecificOutput.additionalContext, /: 5 recorded peer message/, 'positive control: the exact form is accepted');
+});
+await t('T2: a filesystem read error FAILS the whole count closed (never a partial count) while a non-JSON file is merely not a record; through the real entry point and the hook', () => {
+  const h = mkHookProj(); agedAmb(h, 61); agedAmb(h, 62); const run = () => spawnSync(process.execPath, [join(REPO, 'lib/a2a-attention.mjs'), 'count', '--project', h.proj], { encoding: 'utf-8' });
+  assert.equal(run().stdout.trim(), '2 3600', 'positive control'); writeFileSync(join(h.inb, `${'d'.repeat(64)}.json`), 'not json at all'); assert.equal(run().stdout.trim(), '2 3600', 'a non-JSON file is not a record: the count is unchanged');
+  mkdirSync(join(h.inb, `${'e'.repeat(64)}.json`));   // reading it fails with EISDIR (a deterministic fs error, also as root)
+  const bad = run(); assert.equal(bad.stdout.trim(), '', 'no partial count on stdout'); assert.notEqual(bad.status, 0, 'non-zero exit'); assert.equal(hookRun(h, undefined).stdout.trim(), '', 'the hook stays silent too');
+  assert.match(readFileSync(join(REPO, 'lib/a2a-attention.mjs'), 'utf-8'), /ENOENT[\s\S]{0,80}continue; throw e/);
+});
+await t('T3: the entry point works when invoked THROUGH A SYMLINK (realpath on both sides), and still refuses to run as a module import', () => {
+  const h = mkHookProj(); agedAmb(h, 71); const link = join(TMP, 'attn-link.mjs'); symlinkSync(join(REPO, 'lib/a2a-attention.mjs'), link);
+  const viaLink = spawnSync(process.execPath, [link, 'count', '--project', h.proj], { encoding: 'utf-8' }); assert.equal(viaLink.stdout.trim(), '1 3600', `symlinked invocation: ${viaLink.stderr}`);
+  const dirLink = join(TMP, 'lib-link'); symlinkSync(join(REPO, 'lib'), dirLink); assert.equal(spawnSync(process.execPath, [join(dirLink, 'a2a-attention.mjs'), 'count', '--project', h.proj], { encoding: 'utf-8' }).stdout.trim(), '1 3600', 'symlinked lib directory');
+  const imp = spawnSync(process.execPath, ['--input-type=module', '-e', `import(${JSON.stringify(join(REPO, 'lib/a2a-attention.mjs'))}).then((m) => console.log(typeof m.countAged))`], { encoding: 'utf-8' }); assert.equal(imp.stdout.trim(), 'function'); assert.equal(imp.status, 0);
+});
+await t('T4: the doctor reports a canonical AGED ambiguous record whose `events` is an object (malformed): exit 5, JSON present, no crash', () => {
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); const id = hex(9980); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+  writeFileSync(join(ddir, `${id}.json`), JSON.stringify({ id, state: 'ambiguous', from: PEER, receivedAt: old, events: {}, stages: { ambiguous: old } })); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  const d = doctor(DP); assert.equal(d.code, 5, 'exit 5'); assert.ok(d.rep.errors.some((x) => x.code === 'unattended_aged')); assert.equal(d.rep.attention.aged, 1);
+  for (const ev of ['str', 7, null, [null, 5]]) { writeFileSync(join(ddir, `${id}.json`), JSON.stringify({ id, state: 'ambiguous', from: PEER, receivedAt: old, events: ev, stages: { ambiguous: old } })); assert.equal(doctor(DP).code, 5, `events=${JSON.stringify(ev)}`); }
+});
+await t('T5a: the NO-TIMEOUT path (node invoked directly, as on the macOS emulation) is the real hook invocation: a failing node = silence, a good answer = the reminder, and the real entry point counts', () => {
+  const h = mkHookProj(); agedAmb(h, 81); agedAmb(h, 82); assert.ok(!existsSync(join(noTimeoutPath('exit 0'), 'timeout')), 'the PATH really has no timeout');
+  assert.equal(hookRun(h, noTimeoutPath('exit 1')).stdout.trim(), '', 'no timeout wrapper: a failing node is silence'); assert.equal(hookRun(h, noTimeoutPath('echo garbage')).stdout.trim(), '');
+  assert.match(JSON.parse(hookRun(h, noTimeoutPath('echo "3 900"')).stdout).hookSpecificOutput.additionalContext, /: 3 recorded peer message[\s\S]*more than 900 s/);
+  assert.match(JSON.parse(hookRun(h, noTimeoutPath()).stdout).hookSpecificOutput.additionalContext, /: 2 recorded peer message/, 'with the REAL node, directly (no wrapper): counted');
+});
+await t('T5b: a GENUINELY HANGING helper is killed by the hook\'s timeout: the hook returns within ~6 s with silence (without the wrapper it would hang for the full 40 s)', () => {
+  if (!haveTimeoutBin) return; const h = mkHookProj(); agedAmb(h, 91); const d = mkdtempSync(join(TMP, 'hang-')); writeFileSync(join(d, 'node'), '#!/bin/sh\nexec sleep 40\n'); chmodSync(join(d, 'node'), 0o755);
+  const t0 = Date.now(); const r = hookRun(h, `${d}:${process.env.PATH}`); const el = Date.now() - t0; assert.equal(r.stdout.trim(), '', 'a hung helper = silence'); assert.ok(el < 20000, `returned in ${el} ms (the timeout bounded it)`); assert.ok(el >= 5500, `the helper really hung until the timeout fired (${el} ms)`);
 });
 
 w.stop(); bridge.stop(); await sleep(200);
