@@ -2,19 +2,18 @@
 // `a2a-session pending`, `read --force-closed`, the doctor ERROR (exit 5) and a session-start reminder. Read-side only; no lifecycle writes. It does NOT prove nobody answered.
 //   node test/a2a-attention-incident.test.mjs
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { symlinkSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig } from '../lib/a2a-worker.mjs';
-import { Bridge, pointerText } from '../lib/a2a-bridge.mjs';
+import { Bridge } from '../lib/a2a-bridge.mjs';
 import { BridgeStore } from '../lib/a2a-bridge-lib.mjs';
-import { stateDirFor, boundedCursor } from '../lib/sphere-daemon.mjs';
+import { stateDirFor } from '../lib/sphere-daemon.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-bridge-test-'));
@@ -44,7 +43,6 @@ async function cleanup() {
   return { leaked, capped };
 }
 async function t(name, fn) { if (process.env.ONLY && !name.includes(process.env.ONLY)) return; try { await fn(); console.log(`  \x1b[32mPASS\x1b[0m ${name}`); } catch (e) { failed++; console.log(`  \x1b[31mFAIL\x1b[0m ${name}\n        ${String(e.message).split('\n').slice(0, 5).join('\n        ')}`); } finally { const c = await cleanup(); if (c.leaked) console.log(`  WARN  ${c.leaked} unfinished delivery(ies) were abandoned by cleanup after "${name}" (a passing test should leave none)`); if (c.capped) console.log(`  WARN  the shared bridge still had a delivery in flight 20 s after "${name}"; the next test may be contaminated`); } }
-const waitFor = async (fn, ms = 15000) => { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) throw new Error('timeout'); await sleep(40); } };
 
 // ---- environment: private bridge dir, fake sessions dir, fake courier ----
 const BR = join(TMP, 'bridge'); const SESS = join(TMP, 'sessions'); mkdirSync(SESS, { recursive: true });
@@ -57,8 +55,6 @@ const courierLog = () => (existsSync(FAKE_LOG) ? readFileSync(FAKE_LOG, 'utf-8')
 const pointers = () => (existsSync(FAKE_INBOX) ? readFileSync(FAKE_INBOX, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const resetFakes = () => { for (const f of [FAKE_LOG, FAKE_LOG + '.n', FAKE_INBOX, FAKE_CTL]) rmSync(f, { force: true }); };
 // courier invocations / delivery record of ONE message (the logs are global; counting them per message tells a real double send from a leak)
-const courierFor = (id) => courierLog().filter((e) => String(e.stdin).includes(id.slice(0, 20)));
-const deliveryOf = (P, id) => { const st = new BridgeStore(); return st.getDelivery(st.keyFor(id, P.selfHex)); };
 const replies = (P) => P.sent().filter((m) => { try { return JSON.parse(m.body).kind === 'a2a.reply'; } catch { return false; } });
 const stages = (d, stage) => (d?.events || []).filter((e) => e.stage === stage).length;
 const putSession = (pid, name, sessionId = `sid-${pid}`) => writeFileSync(join(SESS, `${pid}.json`), JSON.stringify({ pid, sessionId, name, status: 'idle', cwd: '/x', kind: 'interactive' }));
@@ -91,27 +87,6 @@ function queue(P, n, text, { kind = 'a2a.message', inReplyTo = '' } = {}) {
 }
 const sockFor = (pid) => `/run/user/0/cc-socks/${pid}.sock`;
 const cli = (args, { input, as = ME } = {}) => spawnSync('node', [join(REPO, 'lib/a2a-session.mjs'), ...args], { input, encoding: 'utf-8', env: as ? { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: sockFor(as) } : (() => { const e = { ...process.env }; delete e.CLAUDE_CODE_MESSAGING_SOCKET; return e; })() });
-// Simulated interactive session: reacts to pointers like a woken Claude would — by running the real CLI.
-function startSession({ delayMs = 0, action = 'reply', text = (prompt) => `ANSWER(${(prompt.match(/CHALLENGE:(\S+)/) || [])[1]})`, readOnly = false } = {}) {
-  let n = 0; let alive = true; const handled = []; const reads = []; const inflight = new Set();
-  (async () => {
-    while (alive) {
-      const ps = pointers();
-      while (n < ps.length) {
-        const m = /\(id ([0-9a-f]{20}(?:\.[pb])?)\)/.exec(ps[n].message); n++;
-        if (!m) continue;
-        const id20 = m[1]; handled.push(id20);
-        const h = (async () => { await sleep(delayMs); if (!alive) return; const r = cli(['read', id20]); reads.push(r); if (readOnly || r.status !== 0 || !alive) return;
-          if (action === 'reply') cli(['reply', id20], { input: text(r.stdout) });
-          else if (action === 'twice') { cli(['reply', id20], { input: text(r.stdout) }); handled.push(cli(['reply', id20], { input: 'second answer' }).status); }
-          else if (action === 'ack') cli(['ack', id20]); })();
-        inflight.add(h); h.finally(() => inflight.delete(h));
-      }
-      await sleep(30);
-    }
-  })();
-  return tracked({ stop: () => { alive = false; }, join: () => Promise.allSettled([...inflight]), handled, reads });
-}
 async function startBridge() { const b = new Bridge({ store: new BridgeStore(), log: process.env.BRIDGE_DEBUG ? (m) => console.error('  [bridge]', m) : () => {}, supervise: false }); await b.start(); sharedBridge = b; return b; }   // NOT tracked: the shared bridge lives across tests
 async function startWorker(P) {
   const lc = loadWakeConfig(P.project); assert.ok(lc.ok, `config: ${lc.errors}`);
@@ -335,6 +310,54 @@ await t('M P2: the hook is SILENT on an UNPARSEABLE timestamp (never a silently 
   }
   const src = readFileSync(join(REPO, 'lib/a2a-doctor.mjs'), 'utf-8'); const blk = src.slice(src.indexOf('// Unresolved recorded messages:'), src.indexOf('// Contacts the pending cap held out')); assert.ok(blk.length > 200 && !/Math\.max\(\.\.\./.test(blk), 'no argument-spread over the backlog in the attention block'); assert.match(src, /for \(const m of aged\) oldestAgeS = Math\.max\(oldestAgeS, age\(m\)\)/);
   const big = Array.from({ length: 150000 }, (_, i) => i); assert.doesNotThrow(() => { let o = 0; for (const x of big) o = Math.max(o, x); });
+});
+
+
+// ---- review n: mutation-sensitive ----
+const haveTimeoutBin = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0);
+const mkHookProj = () => { const proj = mkdtempSync(join(TMP, 'hookn-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
+  cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`); let n = 0;
+  return { proj, ib: new Inbox(inboxRootFor(proj)), inb: join(inboxRootFor(proj), 'inbox'), run: () => spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `n${++n}`, cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0' } }) }; };
+const agedAmb = (h, n, extra = {}) => { const id = hex(9900 + n); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', ...extra } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); h.ib.stage(id, 'ambiguous', { reason: 'x' }); h.ib.update(id, (x) => { x.stages.ambiguous = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return x; }); return id; };
+await t('N hook: a zero-byte file or two concatenated JSON documents (jq: exit 0, empty stderr) make the reminder SILENT (one verdict line per file, or nothing); positive control and both reply exclusions are exercised', () => {
+  if (!haveTimeoutBin) return;
+  const h = mkHookProj(); const a = agedAmb(h, 1); agedAmb(h, 2);
+  assert.match(JSON.parse(h.run().stdout).hookSpecificOutput.additionalContext, /: 2 recorded peer message/, 'positive control: two aged ambiguous records are counted');
+  const mid = join(h.inb, `${[hex(9901), hex(9902)].sort()[0].slice(0, 62)}00.json`); writeFileSync(mid, ''); assert.equal(h.run().stdout.trim(), '', 'a zero-byte file between valid records: silent, never a partial count of two'); rmSync(mid, { force: true });
+  const cat = join(h.inb, `${a}.json`); const orig = readFileSync(cat, 'utf-8'); writeFileSync(cat, orig + orig); assert.equal(h.run().stdout.trim(), '', 'two concatenated documents in one file: silent, never counted twice'); writeFileSync(cat, orig);
+  assert.match(JSON.parse(h.run().stdout).hookSpecificOutput.additionalContext, /: 2 recorded peer message/, 'restored: counted again');
+  for (const f of readdirSync(h.inb)) rmSync(join(h.inb, f), { force: true });
+  agedAmb(h, 3, { kind: 'a2a.reply' }); assert.equal(h.run().stdout.trim(), '', 'kind a2a.reply ALONE is excluded'); for (const f of readdirSync(h.inb)) rmSync(join(h.inb, f), { force: true });
+  agedAmb(h, 4, { noReply: true }); assert.equal(h.run().stdout.trim(), '', 'noReply ALONE is excluded');
+});
+await t('N P1: a delivery file at A\'s path whose own msgId/key/pubkey identify ANOTHER message grants nothing: no forced read, no topic', () => {
+  const X = mkPeer('XN'); const gA = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 'TOPIC-OF-A', participants: [P.selfHex, X.hex], to: [P.selfHex], text: 'a', ts: Date.now() });
+  const idA = hex(9950), idB = hex(9951); P.ib.put({ id: idA, type: 'dm', from: X.hex, to: P.selfHex, content: gA.json, wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(idA, 'ambiguous', { reason: 'x' });
+  const st = new BridgeStore(); const keyA = deliverTo(P, idA); const keyB = deliverTo(P, idB); const recB = JSON.parse(readFileSync(st.dpath(keyB), 'utf-8'));
+  assert.ok(cli(['pending']).stdout.includes('TOPIC-OF-A') && cli(['read', idA.slice(0, 20), '--force-closed']).status === 0, 'positive control: the genuine delivery grants');
+  writeFileSync(st.dpath(keyA), JSON.stringify(recB));   // B's delivery record copied to A's path: right session id, WRONG identity
+  assert.ok(!cli(['pending']).stdout.includes('TOPIC-OF-A'), 'no topic'); const f = cli(['read', idA.slice(0, 20), '--force-closed']); assert.notEqual(f.status, 0); assert.ok(!f.stdout.includes('TOPIC-OF-A') && !f.stdout.includes('"a2a"'));
+  P.ib.stage(idA, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('N P2: with NO session id on the caller AND on the registration (a reused pid on a legacy project) `pending` and every read are refused: nothing is disclosed', () => {
+  const st = new BridgeStore(); const sid0 = st.registry().sessions[P.selfHex].sessionId; writeFileSync(join(SESS, `${ME}.json`), JSON.stringify({ pid: ME, name: 'fake-session', status: 'idle', cwd: '/x', kind: 'interactive' }));   // no sessionId at all
+  st.mutateRegistry((r) => { delete r.sessions[P.selfHex].sessionId; });
+  try { const out = cli(['pending', '--json']); assert.equal(JSON.parse(out.stdout).count, 0, 'nothing listed: ' + out.stdout.slice(0, 80)); assert.ok(!out.stdout.includes(ids[0].slice(0, 20))); assert.equal(cli(['read', ids[0].slice(0, 20), '--force-closed']).status, 2); assert.equal(cli(['read', ids[0].slice(0, 20)]).status, 2); }
+  finally { st.mutateRegistry((r) => { r.sessions[P.selfHex].sessionId = sid0; }); putSession(ME, 'fake-session'); }
+});
+await t('N P2: one record with malformed OPTIONAL fields (events: {}, no reason, verdict a string, from an object, stages an array) never breaks `pending` or the doctor', () => {
+  const dir = join(inboxRootFor(P.project), 'inbox'); const bad = hex(9960); writeFileSync(join(dir, `${bad}.json`), JSON.stringify({ id: bad, state: 'ambiguous', events: {}, verdict: 'x', from: {}, stages: [], receivedAt: 12 }));
+  const r = cli(['pending', '--json']); assert.equal(r.status, 0, r.stderr); assert.ok(JSON.parse(r.stdout).count >= 4, 'the valid entries are still listed'); rmSync(join(dir, `${bad}.json`), { force: true });
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); amb(60, 5 * 3600 * 1000); for (let i = 0; i < 20; i++) amb(70 + i, 1000);
+  writeFileSync(join(ddir, `${hex(9961)}.json`), JSON.stringify({ id: hex(9961), state: 'ambiguous', from: {}, stages: { ambiguous: new Date(Date.now() - 6 * 3600 * 1000).toISOString() } })); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  const d = doctor(DP); assert.notEqual(d.code, 1, 'the doctor still produces a report'); assert.ok(d.rep.errors.some((x) => x.code === 'unattended_aged'));
+});
+await t('N: the doctor escalates an aged `started` and an aged `dispatched` record on their own (positive fixtures); a forced read of a record in a DISALLOWED state is refused even with a genuine delivery', () => {
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true });
+  const mkIn = (n, state) => { const id = hex(9970 + n); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); if (state === 'started') dib.stage(id, 'started'); dib.update(id, (r) => { r.stages[state] = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return r; }); return id; };
+  writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); for (const state of ['started', 'dispatched']) { for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); mkIn(state === 'started' ? 1 : 2, state); const d = doctor(DP); assert.ok(d.rep.errors.some((x) => x.code === 'unattended_aged'), `aged ${state} escalates`); assert.equal(d.rep.attention.aged, 1); }
+  const q = hex(9975); P.ib.put({ id: q, type: 'dm', from: PEER, to: P.selfHex, body: '{"a2a":1,"text":"t"}', wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(q, 'classified'); P.ib.stage(q, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); deliverTo(P, q);
+  const r = cli(['read', q.slice(0, 20), '--force-closed']); assert.equal(r.status, 3, r.stderr); assert.match(r.stderr, /--force-closed is only for/); P.ib.stage(q, 'skipped', { reason: 'x' }, { force: true });
 });
 
 w.stop(); bridge.stop(); await sleep(200);

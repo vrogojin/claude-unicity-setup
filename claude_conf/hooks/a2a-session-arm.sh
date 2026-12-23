@@ -129,9 +129,11 @@ _attention_count() {
   ls "$dir"/*.json >/dev/null 2>&1 || { echo 0; return 0; }
   now="$(date -u +%s)"
   errf="$(mktemp "${TMPDIR:-/tmp}/a2a-att.XXXXXX" 2>/dev/null)" || return 0
-  out="$($tmo 4 jq -r --argjson now "$now" --argjson thr "$thr" 'select((.skeleton // false) | not) | select(.state=="ambiguous" or .state=="dispatched" or .state=="started") | select((.verdict.noReply // false) | not) | select((.verdict.kind // "") != "a2a.reply") | ((.stages[.state] // .stages.dispatched // .receivedAt // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601) | select(. > 0 and ($now - .) > $thr) | 1' "$dir"/*.json 2>"$errf")" || { rm -f "$errf"; return 0; }
+  set -- "$dir"/*.json; nfiles=$#
+  out="$($tmo 4 jq -r --argjson now "$now" --argjson thr "$thr" '(((.skeleton // false) | not) and (.state=="ambiguous" or .state=="dispatched" or .state=="started") and ((.verdict.noReply // false) | not) and ((.verdict.kind // "") != "a2a.reply")) as $cand | if $cand then (((.stages[.state] // .stages.dispatched // .receivedAt // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601) as $t | if ($t > 0 and ($now - $t) > $thr) then 1 else 0 end) else 0 end' "$dir"/*.json 2>"$errf")" || { rm -f "$errf"; return 0; }
   # jq 1.7 can report a RUNTIME error on one file (on stderr) and still exit 0: any stderr output = uncertain = silent
   if [ -s "$errf" ]; then rm -f "$errf"; return 0; fi; rm -f "$errf"
+  lines="$(printf '%s\n' "$out" | grep -c '^[01]$')"; [ "$lines" = "$nfiles" ] || return 0   # one verdict line per file, or silence
   n="$(printf '%s\n' "$out" | grep -c '^1$')"
   case "$n" in ''|*[!0-9]*) return 0;; esac
   echo "$n"
