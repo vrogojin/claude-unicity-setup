@@ -360,6 +360,34 @@ await t('N: the doctor escalates an aged `started` and an aged `dispatched` reco
   const r = cli(['read', q.slice(0, 20), '--force-closed']); assert.equal(r.status, 3, r.stderr); assert.match(r.stderr, /--force-closed is only for/); P.ib.stage(q, 'skipped', { reason: 'x' }, { force: true });
 });
 
+
+// ---- review o ----
+await t('O hook: per-FILE validation - an empty file AND a concatenated file together cannot cancel out (the reminder stays silent); aged `started` and `dispatched` records are each counted on their own (positive fixtures)', () => {
+  if (!haveTimeoutBin) return;
+  const h = mkHookProj(); const mkIn = (n, state) => { const id = hex(9980 + n); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); if (state === 'started') h.ib.stage(id, 'started'); h.ib.update(id, (r) => { r.stages[state] = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return r; }); return id; };
+  const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
+  const sId = mkIn(1, 'started'); assert.equal(cnt(h.run()), 1, 'an aged started record is counted'); rmSync(join(h.inb, `${sId}.json`), { force: true });
+  const dId = mkIn(2, 'dispatched'); assert.equal(cnt(h.run()), 1, 'an aged dispatched record is counted'); rmSync(join(h.inb, `${dId}.json`), { force: true });
+  const ok = mkIn(3, 'started'); const okFile = join(h.inb, `${ok}.json`); const orig = readFileSync(okFile, 'utf-8');
+  writeFileSync(join(h.inb, `${'a'.repeat(64)}.json`), ''); writeFileSync(join(h.inb, `${'b'.repeat(64)}.json`), orig + orig);   // one empty + one concatenated: 0 + 2 verdict lines for 2 files, plus the valid file's 1 = 3 lines for 3 files
+  assert.equal(h.run().stdout.trim(), '', 'a collective count would match (3 lines for 3 files); the per-file check does not');
+});
+await t('O doctor: a malformed timestamp value ({"toString":null}) never throws (exit is not 1, JSON still produced) and never ages a record; the message names the exceeded threshold', () => {
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  writeFileSync(join(ddir, `${hex(9990)}.json`), JSON.stringify({ id: hex(9990), state: 'ambiguous', from: PEER, receivedAt: { toString: null }, stages: { ambiguous: { toString: null } } }));
+  let d = doctor(DP); assert.notEqual(d.code, 1); assert.ok(d.rep.status); assert.equal(d.rep.errors.length, 0, 'garbage timestamps never age a record');
+  for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); const id = hex(9991); dib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); dib.stage(id, 'classified'); dib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); dib.stage(id, 'leased'); dib.stage(id, 'dispatched'); dib.stage(id, 'started'); dib.update(id, (r) => { r.stages.started = new Date(Date.now() - 10 * 1000).toISOString(); return r; });
+  d = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: '1' }); const e = d.rep.errors.find((x) => x.code === 'unattended_aged'); assert.ok(e); assert.match(e.fix, /longer than the attention threshold of 1 s/); assert.ok(!/far past any answer window/.test(e.fix));
+});
+await t('O: the sender prefix is an 8-hex prefix or "?" everywhere (pending text + JSON, forced review): control characters in `from` never reach the output; --limit/--offset must be non-negative integers', () => {
+  const dir = join(inboxRootFor(P.project), 'inbox'); const id = hex(9992); const hostile = '\u001b[2Kevil\rGONE';
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, state: 'ambiguous', from: hostile, receivedAt: new Date().toISOString(), body: JSON.stringify({ text: 'hello' }), stages: { ambiguous: new Date(Date.now() - 9e6).toISOString() } })); deliverTo(P, id);
+  const pt = cli(['pending']); assert.ok(!/[\u001b\r]/.test(pt.stdout), 'pending text'); assert.ok(pt.stdout.includes(id.slice(0, 20))); const pj = cli(['pending', '--json']); assert.ok(!/\\u001b|\\r|evil/.test(pj.stdout.replace(/\\n/g, '')), 'pending JSON'); assert.equal(JSON.parse(pj.stdout).items.find((i) => i.id === id.slice(0, 20)).peer, '?');
+  const fr = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(fr.status, 0, fr.stderr); assert.ok(!/[\u001b\r]/.test(fr.stdout)); assert.match(fr.stdout, /from peer \?/);
+  for (const bad of [['pending', '--limit', '--json'], ['pending', '--limit', '--bogus'], ['pending', '--limit'], ['pending', '--offset', '-1'], ['pending', '--limit', 'abc']]) assert.equal(cli(bad).status, 2, bad.join(' '));
+  assert.equal(cli(['pending', '--limit', '1', '--offset', '0']).status, 0); rmSync(join(dir, `${id}.json`), { force: true });
+});
+
 w.stop(); bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
