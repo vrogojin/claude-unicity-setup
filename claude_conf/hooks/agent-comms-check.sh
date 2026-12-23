@@ -101,6 +101,15 @@ POLL_RESULT=$(NODE_PATH="$HELPER_NODE_PATH" node "$HELPER" check-messages \
   --config "$CONFIG_FILE" \
   --since "$SINCE" 2>/dev/null)
 POLL_RC=$?
+# Rejected input (bad time, undecryptable) goes through the SAME quarantine + cycle accounting as the daemon (lib/a2a-intake-account.mjs ingest);
+# the floor below advances only on a clean, complete, durable poll (ingest exit 0).
+ACCT="$(dirname "$HELPER")/a2a-intake-account.mjs"; ING_RC=0   # no accounting module next to the helper (older install): the helper exit code alone decides
+[ "$POLL_RC" -ne 0 ] && ING_RC=5
+[ "$POLL_RC" -ne 0 ] && [ -f "$ACCT" ] && node "$ACCT" fail --project "$CLAUDE_PROJECT_DIR" >/dev/null 2>&1   # a failed poll is `unavailable`, never an empty success; lastSuccess untouched
+if [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ]; then
+  FILTERED=$(printf '%s' "$POLL_RESULT" | NODE_PATH="$HELPER_NODE_PATH" node "$ACCT" ingest --project "$CLAUDE_PROJECT_DIR" 2>/dev/null); ING_RC=$?
+  [ -n "$FILTERED" ] && POLL_RESULT="$FILTERED"
+fi
 
 if [ "$POLL_RC" -ne 0 ]; then
   # Helper failed (crash / relay unreachable / network down) — do NOT advance the last-OK
@@ -108,7 +117,7 @@ if [ "$POLL_RC" -ne 0 ]; then
   # messages the relay retained during the gap. Leaving the floor intact lets the next
   # successful poll recover them. Fall through with an empty set (async hook stays exit 0).
   POLL_RESULT='{"messages":[]}'
-elif echo "$POLL_RESULT" | jq -e 'has("messages")' >/dev/null 2>&1; then
+elif [ "$ING_RC" -eq 0 ] && echo "$POLL_RESULT" | jq -e 'has("messages")' >/dev/null 2>&1; then
   # Genuine success (helper exited 0 AND returned parseable JSON with a messages array):
   # record NOW as the next lookback floor.
   echo "$NOW" > "$LAST_OK_FILE" 2>/dev/null || true

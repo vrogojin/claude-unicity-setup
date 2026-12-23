@@ -110,7 +110,15 @@ a2a_check() {
   local poll rc
   poll="$(_a2a_run_helper check-messages --identity "$id" --config "$cfg" --since "$since" 2>/dev/null)"; rc=$?
   if [ "$rc" -ne 0 ] || ! printf '%s' "$poll" | jq -e 'has("messages")' >/dev/null 2>&1; then
-    _a2a_err "poll FAILED (helper rc=$rc). Transport unusable — run: bash $A2A_HOOK_DIR/a2a.sh verify"; return 1
+    local acct0; acct0="$(dirname "$(_a2a_helper)")/a2a-intake-account.mjs"; [ -f "$acct0" ] && node "$acct0" fail --project "$(_a2a_project)" >/dev/null 2>&1
+    _a2a_err "poll FAILED (state=unavailable; helper rc=$rc). Transport unusable — run: bash $A2A_HOOK_DIR/a2a.sh verify"; return 1
+  fi
+  # rejected input and an incomplete answer are quarantined/accounted exactly like the daemon's (lib/a2a-intake-account.mjs ingest) and never reported as "0 messages"
+  local acct irc=0 filtered; acct="$(dirname "$(_a2a_helper)")/a2a-intake-account.mjs"
+  if [ -f "$acct" ]; then
+    filtered="$(printf '%s' "$poll" | node "$acct" ingest --project "$(_a2a_project)" 2>/dev/null)"; irc=$?
+    [ -n "$filtered" ] && poll="$filtered"
+    case "$irc" in 0) ;; 4) _a2a_err "poll INCOMPLETE or some input was REJECTED (quarantined): run  node $acct status --project $(_a2a_project)";; *) _a2a_err "poll rejected input could not be made durable (rc=$irc): re-run";; esac
   fi
   local n; n="$(printf '%s' "$poll" | jq '.messages | length')"
   local sd sf; sd="$(_a2a_state_dir)"; sf="$sd/agent-messages.json"; mkdir -p "$sd"
@@ -145,7 +153,8 @@ a2a_check() {
     CLAUDE_PROJECT_DIR="$(_a2a_project)" bash "$A2A_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || crc=$?
     [ "$crc" -eq 0 ] || { _a2a_err "classify-inbound failed (rc=$crc): merged messages stay unclassified; re-run 'a2a check'"; return "$crc"; }
   fi
-  echo "checked: $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
+  local st; st="$(printf '%s' "$poll" | jq -r '.state // "unknown"')"
+  echo "checked (state=$st): $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
   echo "  read them:  /check-messages    ·    coordination queue: /coordinator-advise (or /consult-coordinator)"
 }
 

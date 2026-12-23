@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseTime, requireMs, msOr, isoOf, TimeError, MAX_UNIX_MS, MAX_UNIX_S, TIME_V } from '../lib/a2a-time.mjs';
 import { LIMITS, commitOf } from '../lib/a2a-thread.mjs';
-import { quarantineInput, recordCycle, readStatus, formatStatus, listRejected, safeExcerpt, MAX_FILES, MAX_AGE_MS, EXCERPT_MAX } from '../lib/a2a-intake-account.mjs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync, symlinkSync, chmodSync } from 'node:fs';
+import { quarantineInput, recordCycle, statusReport, ingest, recordFailure, readStatus, formatStatus, listRejected, safeExcerpt, MAX_FILES, MAX_AGE_MS, EXCERPT_MAX } from '../lib/a2a-intake-account.mjs';
 
 let failed = 0;
 const t = (name, fn) => { try { fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 4).join('\n        ')}`); } };
@@ -91,7 +93,7 @@ t('same timestamps with distinct ids and out-of-order arrival: a total order on 
 
 // ---- accounting store ----
 t('quarantine: create-once, private, bounded excerpt, deduped by (type,id)', () => {
-  const p = proj(); const hostile = `${'A'.repeat(500)}\n‮\u0000\x1b[31mrm -rf`;
+  const p = proj(); const hostile = `AB\n‮\u0000\x1b[31mrm -rf ${'A'.repeat(500)}`;   // control characters INSIDE the bounded excerpt
   const a = quarantineInput(p, { id: 'e'.repeat(64), type: 'dm', reason: 'time_not_integer', from: 'f'.repeat(64), body: hostile });
   assert.deepEqual(a, { ok: true, isNew: true });
   assert.deepEqual(quarantineInput(p, { id: 'e'.repeat(64), type: 'dm', reason: 'time_not_integer', body: 'other' }), { ok: true, isNew: false });
@@ -128,5 +130,49 @@ t('cycle status: rejected / incomplete input is never reported as an empty succe
   assert.equal(recordCycle(p, { received: -5, valid: 1.5, rejected: NaN }).last.received, 0, 'bad counts are zero, never NaN');
   assert.equal(JSON.parse(readFileSync(join(p, '.claude', 'agent', 'a2a', 'intake', 'status.json'), 'utf-8')).v, 1);
 });
+
+const rdir = (p) => join(p, '.claude', 'agent', 'a2a', 'intake', 'rejected');
+const finalOf = (p, type, id) => join(rdir(p), `${createHash('sha256').update(`${type}:${id}`).digest('hex').slice(0, 32)}.json`);
+const sfile = (p) => join(p, '.claude', 'agent', 'a2a', 'intake', 'status.json');
+
+t('quarantine: an incomplete file under the final name is NOT acknowledged as a duplicate; it is replaced by a complete record', () => {
+  const p = proj(); quarantineInput(p, { id: 'zz', type: 'dm', reason: 'r' });
+  writeFileSync(finalOf(p, 'dm', 'zz'), '{"v":1,"id":"z');   // an interrupted write
+  assert.equal(quarantineInput(p, { id: 'zz', type: 'dm', reason: 'r' }).isNew, true);
+  assert.equal(JSON.parse(readFileSync(finalOf(p, 'dm', 'zz'), 'utf-8')).id, 'zz');
+  assert.equal(quarantineInput(p, { id: 'zz', type: 'dm', reason: 'r' }).isNew, false);
+  assert.ok(!readdirSync(rdir(p)).some((f) => f.startsWith('.tmp.')), 'no temp debris');
+});
+t('quarantine: a symlinked directory is refused, a loose one is tightened to 0700, expiry also runs on read', () => {
+  if (process.platform === 'win32') return;
+  const p = proj(); quarantineInput(p, { id: 'a', type: 'dm', reason: 'r' });
+  chmodSync(rdir(p), 0o755); quarantineInput(p, { id: 'b', type: 'dm', reason: 'r' });
+  assert.equal(statSync(rdir(p)).mode & 0o777, 0o700, '0700 enforced');
+  const old = new Date(Date.now() - MAX_AGE_MS - 60000); for (const f of readdirSync(rdir(p))) utimesSync(join(rdir(p), f), old, old);
+  assert.equal(listRejected(p).length, 0, 'aged records pruned on read');
+  const q = proj(); mkdirSync(join(q, '.claude', 'agent', 'a2a', 'intake'), { recursive: true }); mkdirSync(join(TMP, 'elsewhere'), { recursive: true });
+  symlinkSync(join(TMP, 'elsewhere'), rdir(q));
+  assert.throws(() => quarantineInput(q, { id: 'a', type: 'dm', reason: 'r' }));
+  assert.equal(readdirSync(join(TMP, 'elsewhere')).length, 0, 'nothing written through the symlink');
+});
+
+await (async () => { const name = 'status interface: four states, lastSuccess survives failed and partial cycles, reading is read-only'; try {
+  const p = proj(); let r = await statusReport(p);
+  assert.deepEqual([r.state, r.lastSuccess], ['unavailable', null]);
+  recordCycle(p, {}); r = await statusReport(p); assert.equal(r.state, 'empty'); const ok1 = r.lastSuccess; assert.ok(ok1);
+  recordCycle(p, { received: 2, valid: 2 }, { now: () => Date.now() + 5000 }); r = await statusReport(p); assert.equal(r.state, 'ok'); const ok2 = r.lastSuccess; assert.notEqual(ok2, ok1);
+  recordCycle(p, { received: 1, rejected: 1 }); r = await statusReport(p); assert.equal(r.state, 'partial'); assert.equal(r.lastSuccess, ok2, 'rejection keeps lastSuccess');
+  recordCycle(p, {}, { complete: false }); r = await statusReport(p); assert.equal(r.state, 'partial'); assert.equal(r.lastSuccess, ok2);
+  assert.equal(recordFailure(p), true); r = await statusReport(p); assert.equal(r.state, 'unavailable'); assert.equal(r.lastSuccess, ok2, 'a failure never overwrites lastSuccess'); assert.equal(r.outcome, 'unavailable');
+  const before = readFileSync(sfile(p), 'utf-8'); await statusReport(p); await statusReport(p);
+  assert.equal(readFileSync(sfile(p), 'utf-8'), before, 'reading writes nothing');
+  const q = proj(); mkdirSync(join(q, '.claude', 'agent', 'a2a', 'intake'), { recursive: true }); writeFileSync(sfile(q), '{garbage');
+  assert.equal((await statusReport(q)).state, 'unavailable', 'unreadable status');
+  const i1 = ingest(p, { messages: [], complete: true }); assert.deepEqual([i1.out.state, i1.code], ['empty', 0]);
+  const i2 = ingest(p, { messages: [{ id: 'm' }], complete: true }); assert.deepEqual([i2.out.state, i2.code], ['ok', 0]);
+  const i3 = ingest(p, { messages: [], complete: false }); assert.deepEqual([i3.out.state, i3.code], ['partial', 4]);
+  const i4 = ingest(p, { messages: [], complete: true, rejected_total: 1, rejected: [{ id: 'x', type: 'dm', reason: 'time_not_integer', body: 'secret'.repeat(40) }] });
+  assert.deepEqual([i4.out.state, i4.code], ['partial', 4]); assert.ok(!('rejected' in i4.out), 'rejected records are not echoed to the caller');
+  console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 5).join('\n        ')}`); } })();
 
 if (failed) { console.log(`\n${failed} FAILED`); process.exit(1); } console.log('\nall passed');

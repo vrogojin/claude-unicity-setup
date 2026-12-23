@@ -2,7 +2,7 @@
 // private quarantine, every poll cycle leaves its counts in intake/status.json, and an incomplete or rejecting poll is never an empty success.
 // Incident shape: valid signed replies whose thread ts is unix MILLISECONDS (1798032457660...) must all reach the spool.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync, realpathSync, statSync } from 'node:fs';
+import { openSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -41,7 +41,7 @@ function mkProject(name) {
   return { P, L, a2a: join(P, '.claude', 'agent', 'a2a') };
 }
 const poll = (pr, v) => writeFileSync(join(pr.P, '.claude', 'agent', 'stub-poll.json'), typeof v === 'string' ? v : JSON.stringify(v));
-function start(pr) { const c = spawn(process.execPath, [join(pr.L, 'sphere-daemon.mjs'), 'start', '--project', pr.P, '--interval', '1'], { cwd: pr.P, stdio: 'ignore' }); kids.push(c); return c; }
+function start(pr) { const c = spawn(process.execPath, [join(pr.L, 'sphere-daemon.mjs'), 'start', '--project', pr.P, '--interval', '1'], { cwd: pr.P, stdio: ['ignore', openSync(join(pr.P, '..', 'daemon.log'), 'a'), 'inherit'] }); kids.push(c); return c; }
 const status = (pr) => { try { return JSON.parse(readFileSync(join(pr.a2a, 'intake', 'status.json'), 'utf-8')); } catch { return null; } };
 const spooled = (pr) => { try { return readdirSync(join(pr.a2a, 'inbox')).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).sort(); } catch { return []; } };
 const msg = (n, extra = {}) => ({ id: hex(n), type: 'dm', from: PEER, to: SELF, body: JSON.stringify({ thread: { ts: 1798032457660 + (n % 2) }, text: `reply ${n}` }), timestamp: '2026-12-23T10:00:00.000Z', wrap_created_at: 1798032457 - n, ...extra });
@@ -80,7 +80,7 @@ await t('partial relay answer: counted as incomplete, never an empty success; th
   poll(pr, { messages: [msg(1)], complete: false, relays: [{ relay: 'wss://down', connected: false, eose: false }, { relay: 'wss://up', connected: true, eose: true }] });
   const d = start(pr);
   const st = await until(() => status(pr));
-  assert.equal(st.outcome, 'incomplete'); assert.equal(st.complete, false); assert.equal(st.last.incomplete, 1); assert.equal(st.last.valid, 1);
+  assert.equal(st.outcome, 'incomplete'); assert.equal(st.complete, false); assert.equal(st.last.incomplete, 0); assert.equal(st.last.valid, 1); assert.equal(st.lastSuccess, null);
   assert.deepEqual(spooled(pr), [hex(1)]);
   await stop(d);
 });
@@ -90,13 +90,68 @@ await t('a failed poll (helper exits non-zero) is recorded as incomplete; an emp
   poll(pr, 'FAIL');
   const d = start(pr);
   const st1 = await until(() => status(pr));
-  assert.equal(st1.outcome, 'incomplete'); assert.equal(st1.last.incomplete, 1); assert.equal(st1.last.received, 0);
-  assert.equal(existsSync(join(stateDirFor(pr.P), 'poll-cursor.json')), false, 'cursor not advanced past a failed poll');
+  assert.equal(st1.outcome, 'unavailable'); assert.equal(st1.last.received, 0); assert.equal(st1.lastSuccess, null);
+  if (process.platform !== 'win32') assert.equal(existsSync(join(stateDirFor(pr.P), 'poll-cursor.json')), false, 'cursor not advanced past a failed poll');   // /tmp/claude/<key> is drive-relative on Windows
   poll(pr, { messages: [msg(7), msg(6)], complete: true });   // the relay still holds both: next poll delivers them
   await until(() => spooled(pr).length === 2);
   poll(pr, { messages: [], complete: true });
   const st2 = await until(() => { const s = status(pr); return s && s.outcome === 'empty' ? s : null; });
-  assert.ok(st2.totals.valid >= 2 && st2.totals.incomplete >= 1 && st2.cycles >= 3);
+  assert.ok(st2.totals.valid >= 2 && st2.cycles >= 3); assert.ok(st2.lastSuccess, 'a clean cycle sets lastSuccess');
+  await stop(d);
+});
+
+const cursorOf = (pr) => { try { return JSON.parse(readFileSync(join(stateDirFor(pr.P), 'poll-cursor.json'), 'utf-8')).since; } catch { return null; } };
+const NOWS = () => Math.floor(Date.now() / 1000);
+
+await t('rejection 201 (only 200 transmitted): counted incomplete, invariant holds, cursor HELD', async () => {
+  const pr = mkProject('r201');
+  const rej = Array.from({ length: 200 }, (_, i) => ({ id: hex(1000 + i), type: 'dm', reason: 'time_not_integer', from: PEER }));
+  poll(pr, { messages: [], complete: false, rejected: rej, rejected_total: 201 });
+  const d = start(pr); const st = await until(() => { const s = status(pr); return s && s.last.received === 201 ? s : null; });
+  assert.deepEqual([st.last.rejected, st.last.incomplete, st.outcome], [200, 1, 'incomplete']);
+  assert.equal(st.last.received, st.last.valid + st.last.duplicate + st.last.rejected + st.last.incomplete);
+  await sleep(2500); if (process.platform !== 'win32') assert.equal(cursorOf(pr), null, 'cursor held');
+  await stop(d);
+});
+
+await t('quarantine that cannot be made durable holds the cursor and counts the input incomplete (not rejected)', async () => {
+  const pr = mkProject('qfail');
+  mkdirSync(join(pr.a2a, 'intake'), { recursive: true, mode: 0o700 }); writeFileSync(join(pr.a2a, 'intake', 'rejected'), 'a file where the directory must be');
+  poll(pr, { messages: [], complete: true, rejected_total: 1, rejected: [{ id: hex(5), type: 'dm', reason: 'time_not_integer', from: PEER }] });
+  const d = start(pr); const st = await until(() => status(pr));
+  assert.deepEqual([st.last.rejected, st.last.incomplete, st.durable, st.outcome], [0, 1, false, 'incomplete']);
+  await sleep(2500); if (process.platform !== 'win32') assert.equal(cursorOf(pr), null);
+  await stop(d);
+});
+
+await t('a status that cannot be published holds the cursor (a rejecting cycle never looks clean)', async () => {
+  const pr = mkProject('sfail');
+  mkdirSync(join(pr.a2a, 'intake', 'status.json'), { recursive: true });   // replaceJson cannot rename a file over a directory
+  poll(pr, { messages: [msg(1)], complete: true });
+  const d = start(pr); await until(() => spooled(pr).length === 1);
+  await sleep(3000); if (process.platform !== 'win32') assert.equal(cursorOf(pr), null);
+  await stop(d);
+});
+
+await t('delayed counts against the CURRENT cursor; verification failures are counted (invalid_events)', async () => {
+  const pr = mkProject('delayed');
+  poll(pr, { messages: [msg(1, { wrap_created_at: 1000 }), msg(2, { wrap_created_at: NOWS() })], complete: true, invalid_events: 3 });
+  const d = start(pr); const st = await until(() => { const s = status(pr); return s && s.last.received === 5 ? s : null; });
+  assert.deepEqual([st.last.valid, st.last.delayed, st.last.rejected], [2, 1, 3]);
+  await stop(d);
+});
+
+await t('a partial backfill is accounted as a backfill cycle and its job is NOT acknowledged', async () => {
+  const pr = mkProject('backfill');
+  poll(pr, { messages: [msg(1)], complete: false, relays: [{ relay: 'wss://down', connected: false, eose: false }] });
+  mkdirSync(join(pr.a2a, 'threads'), { recursive: true });
+  writeFileSync(join(pr.a2a, 'threads', 'backfill-request.json'), JSON.stringify({ since: NOWS() - 100, requestedAt: Date.now() }));
+  const d = start(pr);
+  const logOf = () => readFileSync(join(pr.P, '..', 'daemon.log'), 'utf-8');
+  await until(() => /thread backfill since \d+: relays incomplete, job kept for retry/.test(logOf()), 40000);   // the (overwritable) status kind is not the evidence: the log line and the surviving job are
+  await sleep(300);
+  const left = readdirSync(join(pr.a2a, 'threads')).filter((f) => /backfill/.test(f));
+  assert.ok(left.length >= 1, `the job must survive an incomplete backfill: ${left}`);
   await stop(d);
 });
 
