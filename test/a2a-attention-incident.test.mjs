@@ -2,7 +2,7 @@
 // `a2a-session pending`, `read --force-closed`, the doctor ERROR (exit 5) and a session-start reminder. Read-side only; no lifecycle writes. It does NOT prove nobody answered.
 //   node test/a2a-attention-incident.test.mjs
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -251,7 +251,7 @@ await t('L P2: forced review output has NO terminal control characters (CR / bac
   const id = hex(9703); P.ib.put({ id, type: 'dm', from: PEER, to: P.selfHex, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'z', text: 'a\rWARNING GONE\u001b[2K\u0008\u0008\u0085\u202eevil' }), wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'ambiguous', { reason: 'x' }); deliverTo(P, id);
   const r = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.ok(!/[\r\u0008\u001b\u0085\u202e]/.test(r.stdout), 'sanitised'); assert.match(r.stdout, /REVIEW ONLY/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
-await t('L P2: the hook is SILENT when jq hits a RUNTIME error on one file but still exits 0 (an array body, a numeric stage timestamp)', () => {
+await t('L P2: the hook is SILENT when jq hits a RUNTIME error on one file but still exits 0 (an array body); a numeric stage timestamp is just not aged', () => {
   const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0); if (!haveTimeout) return;
   const proj = mkdtempSync(join(TMP, 'hook2-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
   cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`);
@@ -260,7 +260,7 @@ await t('L P2: the hook is SILENT when jq hits a RUNTIME error on one file but s
   const a = mk(1); const b = mk(2); const c = mk(3); const order = [a, b, c].sort(); const mid = order[1];
   writeFileSync(join(inb, `${mid}.json`), JSON.stringify({ id: mid, state: 'ambiguous', stages: { ambiguous: 12345 } }));   // parseable, but a NUMERIC timestamp: a jq runtime error
   const run = (sid) => spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0' } });
-  assert.equal(run('j1').stdout.trim(), '', 'a runtime error on any file = silent, never a partial count of the other two');
+  { const m1 = /: (\d+) recorded peer message/.exec(run('j1').stdout); assert.equal(m1 && Number(m1[1]), 2, 'a record whose only timestamp is a NUMBER is simply not aged (same rule as pending/doctor); the other two are counted'); }
   writeFileSync(join(inb, `${mid}.json`), '[1,2]'); assert.equal(run('j2').stdout.trim(), '', 'an array body: silent');
 });
 await t('L nits: oldest-first ORDER, the offset-past-the-end footer, the rounded age agrees with the doctor, each reply exclusion works on its own', () => {
@@ -299,14 +299,14 @@ await t('M P2: a malformed spool record cannot suppress the listing (one {"state
   deliverTo(P, named); assert.notEqual(cli(['read', named.slice(0, 20), '--force-closed']).status, 0, 'mismatched record: not displayed under the file name\'s authorization');
   rmSync(join(dir, `${hex(9804)}.json`), { force: true }); rmSync(join(dir, `${named}.json`), { force: true });
 });
-await t('M P2: the hook is SILENT on an UNPARSEABLE timestamp (never a silently discarded record = partial count); the doctor survives a huge backlog (no spread overflow)', () => {
+await t('M P2: a GARBAGE timestamp is not aged in the hook exactly as in pending/doctor (no partial-count silence needed); the doctor survives a huge backlog (no spread overflow)', () => {
   const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0);
   if (haveTimeout) {
     const proj = mkdtempSync(join(TMP, 'hook3-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
     cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`);
     const ib2 = new Inbox(inboxRootFor(proj)); const old = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); const ids2 = [1, 2, 3].map((n) => { const id = hex(9820 + n); ib2.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); ib2.stage(id, 'ambiguous', { reason: 'x' }); ib2.update(id, (x) => { x.stages.ambiguous = old; return x; }); return id; });
     ib2.update(ids2.sort()[1], (x) => { x.stages.ambiguous = 'not-a-timestamp'; return x; });
-    const r = spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: 'k1', cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0' } }); assert.equal(r.stdout.trim(), '', 'an unparseable timestamp = uncertain = silent');
+    const r = spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: 'k1', cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0' } }); { const m3 = /: (\d+) recorded peer message/.exec(r.stdout); assert.equal(m3 && Number(m3[1]), 2, 'a garbage timestamp is not aged (shared rule); the two valid aged records are counted'); }
   }
   const src = readFileSync(join(REPO, 'lib/a2a-doctor.mjs'), 'utf-8'); const blk = src.slice(src.indexOf('// Unresolved recorded messages:'), src.indexOf('// Contacts the pending cap held out')); assert.ok(blk.length > 200 && !/Math\.max\(\.\.\./.test(blk), 'no argument-spread over the backlog in the attention block'); assert.match(src, /for \(const m of aged\) oldestAgeS = Math\.max\(oldestAgeS, age\(m\)\)/);
   const big = Array.from({ length: 150000 }, (_, i) => i); assert.doesNotThrow(() => { let o = 0; for (const x of big) o = Math.max(o, x); });
@@ -427,6 +427,47 @@ await t('P hook: a record without a string id/state (an aged `started` object wi
 await t('P: the read paths take NO lock and construct NO ledger object (any helper that locked/updated would be caught): pending and forced-read source slices are lock-free', () => {
   const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); const pend = src.slice(src.indexOf("if (cmd === 'pending')"), src.indexOf('const NOPE =')); const forced = src.slice(src.indexOf("if (cmd === 'read' && opt['force-closed'])"), src.indexOf('let ib = null;'));
   for (const [name, blk] of [['pending', pend], ['forced', forced]]) { assert.ok(blk.length > 300, name); assert.ok(!/new Inbox|withLock|\.update\(|\.stage\(|\.rewind\(|mkdirSync|writeFileSync|openSync/.test(blk), `${name}: no ledger object, lock or write`); }
+});
+
+
+// ---- review q ----
+await t('Q: doctor AND hook apply the same canonical id==file-name rule as pending: an aged record stored under ANOTHER 64-hex file name is a phantom everywhere', () => {
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); const idX = hex(9400); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+  writeFileSync(join(ddir, `${hex(9401)}.json`), JSON.stringify({ id: idX, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } })); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  assert.equal(doctor(DP).rep.errors.length, 0, 'doctor ignores the phantom'); writeFileSync(join(ddir, `${idX}.json`), JSON.stringify({ id: idX, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } })); assert.equal(doctor(DP).rep.attention.aged, 1, 'only the canonical record counts (positive control)');
+  if (!haveTimeoutBin) return; const h = mkHookProj(); const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
+  const id1 = agedAmb(h, 21); const raw = JSON.parse(readFileSync(join(h.inb, `${id1}.json`), 'utf-8')); assert.equal(cnt(h.run()), 1, 'positive control'); writeFileSync(join(h.inb, `${hex(9402)}.json`), JSON.stringify({ ...raw })); assert.equal(cnt(h.run()), 1, 'a record under another file name is not counted by the hook either');
+});
+await t('Q: only a STRICT ISO-8601 UTC ledger timestamp in a sane range is a timestamp: "9999" and "0" neither hide nor inflate an aged record (doctor, pending and hook agree)', async () => {
+  const { validTimestamp, attentionAgeS } = await import('../lib/a2a-attention.mjs'); for (const bad of ['9999', '0', '2020', '9999-01-01T00:00:00Z', '1999-12-31T23:59:59Z', 12, {}, null, '2026-13-01T00:00:00Z ', 'bad']) assert.equal(validTimestamp(bad), false, String(JSON.stringify(bad)));
+  const good = new Date(Date.now() - 2 * 3600 * 1000).toISOString(); assert.equal(validTimestamp(good), true); assert.equal(validTimestamp('2026-01-01T00:00:00Z'), true);
+  const age = attentionAgeS({ state: 'started', stages: { started: '9999', dispatched: good }, receivedAt: '0' }); assert.ok(age >= 7190 && age <= 7260, `falls back to the valid dispatched stamp, not 0 or 25 years: ${age}`);
+  const dir = join(inboxRootFor(P.project), 'inbox'); const id = hex(9403); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, state: 'started', from: PEER, receivedAt: '0', stages: { started: '9999', dispatched: good } })); deliverTo(P, id);
+  assert.ok(JSON.parse(cli(['pending', '--json']).stdout).items.some((i) => i.id === id.slice(0, 20)), 'pending lists it (fallback to dispatched)'); rmSync(join(dir, `${id}.json`), { force: true });
+  if (haveTimeoutBin) { const h = mkHookProj(); const i2 = hex(9404); h.ib.put({ id: i2, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(i2, 'classified'); h.ib.stage(i2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(i2, 'leased'); h.ib.stage(i2, 'dispatched'); h.ib.stage(i2, 'started');
+    h.ib.update(i2, (r) => { r.stages.started = '9999'; r.stages.dispatched = good; r.receivedAt = '0'; return r; }); assert.match(h.run().stdout, /: 1 recorded peer message/, 'the hook falls back exactly like pending'); }
+});
+await t('Q: the topic needs a STRING body (a one-element array of a valid signed envelope string is NOT unwrapped); reason codes up to 80 chars are kept (longer: truncated with an ellipsis, never empty)', () => {
+  const X = mkPeer('XQ'); const g = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 'TOPIC-Q', participants: [P.selfHex, X.hex], to: [P.selfHex], text: 'a', ts: Date.now() });
+  const dir = join(inboxRootFor(P.project), 'inbox'); const id = hex(9405); const rec = { id, state: 'ambiguous', from: X.hex, receivedAt: new Date().toISOString(), stages: { ambiguous: new Date(Date.now() - 9e6).toISOString() }, body: [g.json] }; writeFileSync(join(dir, `${id}.json`), JSON.stringify(rec)); deliverTo(P, id);
+  assert.ok(!cli(['pending']).stdout.includes('TOPIC-Q'), 'array body: no topic'); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...rec, body: g.json })); assert.ok(cli(['pending']).stdout.includes('TOPIC-Q'), 'positive control: a string body');
+  const long = 'harness_session_replaced_original_session_unknown'; const longer = 'finished_but_reply_not_queued_and_answer_unrecoverable'; writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...rec, body: g.json, reason: `${long}:detail` })); assert.match(cli(['pending']).stdout, new RegExp(`\\[${long}\\]`));
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...rec, body: g.json, reason: `${longer}:detail` })); assert.match(cli(['pending']).stdout, new RegExp(`\\[${longer}\\]`)); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...rec, body: g.json, reason: `${'a'.repeat(120)}:x` })); assert.match(cli(['pending']).stdout, /\[a{77}\.\.\.\]/, 'over 80: truncated with an ellipsis');
+  rmSync(join(dir, `${id}.json`), { force: true });
+});
+await t('Q: the delivery identity check compares msgId, key and pubkey INDEPENDENTLY: each single mismatch refuses (any removed comparison is caught)', () => {
+  const X = mkPeer('XQ2'); const g = buildMessage({ privHex: X.priv, kind: 'a2a.message', tid: null, topic: 'TOPIC-Q2', participants: [P.selfHex, X.hex], to: [P.selfHex], text: 'a', ts: Date.now() });
+  const id = hex(9406); P.ib.put({ id, type: 'dm', from: X.hex, to: P.selfHex, content: g.json, wrap_created_at: 1 }, { route: 'live' }); P.ib.stage(id, 'ambiguous', { reason: 'x' }); const key = deliverTo(P, id); const st = new BridgeStore(); const good = JSON.parse(readFileSync(st.dpath(key), 'utf-8'));
+  assert.ok(cli(['pending']).stdout.includes('TOPIC-Q2'), 'positive control');
+  for (const [field, val] of [['msgId', hex(9407)], ['key', `${hex(9407)}.${'0'.repeat(16)}`], ['pubkey', 'e'.repeat(64)]]) { writeFileSync(st.dpath(key), JSON.stringify({ ...good, [field]: val })); assert.ok(!cli(['pending']).stdout.includes('TOPIC-Q2'), `${field} mismatch alone: no topic`); const f = cli(['read', id.slice(0, 20), '--force-closed']); assert.notEqual(f.status, 0, `${field} mismatch alone: refused`); }
+  writeFileSync(st.dpath(key), JSON.stringify(good)); assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
+});
+await t('Q hook: a jq that prints COMPLETE verdict rows, writes to stderr and EXITS 0 still yields silence (the stderr check is what catches it)', () => {
+  if (!haveTimeoutBin) return; const h = mkHookProj(); agedAmb(h, 31); agedAmb(h, 32);
+  const shimDir = mkdtempSync(join(TMP, 'jqshim-')); const realJq = spawnSync('sh', ['-c', 'command -v jq'], { encoding: 'utf-8' }).stdout.trim();
+  writeFileSync(join(shimDir, 'jq'), `#!/bin/sh\n"${realJq}" "$@"\necho "jq: simulated runtime warning" >&2\nexit 0\n`); chmodSync(join(shimDir, 'jq'), 0o755);
+  const runShim = () => spawnSync('bash', [join(h.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `shim${Math.random()}`, cwd: h.proj }), encoding: 'utf-8', env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, CLAUDE_PROJECT_DIR: h.proj, A2A_SESSION_ARM_WATCH: '0' } });
+  assert.equal(runShim().stdout.trim(), '', 'complete rows + stderr + exit 0 = uncertain = silent'); assert.match(h.run().stdout, /: 2 recorded peer message/, 'without the shim the same fixture IS counted (positive control)');
 });
 
 w.stop(); bridge.stop(); await sleep(200);
