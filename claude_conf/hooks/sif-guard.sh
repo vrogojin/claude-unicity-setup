@@ -30,16 +30,23 @@ umask 077
 HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
 CONFIG_FILE="${CLAUDE_PROJECT_DIR:-}"
-if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE/.claude/agent/config.json" ]; then
+if [ -n "$CONFIG_FILE" ] && { [ -e "$CONFIG_FILE/.claude/agent/config.json" ] || [ -L "$CONFIG_FILE/.claude/agent/config.json" ]; }; then
   CONFIG_FILE="$CONFIG_FILE/.claude/agent/config.json"
 else
   CONFIG_FILE="$HOOK_DIR/../agent/config.json"
 fi
 # a config read that FAILS (unreadable/garbage file, jq error) is not "disabled / not required": CFG_FAIL makes the check fail closed (quarantine) below
 CFG_FAIL=0
-# an EXISTING config that is empty (truncated mid-write) or not a JSON object is unreadable too: every `jq -r` read of it would succeed with no output and look like "disabled"
-if [ -f "$CONFIG_FILE" ] && ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then CFG_FAIL=1; fi
-_cfg() { [ -f "$CONFIG_FILE" ] || return 0; jq -r "$1 // empty" "$CONFIG_FILE" 2>/dev/null; }
+# The config is read ONCE into a snapshot that must be exactly one JSON object; every setting comes from that snapshot. An existing config that is a
+# directory / dangling symlink / empty (truncated) / several documents / not an object is unreadable (the guard is UNAVAILABLE), never "disabled".
+SIF_SNAP='{}'
+if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+  if [ -f "$CONFIG_FILE" ]; then
+    SIF_SNAP="$(cat "$CONFIG_FILE" 2>/dev/null)" || CFG_FAIL=1
+    printf '%s' "$SIF_SNAP" | jq -s -e 'length == 1 and (.[0] | type) == "object"' >/dev/null 2>&1 || CFG_FAIL=1
+  else CFG_FAIL=1; fi
+fi
+_cfg() { printf '%s' "$SIF_SNAP" | jq -r "$1 // empty" 2>/dev/null; }
 
 SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}" || CFG_FAIL=1
 SIF_URL="${SIF_GUARD_URL:-$(_cfg '.sif.url')}" || CFG_FAIL=1
@@ -69,6 +76,7 @@ done
 
 # `config` subcommand: report the effective knobs (for debugging / docs).
 if [ "$CMD" = "config" ]; then
+  [ "$CFG_FAIL" = "0" ] || { jq -nc '{error:"guard-config-unreadable", detail:"the guard configuration could not be read: check would report the guard unavailable"}'; exit 1; }
   jq -nc --arg e "$SIF_ENABLED" --arg u "$SIF_URL" --arg r "$SIF_REQUIRED" \
      --arg h "$SIF_HOST" --arg t "$SIF_TIMEOUT_MS" \
      '{enabled:($e=="true" or $e=="1" or $e=="yes"), url:$u,

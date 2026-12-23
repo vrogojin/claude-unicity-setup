@@ -167,8 +167,7 @@ means "could not check").
   and `chat` is recorded as an open consult (the coordinator review path, `/coordinator-advise`) AND queued for the worker/session like a
   plain DM (`verdict.skill = consult`, peer allowlist honoured). The woken turn uses the unchanged prompt path, so the peer may get a
   chat-style answer while the consult stays open for a coordinator advice: treat the consult record as the authoritative answer. A
-  `consult`-only peer is record-only (`consult` never buys a model turn); all other peer verbs stay record-only. `a2a-doctor` warns
-  (`classified_not_dispatched`, after `A2A_DOCTOR_CLASSIFIED_STUCK_MIN` minutes, default 10) only for plain/consult DMs that should have woken.
+  `consult`-only peer is record-only (`consult` never buys a model turn); all other peer verbs stay record-only. An unreadable wake config, identity or ledger CLI makes a would-be wake retry (never a silent record-only), and an unreadable guard config is "guard unavailable" (retry), not a quarantine.
 
 ## Claude Code adapter
 

@@ -76,6 +76,8 @@ A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json
 # jq_yn <jq args...>: JSON on stdin; the filter must print exactly "yes" or "no". rc 0 = yes, 1 = no, 2 = INDETERMINATE (jq failed, or printed anything else:
 # an empty answer, an exit-1 failure without output ... can never read as "no"). Every routing yes/no read goes through this.
 jq_yn() { local o; o="$(jq -r "$@" 2>/dev/null)" || return 2; case "$o" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac; }
+# A guard whose own configuration was unreadable reports reason guard-config-unreadable: UNAVAILABLE (retry), never a permanent quarantine.
+sif_cfg_unavail() { printf '%s' "$1" | jq_yn '[.reasons[]? | select(. == "guard-config-unreadable")] | if length > 0 then "yes" else "no" end'; }
 # The wake config is read ONCE into a single validated snapshot (non-empty, one JSON object); the enabled flag AND the allowlist are both derived from
 # that snapshot, so they can never come from two different versions of the file. Any failure / empty / non-object = indeterminate (A2A_WAKE_ERR).
 A2A_WAKE_ON=0; A2A_WAKE_ERR=0; A2A_WAKE_SNAP=""
@@ -87,6 +89,8 @@ if [ -f "$A2A_WAKE_CFG" ]; then
     # wake enabled but the ledger CLI could not be located (a failed transport.helper_path read, a half-deployed clone) is indeterminate too
     case "$A2A_WAKE_RC" in 0) if [ -n "$A2A_INBOX_CLI" ]; then A2A_WAKE_ON=1; else A2A_WAKE_ERR=1; fi ;; 1) ;; *) A2A_WAKE_ERR=1 ;; esac
   fi
+elif [ -e "$A2A_WAKE_CFG" ] || [ -L "$A2A_WAKE_CFG" ]; then
+  A2A_WAKE_ERR=1   # a directory / dangling symlink at the config path is indeterminate, not "disabled"
 fi
 
 # ledger_stage <msgid> <stage> [verdict-json]
@@ -132,6 +136,9 @@ if [ -f "$IDENTITY_FILE" ]; then
   SELF_HEX=$(jq -r '.public_key // ""' "$IDENTITY_FILE" 2>/dev/null) || SELF_FAIL=1   # an unreadable identity makes the consult wake indeterminate (below)
   # x-only (Nostr) pubkey = drop the 33-byte compressed-secp256k1 prefix (02/03) if present
   [ "${#SELF_HEX}" -eq 66 ] && SELF_HEX="${SELF_HEX:2}"
+  [ -n "$SELF_HEX" ] || SELF_FAIL=1   # an existing identity file without a key (zero-byte / truncated) is unreadable, not "no self key"
+elif [ -e "$IDENTITY_FILE" ] || [ -L "$IDENTITY_FILE" ]; then
+  SELF_FAIL=1
 fi
 
 now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
@@ -410,6 +417,7 @@ while IFS= read -r MSG <&3; do
   GROUP="${GROUP:0:256}"; FROMNAME="${FROMNAME:0:200}"; FROM="${FROM:0:256}"
   PRI="$(echo "$MSG" | jq -r '.priority // false')" || KIND_FAIL=1
   CLS_FAIL_T=0   # a TRANSIENT failure (registry lock timeout, rc 75): retried like CLS_FAIL but never counted against CLASSIFY_MAX_FAILS
+  SIF_UNAVAIL=0
   CLS_FAIL=0   # set when a durable write for THIS message fails → it is NOT stamped (retried next run)
 
   # --- Optional A2A-over-Nostr envelope --------------------------------------
@@ -509,8 +517,9 @@ while IFS= read -r MSG <&3; do
       SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
       [ -n "$SIF_OUT" ] || SIF_OUT='{}'
       [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
+      if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
     fi
-    if [ "$SIF_Q" = "1" ]; then
+    if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL=1; elif [ "$SIF_Q" = "1" ]; then
       quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
     else
       # ticket-level refusals (rc 1/2: bad/expired/rate-limited ticket) are final and swallowed; an ENGINE failure (3 = half-deployed load, 75 = transient
@@ -550,8 +559,9 @@ while IFS= read -r MSG <&3; do
                 SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
                 [ -n "$SIF_OUT" ] || SIF_OUT='{}'
                 [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
+                if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
               fi
-              if [ "$SIF_Q" = "1" ]; then
+              if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL=1; elif [ "$SIF_Q" = "1" ]; then
                 quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
               else
                 team_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
@@ -614,30 +624,36 @@ while IFS= read -r MSG <&3; do
               # (issue #140). Gates: dm + canonical id + `chat` (consult alone never buys a model turn) + a real guard verdict + a readable,
               # well-formed peer allowlist. EVERY precondition is evaluated BEFORE any side effect: if one is indeterminate the whole
               # classification aborts (CLS_FAIL: no event, no stage, the daemon retries); a definite "not eligible" just stays record-only.
-              WAKE_NEW=0; WAKE_ABORT=0
-              if [ "$ENV_KIND" = "consult.request" ] && { [ "$A2A_WAKE_ERR" = "1" ] || [ "$SELF_FAIL" = "1" ]; }; then WAKE_ABORT=1   # wake config unreadable: indeterminate, never "disabled"
-              elif [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]]; then
-                # jq -e: 0 = has chat, 1 = definitely not (record-only), anything else = the lookup itself failed -> abort
+              WAKE_NEW=0; WAKE_ABORT=0; WAKE_ABORT_T=0
+              # Only a message that could ACTUALLY wake (direct DM consult.request, canonical id, sender holds chat here and consult above) is affected by an
+              # indeterminate wake config / identity / ledger CLI; group consults and consult-only senders stay record-only whatever the config is.
+              if [ "$ENV_KIND" = "consult.request" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]] \
+                 && { [ "$A2A_WAKE_ON" = "1" ] || [ "$A2A_WAKE_ERR" = "1" ] || [ "$SELF_FAIL" = "1" ]; }; then
                 printf '%s' "$CAPS" | jq_yn 'if index("chat") != null then "yes" else "no" end'; CHATRC=$?
                 case "$CHATRC" in
                   0)
-                    # ONE read decides the allowlist: "none" (absent/empty) | "member" | "nonmember" | "bad" (not a list of exactly-64-lowercase-hex strings)
-                    PMODE="$(jq -r --arg f "$FROM" 'def hex64: type == "string" and length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))); if has("peers") | not then "none" elif (.peers | type) == "array" and (.peers | all(.[]; hex64)) then (if (.peers | length) == 0 then "none" elif (.peers | index($f)) != null then "member" else "nonmember" end) else "bad" end' 2>/dev/null <<<"$A2A_WAKE_SNAP")" || WAKE_ABORT=1
-                    WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
-                    printf '%s' "$WVERDICT" | jq -s -e --arg skill "$REQ_CAP" 'length == 1 and (.[0] | .wake == true and .kind == "a2a.message" and .skill == $skill and .peerVerb == "consult.request" and .noReply == false)' >/dev/null 2>&1 || WAKE_ABORT=1
-                    if [ "$SIF_VOK" != "1" ]; then WAKE_ABORT=1; fi
-                    if [ "$WAKE_ABORT" != "1" ]; then
-                      case "$PMODE" in
-                        none|member) WAKE_NEW=1 ;;
-                        nonmember) ;;
-                        *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
-                      esac
+                    if [ "$A2A_WAKE_ERR" = "1" ] || [ "$SELF_FAIL" = "1" ]; then
+                      WAKE_ABORT_T=1   # operator-fixable infrastructure fault: retried forever, never budgeted away into a silent success
+                    else
+                      # ONE read decides the allowlist: "none" (absent/empty) | "member" | "nonmember" | "bad" (not a list of exactly-64-lowercase-hex strings)
+                      PMODE="$(jq -r --arg f "$FROM" 'def hex64: type == "string" and length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))); if has("peers") | not then "none" elif (.peers | type) == "array" and (.peers | all(.[]; hex64)) then (if (.peers | length) == 0 then "none" elif (.peers | index($f)) != null then "member" else "nonmember" end) else "bad" end' 2>/dev/null <<<"$A2A_WAKE_SNAP")" || WAKE_ABORT=1
+                      WVERDICT="$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}' 2>/dev/null)" || WAKE_ABORT=1
+                      printf '%s' "$WVERDICT" | jq -s -e --arg skill "$REQ_CAP" 'length == 1 and (.[0] | .wake == true and .kind == "a2a.message" and .skill == $skill and .peerVerb == "consult.request" and .noReply == false)' >/dev/null 2>&1 || WAKE_ABORT=1
+                      if [ "$SIF_VOK" != "1" ]; then WAKE_ABORT=1; fi
+                      if [ "$WAKE_ABORT" != "1" ]; then
+                        case "$PMODE" in
+                          none|member) WAKE_NEW=1 ;;
+                          nonmember) ;;
+                          *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
+                        esac
+                      fi
                     fi ;;
                   1) ;;
                   *) WAKE_ABORT=1 ;;
                 esac
               fi
-              if [ "$WAKE_ABORT" = "1" ]; then CLS_FAIL=1
+              if [ "$WAKE_ABORT_T" = "1" ]; then CLS_FAIL_T=1
+              elif [ "$WAKE_ABORT" = "1" ]; then CLS_FAIL=1
               else
                 rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
                 if [ "$CLS_FAIL" != "1" ] && [ "$WAKE_NEW" = "1" ]; then ledger_stage "$MSGID" queued "$WVERDICT" || CLS_FAIL=1; fi
@@ -666,8 +682,9 @@ while IFS= read -r MSG <&3; do
             SIF_OUT="$(printf '%s' "$SIF_TEXT" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
             [ -n "$SIF_OUT" ] || SIF_OUT='{}'
             [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
+            if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
           fi
-          if [ "$SIF_Q" = "1" ]; then
+          if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL=1; elif [ "$SIF_Q" = "1" ]; then
             quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
           else
             # --- Single-owner routing (see WAKE OWNERSHIP above). The headless worker takes a
