@@ -71,7 +71,7 @@ worker adapter for an INTERACTIVE Claude Code session reached through the per-ho
 
 the ONE parser of the attention threshold (visibility slice).
 
-* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionThresholdS`
+* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionAgeS`, `attentionSince`, `attentionThresholdS`
 * imports: (none)
 * imported by: `a2a-doctor.mjs`, `a2a-session.mjs`
 

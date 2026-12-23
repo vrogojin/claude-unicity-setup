@@ -131,11 +131,11 @@ _attention_count() {
   errf="$(mktemp "${TMPDIR:-/tmp}/a2a-att.XXXXXX" 2>/dev/null)" || return 0
   set -- "$dir"/*.json; nfiles=$#
   # ONE verdict line per input document, tagged with its file: every file must have EXACTLY one (a zero-byte file has none, a concatenated one has two) - judged PER FILE so they cannot cancel out
-  out="$($tmo 4 jq -r --argjson now "$now" --argjson thr "$thr" '(((.skeleton // false) | not) and (.state=="ambiguous" or .state=="dispatched" or .state=="started") and ((.verdict.noReply // false) | not) and ((.verdict.kind // "") != "a2a.reply")) as $cand | [input_filename, (if $cand then (((.stages[.state] // .stages.dispatched // .receivedAt // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601) as $t | if ($t > 0 and ($now - $t) > $thr) then 1 else 0 end) else 0 end)] | @tsv' "$dir"/*.json 2>"$errf")" || { rm -f "$errf"; return 0; }
+  out="$($tmo 4 jq -r --argjson now "$now" --argjson thr "$thr" '(((.skeleton // false) | not) and (.state=="ambiguous" or .state=="dispatched" or .state=="started") and ((.verdict.noReply // false) | not) and ((.verdict.kind // "") != "a2a.reply")) as $cand | [input_filename, (if ((.id | type) != "string") or ((.state | type) != "string") then 2 elif $cand then (((.stages[.state] // .stages.dispatched // .receivedAt // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601) as $t | if ($t > 0 and ($now - $t) > $thr) then 1 else 0 end) else 0 end)] | @tsv' "$dir"/*.json 2>"$errf")" || { rm -f "$errf"; return 0; }
   # jq 1.7 can report a RUNTIME error on one file (on stderr) and still exit 0: any stderr output = uncertain = silent
   if [ -s "$errf" ]; then rm -f "$errf"; return 0; fi; rm -f "$errf"
-  res="$(printf '%s\n' "$out" | awk -F'\t' 'NF==2 { c[$1]++; if ($2=="1") h++ } END { bad=0; nf=0; for (f in c) { nf++; if (c[f]!=1) bad=1 } print bad, nf, h+0 }')"
-  set -- $res; [ "$#" = "3" ] && [ "$1" = "0" ] && [ "$2" = "$nfiles" ] || return 0   # a file with zero or several verdicts, or a missing file = silent
+  res="$(printf '%s\n' "$out" | awk -F'\t' 'NF==2 { c[$1]++; if ($2=="1") h++; if ($2!="0" && $2!="1") badshape=1 } END { if (badshape) { print 1, 0, 0; exit } bad=0; nf=0; for (f in c) { nf++; if (c[f]!=1) bad=1 } print bad, nf, h+0 }')"
+  set -- $res; [ "$#" = "3" ] && [ "$1" = "0" ] && [ "$2" = "$nfiles" ] || return 0   # (a record without a string id/state yields verdict 2 -> bad below)   # a file with zero or several verdicts, or a missing file = silent
   n="$3"; case "$n" in ''|*[!0-9]*) return 0;; esac
   echo "$n"
 }
