@@ -133,3 +133,5 @@ test/a2a-plugins.test.mjs
 test/pkg-boundary.test.mjs
 test/a2a-hook-env.test.mjs
 test/a2a-hook-hardening.test.sh @no-win=posix-shebang-fakes
+test/a2a-time.test.mjs
+test/a2a-intake-accounting.test.mjs
