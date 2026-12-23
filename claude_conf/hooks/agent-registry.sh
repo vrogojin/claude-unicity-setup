@@ -213,7 +213,7 @@ _ar_snapshot() {
     [ -f "$f" ] && [ -r "$f" ] || return 5
     _AR_SNAP="$(cat "$f" 2>/dev/null)" || return 5
     [ -n "$_AR_SNAP" ] || return 5
-    printf '%s' "$_AR_SNAP" | jq -e '(type=="object") and ((.agents // null)|type=="object")' >/dev/null 2>&1 || return 5
+    printf '%s' "$_AR_SNAP" | jq -s -e 'length == 1 and (.[0] | type == "object") and ((.[0].agents // null) | type == "object")' >/dev/null 2>&1 || return 5   # exactly ONE document
   else
     _AR_SNAP="$_AR_EMPTY"
   fi
@@ -643,9 +643,10 @@ _ar_cli() {
     status)  # status [--strict] <query>: --strict exits 5 (no answer printed) when the registry cannot be read, instead of "unknown"
       if [ "${1:-}" = "--strict" ]; then
         shift
-        local sst; sst="$(registry_status_strict "${1:-}")" || { echo "registry-unavailable"; return 5; }
-        if [ "$sst" != authorized ] && _ar_file_unreadable; then echo "registry-unavailable"; return 5; fi
-        printf '%s\n' "$sst"
+        # ONE validated snapshot (exactly one registry document); key resolution and the status lookup both query THAT snapshot
+        local sst; _ar_snapshot || { echo "registry-unavailable"; return 5; }
+        _AR_USE_SNAP=1; sst="$(registry_status_strict "${1:-}")" || { _AR_USE_SNAP=0; echo "registry-unavailable"; return 5; }
+        _AR_USE_SNAP=0; printf '%s\n' "$sst"
       else registry_status "${1:-}"; fi
       ;;
 

@@ -18,6 +18,7 @@ test/a2a-wake-ops.test.sh @no-win=posix-file-modes
 test/codex-desktop-runbook-1b.test.sh @no-win=posix-shebang-fakes
 test/a2a-thread-classifier.test.sh @no-win=posix-shebang-fakes
 test/a2a-consult-wake.test.sh @no-win=posix-shebang-fakes
+test/a2a-wake-precheck.test.mjs
 test/a2a-dm-body-file.test.sh @no-win=posix-shebang-fakes
 test/shell-registry-races.test.sh @no-win=symlinks
 test/coord-races.test.sh @no-win=symlinks

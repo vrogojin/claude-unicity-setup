@@ -205,7 +205,7 @@ fi
 # Its failure now PROPAGATES (non-zero exit): the message stays `authz == null` in the state file
 # and the spool record stays `received`, so the daemon retries instead of recording progress.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
-  bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+  A2A_TRIGGER_ID="$MSG_ID" bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
     rc=$?
     echo "on-group-message.sh: classify-inbound.sh failed (exit $rc): $(head -c 300 "$STATE_DIR/classify.stderr.$$" | tr '\n' ' ')" >&2
     rm -f "$STATE_DIR/classify.stderr.$$"

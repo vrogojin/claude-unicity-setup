@@ -213,7 +213,7 @@ fi
 # and the spool record stays `received`, so the daemon retries instead of recording progress.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   # --a2a-exec=<tag> (the daemon's execution identity) is handed down so every process of this run carries it on its command line.
-  bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+  A2A_TRIGGER_ID="$MSG_ID" bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
     rc=$?
     echo "on-dm.sh: classify-inbound.sh failed (exit $rc): $(head -c 300 "$STATE_DIR/classify.stderr.$$" | tr '\n' ' ')" >&2
     rm -f "$STATE_DIR/classify.stderr.$$"
