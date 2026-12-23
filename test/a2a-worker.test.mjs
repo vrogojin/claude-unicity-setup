@@ -417,6 +417,15 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
     const IW = mkProject({ harness: 'codex' }); const wI = new Worker({ project: IW.project, cfg: loadWakeConfig(IW.project).cfg }); await wI.start();
     wI.status.adapter = { ok: false, reason: 'old refusal' }; wI.adapter.ready = async () => ({ ok: true, version: 'x' }); await wI.drain(); assert.equal(wI.status.adapter.ok, true); wI.stop();
   });
+  await t('an idle worker demotes a healthy status after an incompatible upgrade; a lease loss during the readiness await writes nothing', async () => {
+    const IV = mkProject({ harness: 'codex' }); const wV = new Worker({ project: IV.project, cfg: loadWakeConfig(IV.project).cfg }); await wV.start();
+    wV.adapter.refreshReady = true; wV.status.adapter = { ok: true }; wV.adapter.ready = async () => ({ ok: false, reason: 'incompatible' }); await wV.drain(); assert.equal(wV.status.adapter.ok, false, 'demoted');
+    wV.status.adapter = { ok: true, marker: 'old' }; wV.adapter.ready = async () => { wV.stop(); return { ok: false, reason: 'late' }; }; await wV.drain(); assert.equal(wV.status.adapter.marker, 'old', 'nothing written after stop');
+  });
+  await t('a busy result flagged notReady demotes the worker status', async () => {
+    const NR = mkProject({ harness: 'codex' }); queue(NR, 1, env('nr1', 'hi')); const wN = new Worker({ project: NR.project, cfg: loadWakeConfig(NR.project).cfg }); await wN.start(); wN.status.adapter = { ok: true };
+    await wN.settle(hex(1), { status: 'busy', startedAt: null, error: 'desktop_cli_changed', notReady: true }); assert.equal(wN.status.adapter.ok, false); wN.stop();
+  });
   await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
     const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
     const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);

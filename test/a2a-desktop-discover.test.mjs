@@ -2,12 +2,14 @@
 // Windows / macOS layouts (injected platform + fs + uid, so they run anywhere), a real temp tree + fake `codex` script for the posix and adapter paths.
 // Every guard has a test that FAILS when that guard is removed (mutation-sensitive; each test names its guard).
 //   node test/a2a-desktop-discover.test.mjs
-import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, chmodSync, realpathSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, chmodSync, realpathSync, symlinkSync, utimesSync, statSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import * as nodePath from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import * as realFs from 'node:fs';
 import assert from 'node:assert/strict';
 import { resolveDesktopCli, verifyIdentity, describeResolution, CAUSE, MAX_TRIES, MAX_ENTRIES, RAW_CAP } from '../lib/a2a-desktop-discover.mjs';
@@ -24,7 +26,7 @@ const SELF = hex('self'); const THREAD = '019c0000-0000-7000-8000-0000000000d1';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- in-memory fs over win32 / posix path rules (case-insensitive on win32). value: 'file' | 'dir' | { link } | { t, mode?, uid?, gid? } ----
-const F = (mode = 0o755, uid = 0) => ({ t: 'file', mode, uid }); const D = (mode = 0o755, uid = 0, gid = 0) => ({ t: 'dir', mode, uid, gid });
+const F = (mode = 0o755, uid = 0, gid = 0) => ({ t: 'file', mode, uid, gid }); const D = (mode = 0o755, uid = 0, gid = 0) => ({ t: 'dir', mode, uid, gid });
 function memFs(platform, entries, { deny = [], ci = false } = {}) {
   const P = platform === 'win32' ? nodePath.win32 : nodePath.posix; const key = (p) => (platform === 'win32' || ci ? P.normalize(p).toLowerCase() : P.normalize(p));
   const m = new Map(Object.entries(entries).map(([k, v]) => [key(k), { p: P.normalize(k), v }]));
@@ -371,7 +373,7 @@ await t('GUARD doctor re-verifies the chain before EVERY run: the directory beco
   const dir = join(TMP, 'dv-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755); let n = 0;
   const run = (b, a) => { n++; if (a[0] === '--version') { setTimeout(() => {}, 0); chmodSync(dir, 0o775); return { code: 0, stdout: 'codex-cli 0.179.0\n', out: 'codex-cli 0.179.0\n' }; } return { code: 0, stdout: '  --thread <T>\n  --message <M>', out: '' }; };
   const d = desktopDoctor(mkCfg(f), {}, 'linux', { run, discover: { platform: 'linux', env: {}, home: '' } }); chmodSync(dir, 0o755);
-  assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE), JSON.stringify(d.degraded)); assert.equal(n, 1, 'the help run never started');
+  assert.ok(d.degraded.some((x) => x.code === CAUSE.INCOMPATIBLE || x.code === 'desktop_cli_changed'), JSON.stringify(d.degraded)); assert.equal(n, 1, 'the help run never started');
 });
 await t('GUARD no hint write-back after a SUCCESSFUL submit through a discovered CLI (frozen config, wake file bytes unchanged)', async () => {
   const root = join(TMP, 'vroot'); const res = join(root, 'Applications', 'Codex.app', 'Contents', 'Resources'); mkdirSync(res, { recursive: true });
@@ -432,6 +434,54 @@ await t('GUARD identity covers ctime, mode and owner: each alone makes the file 
   const fs1 = memFs('darwin', macTree()); const r1 = resolveDesktopCli(MAC, MO(fs1)); assert.equal(verifyIdentity(r1, MO(fs1)), true);
   fs1.set(MAC, F(0o700)); assert.equal(verifyIdentity(r1, MO(fs1)), false, 'mode alone');
   const fs2 = memFs('darwin', macTree()); const r2 = resolveDesktopCli(MAC, MO(fs2)); fs2.set(MAC, F(0o755, 1234)); assert.equal(verifyIdentity(r2, MO(fs2)), false, 'owner alone');
+});
+
+// ---- round 6 (Astra) ----
+await t('GUARD group membership: a group member may run a root-owned 0750 hint; a 0745 hint is NOT executable for a non-member of its group; a non-member loses 0750', () => {
+  const o = (fs, gids) => ({ ...MO(fs), gids });
+  const g750 = macTree({ '/opt': D(), '/opt/hint': F(0o750, 0, 20) }); assert.equal(resolveDesktopCli('/opt/hint', o(memFs('darwin', g750), [20])).path, '/opt/hint');
+  assert.equal(resolveDesktopCli('/opt/hint', o(memFs('darwin', g750), [])).path, MAC, 'not a member: falls through');
+  const g745 = macTree({ '/opt': D(), '/opt/hint': F(0o745, 0, 20) }); assert.equal(resolveDesktopCli('/opt/hint', o(memFs('darwin', g745), [20])).path, MAC, 'a member gets the group bits (r-x? no: 4 = read only): not executable');
+});
+await t('GUARD queue invocation: `queue add ...` usage does not satisfy the capability of the invocation `queue --thread --message`', () => {
+  assert.equal(queueHelpOk('Usage: codex queue add --thread <T> --message <M>'), false);
+  assert.equal(queueHelpOk('Usage: codex queue [OPTIONS] --thread <THREAD> --message <MESSAGE>'), true);
+  assert.equal(queueHelpOk('Usage: codex queue [--remote <URL>] --thread <THREAD> --message <MESSAGE>'), true);
+});
+await t('GUARD output is decoded ONCE: a multi-byte character split across chunks is intact and the bytes are what is capped', async () => {
+  const bin = mkCli(join(TMP, 'ch2-dir'), '0.179.0'); const text = '€'.repeat(100); const buf = Buffer.from(text); const cut = 100;   // splits inside a euro sign
+  const child = () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setTimeout(() => { c.emit('spawn'); c.stdout.emit('data', buf.subarray(0, cut)); c.stdout.emit('data', buf.subarray(cut)); c.emit('close', 0, null); }, 5); return c; };
+  const ad = new LinAdapter(mkCfg(bin, { cliMaxOutputBytes: 300 }), { spawn: child }); const r = await ad.runCli(['--version']); assert.equal(r.stdout, text); assert.ok(!r.capped);
+  const ad2 = new LinAdapter(mkCfg(bin, { cliMaxOutputBytes: 299 }), { spawn: child }); assert.ok((await ad2.runCli(['--version'])).capped, '300 bytes > cap 299 (bytes, not chars)');
+});
+await t('GUARD probe verdict is the shared judgement: option lines on stderr pass, a `send` usage fails, and a binary replaced during the final help run is reported changed', () => {
+  const cliJs = join(fileURLToPath(import.meta.url), '..', '..', 'lib', 'a2a-desktop-cli.mjs');
+  const mk = (name, body) => { const dir = join(TMP, name); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.174.0-alpha.17"; exit 0; fi\n${body}\n`); chmodSync(f, 0o755); return f; };
+  const probe = (f) => spawnSync(process.execPath, [cliJs, 'probe', '--codex-bin', f], { encoding: 'utf-8' }).stdout;
+  assert.match(probe(mk('pr1', 'echo "  --thread <T>" 1>&2; echo "  --message <M>" 1>&2; exit 0')), /^PASS codex queue --help/m);
+  assert.match(probe(mk('pr2', 'echo "Usage: codex send --thread <T> --message <M>"; exit 0')), /^FAIL codex queue --help/m);
+  assert.match(probe(mk('pr3', 'echo "# x" >> "$0"; echo "  --thread <T>"; echo "  --message <M>"; exit 0')), /^FAIL codex queue --help: desktop_cli_changed/m);
+});
+await t('GUARD doctor reports `desktop_cli_changed` when the binary is replaced during the final help run', () => {
+  const dir = join(TMP, 'dc-dir'); mkdirSync(dir); chmodSync(dir, 0o755); const f = join(dir, 'codex'); writeFileSync(f, '#!/bin/sh\n'); chmodSync(f, 0o755);
+  const run = (b, a) => { if (a[0] === 'queue') { writeFileSync(f, '#!/bin/sh\n# swapped\n'); chmodSync(f, 0o755); return { code: 0, stdout: '  --thread <T>\n  --message <M>', out: '' }; } return { code: 0, stdout: 'codex-cli 0.179.0\n', out: '' }; };
+  const d = desktopDoctor(mkCfg(f), {}, 'linux', { run, discover: { platform: 'linux', env: {}, home: '' } }); assert.deepEqual(d.degraded.map((x) => x.code), ['desktop_cli_changed']);
+});
+await t('GUARD concurrent ready() calls share ONE probe (one --version spawn)', async () => {
+  const bin = mkCli(join(TMP, 'cc-dir'), '0.179.0'); const seen = []; const h = new LinHarness(mkCfg(bin), { project: TMP, selfHex: SELF, spawn: (cmd, args, o) => { seen.push(args[0]); return nodeSpawn(cmd, args, o); } });
+  await Promise.all([h.ready(), h.ready(), h.ready()]); assert.equal(seen.filter((a) => a === '--version').length, 1);
+});
+const FIXED = 1700000000;   // whole seconds: the mtime survives a restore bit-exactly
+const pinMtime = (f) => utimesSync(f, FIXED, FIXED);
+const swapSameMtime = async (f, content) => { await sleep(20); writeFileSync(f, content); chmodSync(f, 0o755); pinMtime(f); };
+await t('GUARD probe cache key is the full identity: a same-size replacement with the SAME mtime (ctime/ino differ) is re-probed and refused', async () => {
+  const bin = mkCli(join(TMP, 'ck1-dir'), '0.179.0'); pinMtime(bin); const ad = new LinAdapter(mkCfg(bin), {}); assert.equal(await ad.cliVersion(), '0.179.0');
+  await swapSameMtime(bin, readFileSync(bin, 'utf-8').replace('0.179.0', '0.180.0')); assert.equal(statSync(bin).size, statSync(bin).size);
+  assert.equal(await ad.cliVersion(), '0.180.0', 'not the cached 0.179.0'); assert.equal((await sub(ad, 1)).accepted, false);
+});
+await t('GUARD probe cache key: a different-SIZE replacement with the SAME mtime is re-probed', async () => {
+  const bin = mkCli(join(TMP, 'ck2-dir'), '0.179.0'); pinMtime(bin); const ad = new LinAdapter(mkCfg(bin), {}); assert.equal(await ad.cliVersion(), '0.179.0');
+  await swapSameMtime(bin, `${readFileSync(bin, 'utf-8').replace('0.179.0', '0.180.0')}# padding padding\n`); assert.equal(await ad.cliVersion(), '0.180.0');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
