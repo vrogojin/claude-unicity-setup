@@ -111,35 +111,23 @@ fi
 COORD=$(( CE + TE + RC_OPEN ))
 
 # --- UNRESOLVED RECORDED MESSAGES (visibility only, never blocks, never writes) ---
-# Count peer messages the wake ledger still has as `ambiguous`, or in flight (dispatched/started) for longer than A2A_ATTENTION_ERROR_AFTER_SEC (default 3600 s). COUNTS ONLY - no body, no
-# peer text. One jq process over the spool, bounded by `timeout`; any failure -> 0 (silent). It does NOT prove nobody answered: it asks the session to REVIEW them.
-_attention_thr() {  # mirrors lib/a2a-attention.mjs: a positive decimal integer of at most 9 digits, anything else -> 3600
-  case "${A2A_ATTENTION_ERROR_AFTER_SEC:-}" in
-    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) echo "$A2A_ATTENTION_ERROR_AFTER_SEC";;
-    *) echo 3600;;
-  esac
-}
-ATT_THR="$(_attention_thr)"
-# Prints a count, or NOTHING at all when anything is uncertain: no `timeout`/`gtimeout` binary (e.g. the macOS emulation), jq failing or timing out on ANY file (a partial count is never published).
-_attention_count() {
-  local dir="$PROJ/.claude/agent/a2a/inbox" thr="$ATT_THR" now n out res tmo="" nfiles
+# ONE node entry point (lib/a2a-attention.mjs count) decides: it uses the SAME canonical-record / timestamp / threshold code as `a2a-session pending` and the doctor. This hook only runs it
+# (bounded by `timeout`/`gtimeout` when one exists) and prints a reminder when it answers "<count> <threshold>" with count > 0; ANY failure, timeout or other output = silence.
+# It does NOT prove nobody answered: it asks the session to REVIEW them.
+ATT=0; ATT_THR=3600
+_attention_run() {
+  local helper lib out tmo=""
+  helper="$( ( . "$ARM_HOOK_DIR/a2a-common.sh" 2>/dev/null && _tc_sphere_helper ) 2>/dev/null )" || return 0; [ -n "$helper" ] || return 0
+  lib="$(CDPATH= cd -- "$(dirname -- "$helper")" 2>/dev/null && pwd)" || return 0; [ -f "$lib/a2a-attention.mjs" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
   command -v timeout >/dev/null 2>&1 && tmo="timeout"; [ -n "$tmo" ] || { command -v gtimeout >/dev/null 2>&1 && tmo="gtimeout"; }
-  [ -n "$tmo" ] || return 0
-  [ -d "$dir" ] || { echo 0; return 0; }
-  ls "$dir"/*.json >/dev/null 2>&1 || { echo 0; return 0; }
-  now="$(date -u +%s)"
-  errf="$(mktemp "${TMPDIR:-/tmp}/a2a-att.XXXXXX" 2>/dev/null)" || return 0
-  set -- "$dir"/*.json; nfiles=$#
-  # ONE verdict line per input document, tagged with its file: every file must have EXACTLY one (a zero-byte file has none, a concatenated one has two) - judged PER FILE so they cannot cancel out
-  out="$($tmo 4 jq -r --argjson now "$now" --argjson thr "$thr" 'def okts: type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,3})?Z$"); def tsec: capture("(?<base>.*?)(?:\\.(?<f>[0-9]{1,3}))?Z$") as $c | ($c.base + "Z") as $x | (($c.f // "0") | ("0." + .) | tonumber) as $frac | ($x | (try fromdateiso8601 catch null)) as $e | if $e == null or (($e | todate) != $x) then null else ($e + $frac) end; (input_filename | sub("^.*/";"")) as $fn | . as $r | (((.skeleton // false) | not) and (.state=="ambiguous" or .state=="dispatched" or .state=="started") and ((.verdict.noReply // false) | not) and ((.verdict.kind // "") != "a2a.reply")) as $cand | [input_filename, (if ((.id | type) != "string") or ((.state | type) != "string") then 2 elif ((.id | test("^[0-9a-f]{64}$")) | not) or ($fn != (.id + ".json")) then 0 elif $cand then (([($r.stages | objects | .[$r.state]), (.stages | objects | .dispatched), .receivedAt] | map(select(okts) | tsec | select(. != null and . >= 946684800 and . <= ($now + 86400))) | first // null) as $t | if ($t != null and ((($now - $t) | floor) > $thr)) then 1 else 0 end) else 0 end)] | @tsv' "$dir"/*.json 2>"$errf")" || { rm -f "$errf"; return 0; }
-  # jq 1.7 can report a RUNTIME error on one file (on stderr) and still exit 0: any stderr output = uncertain = silent
-  if [ -s "$errf" ]; then rm -f "$errf"; return 0; fi; rm -f "$errf"
-  res="$(printf '%s\n' "$out" | awk -F'\t' 'NF==2 { c[$1]++; if ($2=="1") h++; if ($2!="0" && $2!="1") badshape=1 } END { if (badshape) { print 1, 0, 0; exit } bad=0; nf=0; for (f in c) { nf++; if (c[f]!=1) bad=1 } print bad, nf, h+0 }')"
-  set -- $res; [ "$#" = "3" ] && [ "$1" = "0" ] && [ "$2" = "$nfiles" ] || return 0   # (a record without a string id/state yields verdict 2 -> bad below)   # a file with zero or several verdicts, or a missing file = silent
-  n="$3"; case "$n" in ''|*[!0-9]*) return 0;; esac
-  echo "$n"
+  if [ -n "$tmo" ]; then out="$($tmo 6 node "$lib/a2a-attention.mjs" count --project "$PROJ" 2>/dev/null)" || return 0; else out="$(node "$lib/a2a-attention.mjs" count --project "$PROJ" 2>/dev/null)" || return 0; fi
+  printf '%s' "$out"
 }
-ATT="$(_attention_count 2>/dev/null)"; case "$ATT" in ''|*[!0-9]*) ATT=0;; esac
+ATT_OUT="$(_attention_run 2>/dev/null)"
+case "$ATT_OUT" in
+  [0-9]*" "[0-9]*) ATT="${ATT_OUT%% *}"; ATT_THR="${ATT_OUT##* }"; case "$ATT$ATT_THR" in *[!0-9]*) ATT=0; ATT_THR=3600;; esac;;
+esac
 
 # --- Should THIS session arm the event-driven watcher? ---
 # Normally exactly ONE watcher runs per repo: it refreshes a heartbeat every tick, and a

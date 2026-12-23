@@ -69,9 +69,9 @@ worker adapter for an INTERACTIVE Claude Code session reached through the per-ho
 
 ### `lib/a2a-attention.mjs`
 
-the ONE parser of the attention threshold (visibility slice).
+(no header comment)
 
-* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionAgeS`, `attentionSince`, `attentionThresholdS`, `canonicalRecord`, `validTimestamp`
+* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionAgeS`, `attentionSince`, `attentionThresholdS`, `canonicalRecord`, `countAged`, `isAged`, `isUnresolvedCandidate`, `validTimestamp`
 * imports: (none)
 * imported by: `a2a-doctor.mjs`, `a2a-session.mjs`
 
@@ -650,7 +650,7 @@ CLI helper wrapping @unicitylabs/sphere-sdk for agent operations; nametag owners
 | `a2a-proactive.sh` | operator entry point for the project-scoped PROACTIVE SEND policy (docs/a2a-proactive-send.md). | `a2a-common.sh` |
 | `a2a-probe.sh` | `a2a.sh verify` and `a2a.sh probe <peer>` plus the helpers they share (timeout validation, guarded probe send, echo wait, npub decode). |  |
 | `a2a-queue-watch.sh` | EVENT-DRIVEN A2A queue watcher (armed via the Monitor tool, persistent). | `state-dir.sh` |
-| `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `state-dir.sh` |
+| `a2a-session-arm.sh` | SessionStart NUDGE: make a freshly-started session ACT on the authorized A2A queues (BOTH the DM/work-item queue AND the coordination queue), not just receive them. | `a2a-common.sh`, `state-dir.sh` |
 | `a2a-share.sh` | skill entry point for sharing large files / binaries between A2A agents (docs/a2a-sharing.md). | `a2a-common.sh` |
 | `a2a-thread.sh` | operator/skill entry point for A2A threads (docs/a2a-threads-design.md). | `a2a-common.sh` |
 | `a2a-wake-win.sh` | SOURCED by a2a-wake.sh: the native-Windows (Git Bash / MSYS / Cygwin) pieces, kept out of the main script so it stays small. |  |
