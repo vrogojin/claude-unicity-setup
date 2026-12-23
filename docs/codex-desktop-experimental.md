@@ -498,24 +498,17 @@ In the bound Desktop test thread (a turn YOU start, with NO unread pointer waiti
 **Success:** the tool returns `state: queued` or `relay_accepted` with a `send_id`; `bash "$P/.claude/hooks/a2a-proactive.sh" status` reaches `relay_accepted` then `receipt_received`; the orchestrator's session is woken with the message; the orchestrator's answer arrives as a NORMAL pointer in the Desktop thread (read it, answer or `a2a_ack` it through the claimed turn as in step 6). Exactly ONE message was sent; a second `a2a_send` in the same turn with the SAME text returns the same `send_id` (nothing new), with different text it is refused.
 Failure rules: a tool result `UNCERTAIN` is NEVER retried by hand (use `a2a_send_status`). A stage `publish_failed ... unknown`, a doctor finding `proactive_intent_manual_reconcile`, or a record held as `proactive_outcome_unknown` / `proactive_unreconciled` is NEVER retried by anything automatic: STOP and report; the operator checks the thread (`a2a-thread.sh show|pending`) and the relay, then ends it with `a2a-proactive.sh resolve` (dismiss or adopt). `held` is reported, not worked around. Afterwards: `a2a-proactive.sh revoke --grant <grant id> --yes` (or continue with 6c).
 
-#### 6b-genesis. Odin canary steps: the bound Desktop session creates the thread itself (optional replacement of the "orchestrator starts the thread" part of 6b)
+#### 6b-genesis. Odin canary steps: the bound Desktop session starts a NEW dialogue with a verified test peer
 
-Use this only when the operator wants the Desktop session to START the conversation with ONE pre-authorized peer (owner-approved canary; default off). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`.  On native Windows the journal's directory entry is made durable by NTFS only (best effort, see the fault model): REAL Windows verification on the Odin host is still required before relying on it. NO existing thread, no unattended window (6c), no other peer or topic is possible.
+Optional, default off (owner-approved canary). Needs steps 3a/3d passed, threads enabled on both workers (as in 6b) and the peer authorized with `chat`. The grant is ONE approved text sent by ONE foreground publisher process; nothing is stored that could resurrect it (docs/a2a-proactive-send.md, "Foreground publisher"). Real-Windows verification on the Odin host is still required.
 ```bash
-# 1. operator CLI on the Desktop identity's project (one grant, <= 2h, topic fixed here, the model can choose neither peer nor topic)
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PEER_HEX" --new-thread --topic odin-canary --label odin --per-hour 4 --per-day 8 --min-interval-sec 0 --max-unanswered 2 --expires 2h --yes
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # note the ROUTE; thread = "to be created (not created yet)"
+# 1. operator terminal (KEEP IT OPEN: this process IS the grant). Write and review the text first.
+printf '%s' 'ODIN-1 hello, please reply PONG ODIN-1' > "$HOME/odin-draft.txt"
+CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" allow --peer "$PEER_HEX" --new-thread --text-file "$HOME/odin-draft.txt" --topic odin-canary --label odin --expires 2h --yes   # prints the ROUTE and the exact approved text
 ```
-2. In the bound Desktop test thread (a turn YOU start, no unread pointer): `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"ODIN-1 <marker>"}` and allow once. Only `route` and `text` are accepted on this first call. A second create attempt is refused.
-3. Read afterwards (the worker creates the thread within seconds):
-```bash
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" show      # thread = the new TID, journal.state = sent
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" status    # journal:submitted -> journal:built -> journal:sent, with the tid
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" audit     # intent, genesis_built (with the full tid and mid)
-CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-thread.sh" show "<tid prefix>"   # exactly two participants, topic odin-canary
-```
-The new-thread grant is ONE message: after `sent` it is spent. A journal in `unknown` / `rejected` is never retried (revoke it and `allow` again if you want another attempt); `publishing` after a restart becomes `unknown`. For follow-ups run an ORDINARY `a2a-proactive.sh allow --peer "$PEER_HEX" --thread <tid> --expires 2h --yes` once `status` shows `journal:sent` and the relay-confirmed delivery (docs/a2a-proactive-send.md, "Journal and fault model").
-4. Revoke: `CLAUDE_PROJECT_DIR="$P" bash "$P/.claude/hooks/a2a-proactive.sh" revoke --grant <grant id> --yes`; then remove the `_send` block (step 8). A revoked or expired grant sends nothing and creates no thread, including an intent written before the revoke.
+2. In the bound Desktop test thread (a turn YOU start, no unread pointer): `Call the tool a2a_send of the MCP server <MCP_NAME>_send with {"route":"<ROUTE>","text":"<exactly the approved text>"}` and allow once. A different text, an extra argument or a wrong route is refused and costs nothing. Success: state `relay_accepted`; the operator terminal prints `new-thread grant ended: ACCEPTED`. `UNKNOWN - MAY HAVE BEEN SENT` is reported and never retried.
+3. Read afterwards: `a2a-proactive.sh show` (genesis.last = the last evidence line), `a2a-proactive.sh audit`, `a2a-thread.sh show "<tid prefix>"` (exactly two participants, topic odin-canary). The peer's reply arrives through the normal daemon / worker path as a pointer in the Desktop thread (answer it as in step 6). For follow-ups run an ORDINARY `a2a-proactive.sh allow --peer "$PEER_HEX" --thread <tid> --expires 2h --yes` once the first message is relay-confirmed.
+4. Revoke: `a2a-proactive.sh revoke --all --yes` (or Ctrl-C in the operator terminal); then remove the `_send` block (step 8). If the publisher process dies the grant is dead: approve again (new grant, new route).
 
 ### 6c. OPTIONAL unattended pilot (only after 6b passed; the coordinator must ask for it; default stays prompt)
 
