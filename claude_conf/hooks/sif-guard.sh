@@ -37,6 +37,8 @@ else
 fi
 # a config read that FAILS (unreadable/garbage file, jq error) is not "disabled / not required": CFG_FAIL makes the check fail closed (quarantine) below
 CFG_FAIL=0
+# an EXISTING config that is empty (truncated mid-write) or not a JSON object is unreadable too: every `jq -r` read of it would succeed with no output and look like "disabled"
+if [ -f "$CONFIG_FILE" ] && ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then CFG_FAIL=1; fi
 _cfg() { [ -f "$CONFIG_FILE" ] || return 0; jq -r "$1 // empty" "$CONFIG_FILE" 2>/dev/null; }
 
 SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}" || CFG_FAIL=1
@@ -75,7 +77,7 @@ if [ "$CMD" = "config" ]; then
 fi
 
 BODY="$(cat)"
-[ "$CFG_FAIL" = "0" ] || _quarantine "error" "sif_config_unreadable" "the guard configuration could not be read"
+[ "$CFG_FAIL" = "0" ] || _quarantine "error-failclosed" "guard-config-unreadable" "the guard configuration could not be read (guard unavailable: retry)"
 
 # Disabled → inert pass-through (default; dev-safe).
 case "$SIF_ENABLED" in

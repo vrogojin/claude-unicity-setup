@@ -294,6 +294,9 @@ guardshape 60 abort 'escaped duplicate decision key (quarantine then pass)' '{"d
 guardshape 61 abort 'two JSON documents' '{"decision":"quarantine"}{"decision":"pass"}'
 guardshape 62 abort 'decision "pass\n" (trailing newline inside the string)' '{"decision":"pass\n"}'
 guardshape 63 abort 'decision key nested only' '{"a":{"decision":"pass"}}'
+guardshape 72 abort 'trailing null document after a valid pass' '{"decision":"pass"}null'
+guardshape 73 abort 'container-valued duplicate decision key' '{"decision":{"x":1},"decision":"pass"}'
+guardshape 74 abort 'scalar document only' '"pass"'
 guardshape 64 queued 'valid pass whose reasons mention the word "decision"' '{"status":"clean","decision":"pass","reasons":["decision"],"detail":"decision"}'
 cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
 # the REAL guard script (not the stub): a failed read of .sif.enabled / .sif.required must not look like "disabled"
@@ -304,9 +307,35 @@ for pat in '.sif.enabled' '.sif.required'; do
   EV0="$(evn)"; export JQFAIL_PAT="$pat"
   EXPECT_HOOK_FAIL=1 deliver $((66 + ${#pat} % 2)) "$CONSULTER" "$(cenv consult.request)"
   unset JQFAIL_PAT
-  chk "real guard, failed read of $pat -> quarantine/abort, never a pass: NOT queued" '[ "$(state $((66 + ${#pat} % 2)))" != queued ]'
+  chk "real guard, failed read of $pat -> guard unavailable: hook fails (retry), record stays received (NOT quarantined, NOT queued)" '[ "$HOOKRC" != 0 ] && [ "$(state $((66 + ${#pat} % 2)))" = received ]'
 done
 cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+
+# zero-byte / non-object guard config: the REAL guard reports "unavailable" (retry), never a disabled pass; outbound sees error-failclosed (guard_unavailable)
+cp "$REPO/claude_conf/hooks/sif-guard.sh" "$HK/sif-guard.sh"
+cp "$P/.claude/agent/config.json" "$TMP/config.keep"
+: > "$P/.claude/agent/config.json"
+GOUT="$(echo body | bash "$HK/sif-guard.sh" check --direction outbound 2>/dev/null)"; GRC=$?
+chk "real guard, zero-byte config -> exit 10 + status error-failclosed (guard unavailable), not a disabled pass" '[ "$GRC" = 10 ] && [ "$(jq -r .status <<<"$GOUT")" = error-failclosed ] && [ "$(jq -r ".reasons[0]" <<<"$GOUT")" = guard-config-unreadable ]'
+EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 75 "$CONSULTER" "$(cenv consult.request)"
+chk "inbound with a zero-byte guard config -> hook fails (retry), NOT quarantined, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 75)" = received ] && [ "$(evn)" = "$EV0" ]'
+cp "$TMP/config.keep" "$P/.claude/agent/config.json"
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+# empty wake config / empty state file: indeterminate, never "disabled" / "nothing pending"
+: > "$P/.claude/agent/a2a-wake.json"
+EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 76 "$CONSULTER" "$(cenv consult.request)"
+chk "empty a2a-wake.json -> consult wake indeterminate: hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 76)" = received ] && [ "$(evn)" = "$EV0" ]'
+wakecfg true
+: > "$SD/agent-messages.json"; bash "$HK/classify-inbound.sh" >/dev/null 2>&1; ERC=$?
+chk "empty state file -> classifier exits nonzero (not 'nothing to classify')" '[ "$ERC" != 0 ]'
+rm -f "$SD/agent-messages.json"
+# priority-flagged consult is the owner path (never woken); a failed priority read aborts for a normal DM
+DELIVER_PRIORITY=1 deliver 77 "$CONSULTER" "$(cenv consult.request)"
+chk "priority:true consult.request -> owner path, never queued" '[ "$(state 77)" != queued ]'
+EV0="$(evn)"; export JQFAIL_PAT='.priority'
+EXPECT_HOOK_FAIL=1 deliver 78 "$CONSULTER" "$(cenv consult.request)"
+unset JQFAIL_PAT
+chk "priority read fails -> hook fails, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 78)" != queued ] && [ "$(evn)" = "$EV0" ]'
 # failure AFTER correct output (jq prints the right answer, then exits nonzero)
 EV0="$(evn)"; export JQFAIL_PAT='has("peers")' JQFAIL_MODE=after
 EXPECT_HOOK_FAIL=1 deliver 68 "$CONSULTER" "$(cenv consult.request)"
@@ -397,6 +426,11 @@ wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 jq -nc --arg ws "$TMP/ws" --arg o "$OFFLIST" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:[$o,false]}' > "$P/.claude/agent/a2a-wake.json"
 SIM="$(stuck_ids)"
 chk "malformed off-list peers [other,false]: a plain DM from an unlisted sender is NOT reported" '! grep -qx "$P20" <<<"$SIM"'
+for badp in '"not-a-list"' '{"other":true}'; do
+  jq -nc --arg ws "$TMP/ws" --argjson p "$badp" '{version:1,enabled:true,harness:"claude",workspace:$ws,peers:$p}' > "$P/.claude/agent/a2a-wake.json"
+  SIB="$(stuck_ids)"
+  chk "non-list peers $badp restricts like the classifier: plain DM sender NOT reported" '! grep -qx "$P20" <<<"$SIB"'
+done
 wakecfg true "$OFFLIST"; SI="$(stuck_ids)"
 chk "peer allowlist excludes the sender -> not reported" '! grep -qx "$P20" <<<"$SI"'
 wakecfg false

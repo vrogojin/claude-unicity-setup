@@ -154,7 +154,7 @@ Check: have the peer send you one `a2a.message`, then read
 `skipped` carries the reason. Restarting a worker never touches the queue (it is durable). Changing a LIVE peer's wake
 list or restarting its worker is the owner's call: ask before doing it on someone else's project.
 
-A `consult.request` DM wakes a session only when wake is enabled and the sender holds BOTH `consult` and `chat` (it is also parked as an open consult for the owner/coordinator); with `consult` alone, and for every other verb other than `a2a.message`, it only parks work for the owner and never wakes a session.
+A `consult.request` DM wakes a session only when wake is enabled and the sender holds BOTH `consult` and `chat` (it is also parked as an open consult for the owner/coordinator); with `consult` alone, and every other verb other than `a2a.message` and `a2a.reply` (a reply wakes a terminal reading turn) only parks work for the owner and never wakes a session.
 
 ## One Unicity ID per session (identity profiles)
 
