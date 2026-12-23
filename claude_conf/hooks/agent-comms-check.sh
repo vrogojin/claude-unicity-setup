@@ -106,6 +106,8 @@ POLL_RC=$?
 ACCT="$(dirname "$HELPER")/a2a-intake-account.mjs"; ING_RC=0   # no accounting module next to the helper (older install): the helper exit code alone decides
 [ "$POLL_RC" -ne 0 ] && ING_RC=5
 [ "$POLL_RC" -ne 0 ] && [ -f "$ACCT" ] && node "$ACCT" fail --project "$CLAUDE_PROJECT_DIR" >/dev/null 2>&1   # a failed poll is `unavailable`, never an empty success; lastSuccess untouched
+# a clean cycle is recorded (status + lastSuccess) only AFTER the messages are durably merged and classified: acct_commit below
+acct_commit() { [ "$ING_RC" -eq 0 ] && [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ] && node "$ACCT" commit --project "$CLAUDE_PROJECT_DIR" --received "${NEW_COUNT:-0}" --valid "${NEW_COUNT:-0}" >/dev/null 2>&1; return 0; }
 if [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ]; then
   FILTERED=$(printf '%s' "$POLL_RESULT" | NODE_PATH="$HELPER_NODE_PATH" node "$ACCT" ingest --project "$CLAUDE_PROJECT_DIR" 2>/dev/null); ING_RC=$?
   [ -n "$FILTERED" ] && POLL_RESULT="$FILTERED"
@@ -127,6 +129,7 @@ NEW_COUNT=$(echo "$POLL_RESULT" | jq '.messages | length' 2>/dev/null || echo 0)
 
 # Exit if no new messages
 if [ "$NEW_COUNT" -eq 0 ] 2>/dev/null; then
+  acct_commit
   exit 0
 fi
 
@@ -207,6 +210,8 @@ if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   }
   rm -f "$STATE_DIR/classify.stderr.$$"
 fi
+
+acct_commit   # merged and classified: now (and only now) the cycle counts as a success
 
 # --- Notify ---
 PRIORITY_NEW=$(echo "$POLL_RESULT" | jq '[.messages[] | select(.priority == true)] | length' 2>/dev/null || echo 0)

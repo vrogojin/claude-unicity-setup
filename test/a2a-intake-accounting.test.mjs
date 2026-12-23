@@ -155,5 +155,16 @@ await t('a partial backfill is accounted as a backfill cycle and its job is NOT 
   await stop(d);
 });
 
+await t('an unquarantined rejection is LOCAL incompleteness: after many polls the bounded-lookback advance never passes it (a relay-only gap still may)', async () => {
+  const pr = mkProject('local5');
+  const old = NOWS() - 5 * 86400; mkdirSync(stateDirFor(pr.P), { recursive: true }); writeFileSync(join(stateDirFor(pr.P), 'poll-cursor.json'), JSON.stringify({ since: old }));
+  const rej = Array.from({ length: 200 }, (_, i) => ({ id: hex(3000 + i), type: 'dm', reason: 'time_not_integer', from: PEER }));
+  poll(pr, { messages: [], complete: false, relays: [{ relay: 'wss://up', connected: true, eose: true }], rejected: rej, rejected_total: 201 });
+  const d = start(pr);
+  await until(() => (status(pr)?.cycles ?? 0) >= 7, 40000);   // more than the five incomplete polls after which boundedCursor() advances
+  if (process.platform !== 'win32') assert.equal(cursorOf(pr), old, 'the cursor is exactly where it was');
+  await stop(d);
+});
+
 if (failed) { console.log(`\n${failed} FAILED`); process.exit(1); } console.log('\nall passed');
 process.exit(0);

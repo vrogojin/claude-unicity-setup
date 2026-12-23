@@ -42,7 +42,9 @@ service and renders them through the module.
 | `a2a-thread.mjs` `ts` checks | signed thread `ts` | unchanged: strict `bad_ts` |
 | `sphere-daemon.mjs` poll cursor (`parseCursor`) | our own cursor file | `parseTime(...,'unix_s')`: a milliseconds value is out of range and the generation is rejected (was accepted as seconds, year 58947) |
 | `a2a-bridge.mjs` `sendingAt`/`deliveredAt`, `a2a-worker.mjs` answer window (`stages.dispatched`) | our own ledger ISO | `msOr(...,'iso',0)`: a damaged time is an old time (recovery proceeds, the alarm fires), never `NaN` (was `Date.parse`, a comparison that stayed false forever) |
-| `on-dm.sh`, `on-group-message.sh` numeric `created_at` | untrusted relay/daemon time | unix seconds `0..4102444800` only; anything else exits 65 (explicit, the daemon retries from the spool and then marks it failed), never echoed through as a raw number |
+| `on-dm.sh`, `on-group-message.sh` `created_at`/`timestamp` | untrusted relay/daemon time | plain-digit unix seconds `0..4102444800` (0 is valid) or a strict zoned ISO-8601; zero-padded, negative, fractional, millisecond, out-of-range and non-numeric values exit 65 (explicit, the daemon retries from the spool and then marks it failed), never echoed through as a raw number |
+| `a2a-inbox.mjs` retention, `a2a-bridge.mjs` status | our own ledger ISO | `msOr` (a damaged time never expires a record and raises the bridge alarm) |
+| `sphere-helper.mjs` `--since` | operator/hook argument | plain-digit unix seconds in range; a millisecond value is refused |
 | `a2a-doctor.mjs`, `a2a-proactive*.mjs`, `a2a-desktop-*.mjs`, `a2a-codex-session.mjs`, `a2a-share-lib.mjs` `expires`, `a2a-bridge-lib.mjs` | `Date.parse` of times WE wrote (`toISOString()`) or a local grant/expiry, each with an explicit `Number.isFinite`/`\|\| 0` guard | justified, not migrated: not peer-controlled and never an intake decision; the doctor is outside this change |
 | `sphere-helper.mjs` registry `created_at` (`Number(e.created_at) \|\| 0`) | profile events, latest-wins | justified: a bad value sorts as oldest; never an intake decision |
 | `Number(...)`/`parseInt` of `*TimeoutMs`, `*Sec`, `A2A_*_MS` env/config | durations, not instants | out of scope (validated at each config reader) |
@@ -76,21 +78,31 @@ DM (it IS spooled and ends in the ledger state `skipped`). A scheduler overflow 
 ## Admission order (verified)
 
 `spool.put` (fsync) -> mark seen -> only then may the poll advance the cursor (`sphere-daemon.mjs` `dispatch` / `poll`). A quarantine write and the status write are held to
-the same rule: if either cannot be made durable the cursor does not advance. A rejected input does NOT stall the cursor forever (that would let one poison event block
-intake); it is quarantined, counted and visible. The one exception is a cycle with more rejections than the quarantine budget (200): the helper reports it incomplete and the cursor is held
-(bounded relay-incomplete lookback rules then apply).
+the same rule. The daemon separates two kinds of incompleteness:
 
-Dedup: by relay event id in the spool (`status:'dup'`); by the durable envelope alias `env|author|mid` (`aliases/`), which records the recipient: a re-wrap addressed to
-another recipient is not a duplicate of the first; and by `sha1(from|body)` in the classifier. Replay window: the poll `since` overlaps by `MAX_WRAP_BACKDATE_SECONDS`, and the
-helper always queries a rolling three-day gift-wrap lookback (`GIFTWRAP_LOOKBACK_SECONDS`).
+* **Local admission** (a failed spool, quarantine or status write, or a rejection the helper could not transmit): the cursor NEVER advances, in any form, including the bounded lookback.
+* **Relay coverage** (a relay did not answer, `complete:false` with every local write durable): the cursor is held, and only this case may use the existing bounded-lookback advance after
+  several polls (`boundedCursor`), which can pass backlog held only by the silent relay.
+
+A rejected input does NOT stall the cursor forever (one poison event must not block intake): it is quarantined, counted and visible. A cycle with more rejections than the helper can transmit
+(200) is reported incomplete and its cursor is held as local incompleteness.
+
+Dedup: by relay event id in the spool (`status:'dup'`); by the durable envelope alias, whose key is `env|author|recipient|envelope-id` (`aliases/`): one signed envelope delivered to two
+recipients is two messages, a re-wrap to the same recipient is a duplicate, and a legacy alias file under the old key is never looked up (it can only cause a harmless re-delivery); and by
+`sha1(from|body)` in the classifier. Replay window: the poll `since` overlaps by `MAX_WRAP_BACKDATE_SECONDS`, and the helper always queries a rolling three-day gift-wrap lookback
+(`GIFTWRAP_LOOKBACK_SECONDS`).
+
+The poll cursor lives in `lib/a2a-cursor.mjs` (state directory, two-generation reader, strict seconds-only validation); the daemon and the status interface both use it, so they always agree
+on which generation is current.
 
 ## Quarantine (`lib/a2a-intake-account.mjs`)
 
-`<a2a>/intake/rejected/<sha256(type:id)[:32]>.json`. Published complete: an fsynced temp file is linked create-once under the final name, so a crash or `ENOSPC` never leaves a
-partial record there; an existing file is acknowledged as a duplicate only after it parses as this input's record, otherwise it is replaced atomically. Directories go through
-`openSafeDir` (no symlink, ours, owner-only; a looser mode is tightened to 0700). At most `MAX_FILES` (200) and `MAX_AGE_MS` (7 days), pruned on every write AND on read (`rejected`);
-a prune that cannot delete leaves the entries counted and an over-budget quarantine refuses the write (the cursor is held). It is not an inbox record: no hook, worker, bridge or model ever
-reads it. A record holds `id`, `type`, `reason` (tokens), `from` (hex), and an `excerpt` of at most 80 printable ASCII characters (control and bidi characters replaced by `.`).
+`<a2a>/intake/rejected/<sha256(type:id)[:32]>.json`. Published complete: every byte is written (a short write fails) and fsynced to a temp file, then linked create-once under the final name;
+the temp file is removed on any failure. An existing file is acknowledged as a duplicate only if it is a complete record of THIS input (version, id, type, reason, valid time, excerpt) that is
+still inside the retention window; an incomplete, foreign or expired file is replaced atomically. Directories go through `openSafeDir` (no symlink, ours, owner-only; a looser mode is tightened to 0700).
+Bounds: `MAX_FILES` (200; a newer record evicts the OLDEST) and `MAX_AGE_MS` (7 days), enforced on every write AND on read (`rejected`); a deletion that fails keeps the entry counted, and a write that
+finds more than `MAX_FILES` entries after pruning fails (the cursor is held). It is not an inbox record: no hook, worker, bridge or model ever reads it. A record holds `id`, `type`, `reason`
+(tokens), `from` (hex), and an `excerpt` of at most 80 printable ASCII characters (control and bidi characters replaced by `.`).
 
 ## Cycle accounting
 
@@ -120,13 +132,30 @@ Exactly four states (`state` in the JSON, exit code in brackets):
 | `partial` | a relay/query failed, input was rejected, or something was not durable (outcome `incomplete` or `rejected`) | 4 |
 | `unavailable` | no status can be read, or the last poll could not run at all | 3 |
 
-The JSON also carries `outcome`, `at`, `lastSuccess`, `cursor` (`{since, iso}` read from the daemon's `poll-cursor.json`, or null), `last`, `totals`, `cycles`. A failed or partial cycle never overwrites
-`lastSuccess` and never moves the cursor (the daemon holds it); `a2a-intake-account.mjs fail` records a failed fallback poll. The fallback pollers use the same vocabulary: `ingest` quarantines and
-accounts rejected input, prints the messages without the rejected records plus `state`, and exits 0/4/5; `agent-comms-check.sh` advances its last-poll floor only on 0, and `a2a.sh check` reports
-`state=partial|unavailable` instead of "0 messages".
+The JSON also carries `outcome`, `at`, `lastSuccess`, `cursor` (`{since, iso, source}` from the daemon's own generational reader, or null), `last`, `totals`, `cycles`. A failed or partial cycle never
+overwrites `lastSuccess` and never moves the cursor. The status file is written under a lock (read-modify-write), a rename that could not be made durable is a failure that holds the daemon's cursor.
+
+### Fallback pollers
+
+`agent-comms-check.sh`, `a2a.sh check` and the `check-messages` skill pipe the helper output through `a2a-intake-account.mjs ingest`: rejected input is quarantined and accounted exactly as the
+daemon does; a missing or malformed `messages`, or a `complete` that is not exactly `true`, is INCOMPLETE (never an empty success); invalid JSON records a failed (`unavailable`) cycle. Exit codes:
+0 clean, 4 partial/rejected, 5 not durable. A clean cycle is NOT recorded by `ingest`: the hook records it with `commit` only after the messages are merged into the state file and classified, and
+the last-poll floor is rolled back when either step fails. `fail` records a failed poll.
+
+`a2a-probe.sh` (`probe`, `verify`) and `ticket.sh` (redeem wait) also call `check-messages`, but they are interactive waits for ONE expected reply, repeat until a deadline, and advance no cursor, floor or
+status: a rejected or partial poll just means the reply is not seen yet (the probe is documented as inconclusive on silence). They are exempt from the cycle accounting by design.
+
+### Open items outside this change
+
+`a2a-doctor.mjs` (`ageS`, line 141 `Date.parse(o.createdAt || 0)`, `tsOf`) still uses unguarded `Date.parse` of times we wrote; it is owned by PR #136 and should adopt `msOr` there.
+The quarantine fsync and the short-write/`durable:false` publication paths are covered by code (every-byte write loop, `replaceJson` result check) but not by a failure-injection test, which would need
+an injectable filesystem seam.
 
 ## Tests
 
-`node test/a2a-time.test.mjs` (module, seeded property tests, quarantine publication/bounds/permissions, the four status states, lastSuccess preservation, ingest), `node test/a2a-intake-accounting.test.mjs`
-(the real daemon against a stub helper: the incident shape, rejected input, partial answer, failed poll, 201 rejections, quarantine and status write failures, delayed/invalid accounting, partial backfill),
-`node test/a2a-helper-signed.test.mjs` (the real helper against the mini relay with genuinely signed NIP-17 gift wraps and forged rumor times) and the bad_ts case in `test/a2a-thread-service.test.mjs`.
+`node test/a2a-time.test.mjs` (module, seeded property tests, quarantine publication/bounds/permissions, the four status states, lastSuccess preservation, ingest),
+`node test/a2a-intake-cli.test.mjs` (the CLI executed as a process: four states and exit codes, cursor reader, ingest/commit/fail, concurrent writers, recipient-aware dedup),
+`node test/a2a-intake-accounting.test.mjs` (the real daemon against a stub helper: incident shape, rejected input, partial answer, failed poll, 201 rejections, local-vs-relay cursor rule, quarantine and
+status write failures, delayed/invalid accounting, partial backfill), `node test/a2a-helper-signed.test.mjs` (the real helper against the mini relay with genuinely signed NIP-17 gift wraps and forged rumor
+times), `test/a2a-hook-timestamp.test.sh` (the hook timestamp rules), the malformed-time cases in `test/a2a-thread-service.test.mjs` and `test/a2a-worker.test.mjs` (a malformed signed time never reaches a model,
+with the thread service disabled).

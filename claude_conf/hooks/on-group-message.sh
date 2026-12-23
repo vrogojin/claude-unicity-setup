@@ -40,13 +40,15 @@ if [ -n "$OWN_NPUB" ] && [ "$SENDER" = "$OWN_NPUB" ]; then
   exit 0
 fi
 
-# Convert unix timestamp to ISO if numeric
-# (unix SECONDS only, 0..4102444800; anything else is rejected explicitly: docs/a2a-time-and-accounting.md)
-if [[ "$TIMESTAMP" =~ ^[0-9]+$ ]]; then
-  if [ "${#TIMESTAMP}" -gt 10 ] || [ "$TIMESTAMP" -gt 4102444800 ]; then echo "$(basename "$0"): rejected: numeric timestamp out of range (unix seconds expected)" >&2; exit 65; fi
-  TIMESTAMP=$(date -u -d "@$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || \
-    date -u -r "$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null) || { echo "$(basename "$0"): rejected: cannot convert numeric timestamp" >&2; exit 65; }
-fi
+# A numeric timestamp is unix SECONDS: plain digits, 0..4102444800 (the shared a2a-time.mjs `unix_s` rule). Zero is valid; a negative, fractional, millisecond or
+# out-of-range number is REJECTED explicitly (exit 65: the daemon retries from the spool, then marks the record failed). A non-numeric value is an ISO string and must match
+# the strict `iso` shape; anything else is rejected too.
+case "$TIMESTAMP" in
+  ''|*[!0-9]*) ;;
+  *) if [ "${#TIMESTAMP}" -gt 10 ] || [ "$((10#$TIMESTAMP))" -gt 4102444800 ]; then echo "$(basename "$0"): rejected: numeric timestamp out of range (unix seconds expected)" >&2; exit 65; fi
+     TIMESTAMP=$(date -u -d "@$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -r "$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null) || { echo "$(basename "$0"): rejected: cannot convert numeric timestamp" >&2; exit 65; } ;;
+esac
+if [ -n "$TIMESTAMP" ] && ! [[ "$TIMESTAMP" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then echo "$(basename "$0"): rejected: malformed timestamp" >&2; exit 65; fi
 TIMESTAMP="${TIMESTAMP:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 MSG_ID="${MSG_ID:0:256}"; GROUP_ID="${GROUP_ID:0:256}"; GROUP_NAME="${GROUP_NAME:0:256}"; TIMESTAMP="${TIMESTAMP:0:64}"   # scalars passed as jq --arg: never argv-sized
 

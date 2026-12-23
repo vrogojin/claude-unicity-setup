@@ -245,7 +245,7 @@ await t('8 real processes put the SAME signed envelope under 8 different outer e
 await t('a DANGLING alias (crash between alias and record) heals: the message is delivered, not swallowed', () => {
   const root = join(TMP, 'alias-dangling'); const ib = new Inbox(root);
   const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'env-d', text: 'hi' });
-  const key = sha(`env|${PEER}|env-d`); writeFileSync(join(ib.dirs.aliases, `${key}.json`), JSON.stringify({ id: hex(77) }));   // alias -> a record that was never published
+  const key = sha(`env|${PEER}|${SELF}|env-d`); writeFileSync(join(ib.dirs.aliases, `${key}.json`), JSON.stringify({ id: hex(77) }));   // alias -> a record that was never published
   const r = ib.put({ id: hex(78), type: 'dm', from: PEER, to: SELF, body }); assert.equal(r.status, 'new');
   assert.equal(ib.put({ id: hex(79), type: 'dm', from: PEER, to: SELF, body }).aliasOf, hex(78), 'and the healed alias now dedups a re-wrap');
   assert.equal(JSON.parse(readFileSync(join(ib.dirs.aliases, `${key}.json`), 'utf-8')).id, hex(78));

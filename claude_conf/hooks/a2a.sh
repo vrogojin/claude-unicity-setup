@@ -154,6 +154,8 @@ a2a_check() {
     [ "$crc" -eq 0 ] || { _a2a_err "classify-inbound failed (rc=$crc): merged messages stay unclassified; re-run 'a2a check'"; return "$crc"; }
   fi
   local st; st="$(printf '%s' "$poll" | jq -r '.state // "unknown"')"
+  # a clean cycle is recorded only now that the messages are merged and classified
+  [ "$irc" -eq 0 ] && [ -f "$acct" ] && node "$acct" commit --project "$(_a2a_project)" --received "$n" --valid "$n" >/dev/null 2>&1
   echo "checked (state=$st): $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
   echo "  read them:  /check-messages    ·    coordination queue: /coordinator-advise (or /consult-coordinator)"
 }
