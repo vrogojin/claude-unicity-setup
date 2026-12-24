@@ -28,9 +28,9 @@ Claude Code adapter: one headless `claude -p` turn per message, in a dedicated, 
 EXPERIMENTAL, opt-in adapter that wakes ONE existing Codex Desktop thread (docs/codex-desktop-experimental.md).
 
 * exports: `CodexDesktopAdapter`, `DEFAULT_ACCEPTED_VERSIONS`, `QUEUED_NOTE`, `QUEUE_API_MIN_VERSION`, `SEMVER_RE`, `markerFor`, `pointerText`, `receiptOf`, `threadBusy`, `validateConfig`, `versionDecision`
-* imports: `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
+* imports: `a2a-desktop-bin.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
-* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
+* imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`, `a2a-desktop-bin.test.mjs`, `a2a-desktop-passthrough.test.mjs`, `a2a-desktop-receipt.test.mjs`
 
 ### `lib/a2a-adapters/codex-session.mjs`
 
@@ -137,12 +137,21 @@ worker-side consumer of the answer a Codex DESKTOP thread wrote through `a2a_rep
 * imported by: `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-answer.test.mjs`
 
+### `lib/a2a-desktop-bin.mjs`
+
+the explicit `codexDesktop.codexBin` rules + a READ-ONLY candidate listing (docs/codex-desktop-experimental.md, "Choosing codexBin").
+
+* exports: `binProblem`, `candidates`, `samePath`, `versionAdvice`
+* imports: `a2a-platform.mjs`
+* imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
+* imported by tests: `a2a-desktop-bin.test.mjs`
+
 ### `lib/a2a-desktop-cli.mjs`
 
 operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-experimental.md).
 
 * exports: `JQ_FIX`, `PINNED_VERSION`, `classifyReach`, `desktopWakeConfig`, `mcpBlock`, `mcpSendBlock`, `resolveDeliveryId`, `sendServerName`, `shq`, `tomlStr`, `unattendedToolTable`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-bin.mjs`, `a2a-desktop-harness.mjs`, `a2a-desktop-state.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive.mjs`, `exit-flush.mjs`
 * imported by: `a2a-plugin-codex.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
 
@@ -151,7 +160,7 @@ operator CLI of the EXPERIMENTAL Codex Desktop harness (docs/codex-desktop-exper
 EXPERIMENTAL, opt-in worker harness `codex-desktop` (docs/codex-desktop-experimental.md): wakes ONE bound Codex Desktop thread.
 
 * exports: `DesktopHarness`, `HEX64`, `PROTO_VERSION`, `a2aServersInToml`, `desktopDoctor`, `desktopStatus`, `sendEntryProblems`, `unattendedEntryFindings`, `validateDesktopHarnessConfig`
-* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
+* imports: `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-desktop-answer.mjs`, `a2a-desktop-bin.mjs`, `a2a-desktop-state.mjs`, `a2a-platform.mjs`, `a2a-proactive.mjs`
 * imported by: `a2a-desktop-cli.mjs`, `a2a-plugin-codex.mjs`
 * imported by tests: `a2a-codex-desktop.test.mjs`, `a2a-desktop-passthrough.test.mjs`
 
@@ -327,7 +336,7 @@ the few platform differences the durable layer must know about (native Windows: 
 
 * exports: `JQ_PROBE_EXPECT`, `JQ_PROBE_PROGRAM`, `PS_ENV`, `PS_FIND_SCRIPT`, `PS_KILL_SCRIPT`, `PS_STATE_SCRIPT`, `PS_TICKS_SCRIPT`, `RENAME_BACKOFF_MS`, `RENAME_RETRY_CODES`, `START_TOLERANCE_MS`, `defaultRunAsync`, `findRealJq`, `findTaggedAsync`, `helperPathProblem`, `installJqReal`, `installJqShim`, `isAbsPath`, `killTree`, `killVerifiedAsync`, `nativePath`, `procStartToken`, `processCmdlineAsync`, `processCreationTicks`, `processCreationTicksAsync`, `processIdentityAsync`, `processStartToken`, `processState`, `processStateAsync`, `renameRetry`, `sphereHelperOf`, `withJqShim`
 * imports: (none)
-* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-hook-run.mjs`, `a2a-hook-term.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-json-replace.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
+* imported by: `a2a-adapter-contract.mjs`, `a2a-adapters/claude.mjs`, `a2a-adapters/codex-desktop.mjs`, `a2a-bridge-lib.mjs`, `a2a-bridge.mjs`, `a2a-codex-register.mjs`, `a2a-desktop-bin.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`, `a2a-hook-run.mjs`, `a2a-hook-term.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-json-replace.mjs`, `a2a-proactive-cli.mjs`, `a2a-proactive-store.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread-service.mjs`, `a2a-thread-store.mjs`, `a2a-worker.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-intake-scheduler.test.mjs`, `windows-portability.test.mjs`, `windows-real-smoke.test.mjs`
 
 ### `lib/a2a-plugin-claude.mjs`

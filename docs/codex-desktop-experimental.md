@@ -61,6 +61,31 @@ fail-closed worker stop on Windows and the Windows absolute-path rule (`isAbsPat
 hooks run the host jq directly there). The Desktop suites run on Linux and macOS CI; on the Windows CI job they are tagged `@no-win=posix-shebang-fakes`
 (they drive a fake `codex` through a `#!/usr/bin/env node` shebang), so Windows coverage is the shared portability suites plus the prototype's live run.
 
+## Choosing codexBin (explicit; discovery is diagnostic only)
+
+The worker runs ONLY the binary named in the config. It never searches `PATH`, never scans install folders and never picks a candidate for you.
+
+| Key (`codexDesktop` in `.claude/agent/a2a-wake.json`) | Meaning |
+|---|---|
+| `codexBin` | absolute path of ONE codex executable (required; a relative path, a missing file or a directory is refused with the fix in the message). Spawned as an argv array without a shell, so spaces (`C:\Program Files\WindowsApps\...`) need no quoting. |
+| `acceptedVersions` | list of versions you verified, as printed by `codex --version` (a pre-release matches exactly; a bare `X.Y.Z` admits every build of that core; each must be >= 0.148.0). Default when unset: `["0.174.0-alpha.17"]`. An unlisted version is refused and the message names what was found, what is accepted and this setting. |
+
+After a Desktop or Codex upgrade the install folder and the version both change: run `node lib/a2a-desktop-cli.mjs candidates [--versions]`, pick the path
+yourself, set `codexBin: "<absolute path>"` (or re-run `enable --codex-bin "<path>"`), and add the version to `acceptedVersions` once you have verified it.
+
+`candidates` is READ-ONLY: it lists files that exist in the known locations below; only with `--versions` does it run `<candidate> --version` (10 s cap, argv, no
+shell) on those files. It writes no config and the worker never uses a candidate. Windows path comparison is case- and slash-insensitive.
+
+| Platform | Typical install path pattern | How to find it | Version source |
+|---|---|---|---|
+| Windows (Desktop, MSIX) | `C:\Program Files\WindowsApps\OpenAI.Codex_<ver>_<arch>__<id>\app\resources\codex.exe` (the folder name changes on every upgrade; WindowsApps may need elevated read access) | `candidates`, or PowerShell `Get-AppxPackage *Codex*` (InstallLocation) | `codex.exe --version` |
+| Windows (CLI) | `%LOCALAPPDATA%\Programs\codex\codex.exe` | `candidates` | `codex.exe --version` |
+| macOS (Desktop) | `/Applications/Codex.app/Contents/Resources/codex` (or `~/Applications/...`; `Contents/MacOS/codex` also checked) | `candidates` | `codex --version` |
+| macOS (CLI) | `/opt/homebrew/bin/codex`, `/usr/local/bin/codex` | `candidates` | `codex --version` |
+| Linux | `/usr/local/bin/codex`, `/usr/bin/codex`, `~/.local/bin/codex`, `~/.npm-global/bin/codex` | `candidates` | `codex --version` |
+
+Only the Windows Desktop-bundled CLI at the prototype pin is live-verified; the other rows are where the listing looks, not a statement that they were tested.
+
 ## Verification matrix
 
 | Behaviour | Hermetic (this branch) | Live (prototype pin `d0037a1`, UNIBRO-WIN) |
