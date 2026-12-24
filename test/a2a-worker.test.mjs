@@ -6,7 +6,7 @@
 // is the live acceptance gate (test/a2a-live.sh), which uses the real binaries and never these.
 //
 // Run:  node test/a2a-worker.test.mjs
-import { realpathSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync } from 'node:fs';
+import { realpathSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, appendFileSync, utimesSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -408,9 +408,58 @@ console.log('\n── Codex adapter (App Server over stdio) ──');
   const U = mkProject({ harness: 'codex' }); U.ctl({ busy: true }); queue(U, 1, env('c6', 'hi'));
   const lc = loadWakeConfig(U.project); const w = new Worker({ project: U.project, cfg: lc.cfg }); await w.start(); await w.drain();
   await t('thread busy → message stays durable+queued, no turn/start sent (waits for the next safe boundary)', () => { assert.equal(state(U, 1), 'queued'); assert.equal(U.log().filter((e) => e.ev === 'turn/start').length, 0); });
+  await t('a busy refusal gives the dispatch attempt back, but a turn that STARTED keeps its count (settle, counter asserted exactly)', async () => {
+    const SB = mkProject({ harness: 'codex' }); queue(SB, 1, env('sb1', 'hi')); const wB = new Worker({ project: SB.project, cfg: loadWakeConfig(SB.project).cfg }); await wB.start();
+    SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: null, error: 'x' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 1, 'refund when nothing started');
+    SB.ib.stage(hex(1), 'dispatched'); SB.ib.update(hex(1), (r) => { r.attempts.dispatch = 2; return r; }); await wB.settle(hex(1), { status: 'busy', startedAt: new Date().toISOString(), error: 'y' }); assert.equal(SB.ib.get(hex(1)).attempts.dispatch, 2, 'no refund for a started turn'); wB.stop();
+  });
+
+
+  await t('a busy result flagged notReady demotes the worker status', async () => {
+    const NR = mkProject({ harness: 'codex' }); queue(NR, 1, env('nr1', 'hi')); const wN = new Worker({ project: NR.project, cfg: loadWakeConfig(NR.project).cfg }); await wN.start(); wN.status.adapter = { ok: true };
+    await wN.settle(hex(1), { status: 'busy', startedAt: null, error: 'desktop_cli_changed', notReady: true }); assert.equal(wN.status.adapter.ok, false); wN.stop();
+  });
+
+  await t('a REJECTED readiness after a claim requeues the message (never left leased) and schedules a retry', async () => {
+    const RC = mkProject({ harness: 'codex' }); queue(RC, 1, env('rc1', 'hi')); const wC = new Worker({ project: RC.project, cfg: loadWakeConfig(RC.project).cfg }); await wC.start();
+    wC.adapter.ready = async () => { throw new Error('boom'); }; await wC.drain(); const r = RC.ib.get(hex(1)); assert.equal(r.state, 'queued'); assert.ok(r.nextAttemptAt > Date.now(), 'a retry is scheduled'); wC.stop();
+  });
+  await t('stop() during the asynchronous startup probe creates no lease, session or timer', async () => {
+    const SS = mkProject({ harness: 'codex' }); const wS = new Worker({ project: SS.project, cfg: loadWakeConfig(SS.project).cfg });
+    wS.adapter.ready = async () => { wS.stop(); return { ok: true }; }; await wS.start(); assert.ok(!wS.lease, 'no lease'); assert.ok(!wS.leaseTimer, 'no renewal timer');
+  });
+  await t('setRetry never writes a defer onto a record that is no longer queued (manual rollback to review)', () => {
+    const RV = mkProject({ harness: 'codex' }); queue(RV, 1, env('rv1', 'hi')); RV.ib.stage(hex(1), 'review', { reason: 'manual' }); const n0 = RV.ib.get(hex(1)).events.length;
+    const wR = new Worker({ project: RV.project, cfg: loadWakeConfig(RV.project).cfg }); wR.setRetry(hex(1), 10, 'adapter_not_ready'); const r = RV.ib.get(hex(1)); assert.equal(r.state, 'review'); assert.equal(r.nextAttemptAt, undefined); assert.equal(r.events.length, n0);
+  });
+  await t('setRetry keeps ONE defer event per run of deferrals: counted (n=6) and carrying the LATEST cause; a non-queued record is not even rewritten', () => {
+    const CN = mkProject({ harness: 'codex' }); queue(CN, 1, env('cn1', 'hi')); const wN2 = new Worker({ project: CN.project, cfg: loadWakeConfig(CN.project).cfg });   // not started: no timers
+    for (let i = 0; i < 6; i++) wN2.setRetry(hex(1), 10, i % 2 ? 'cause_a' : 'cause_b');
+    const ev = CN.ib.get(hex(1)).events.filter((e) => String(e.stage).startsWith('defer:')); assert.equal(ev.length, 1); assert.equal(ev[0].n, 6); assert.equal(ev[0].stage, 'defer:cause_a');
+    CN.ib.stage(hex(1), 'review', { reason: 'manual' }); const f = join(CN.ib.root, 'inbox', readdirSync(join(CN.ib.root, 'inbox')).find((x) => x.startsWith(hex(1).slice(0, 16)))); const ino0 = statSync(f).ino;
+    wN2.setRetry(hex(1), 10, 'cause_x'); assert.equal(statSync(f).ino, ino0, 'the file was not atomically replaced');
+  });
+  await t('a REAL lease loss during the pre-claim readiness await: nothing is deferred; during the post-claim await: the claim is not rewound', async () => {
+    const L1 = mkProject({ harness: 'codex' }); queue(L1, 1, env('l1', 'hi')); const w1 = new Worker({ project: L1.project, cfg: loadWakeConfig(L1.project).cfg }); await w1.start();
+    w1.status.adapter = { ok: false, reason: 'stale' }; const orig = w1.renewNow.bind(w1); w1.adapter.ready = async () => { w1.renewNow = () => false; w1.bindingOk = () => false; return { ok: false, reason: 'x' }; }; await w1.drain();
+    assert.equal(L1.ib.get(hex(1)).nextAttemptAt, undefined, 'pre-claim: no defer written after the lease was lost'); w1.renewNow = orig; w1.stop();
+    const L2 = mkProject({ harness: 'codex' }); queue(L2, 1, env('l2', 'hi')); const w2 = new Worker({ project: L2.project, cfg: loadWakeConfig(L2.project).cfg }); await w2.start();
+    w2.adapter.ready = async () => { w2.renewNow = () => false; w2.bindingOk = () => false; return { ok: false, reason: 'x' }; }; await w2.drain();
+    assert.equal(L2.ib.get(hex(1)).state, 'leased', 'post-claim: not rewound by a worker that lost its lease (recovery owns it)'); w2.stop();
+  });
+
   U.ctl({}); await sleep(5200); await w.drain(); for (let i = 0; i < 20 && U.ib.outboxList((o) => ['pending', 'sending'].includes(o.state)).length; i++) { await sleep(60); await w.pump(); }
   await t('once the thread is idle the queued message is dispatched and answered', () => { assert.equal(state(U, 1), 'replied'); });
   w.stop();
+  const FA = mkProject({ harness: 'codex' }); FA.ctl({}); queue(FA, 1, env('f1', 'old')); queue(FA, 2, env('f2', 'young'));
+  FA.ib.update(hex(1), (r) => { r.nextAttemptAt = Date.now() - 1; return r; });   // record 1 was deferred earlier and its retry time has JUST passed
+  FA.ib.update(hex(2), (r) => { r.stages.queued = new Date(Date.now() - 5000).toISOString(); return r; });   // record 2 has been waiting (queued) longer than record 1 has been overdue
+  await run(FA);
+  await t('oldest DUE first: due = the retry time for a deferred record, the queue time for a fresh one (an overdue retry and a fresh arrival are ordered by when each became due)', () => { const a = FA.ib.get(hex(1)).stages.dispatched; const b = FA.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && b < a, `the longer-waiting (earlier DUE) record first (${b} < ${a})`); });
+  const FB = mkProject({ harness: 'codex' }); FB.ctl({}); queue(FB, 1, env('g1', 'retry')); queue(FB, 2, env('g2', 'fresh'));
+  FB.ib.update(hex(1), (r) => { r.nextAttemptAt = Date.now() - 5000; return r; });   // record 1: an OVERDUE retry (due 5 s ago); record 2: a fresh arrival (never tried)
+  await run(FB);
+  await t('an overdue retry is served before a fresh arrival (fresh-first would starve it under continuous arrivals)', () => { const a = FB.ib.get(hex(1)).stages.dispatched; const b = FB.ib.get(hex(2)).stages.dispatched; assert.ok(a && b && a < b, `overdue retry first (${a} < ${b})`); });
   const V = mkProject({ harness: 'codex' }); V.ctl({}); V.ib.sessionPut('a2a-test', { harness: 'codex', threadId: 'thr_missing' }); queue(V, 1, env('c7', 'hi'));
   await run(V);
   await t('persisted thread missing → surfaced as failure, NEVER silently replaced by a new thread', () => {

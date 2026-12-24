@@ -24,6 +24,7 @@ tool argument) -> claim receipt + body (UNTRUSTED framing) -> `a2a_reply {id, no
 | `lib/a2a-desktop-ledger.mjs` | how a claim sees the ledger/thread store: causal-parent state (shared `ledgerRecordFor` / `stateOutcome` of `a2a-thread-service.mjs`), bounded sync request |
 | `lib/a2a-desktop-answer.mjs` | worker side of the answer file: owner/turn/marker must match the claim receipt; tombstone at window end |
 | `lib/a2a-desktop-harness.mjs` | the worker harness (registry entry `codex-desktop` in `lib/a2a-harnesses.mjs`): adapter + consumer, HOLD at window end, opt-in releases, `desktopStatus` |
+| `lib/a2a-desktop-discover.mjs` | read-only discovery of the installed Desktop CLI (`codexBin` is a hint), the `desktop_cli_*` causes |
 | `lib/a2a-desktop-cli.mjs` | operator verbs: `probe`, `enable`, `mcp-config` (`--with-send` / `--send-only`: the prompt-mode `_send` entry), `user-mcp-check` (`--workspace`: rejects a non-prompt `*_send` entry), `arm-nonce`, `status`, `release`, `clear-ambiguous` |
 | `lib/a2a-proactive.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive-cli.mjs`, `a2a-mcp-send.mjs`, `a2a-proactive-worker.mjs` | OPTIONAL proactive send `a2a_send` (default off; `docs/a2a-proactive-send.md`): operator policy + CLI, the key-free `--surface send` MCP handlers, the worker consumer |
 
@@ -50,7 +51,7 @@ project guard for enable/disable); `setup.sh` gains `SETUP_SKIP_GROUP` / `SETUP_
 * **Pointer names the unique project-local MCP server** (`codexDesktop.mcpServerName`, `a2a_proto_<8hex>` in the runbook); `user-mcp-check` fails closed
   when the user Codex config defines any a2a* server.
 * **`a2a_send` (optional, default off).** Only on the prompt-mode `<name>_send` server entry (`--surface send`; the auto-approve entry refuses it as an unknown tool), to the ONE peer and ONE thread the operator wrote with `a2a-proactive.sh allow`, never from a turn that holds a claim, one send per turn, capped; the MCP server stays key-free and network-free and the worker signs (`docs/a2a-proactive-send.md`).
-* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`.
+* **Version pin:** `acceptedVersions` defaults to exactly `0.174.0-alpha.17`; another build needs `--accepted-version`. Matching is **exact-build**: `0.179.0` admits that release only (never a pre-release of it, never `0.179.0.1`); a pre-release entry admits that pre-release only. A `--version` output is read from its FIRST line only (stdout), and only as `[name ]X.Y.Z[-pre]`; a fourth numeric component or an update notice is never taken as the version. Help is read as option lines / the `Usage:` line, never prose.
 
 ## Windows portability (PR #120, merged)
 
@@ -588,6 +589,54 @@ Then:
 ## Windows: private-state ACL check (before step 3a / 6b / 6c on a native Windows host)
 
 On native Windows the `.claude/agent` and state directories under your user home inherit Modify for other groups, so "private to the operator" is NOT true until you fix it. Run `bash .claude/hooks/a2a-proactive.sh doctor-acl`. If it prints the problem list, save the ACL first, then run the printed cmd.exe or PowerShell `icacls ... /inheritance:r /grant:r ...` command yourself (the tooling never changes an ACL; it also removes the Codex sandbox account's read access to that folder: undo with the printed `/restore`), then run `doctor-acl` again until it says `private state: ok`. `allow`, `unattended-on` and `mcp-config --unattended` are refused while it fails, and the doctor reports `proactive_private_state`. Details and limits of the check: `docs/a2a-proactive-send.md`, "Private state on Windows".
+
+## CLI discovery and explicit causes (survives a Desktop upgrade)
+
+`codexDesktop.codexBin` is a **hint**, tried first. When it is not a usable file (a Desktop auto-update replaced the versioned package directory), the
+installed CLI is discovered at use time (re-resolved at most every 20 s, so no restart is needed) by `lib/a2a-desktop-discover.mjs`:
+
+* **No PATH search, on any platform.** Discovery = the configured hint, then the platform's documented app location only. On Linux there is none: only
+  the hint is used.
+* **Windows:** the hint's own versioned package directory (`<Name>_<version>_<arch>__<publisher>`) names the package family and the packages root; every
+  sibling of the same family/arch/publisher is a candidate, newest numeric version first, the hint's relative tail appended (at most 512 family matches
+  considered, 8 versions probed). With a hint that names no versioned package there is NO family to search, so nothing is guessed (fail closed: set `codexBin` to the CLI's current path). A standard user usually CANNOT list the
+  WindowsApps root (EPERM): that is reported as `desktop_cli_discovery_unavailable` (not "missing"); set `codexBin` to the CLI's current path or run the doctor
+  from a context that can list packages. Names are never guessed. **Real (non-admin) Windows verification is still required.**
+* **macOS:** the app bundle location.
+* **Verification (posix):** the file and EVERY directory from the root to it must be owned by root or the current uid and not group/other-writable (a sticky
+  directory owned by root/uid is accepted; on darwin a root:admin directory such as `/Applications` may be group-writable). The REAL path (realpath) is what is
+  spawned, and its identity (dev/ino/size/mtime) is re-checked immediately before every spawn; the doctor/probe `--version`/`--help` runs go through the same
+  verified path. Windows: a regular file, not a symlink, a non-symlinked package directory, real path inside the package.
+* A discovered or hinted path is **never written back**: `a2a-wake.json` and the identity binding do not change across an upgrade; `acceptedVersions` is
+  never widened automatically. `acceptedVersions` is read when the worker starts: after changing it, RESTART the worker (the doctor reads the file fresh, so it can say healthy while a running worker still refuses the newly accepted build). The version is cached per file identity, so an in-place update is re-probed; a refusal (version, capability) is judged ONCE per file
+  identity by one function (`judgeCli`, shared by the worker, `ready()`, the doctor and the probe: same cause codes, same output cap `cliMaxOutputBytes`, default
+  64 KB) and is permanent for that file: it clears only when the file identity (path, size, mtime, ctime, owner, mode) changes, so a permanently incompatible
+  CLI does not flap between ready and degraded. A probe that did not complete (timeout, changed file) is not cached: it has a 30 s cooldown, and concurrent callers share ONE in-flight probe. `queue --help` must show
+  `--thread <..>` and `--message <..>` on option lines or the `Usage:` line (prose such as `--thread was removed`, `--thread-id`, `--message-file` do not count).
+  The version probe, the capability probe and the queue call are bound to the SAME verified file (a swap in between queues nothing). The whole directory
+  chain is re-verified on every use, not only at first resolution (posix: owner/mode of every directory; Windows: no ancestor is a link and each still resolves to
+  itself); a configured Windows package directory that is a symlink is refused. A hint or discovered file must be executable (a non-executable hint falls through to
+  discovery, cause `desktop_cli_hint_stale`); the macOS `.app` bundle check is case-insensitive. `ready()` is SYNCHRONOUS and path-level (config, binding, resolution, an already-recorded judgement of the current file); the CLI is probed (one cached probe per file identity, `judgeCli`) at DISPATCH time inside the leased dispatch path, so there is no startup probe, no idle refresh and no window where a worker acts after a disable/stop; output past the cap is a deterministic refusal, not a retried timeout. The cap is in BYTES and counts stdout and stderr together, for `--version` and for `--help`, on every surface. A hint or discovered file must be executable BY THE CURRENT USER (owner bit for the owner, group bit for a member of the file's group, other bit otherwise; a root-owned `0744` or `0745` file is not). `queue --help` must show both flags on option lines, or on ONE `Usage:` line whose first word after the program is `queue` (so neither `debug queue` nor `queue add` counts) and which carries BOTH flags itself (no `|` / grouped alternatives; a bare `[OPTIONS]` usage with separate option lines does not count; the REQUIRED arguments of the usage line must be exactly `queue --thread --message`, an extra required option such as `--profile <P>` is a different invocation). When the help states any usage, only a valid usage counts. The diagnostics are hard-bounded: a timed-out child is SIGKILLed (`cliTimeoutMs`, default 10 s, honoured by the worker probe too). On macOS NO component from the first `.app` down to the file may be a symlink. The probe judges help against the REAL version line and the configured byte cap (also as its subprocess buffer). `desktop_cli_hint_stale` advice is only printed once the discovered CLI is judged usable. A failing probe is not re-run for 30 s, `ready()` is never reported for a file replaced during its probe, and a CLI cause found at dispatch demotes the worker status (`notReady`); a repaired CLI is noticed by the next dispatch. Output chunks are collected in an array and decoded once at the end, so a multi-byte character split across chunks is intact.
+* The configured Windows path must really live inside its own package directory and the REAL path is what runs; a configured path inside a symlinked macOS `Codex.app` is refused like a discovered one. The version/capability/queue identity includes owner, mode and ctime, so a `chmod` in between is a different file. Known limit: a pathname swap in the instant between the last check and the OS `exec` cannot be closed without `fexecve`; the directory-ownership rules are what bound it. A package directory name must carry a four-part version (`26.3` is not a package); the publisher id is case-folded, the architecture is compared exactly.
+* **Worker behaviour (deferral):** a refusal for one of these causes keeps the message queued and gives the dispatch attempt back; once the adapter is
+  known not ready the worker defers WITHOUT a claim/rewind cycle, keeps ONE `defer:` event per run of deferrals (it carries the latest cause and a counter; alternating causes do not add events), writes nothing onto a record
+  that is no longer `queued` (e.g. rolled back to `review`), and picks the oldest DUE record (retry time for a deferred one, queue time for a fresh one) so
+  neither retries nor fresh arrivals starve.
+
+Causes (doctor `degraded` / `notes`, probe lines, worker `adapter` status; exit codes unchanged: 3 down, then 4 degraded):
+
+| code | meaning | doctor |
+|---|---|---|
+| `desktop_cli_missing` | hint missing AND discovery found nothing | degraded |
+| `desktop_cli_discovery_unavailable` | hint not usable and the packages directory cannot be listed (permission); messages stay queued | degraded |
+| `desktop_cli_hint_stale` | hint missing, a CLI was discovered and works | note (advice: update `codexBin`) |
+| `desktop_cli_version_not_accepted` | detected version is not in the operator allow-list `acceptedVersions` (detected + accepted listed) | degraded |
+| `desktop_cli_capability_incompatible` | the CLI does not run, has no queue API, or `queue --help` lacks `--thread`/`--message` | degraded |
+
+Before this change a missing `codexBin` produced only the generic `adapter_not_ready: codexBin not found` and a version outside `acceptedVersions` was refused
+at submit time as a generic dispatch failure (retried, then the message was marked failed). Now both keep the message queued (nothing is sent, no attempt is
+consumed) and `ready()` / the doctor name the cause. The allow-list stays fail-closed: an unlisted build is refused until the operator adds it
+(`enable --accepted-version`), after re-verifying that build.
 
 ## Known limits (accepted for the experimental opt-in)
 

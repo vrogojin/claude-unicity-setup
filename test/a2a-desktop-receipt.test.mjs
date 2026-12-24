@@ -33,7 +33,8 @@ const ARGV = join(TMP, 'argv.jsonl');
 const FAKE = join(TMP, 'fakecodex.mjs');
 writeFileSync(FAKE, `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
-const a = process.argv.slice(2); appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
+const a = process.argv.slice(2); if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <MESSAGE>'); process.exit(0); }   // the capability probe is not a queue call: not logged
+appendFileSync(${JSON.stringify(ARGV)}, JSON.stringify(a) + '\\n');
 if (a[0] === '--version') { console.log('codex-cli 0.163.0'); process.exit(0); }
 if (a[0] === 'queue') { if (process.env.FAKE_MODE === 'fail') process.exit(1); console.log(JSON.stringify({ queuedSubmission: { id: 'sub' + Date.now() } })); }
 `); chmodSync(FAKE, 0o755);
@@ -179,7 +180,7 @@ await t('busy thread: a second delivery is refused (busy:true) with ZERO CLI cal
 
 await t('restart at submission, crash point 1: after putRec(intent), before the CLI call => ambiguous after restart, NO resend, only clearAmbiguous resolves', async () => {
   const w = world(); const live = w.mk(); const c0 = queues().length;
-  const realCli = live.runCli.bind(live); live.runCli = (args, o) => { if (args[0] === 'queue') throw new Error('simulated crash'); return realCli(args, o); };   // the process dies here: also its catch handler's writes
+  const realCli = live.runCli.bind(live); live.runCli = (args, o) => { if (args[0] === 'queue' && args[1] !== '--help') throw new Error('simulated crash'); return realCli(args, o); };   // the process dies here: also its catch handler's writes
   live.putRec = ((orig) => function (m, rec) { if (rec.state !== 'intent') throw new Error('dead'); return orig.call(this, m, rec); })(live.putRec);
   assert.equal((await sub(live, 1)).accepted, false); assert.equal(queues().length, c0);
   const marker = markerFor(ID_A, DREF(1)); assert.equal(w.a.getRec(marker).state, 'intent');
