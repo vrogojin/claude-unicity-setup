@@ -44,7 +44,7 @@ for (const f of readdirSync(join(ROOT, 'test')).filter((x) => /\.test\.(mjs|sh)$
 for (const f of Object.keys(EXCLUDED)) assert.ok(existsSync(join(ROOT, f)) && !listed.has(f), `stale EXCLUDED entry ${f}`);
 ok('every test file is listed or deliberately excluded');
 
-// 3. ci.yml and run-ci.sh run the list through the runner with an exact invocation and carry no second copy or narrowing flag.
+// 3. ci.yml, ci-macos.yml and run-ci.sh run the list through the runner with an exact invocation and carry no second copy or narrowing flag.
 // ci.yml invokes the runner twice: the full list (unix jobs) and --profile win (the windows job, which skips only @no-win entries).
 const CI_RUN = '        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 2';
 const WIN_RUN = '        run: node test/run-suites.mjs --profile win --jobs 2 --retry-flaky 1 --max-flaky 2';
@@ -64,7 +64,7 @@ assert.match(read('.github/workflows/ci.yml'), /ubuntu-24\.04-arm/, 'ci.yml must
 const REASONS = ['symlinks', 'posix-signals', 'posix-file-modes', 'posix-ipc', 'posix-shebang-fakes'];
 for (const s of suites.filter((x) => x.noWin)) assert.ok(REASONS.includes(s.noWin), `${s.path}: unknown @no-win reason ${s.noWin}`);
 for (const p of ['test/windows-portability.test.mjs', 'test/line-endings.test.mjs', 'test/jq-shim.test.sh', 'test/a2a-wake-stop-win.test.sh', 'test/windows-real-smoke.test.mjs']) assert.ok(suites.find((x) => x.path === p && !x.noWin), `${p} must run on Windows`);
-ok('ci.yml and run-ci.sh read only test/suites.list');
+ok('ci.yml, ci-macos.yml and run-ci.sh read only test/suites.list');
 
 // 4. parseList + relatedSuites (null = cannot narrow: run ALL)
 const t = parseList('# c\ntest/a.test.mjs\n\ntest/b.test.sh x y # tail\nlib/size-lint.mjs @ci-only\n');

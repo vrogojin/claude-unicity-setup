@@ -22,7 +22,7 @@ Canonical: [`claude_conf/docs/codebase-work-rules.md`](claude_conf/docs/codebase
 
 ## Commands
 
-There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sphere-sdk`, `nostr-js-sdk`) used by `lib/*.mjs`. Verification is shell syntax checks plus hermetic tests (mirrors `.github/workflows/ci.yml`, whose macOS leg now lives in `ci-macos.yml` (main pushes + manual dispatch only; UNVERIFIED on PRs) — scripts must work on bash 3.2/BSD userland: no `setsid`, `flock`, GNU-only `sed`/`mktemp`).
+There is no build step; `package.json` only pins the Node deps (`@unicitylabs/sphere-sdk`, `nostr-js-sdk`) used by `lib/*.mjs`. Verification is shell syntax checks plus hermetic tests (mirrors `.github/workflows/ci.yml`; the macOS leg lives in `ci-macos.yml`, run on main pushes and manual dispatch only, so it is UNVERIFIED on PRs. Scripts must work on bash 3.2/BSD userland: no `setsid`, `flock`, GNU-only `sed`/`mktemp`).
 
 ```bash
 npm install                                   # deps for lib/*.mjs

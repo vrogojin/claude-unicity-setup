@@ -134,7 +134,7 @@ The one documented difference is the `@ci-only` tag (`lib/size-lint.mjs` and the
 
 **macOS CI is deferred on PRs.** The macOS leg lives in `.github/workflows/ci-macos.yml` and does NOT run on pull requests, so a PR has no macOS result: report macOS as
 UNVERIFIED, never PASS. It runs on pushes to `main` and on manual dispatch with the full commit sha:
-`gh workflow run ci-macos.yml --ref main -f sha=<40-hex sha>` (the job fails unless `git rev-parse HEAD` equals that sha). Its steps are the former macos-latest leg of
+`gh workflow run ci-macos.yml --ref main -f sha=<40-character lowercase hex sha>` (the job fails unless `git rev-parse HEAD` equals that sha). Its steps are the former macos-latest leg of
 `ci.yml`, verbatim, and `test/suites-list.test.mjs` also guards its runner invocation. `test/ci-macos-emulation/run-ci.sh` is unchanged and still runs the same list (`--profile emu`).
 
 ## What NOT to do

@@ -2,7 +2,7 @@ name: ci-macos
 
 # macOS portability leg, split out of ci.yml. macOS is intentionally DEFERRED on pull requests: this workflow does not run on
 # PRs, so a PR carries NO macOS result (UNVERIFIED, never PASS). It runs on pushes to main and on manual dispatch:
-#   gh workflow run ci-macos.yml --ref main -f sha=<full 40-hex commit sha>
+#   gh workflow run ci-macos.yml --ref main -f sha=<full 40-character lowercase hex commit sha>
 # The steps below are the macos-latest leg of the former ci.yml `portability` matrix, copied verbatim (checkout is pinned to the requested sha).
 # The bash-3.2/BSD emulation (test/ci-macos-emulation/run-ci.sh) was never a step of that leg; it is a local/container tool.
 
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Full 40-hex commit SHA to verify on macOS'
+        description: 'Full 40-character lowercase hex commit SHA to verify on macOS'
         required: true
         type: string
 
@@ -21,26 +21,34 @@ permissions:
 
 jobs:
   portability:
+    name: portability (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 45 # macOS is unmeasured: raise or lower once a real run is timed
     steps:
-      - name: Validate the requested SHA (must be a full 40-hex commit id)
+      - name: Resolve and validate the requested SHA (40-character lowercase hex)
+        id: sha
         env:
-          REQUESTED_SHA: ${{ inputs.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
-          case "$REQUESTED_SHA" in
+          if [ "$EVENT" = workflow_dispatch ] && [ -z "$INPUT_SHA" ]; then
+            echo "::error::workflow_dispatch requires a non-empty sha input"; exit 1
+          fi
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          case "$sha" in
             *[!0-9a-f]*|"") echo "::error::sha must be 40 lowercase hex characters"; exit 1 ;;
           esac
-          [ "${#REQUESTED_SHA}" -eq 40 ] || { echo "::error::sha must be 40 hex characters, got ${#REQUESTED_SHA}"; exit 1; }
+          [ "${#sha}" -eq 40 ] || { echo "::error::sha must be 40 hex characters, got ${#sha}"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ steps.sha.outputs.sha }}
           persist-credentials: false
 
       - name: Verify the checked-out commit is the requested SHA
         env:
-          REQUESTED_SHA: ${{ inputs.sha || github.sha }}
+          REQUESTED_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           actual="$(git rev-parse HEAD)"
           if [ "$actual" != "$REQUESTED_SHA" ]; then
