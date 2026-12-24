@@ -42,10 +42,10 @@ MSG_CORR=$(echo "$MSG_JSON" | jq -r '.correlation // ""')
 # the strict `iso` shape; anything else is rejected too.
 case "$TIMESTAMP" in
   ''|*[!0-9]*) ;;
-  *) if [ "${#TIMESTAMP}" -gt 10 ] || [ "$((10#$TIMESTAMP))" -gt 4102444800 ]; then echo "$(basename "$0"): rejected: numeric timestamp out of range (unix seconds expected)" >&2; exit 65; fi
+  *) if [ "${#TIMESTAMP}" -gt 10 ] || { [ "${#TIMESTAMP}" -gt 1 ] && [ "${TIMESTAMP:0:1}" = 0 ]; } || [ "$((10#$TIMESTAMP))" -gt 4102444800 ]; then echo "$(basename "$0"): rejected: numeric timestamp out of range (unix seconds expected)" >&2; exit 65; fi
      TIMESTAMP=$(date -u -d "@$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -r "$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null) || { echo "$(basename "$0"): rejected: cannot convert numeric timestamp" >&2; exit 65; } ;;
 esac
-if [ -n "$TIMESTAMP" ] && ! [[ "$TIMESTAMP" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then echo "$(basename "$0"): rejected: malformed timestamp" >&2; exit 65; fi
+if [ -n "$TIMESTAMP" ] && ! [[ "$TIMESTAMP" =~ ^(19[7-9][0-9]|20[0-9][0-9]|2100)-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$ ]]; then echo "$(basename "$0"): rejected: malformed timestamp" >&2; exit 65; fi
 TIMESTAMP="${TIMESTAMP:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 MSG_ID="${MSG_ID:0:256}"; MSG_TO="${MSG_TO:0:256}"; MSG_CORR="${MSG_CORR:0:256}"; TIMESTAMP="${TIMESTAMP:0:64}"   # scalars passed as jq --arg: never argv-sized
 

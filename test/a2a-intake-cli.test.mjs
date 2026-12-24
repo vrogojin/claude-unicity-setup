@@ -1,13 +1,13 @@
 // a2a-intake-cli.test.mjs - the intake accounting CLI EXECUTED as a process (status / ingest / commit / fail / rejected), the shared cursor reader, and recipient-aware dedup.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, readdirSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { stateDirFor, loadCursorDetailed } from '../lib/a2a-cursor.mjs';
 import { recordCycle, readStatus, quarantineInput, MAX_FILES } from '../lib/a2a-intake-account.mjs';
-import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
+import { Inbox, inboxRootFor, aliasKeyOf, legacyAliasKeyOf } from '../lib/a2a-inbox.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, '..', 'lib', 'a2a-intake-account.mjs');
@@ -90,6 +90,34 @@ await t('quarantine is bounded: the 201st live rejection evicts the OLDEST recor
   const p = proj();
   for (let i = 0; i <= MAX_FILES; i++) quarantineInput(p, { id: `b${i}`, type: 'dm', reason: 'r' }, { now: () => Date.now() + i });
   assert.equal(readdirSync(join(p, '.claude', 'agent', 'a2a', 'intake', 'rejected')).filter((f) => f.endsWith('.json')).length, MAX_FILES);
+});
+
+await t('upgrade: a pre-upgrade (legacy-key) alias still dedups a rewrap to the SAME recipient, never another, and is repaired to the new key', () => {
+  const root = join(TMP, 'alias-legacy'); const ib = new Inbox(root); const A = 'a'.repeat(64); const B = 'b'.repeat(64); const PEER = 'c'.repeat(64); const hex = (i) => i.toString(16).padStart(64, '0');
+  const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'env-up', text: 'hi' });
+  assert.equal(ib.put({ id: hex(1), type: 'dm', from: PEER, to: A, body }).status, 'new');
+  const newKey = aliasKeyOf(PEER, A, 'env-up'); const legacy = join(ib.dirs.aliases, `${legacyAliasKeyOf(PEER, 'env-up')}.json`);
+  renameSync(join(ib.dirs.aliases, `${newKey}.json`), legacy); writeFileSync(legacy, JSON.stringify({ id: hex(1) }));   // exactly what the previous release wrote
+  assert.equal(ib.aliasTarget(PEER, A, 'env-up').legacy, true); assert.equal(ib.aliasTarget(PEER, B, 'env-up'), null, 'a legacy alias never matches ANOTHER recipient');
+  const r = ib.put({ id: hex(2), type: 'dm', from: PEER, to: A, body }); assert.deepEqual([r.status, r.aliasOf], ['dup', hex(1)]);
+  assert.equal(ib.aliasTarget(PEER, A, 'env-up').legacy, false, 'repaired to the per-recipient key');
+  assert.equal(ib.put({ id: hex(3), type: 'dm', from: PEER, to: B, body }).status, 'new');
+});
+
+await t('the effective recipient is meta.to || msg.to everywhere: two recipients supplied through metadata are two messages', () => {
+  const ib = new Inbox(join(TMP, 'alias-meta')); const PEER = 'c'.repeat(64); const hex = (i) => i.toString(16).padStart(64, '0');
+  const body = JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'env-m', text: 'hi' });
+  const put = (i, to) => ib.put({ id: hex(i), type: 'dm', from: PEER, body }, { to });
+  assert.deepEqual([put(1, 'a'.repeat(64)).status, put(2, 'b'.repeat(64)).status, put(3, 'a'.repeat(64)).status], ['new', 'new', 'dup']);
+});
+
+await t('a malformed signed time never claims the dedup identity of the GENUINE message with the same envelope id', () => {
+  const ib = new Inbox(join(TMP, 'alias-bad')); const PEER = 'c'.repeat(64); const A = 'a'.repeat(64); const hex = (i) => i.toString(16).padStart(64, '0');
+  const mk = (ts) => JSON.stringify({ a2a: 1, kind: 'a2a.reply', id: 'rep-1', text: 'answer', thread: { v: 1, ts, extra: 1 } });
+  assert.equal(ib.put({ id: hex(1), type: 'dm', from: PEER, to: A, body: mk('1798032457660') }).status, 'new');   // malformed: string ts (plus an unknown field)
+  const g = ib.put({ id: hex(2), type: 'dm', from: PEER, to: A, body: mk(1798032457660) });
+  assert.equal(g.status, 'new', 'the genuine numeric-ts copy is NOT deduplicated against the malformed one');
+  assert.equal(ib.put({ id: hex(3), type: 'dm', from: PEER, to: A, body: mk(1798032457660) }).status, 'dup', 'a genuine replay still dedups');
 });
 
 if (failed) { console.log(`\n${failed} FAILED`); process.exit(1); } console.log('\nall passed');

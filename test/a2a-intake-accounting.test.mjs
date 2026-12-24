@@ -135,7 +135,7 @@ await t('a status that cannot be published holds the cursor (a rejecting cycle n
 
 await t('delayed counts against the CURRENT cursor; verification failures are counted (invalid_events)', async () => {
   const pr = mkProject('delayed');
-  poll(pr, { messages: [msg(1, { wrap_created_at: 1000 }), msg(2, { wrap_created_at: NOWS() })], complete: true, invalid_events: 3 });
+  poll(pr, { messages: [msg(1, { wrap_created_at: 1000 }), msg(2, { wrap_created_at: NOWS() + 3600 })], complete: true, invalid_events: 3 });   // a future wrap time can never be 'delayed' however slowly the daemon starts
   const d = start(pr); const st = await until(() => { const s = status(pr); return s && s.last.received === 5 ? s : null; });
   assert.deepEqual([st.last.valid, st.last.delayed, st.last.rejected], [2, 1, 3]);
   await stop(d);
@@ -163,6 +163,42 @@ await t('an unquarantined rejection is LOCAL incompleteness: after many polls th
   const d = start(pr);
   await until(() => (status(pr)?.cycles ?? 0) >= 7, 40000);   // more than the five incomplete polls after which boundedCursor() advances
   if (process.platform !== 'win32') assert.equal(cursorOf(pr), old, 'the cursor is exactly where it was');
+  await stop(d);
+});
+
+await t('local debt: after a failed quarantine, LATER relay-only partial polls never use the bounded advance (and a clean complete poll clears the debt)', async () => {
+  const pr = mkProject('debt');
+  const old = NOWS() - 5 * 86400; mkdirSync(stateDirFor(pr.P), { recursive: true }); writeFileSync(join(stateDirFor(pr.P), 'poll-cursor.json'), JSON.stringify({ since: old }));
+  const blocker = join(pr.a2a, 'intake', 'rejected'); mkdirSync(join(pr.a2a, 'intake'), { recursive: true, mode: 0o700 }); writeFileSync(blocker, 'a file where the directory must be');
+  const rej = [{ id: hex(7000), type: 'dm', reason: 'time_not_integer', from: PEER }];
+  poll(pr, { messages: [], complete: true, rejected_total: 1, rejected: rej });
+  const d = start(pr); await until(() => status(pr)?.last.incomplete === 1);
+  poll(pr, { messages: [], complete: false, relays: [{ relay: 'wss://up', connected: true, eose: true }, { relay: 'wss://down', connected: false, eose: false }] });
+  const c0 = status(pr).cycles; await until(() => (status(pr)?.cycles ?? 0) >= c0 + 7, 40000);   // well past the five incomplete polls after which boundedCursor() advances
+  if (process.platform !== 'win32') assert.equal(cursorOf(pr), old, 'debt keeps the cursor exactly where it was');
+  rmSync(blocker); poll(pr, { messages: [], complete: true });
+  if (process.platform !== 'win32') await until(() => cursorOf(pr) !== null && cursorOf(pr) > old, 20000);
+  await stop(d);
+});
+
+await t('malformed helper results are failed polls, never an empty success: {}, a string `complete`, a non-object entry; the cursor stays, status records it', async () => {
+  for (const [name, bad] of [['empty', {}], ['strcomplete', { messages: [], complete: 'false' }], ['nullentry', { messages: [null], complete: true }], ['nocomplete', { messages: [] }]]) {
+    const pr = mkProject(`shape-${name}`); poll(pr, bad);
+    const d = start(pr); const st = await until(() => status(pr));
+    assert.notEqual(st.outcome, 'empty', name); assert.notEqual(st.outcome, 'ok', name); assert.equal(st.lastSuccess, null, name);
+    await sleep(1500); if (process.platform !== 'win32') assert.equal(cursorOf(pr), null, `${name}: cursor held`);
+    await stop(d);
+  }
+});
+
+await t('a malformed backfill result keeps the job and records a failed cycle', async () => {
+  const pr = mkProject('bfshape'); poll(pr, {});
+  mkdirSync(join(pr.a2a, 'threads'), { recursive: true });
+  writeFileSync(join(pr.a2a, 'threads', 'backfill-request.json'), JSON.stringify({ since: NOWS() - 100, requestedAt: Date.now() }));
+  const d = start(pr);
+  await until(() => readdirSync(join(pr.a2a, 'threads')).some((f) => /backfill-request\.json\.taken/.test(f)), 30000);
+  await sleep(7000);
+  assert.ok(readdirSync(join(pr.a2a, 'threads')).some((f) => /backfill-request\.json\.taken/.test(f)), 'the pending job is never acknowledged on a malformed answer');
   await stop(d);
 });
 

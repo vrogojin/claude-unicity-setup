@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readdirSync, statSync, utimesSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseTime, requireMs, msOr, isoOf, TimeError, MAX_UNIX_MS, MAX_UNIX_S, TIME_V } from '../lib/a2a-time.mjs';
+import { signedTimeProblem, parseTime, requireMs, msOr, isoOf, TimeError, MAX_UNIX_MS, MAX_UNIX_S, TIME_V } from '../lib/a2a-time.mjs';
 import { LIMITS, commitOf } from '../lib/a2a-thread.mjs';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, symlinkSync, chmodSync } from 'node:fs';
@@ -174,5 +174,44 @@ await (async () => { const name = 'status interface: four states, lastSuccess su
   const i4 = ingest(p, { messages: [], complete: true, rejected_total: 1, rejected: [{ id: 'x', type: 'dm', reason: 'time_not_integer', body: 'secret'.repeat(40) }] });
   assert.deepEqual([i4.out.state, i4.code], ['partial', 4]); assert.ok(!('rejected' in i4.out), 'rejected records are not echoed to the caller');
   console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${String(e.stack || e.message).split('\n').slice(0, 5).join('\n        ')}`); } })();
+
+t('signedTimeProblem: decided on the signed ts VALUE alone (an unknown field cannot mask it; a plain JSON message is never flagged)', () => {
+  const th = (ts, more = {}) => JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'x', text: 't', thread: { v: 1, ts, ...more } });
+  for (const bad of ['1798032457660', 1.5, -1, null, 4102444800001, true, {}]) assert.equal(signedTimeProblem(th(bad)), 'bad_ts', JSON.stringify(bad));
+  assert.equal(signedTimeProblem(th('1', { unknown: 1 })), 'bad_ts', 'masked by an unknown_key in the full validator, still caught');
+  assert.equal(signedTimeProblem(th(1798032457660)), null); assert.equal(signedTimeProblem(th(0)), null);
+  assert.equal(signedTimeProblem('{"thread":"manual","value":1.2,"text":"report"}'), null, 'plain JSON with a thread STRING and a float');
+  assert.equal(signedTimeProblem('{"thread":{"topic":"x"}}'), null, 'no ts at all is another validation error, not a time problem');
+  assert.equal(signedTimeProblem('not json'), null); assert.equal(signedTimeProblem(undefined), null);
+});
+
+t('status publication that is not durable never leaves a successful status visible, never advances lastSuccess', () => {
+  const p = proj(); recordCycle(p, { received: 1, valid: 1 }, { now: () => Date.now() - 5000 }); const before = readStatus(p);
+  assert.throws(() => recordCycle(p, {}, { syncDir: () => { throw Object.assign(new Error('fsync failed'), { code: 'EIO' }); } }), /not durable/);
+  const after = readStatus(p);
+  assert.equal(after.durable, false); assert.equal(after.outcome, 'incomplete'); assert.equal(after.lastSuccess, before.lastSuccess); assert.deepEqual(after.totals, before.totals);
+});
+
+t('an unreadable status is never mistaken for an absent one (totals and lastSuccess are not reset); a structurally invalid one is `unavailable`', () => {
+  const p = proj(); recordCycle(p, { received: 2, valid: 2 }); const f = join(p, '.claude', 'agent', 'a2a', 'intake', 'status.json');
+  if (process.platform !== 'win32' && process.getuid && process.getuid() !== 0) {
+    chmodSync(f, 0o000); assert.throws(() => recordCycle(p, { received: 1, rejected: 1 }), /EACCES/); chmodSync(f, 0o600);
+    assert.equal(readStatus(p).totals.valid, 2);
+  }
+  writeFileSync(f, JSON.stringify({ v: 1, outcome: 'empty' })); assert.equal(readStatus(p), null);
+  assert.equal(statusReport(p).state, 'unavailable');
+  writeFileSync(f, JSON.stringify({ ...JSON.parse(JSON.stringify({ v: 1, at: new Date().toISOString(), kind: 'poll', outcome: 'ok', complete: true, durable: true, lastSuccess: null, last: { received: 0, valid: 0, duplicate: 0, rejected: 0, delayed: 0, incomplete: 0 }, totals: { received: 0, valid: 0, duplicate: 0, rejected: 0, delayed: 0, incomplete: 0 }, cycles: 1 })), cycles: -3 }));
+  assert.equal(statusReport(p).state, 'unavailable');
+});
+
+t('quarantine: a record that is a symlink, group-readable or oversized is not acknowledged as a duplicate; the just-written record is never evicted', () => {
+  if (process.platform === 'win32') return;
+  const p = proj(); quarantineInput(p, { id: 'q1', type: 'dm', reason: 'r' }); const f = finalOf(p, 'dm', 'q1');
+  chmodSync(f, 0o644); assert.equal(quarantineInput(p, { id: 'q1', type: 'dm', reason: 'r' }).isNew, true, 'a group-readable record is replaced');
+  assert.equal(statSync(f).mode & 0o777, 0o600);
+  const q = proj(); const now = Date.now(); for (let i = 0; i < MAX_FILES; i++) quarantineInput(q, { id: `k${i}`, type: 'dm', reason: 'r' }, { now: () => now });
+  quarantineInput(q, { id: 'newest', type: 'dm', reason: 'r' }, { now: () => now });   // identical mtimes: the tie-break must not evict the record just acknowledged
+  assert.ok(readdirSync(rdir(q)).includes(finalOf(q, 'dm', 'newest').split('/').pop()));
+});
 
 if (failed) { console.log(`\n${failed} FAILED`); process.exit(1); } console.log('\nall passed');

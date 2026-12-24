@@ -155,7 +155,9 @@ a2a_check() {
   fi
   local st; st="$(printf '%s' "$poll" | jq -r '.state // "unknown"')"
   # a clean cycle is recorded only now that the messages are merged and classified
-  [ "$irc" -eq 0 ] && [ -f "$acct" ] && node "$acct" commit --project "$(_a2a_project)" --received "$n" --valid "$n" >/dev/null 2>&1
+  if [ -f "$acct" ] && { [ "$irc" -eq 0 ] || [ "$irc" -eq 4 ]; }; then
+    node "$acct" commit --project "$(_a2a_project)" --received "$n" --valid "$fresh" --duplicate "$(( n - fresh ))" $([ "$irc" -eq 4 ] && echo --partial) >/dev/null 2>&1 || _a2a_err "could not record the poll cycle (status not updated)"
+  fi
   echo "checked (state=$st): $n polled, $fresh new since $since → routed through classify-inbound (ticket verbs ingested, coordination verbs queued)."
   echo "  read them:  /check-messages    ·    coordination queue: /coordinator-advise (or /consult-coordinator)"
 }

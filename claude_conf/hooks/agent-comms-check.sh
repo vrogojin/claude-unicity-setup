@@ -107,7 +107,17 @@ ACCT="$(dirname "$HELPER")/a2a-intake-account.mjs"; ING_RC=0   # no accounting m
 [ "$POLL_RC" -ne 0 ] && ING_RC=5
 [ "$POLL_RC" -ne 0 ] && [ -f "$ACCT" ] && node "$ACCT" fail --project "$CLAUDE_PROJECT_DIR" >/dev/null 2>&1   # a failed poll is `unavailable`, never an empty success; lastSuccess untouched
 # a clean cycle is recorded (status + lastSuccess) only AFTER the messages are durably merged and classified: acct_commit below
-acct_commit() { [ "$ING_RC" -eq 0 ] && [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ] && node "$ACCT" commit --project "$CLAUDE_PROJECT_DIR" --received "${NEW_COUNT:-0}" --valid "${NEW_COUNT:-0}" >/dev/null 2>&1; return 0; }
+FLOOR_OK=0
+# acct_commit [fresh]: record the merged messages (valid = newly merged, duplicate = the rest); --partial when the poll was partial. Returns non-zero when the record failed.
+acct_commit() {
+  [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ] || return 0
+  [ "$ING_RC" -eq 0 ] || [ "$ING_RC" -eq 4 ] || return 0
+  _f="${1:-${NEW_COUNT:-0}}"; _n="${NEW_COUNT:-0}"; _p=""; [ "$ING_RC" -eq 4 ] && _p="--partial"
+  node "$ACCT" commit --project "$CLAUDE_PROJECT_DIR" --received "$_n" --valid "$_f" --duplicate "$(( _n - _f ))" $_p >/dev/null 2>&1
+}
+acct_fail() { [ -f "$ACCT" ] && node "$ACCT" fail --project "$CLAUDE_PROJECT_DIR" >/dev/null 2>&1; return 0; }
+# finish_ok [fresh]: the cycle is persisted: account it, THEN (only if that worked and the poll was clean) advance the lookback floor
+finish_ok() { acct_commit "$1" || return 1; [ "$FLOOR_OK" -eq 1 ] && { echo "$NOW" > "$LAST_OK_FILE" 2>/dev/null || true; }; return 0; }
 if [ "$POLL_RC" -eq 0 ] && [ -f "$ACCT" ]; then
   FILTERED=$(printf '%s' "$POLL_RESULT" | NODE_PATH="$HELPER_NODE_PATH" node "$ACCT" ingest --project "$CLAUDE_PROJECT_DIR" 2>/dev/null); ING_RC=$?
   [ -n "$FILTERED" ] && POLL_RESULT="$FILTERED"
@@ -120,16 +130,16 @@ if [ "$POLL_RC" -ne 0 ]; then
   # successful poll recover them. Fall through with an empty set (async hook stays exit 0).
   POLL_RESULT='{"messages":[]}'
 elif [ "$ING_RC" -eq 0 ] && echo "$POLL_RESULT" | jq -e 'has("messages")' >/dev/null 2>&1; then
-  # Genuine success (helper exited 0 AND returned parseable JSON with a messages array):
-  # record NOW as the next lookback floor.
-  echo "$NOW" > "$LAST_OK_FILE" 2>/dev/null || true
+  # Genuine success (helper exited 0 AND returned a parseable, complete, clean answer): the floor advances ONLY at the end of this script, once the
+  # messages are staged, merged, classified and the cycle is accounted (finish_ok). Nothing before that point moves it.
+  FLOOR_OK=1
 fi
 
 NEW_COUNT=$(echo "$POLL_RESULT" | jq '.messages | length' 2>/dev/null || echo 0)
 
 # Exit if no new messages
 if [ "$NEW_COUNT" -eq 0 ] 2>/dev/null; then
-  acct_commit
+  finish_ok 0 || exit 74
   exit 0
 fi
 
@@ -184,18 +194,21 @@ printf '%s' "$POLL_RESULT" | jq -c '.messages' > "$POLLF" 2>/dev/null || { rm -f
      | .messages = $r.messages
      | (.messages | trim_state($cap)) as $t
      | .messages = $t.out
-     | ({stamped: $r.n, evicted: $t.ovf} | stderr | empty), .' "$SRC" > "$STATE_FILE.tmp.$$" 2>"$STATE_FILE.tmp.$$.stats" || exit 70
+     | ({stamped: $r.n, evicted: $t.ovf, fresh: ($fresh | length)} | stderr | empty), .' "$SRC" > "$STATE_FILE.tmp.$$" 2>"$STATE_FILE.tmp.$$.stats" || exit 70
   OVS="$(jq -r '.stamped // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"; OVE="$(jq -r '.evicted // 0' "$STATE_FILE.tmp.$$.stats" 2>/dev/null || echo 0)"
   { [ "${OVS:-0}" -gt 0 ] || [ "${OVE:-0}" -gt 0 ]; } 2>/dev/null && echo "agent-comms-check: unclassified backlog cap ($UCAP): stamped $OVS oldest non-exempt message(s) overflow (NOT recoverable on the polling path); retention evicted $OVE overflow-stamped message(s). Priority, owner and authorized-peer messages are exempt." >&2
   mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || exit 74
+  jq -r '.fresh // 0' "$STATE_FILE.tmp.$$.stats" > "$STATE_FILE.fresh.$$" 2>/dev/null || true
 ) 9>"$MERGE_LOCK" || {
   MRC=$?
+  acct_fail
   rm -f "$POLLF" 2>/dev/null
   # roll the lookback floor back so the un-merged window is polled again
   [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
   exit "$MRC"
 }
 rm -f "$POLLF" 2>/dev/null
+FRESH_N="$(cat "$STATE_FILE.fresh.$$" 2>/dev/null)"; rm -f "$STATE_FILE.fresh.$$" 2>/dev/null; case "$FRESH_N" in ''|*[!0-9]*) FRESH_N="$NEW_COUNT" ;; esac
 
 # --- Route newly-merged messages through the authorization classifier (DEFAULT-DENY) ---
 # Its failure propagates (non-zero) and the lookback floor is rolled back, so the next poll retries; a failed classify must never be
@@ -203,6 +216,7 @@ rm -f "$POLLF" 2>/dev/null
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   bash "$HOOK_DIR/classify-inbound.sh" >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
     CRC=$?
+    acct_fail
     echo "agent-comms-check: classify-inbound.sh failed (exit $CRC): $(head -c 300 "$STATE_DIR/classify.stderr.$$" 2>/dev/null | tr '\n' ' ')" >&2
     rm -f "$STATE_DIR/classify.stderr.$$"
     [ "$SINCE" -gt 0 ] 2>/dev/null && echo "$SINCE" > "$LAST_OK_FILE" 2>/dev/null
@@ -211,7 +225,7 @@ if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   rm -f "$STATE_DIR/classify.stderr.$$"
 fi
 
-acct_commit   # merged and classified: now (and only now) the cycle counts as a success
+finish_ok "$FRESH_N" || { echo "agent-comms-check: could not record the poll cycle" >&2; exit 74; }   # merged and classified: now (and only now) the cycle counts and the floor advances
 
 # --- Notify ---
 PRIORITY_NEW=$(echo "$POLL_RESULT" | jq '[.messages[] | select(.priority == true)] | length' 2>/dev/null || echo 0)

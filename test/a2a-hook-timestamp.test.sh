@@ -22,7 +22,7 @@ for hook in on-dm.sh on-group-message.sh; do
     n=$((n + 1)); json="{\"id\":\"$(printf '%064x' "$n")\",\"from\":\"$ID\",\"to\":\"$ID\",\"body\":\"x\",$good}"
     rc="$(rc_of "$hook" "$json")"; if [ "$rc" != 65 ]; then pass "$hook accepts $good (rc=$rc)"; else fail "$hook rejected valid $good"; fi
   done
-  for bad in '"created_at":4102444801' '"created_at":1798032457660' '"created_at":-5' '"created_at":1.5' '"created_at":"abc"' '"created_at":"1700000000.5"' '"timestamp":"yesterday"' '"timestamp":"2026-02-31"' '"timestamp":"2026-12-23 10:00:00"'; do
+  for bad in '"created_at":4102444801' '"created_at":1798032457660' '"created_at":-5' '"created_at":1.5' '"created_at":"abc"' '"created_at":"1700000000.5"' '"timestamp":"yesterday"' '"timestamp":"2026-02-31"' '"timestamp":"2026-12-23 10:00:00"' '"timestamp":"2101-01-01T00:00:00Z"' '"timestamp":"2026-12-23T10:00:00+25:12"' '"timestamp":"2026-13-01T10:00:00Z"' '"created_at":"000123"'; do
     n=$((n + 1)); json="{\"id\":\"$(printf '%064x' "$n")\",\"from\":\"$ID\",\"to\":\"$ID\",\"body\":\"x\",$bad}"
     rc="$(rc_of "$hook" "$json")"; if [ "$rc" = 65 ]; then pass "$hook rejects $bad (65)"; else fail "$hook did not reject $bad (rc=$rc)"; fi
   done
