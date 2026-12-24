@@ -78,7 +78,7 @@
             "null"
           ],
           "pattern": "^[0-9a-f]{64}$",
-          "description": "the thread of the route; null ONLY in a one-shot new-thread grant (`genesis`), whose thread the worker creates once and records in its own create-once file proactive/genesis-<grantId>.json (never here)"
+          "description": "the thread of the route; null ONLY in a one-shot new-thread grant (`genesis`), whose thread is created by its foreground publisher when the one approved message is accepted (the thread id is the message id)"
         },
         "caller": {
           "type": "object",

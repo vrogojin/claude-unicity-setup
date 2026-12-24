@@ -23,7 +23,7 @@
     "mid": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "outboxIds": { "type": "array", "items": { "type": "string" } },
     "materializeAt": { "type": "number" },
-    "grantHash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "fingerprint of the grant as admitted; an intent without it matches no grant" }, "heldReason": { "type": "string" },
+    "heldReason": { "type": "string" },
     "retryAt": { "type": "number" }
   }
 }

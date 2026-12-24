@@ -9,7 +9,6 @@ import { makePrivateWin } from './win-private-dir.mjs';
 import { pubkeyXOnly } from '../../lib/a2a-thread-crypto.mjs';
 import { openThreadRuntime } from '../../lib/a2a-thread-runtime.mjs';
 import { policyFileOf } from '../../lib/a2a-proactive.mjs';
-import { outboxIdFor } from '../../lib/a2a-thread.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); export const REPO = join(HERE, '..', '..');
 export const SELF_PRIV = '11'.repeat(32); export const SELF = pubkeyXOnly(SELF_PRIV);
@@ -37,8 +36,7 @@ export async function proactiveWorld(base, { thread = { enabled: true }, authori
   let rt = null; let tid = null;
   if (withThread) {
     Object.assign(process.env, env); rt = await openRt();
-    const g0 = await rt.svc.createMessage({ topic: 'proactive', participants: [SELF, PEER], to: [PEER], text: 'genesis' }); tid = g0.tid;
-    rt.inbox.outboundStage(outboxIdFor(g0.mid, PEER), 'relay_accepted', { relayEventId: 'e'.repeat(64), outcome: 'accepted' });   // the fixture thread's first message counts as delivered (`allow --thread` needs positive evidence for OUR first message)
+    tid = (await rt.svc.createMessage({ topic: 'proactive', participants: [SELF, PEER], to: [PEER], text: 'genesis' })).tid;
   }
   const policy = (over = {}) => {   // ONE GRANT (the name is historic: tests say policy())
     const t = Date.now();

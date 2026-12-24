@@ -1,7 +1,8 @@
 // a2a-proactive-genesis.test.mjs — the one-shot NEW-THREAD grant: a FOREGROUND PUBLISHER holds the owner-approved text, the signed message and the frozen gift wrap IN MEMORY and is the only authority
 // (lib/a2a-genesis-publisher.mjs, lib/a2a-genesis-ipc.mjs, docs/a2a-proactive-send.md "Foreground publisher"). Hermetic: temp project, real hooks / thread store / CLI / MCP handlers, the REAL local channel
 // (Unix socket, Windows named pipe), a fake gift-wrap builder and a fake relay helper (`send`), injected guard and recipient check, no network, no real keys.   node test/a2a-proactive-genesis.test.mjs
-import { writeFileSync, readFileSync, readdirSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, readdirSync, mkdirSync, unlinkSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -25,8 +26,8 @@ function readJournalTid(w) { return w.rt.store.listThreads()[0]; }
 const evOf = (w, r) => readFileSync(evidenceFileOf(w.project, r.grant.grantId), 'utf-8').trim().split('\n').map((l) => JSON.parse(l).ev);
 
 // a world with a running publisher: `r.publisher`, the grant, a fake wrap and a fake relay (modes: ok | unknown | rejected | throw) that records what reached "the wire"
-async function start({ text = TEXT, mode = 'ok', guard = okGuard, canSendTo = ALLOW, expires = '1h', nowFn = Date.now, hook = null, args = [] } = {}) {
-  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false }); Object.assign(process.env, w.env); w.rt = await w.openRt(); w.wires = []; w.mode = mode; w.hook = hook; w.afterPermit = null; w.announce = null;
+async function start({ text = TEXT, mode = 'ok', guard = okGuard, canSendTo = ALLOW, expires = '1h', nowFn = Date.now, hook = null, args = [], relays = ['ws://x', 'ws://y'] } = {}) {
+  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false }); Object.assign(process.env, w.env); w.rt = await w.openRt(); w.wires = []; w.mode = mode; w.hook = hook; w.afterPermit = null; w.beforeAck = null; w.announce = null;
   const tf = join(w.base, 'draft.txt'); writeFileSync(tf, `${text}\n`);
   const wrap = async (json, peer) => { const id = createHash('sha256').update(`wrap|${json}|${peer}`).digest('hex'); return { event_id: id, gift_wrap: { kind: 1059, id, content: 'x'.repeat(8) } }; };
   const send = async ({ wrap: wj, onAttempt, gate, relays }) => {
@@ -34,13 +35,14 @@ async function start({ text = TEXT, mode = 'ok', guard = okGuard, canSendTo = AL
     if (gate && !gate()) return { ok: false, outcome: 'unknown', error: 'binding_held', attempts: [], bindingHeld: true };
     if (w.hook) await w.hook();
     const permitted = onAttempt({ eventId: w.announce || JSON.parse(wj).id, relay: 'ws://x' }); if (permitted === false) return { ok: false, outcome: 'unknown', error: 'persist_failed', attempts: [] };
+    if (w.beforeAck) await w.beforeAck();
     if (gate && !gate()) return { ok: false, outcome: 'unknown', error: 'binding_held', attempts: [], bindingHeld: true };
     if (w.afterPermit) await w.afterPermit();
     w.wires.push(wj); if (w.mode === 'throw') throw new Error('process hiccup after the wire');
     return w.mode === 'ok' ? { ok: true, eventId: JSON.parse(wj).id, relay: 'ws://x', ts: 't', evidence: 'ok', attempts: [] } : { ok: false, outcome: w.mode, error: w.mode, attempts: [] };
   };
   w.argv = ['allow', '--peer', PEER, '--new-thread', '--text-file', tf, '--yes', '--topic', 'canary', '--expires', expires, ...args, '--project', w.project];
-  w.begin = (over = {}) => runCliAsync(w.argv, { deps: { rt: w.rt, wrap, pub: { send, guard, canSendTo, relays: ['ws://x', 'ws://y'], helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), log: () => {}, ...over }, nowFn } });
+  w.begin = (over = {}) => runCliAsync(w.argv, { deps: { rt: w.rt, wrap, pub: { send, guard, canSendTo, relays, helper: w.stub, identityFile: join(w.project, '.claude/agent/identity.json'), log: () => {}, ...over }, nowFn } });
   w.r = await w.begin(); assert.equal(w.r.code, 0, w.r.err); w.grant = () => readPolicyFile(w.project).policy.grants[0];
   w.call = (a = {}, turn = `turn-${++seq}`) => callSend({ project: w.project, args: { text: TEXT, ...a }, meta: meta(turn), stateDir: w.stateDir, waitMs: 0 });
   w.end = async () => { await w.r.publisher.handle({ op: 'revoke' }); await w.r.finished; };
@@ -128,6 +130,78 @@ await t('the helper path: relaySend publishes the FROZEN wrap exactly as given (
   if (process.platform === 'win32') assert.match(ipcPathFor('ab'.repeat(8)), /^\\\\\.\\pipe\\/); else assert.match(ipcPathFor('ab'.repeat(8)), /\.sock$/);
   const sch = JSON.parse(readFileSync(join(REPO, 'schemas/a2a-proactive-policy.schema.json'), 'utf-8')); assert.deepEqual(Object.keys(sch.$defs.grant.properties).sort(), GRANT_KEYS.slice().sort()); assert.deepEqual(sch.$defs.grant.properties.genesis.required.sort(), ['ipc', 'packet', 'textSha', 'topic']);
   const hp = spawnSync(process.execPath, [join(REPO, 'lib/sphere-helper.mjs'), 'publish-wrap', '--relay', 'ws://127.0.0.1:1'], { input: JSON.stringify({ kind: 1, id: 'ab'.repeat(32) }), encoding: 'utf-8' }); assert.notEqual(hp.status, 0, 'publish-wrap refuses anything that is not a gift wrap');
+});
+
+await t('PRODUCTION PATH: no injected helper, sender or runtime: the CLI supplies the real helper (here a recording stand-in speaking the same `wrap-dm` / `publish-wrap` / ACK protocol), the frozen wrap reaches `publish-wrap` on stdin, one relay, ACK only after the permit', async () => {
+  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false }); Object.assign(process.env, w.env); const rec = join(w.base, 'helper-rec.jsonl'); const helper = join(w.base, 'fake-sphere-helper.mjs');
+  writeFileSync(helper, `import { readFileSync, appendFileSync } from 'node:fs'; import net from 'node:net'; import { createHash } from 'node:crypto';
+const a = process.argv.slice(2); const sha = (s) => createHash('sha256').update(s).digest('hex');
+if (a[0] === 'wrap-dm') { const body = readFileSync(0, 'utf-8'); const id = sha(body + a[1]); console.log(JSON.stringify({ event_id: id, gift_wrap: { kind: 1059, id, content: 'x' } })); }
+else if (a[0] === 'publish-wrap') { const raw = readFileSync(0, 'utf-8'); const ev = JSON.parse(raw); appendFileSync(${JSON.stringify(rec)}, JSON.stringify({ argv: a, stdin: raw }) + '\\n'); process.stderr.write('[h] A2A_PUBLISHING ' + ev.id + ' ws://x\\n');
+  const fd = a.indexOf('--ack-fd'); const done = () => console.log(JSON.stringify({ status: 'sent', outcome: 'accepted', relay_confirmed: true, event_id: ev.id, relay: 'ws://x', evidence: 'ok' }));
+  if (fd < 0) done(); else { const s = new net.Socket({ fd: Number(a[fd + 1]), readable: true, writable: false }); let buf = ''; s.on('data', (d) => { buf += d; if (buf.includes('\\n')) { if (buf.startsWith('ACK ' + ev.id)) done(); else { console.log(JSON.stringify({ status: 'not_published' })); process.exitCode = 4; } s.destroy(); } }); s.on('end', () => process.exit(4)); } }
+else console.log(JSON.stringify({ public_key_x: ${JSON.stringify(SELF)}, private_key_hex: ${JSON.stringify(SELF_PRIV)} }));`);
+  const old = process.env.A2A_THREAD_SIGNING_HELPER; process.env.A2A_THREAD_SIGNING_HELPER = helper; try {
+    const tf = join(w.base, 'd.txt'); writeFileSync(tf, TEXT); const r = await runCliAsync(['allow', '--peer', PEER, '--new-thread', '--text-file', tf, '--yes', '--topic', 'canary', '--expires', '1h', '--project', w.project], { deps: { pub: { guard: okGuard } } }); assert.equal(r.code, 0, r.err);
+    const g = readPolicyFile(w.project).policy.grants[0]; const c = await callSend({ project: w.project, args: { text: TEXT }, meta: meta('prod1'), stateDir: w.stateDir, waitMs: 0 }); assert.equal(c.ok, true, c.error); assert.equal((await r.finished).state, 'ACCEPTED');
+    const lines = readFileSync(rec, 'utf-8').trim().split('\n').map((l) => JSON.parse(l)); assert.equal(lines.length, 1, 'one transmission'); assert.equal(lines[0].argv[0], 'publish-wrap'); assert.ok(!lines[0].argv.includes('send-dm')); assert.equal(JSON.parse(lines[0].stdin).id, g.genesis.packet, 'the frozen wrap, exactly');
+    assert.equal(lines[0].argv.filter((x) => x === '--relay').length, 1);
+  } finally { if (old === undefined) delete process.env.A2A_THREAD_SIGNING_HELPER; else process.env.A2A_THREAD_SIGNING_HELPER = old; }
+});
+
+await t('expiry is checked LAST: after the final gate, the permission and its evidence flush, immediately before the ACK (the gate that runs right before the ACK withholds it); a config read failure only waits', async () => {
+  let clock = Date.now(); let w = await start({ nowFn: () => clock }); w.beforeAck = async () => { clock += 3 * 3600000; }; const e = await w.call(); assert.equal(e.ok, false); assert.equal(w.wires.length, 0, 'expired between the permission and the ACK: nothing published'); assert.equal(w.r.publisher.state, 'EXPIRED'); await w.r.finished;
+  w = await start({ relays: null }); const cfg = join(w.project, '.claude/agent/config.json'); const good = readFileSync(cfg, 'utf-8'); writeFileSync(cfg, '{bad'); const bad = await w.call({}, 'cf1'); assert.equal(bad.ok, false); assert.equal(w.r.publisher.state, 'READY', 'not stuck in PREPARING'); assert.equal(w.wires.length, 0);
+  writeFileSync(cfg, good); assert.equal((await w.call({}, 'cf2')).ok, true); await w.r.finished;
+});
+
+await t('revoke fails loudly and validates first: a missing descriptor still retires the publisher (found by its evidence file); a publisher that cannot be retired is exit 4; a bad --grant has NO side effect', async () => {
+  const { unlinkSync } = await import('node:fs'); let w = await start(); assert.equal((await runCliAsync(['revoke', '--grant', w.r.grant.grantId.slice(0, 2), '--yes', '--project', w.project])).code, 2); assert.equal(w.r.publisher.state, 'READY', 'a too-short prefix that DOES match changed nothing');
+  assert.equal((await runCliAsync(['revoke', '--grant', 'ffffffff', '--yes', '--project', w.project])).code, 2); assert.equal(w.r.publisher.state, 'READY');
+  unlinkSync(policyFileOf(w.project)); const r = await runCliAsync(['revoke', '--all', '--yes', '--project', w.project]); assert.equal(r.code, 0, r.err); assert.equal(w.r.publisher.state, 'REVOKED', 'retired although the descriptor is gone'); await w.r.finished;
+  w = await start(); writeFileSync(policyFileOf(w.project), '{broken'); assert.equal((await runCliAsync(['revoke', '--all', '--yes', '--project', w.project])).code, 0, 'corrupt policy: the ordinary revoke moves it aside, as on main'); assert.equal(w.r.publisher.state, 'REVOKED', 'and the publisher was retired first'); await w.r.finished;
+  w = await start(); w.r.publisher.handle = () => new Promise(() => {}); const u = await runCliAsync(['revoke', '--all', '--yes', '--project', w.project]); assert.equal(u.code, 4); assert.match(u.err, /could not be retired/); w.r.publisher.state = 'READY'; w.r.publisher.end('REVOKED', 'test cleanup'); await w.r.finished;
+});
+
+await t('a lost IPC confirmation is UNKNOWN (code 6, never retried); a projection failure after acceptance is reported separately and the message stays delivered', async () => {
+  const net = await import('node:net'); const { serveIpc } = await import('../lib/a2a-genesis-ipc.mjs');
+  const loseReply = (path, handler) => { const sv = net.createServer((c) => { let b = ''; c.setEncoding('utf8'); c.on('error', () => {}); c.on('data', async (d) => { b += d; if (!b.includes('\n')) return; await handler(JSON.parse(b.slice(0, b.indexOf('\n')))); c.destroy(); }); }); return new Promise((res) => { try { unlinkSync(path); } catch { /* none */ } sv.listen(path, () => res({ close: () => new Promise((r) => sv.close(() => r())) })); }); };
+  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false }); Object.assign(process.env, w.env); w.rt = await w.openRt(); const tf = join(w.base, 'd.txt'); writeFileSync(tf, TEXT); const wires = [];
+  const send = async ({ wrap: wj, onAttempt, gate }) => { if (!gate()) return { ok: false, outcome: 'unknown', error: 'x', attempts: [], bindingHeld: true }; if (onAttempt({ eventId: JSON.parse(wj).id, relay: 'ws://x' }) === false) return { ok: false, outcome: 'unknown', error: 'p', attempts: [] }; if (!gate()) return { ok: false, outcome: 'unknown', error: 'x', attempts: [], bindingHeld: true }; wires.push(wj); return { ok: true, eventId: JSON.parse(wj).id, relay: 'ws://x', ts: 't', evidence: 'ok', attempts: [] }; };
+  const wrap = async (json) => { const id = createHash('sha256').update(json).digest('hex'); return { event_id: id, gift_wrap: { kind: 1059, id, content: 'x' } }; };
+  const r = await runCliAsync(['allow', '--peer', PEER, '--new-thread', '--text-file', tf, '--yes', '--expires', '1h', '--project', w.project], { deps: { rt: w.rt, wrap, serve: loseReply, pub: { send, guard: okGuard, canSendTo: ALLOW, relays: ['ws://x'], helper: w.stub, identityFile: 'i' } } }); assert.equal(r.code, 0, r.err);
+  const c = await callSend({ project: w.project, args: { text: TEXT }, meta: meta('lost1'), stateDir: w.stateDir, waitMs: 0 }); assert.equal(c.ok, false); assert.equal(c.code, 6); assert.match(c.error, /UNKNOWN - MAY HAVE BEEN SENT/); assert.equal(wires.length, 1); await r.finished;
+  const v = await start(); v.rt.svc.projectPublished = () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }; const pc = await v.call(); assert.equal(pc.ok, true); const pj = JSON.parse(pc.text); assert.equal(pj.projection, 'failed'); assert.match(pj.note, /WAS delivered/); const fin = await v.r.finished; assert.equal(fin.state, 'ACCEPTED'); assert.equal(fin.projection, 'failed'); assert.equal(v.wires.length, 1);
+  assert.ok(readFileSync(evidenceFileOf(v.project, v.r.grant.grantId), 'utf-8').includes('"projection":"failed"')); void serveIpc;
+});
+
+await t('allow --new-thread = ordinary allow rules: the previous grant\'s Desktop config is checked (approve table refuses) and its workspace kept; two concurrent approvals serialise (one wins, the loser leaves no publisher)', async () => {
+  const w = await proactiveWorld(join(TMP, `w${++seq}`), { withThread: false }); Object.assign(process.env, w.env); w.rt = await w.openRt(); const ws = join(w.base, 'desk ws'); mkdirSync(join(ws, '.codex'), { recursive: true });
+  writeFileSync(join(ws, '.codex', 'config.toml'), '[mcp_servers.a2a_x_send]\ncommand = "n"\nargs = ["m.mjs", "--surface", "send"]\ndefault_tools_approval_mode = "prompt"\n\n[mcp_servers.a2a_x_send.tools.a2a_send]\napproval_mode = "approve"\n');
+  w.writePolicy(w.policy({ enabled: false, tid: 'ab'.repeat(32), workspace: ws })); const tf = join(w.base, 'd.txt'); writeFileSync(tf, TEXT); const wrap = async (json) => { const id = createHash('sha256').update(json).digest('hex'); return { event_id: id, gift_wrap: { kind: 1059, id, content: 'x' } }; };
+  const pub = { send: async () => ({ ok: false, outcome: 'unknown', error: 'unused', attempts: [] }), guard: okGuard, canSendTo: ALLOW, relays: ['ws://x'], helper: w.stub, identityFile: 'i' }; const argv = ['allow', '--peer', PEER, '--new-thread', '--text-file', tf, '--yes', '--expires', '1h', '--project', w.project];
+  const refused = await runCliAsync(argv, { deps: { rt: w.rt, wrap, pub } }); assert.equal(refused.code, 2); assert.match(refused.err, /click-free/);
+  writeFileSync(join(ws, '.codex', 'config.toml'), ''); const [a, b] = await Promise.all([runCliAsync(argv, { deps: { rt: w.rt, wrap, pub } }), runCliAsync(argv, { deps: { rt: w.rt, wrap, pub } })]);
+  const won = [a, b].filter((x) => x.code === 0); assert.equal(won.length, 1, 'exactly one approval wins'); const lost = [a, b].find((x) => x.code !== 0); assert.match(lost.err, /live grant already exists/);
+  const g = readPolicyFile(w.project).policy.grants[0]; assert.equal(g.workspace, ws, 'the recorded Desktop workspace is kept'); assert.equal(g.grantId, won[0].grant.grantId); await won[0].publisher.handle({ op: 'revoke' }); await won[0].finished;
+});
+
+await t('ordinary `allow --thread` is unchanged for a self-authored thread that was never confirmed delivered (as on main)', async () => {
+  const w = await proactiveWorld(join(TMP, `w${++seq}`)); Object.assign(process.env, w.env); const r = runCli(['allow', '--peer', PEER, '--thread', w.tid.slice(0, 12), '--expires', '1h', '--yes', '--project', w.project]); assert.equal(r.code, 0, r.err);
+});
+
+await t('IPC isolation fails closed: a channel directory that is not a private directory of this user (a link) refuses to start (POSIX)', async () => {
+  if (process.platform === 'win32') return;
+  const { tmpdir } = await import('node:os'); const { renameSync, symlinkSync, rmSync, mkdirSync: mk } = await import('node:fs'); const dir = join(tmpdir(), `a2a-g-${process.getuid()}`); mk(dir, { recursive: true }); const moved = `${dir}.moved`; const other = join(TMP, 'elsewhere'); mk(other, { recursive: true });
+  renameSync(dir, moved); symlinkSync(other, dir); try { assert.throws(() => ipcPathFor('ab'.repeat(8)), /not private/); } finally { rmSync(dir, { force: true }); renameSync(moved, dir); }
+  assert.match(ipcPathFor('ab'.repeat(8)), /\.sock$/);
+});
+
+await t('stageFile short writes: a write that returns less than asked is completed (multi-byte content intact); a write that makes no progress fails and leaves no staged file', async () => {
+  const { stageFile } = await import('../lib/a2a-bridge-lib.mjs'); const fsm = createRequire(import.meta.url)('node:fs'); const real = fsm.writeSync; const dir = join(TMP, `sf${++seq}`, 'd'); mkdirSync(dir, { recursive: true }); const target = join(dir, 'x.json'); const content = 'héllo wörld ✓ '.repeat(20); let mode = 'short';
+  fsm.writeSync = (fd, buf, off, len, ...r) => (typeof buf === 'string' ? real(fd, buf, off, len, ...r) : mode === 'short' ? real(fd, buf, off, Math.min(3, len)) : 0); syncBuiltinESMExports();
+  try { const tmp = stageFile(target, content); assert.equal(readFileSync(tmp, 'utf-8'), content, 'complete and intact'); mode = 'zero'; assert.throws(() => stageFile(target, content), /short write|EIO/); } finally { fsm.writeSync = real; syncBuiltinESMExports(); }
+  assert.deepEqual(readdirSync(join(dir, '.staging')).filter((n) => n.startsWith('x.json')).length, 1, 'only the first (complete) staged file remains; the failed one was removed');
 });
 
 await t('key-free and network-free, as BEHAVIOUR: the real `--surface send` server process talks ONLY to the local channel of the grant (no TCP, no identity file, no child process)', async () => {
