@@ -2,7 +2,7 @@
 // `a2a-session pending`, `read --force-closed`, the doctor ERROR (exit 5) and a session-start reminder. Read-side only; no lifecycle writes. It does NOT prove nobody answered.
 //   node test/a2a-attention-incident.test.mjs
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync, symlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync, symlinkSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -177,10 +177,8 @@ await t('E: the SessionStart hook adds ONE informational line (counts only, no b
   let r = run('s1'); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), '', 'silent without unresolved records');
   const ib2 = new Inbox(inboxRootFor(proj)); const id = hex(9500); ib2.put({ id, type: 'dm', from: PEER, to: SELF, body: JSON.stringify({ text: CANARY }), wrap_created_at: 1 }, { route: 'live' }); ib2.stage(id, 'ambiguous', { reason: 'x' });
   ib2.update(id, (x) => { x.stages.ambiguous = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return x; });
-  const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0);
   r = run('s2'); assert.equal(r.status, 0);
-  if (!haveTimeout) assert.equal(r.stdout.trim(), '', 'no timeout binary (macOS emulation): silent, never a partial or unbounded jq');
-  else { const ctx = JSON.parse(r.stdout).hookSpecificOutput.additionalContext; assert.match(ctx, /A2A REMINDER \(informational, nothing is blocked\): 1 recorded peer message/); assert.match(ctx, /more than 3600 s/); assert.match(ctx, /does NOT prove nobody answered/); assert.ok(!ctx.includes(CANARY));
+  { const ctx = JSON.parse(r.stdout).hookSpecificOutput.additionalContext; assert.match(ctx, /A2A REMINDER \(informational, nothing is blocked\): 1 recorded peer message/); assert.match(ctx, /more than 3600 s/); assert.match(ctx, /does NOT prove nobody answered/); assert.ok(!ctx.includes(CANARY));
     const runE = (sid, thr) => spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs'), A2A_ATTENTION_ERROR_AFTER_SEC: thr } });
     for (const bad of ['0', '-5', 'abc', 'Infinity', '1.5', '0x10', '1234567890']) assert.match(JSON.parse(runE(`b${bad}`, bad).stdout).hookSpecificOutput.additionalContext, /more than 3600 s/, `threshold ${bad} -> default`);
     assert.match(JSON.parse(runE('c1', '600').stdout).hookSpecificOutput.additionalContext, /more than 600 s/, 'the real threshold is printed');
@@ -252,7 +250,7 @@ await t('L P2: forced review output has NO terminal control characters (CR / bac
   const r = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.ok(!/[\r\u0008\u001b\u0085\u202e]/.test(r.stdout), 'sanitised'); assert.match(r.stdout, /REVIEW ONLY/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('L P2: the hook is SILENT when jq hits a RUNTIME error on one file but still exits 0 (an array body); a numeric stage timestamp is just not aged', () => {
-  const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0); if (!haveTimeout) return;
+
   const proj = mkdtempSync(join(TMP, 'hook2-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
   cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); cpSync(join(REPO, 'claude_conf/hooks/a2a-common.sh'), join(hd, 'a2a-common.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`);
   const ib2 = new Inbox(inboxRootFor(proj)); const old = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); const inb = join(inboxRootFor(proj), 'inbox');
@@ -300,8 +298,7 @@ await t('M P2: a malformed spool record cannot suppress the listing (one {"state
   rmSync(join(dir, `${hex(9804)}.json`), { force: true }); rmSync(join(dir, `${named}.json`), { force: true });
 });
 await t('M P2: a GARBAGE timestamp is not aged in the hook exactly as in pending/doctor (no partial-count silence needed); the doctor survives a huge backlog (no spread overflow)', () => {
-  const haveTimeout = ['timeout', 'gtimeout'].some((b) => spawnSync('sh', ['-c', `command -v ${b}`], { encoding: 'utf-8' }).status === 0);
-  if (haveTimeout) {
+  {
     const proj = mkdtempSync(join(TMP, 'hook3-')); const hd = join(proj, '.claude/hooks'); mkdirSync(hd, { recursive: true }); mkdirSync(join(proj, '.claude/agent'), { recursive: true }); writeFileSync(join(proj, '.claude/agent/config.json'), '{}');
     cpSync(join(REPO, 'claude_conf/hooks/a2a-session-arm.sh'), join(hd, 'a2a-session-arm.sh')); cpSync(join(REPO, 'claude_conf/hooks/a2a-common.sh'), join(hd, 'a2a-common.sh')); writeFileSync(join(hd, 'state-dir.sh'), `STATE_DIR="${join(proj, 'st')}"; mkdir -p "$STATE_DIR"\n`);
     const ib2 = new Inbox(inboxRootFor(proj)); const old = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); const ids2 = [1, 2, 3].map((n) => { const id = hex(9820 + n); ib2.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); ib2.stage(id, 'ambiguous', { reason: 'x' }); ib2.update(id, (x) => { x.stages.ambiguous = old; return x; }); return id; });
@@ -321,7 +318,7 @@ const mkHookProj = () => { const proj = mkdtempSync(join(TMP, 'hookn-')); const 
   return { proj, ib: new Inbox(inboxRootFor(proj)), inb: join(inboxRootFor(proj), 'inbox'), run: () => spawnSync('bash', [join(hd, 'a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `n${++n}`, cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') } }) }; };
 const agedAmb = (h, n, extra = {}) => { const id = hex(9900 + n); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message', ...extra } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); h.ib.stage(id, 'ambiguous', { reason: 'x' }); h.ib.update(id, (x) => { x.stages.ambiguous = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return x; }); return id; };
 await t('N hook: a zero-byte file or two concatenated JSON documents (jq: exit 0, empty stderr) make the reminder SILENT (one verdict line per file, or nothing); positive control and both reply exclusions are exercised', () => {
-  if (!haveTimeoutBin) return;
+
   const h = mkHookProj(); const a = agedAmb(h, 1); agedAmb(h, 2);
   assert.match(JSON.parse(h.run().stdout).hookSpecificOutput.additionalContext, /: 2 recorded peer message/, 'positive control: two aged ambiguous records are counted');
   const mid = join(h.inb, `${[hex(9901), hex(9902)].sort()[0].slice(0, 62)}00.json`); writeFileSync(mid, ''); assert.equal(cntOf(h.run()), 2, 'a zero-byte file is not a record (same rule as pending): the two valid records are still counted'); rmSync(mid, { force: true });
@@ -364,7 +361,7 @@ await t('N: the doctor escalates an aged `started` and an aged `dispatched` reco
 
 // ---- review o ----
 await t('O hook: per-FILE validation - an empty file AND a concatenated file together cannot cancel out (the reminder stays silent); aged `started` and `dispatched` records are each counted on their own (positive fixtures)', () => {
-  if (!haveTimeoutBin) return;
+
   const h = mkHookProj(); const mkIn = (n, state) => { const id = hex(9980 + n); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); if (state === 'started') h.ib.stage(id, 'started'); h.ib.update(id, (r) => { r.stages[state] = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); return r; }); return id; };
   const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
   const sId = mkIn(1, 'started'); assert.equal(cnt(h.run()), 1, 'an aged started record is counted'); rmSync(join(h.inb, `${sId}.json`), { force: true });
@@ -418,7 +415,7 @@ await t('P: a spool record whose id is not canonical 64-hex (a newline + a fake 
   const r = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout.split('</peer_message>').length, 2, 'the sanitised closing tag is neutralised by fence (sanitise BEFORE fence)'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('P hook: a record without a string id/state (an aged `started` object with no id, or `{}` beside valid records) makes the reminder SILENT - the same record shape `pending` accepts', () => {
-  if (!haveTimeoutBin) return;
+
   const h = mkHookProj(); const old = new Date(Date.now() - 5 * 3600 * 1000).toISOString(); const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
   agedAmb(h, 11); agedAmb(h, 12); assert.equal(cnt(h.run()), 2, 'positive control');
   writeFileSync(join(h.inb, `${'c'.repeat(64)}.json`), JSON.stringify({ state: 'started', stages: { started: old } })); assert.equal(cntOf(h.run()), 2, 'an aged started object WITHOUT an id is not a record (pending ignores it too): still 2');
@@ -436,7 +433,7 @@ await t('Q: doctor AND hook apply the same canonical id==file-name rule as pendi
   const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); const idX = hex(9400); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
   writeFileSync(join(ddir, `${hex(9401)}.json`), JSON.stringify({ id: idX, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } })); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
   assert.equal(doctor(DP).rep.errors.length, 0, 'doctor ignores the phantom'); writeFileSync(join(ddir, `${idX}.json`), JSON.stringify({ id: idX, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } })); assert.equal(doctor(DP).rep.attention.aged, 1, 'only the canonical record counts (positive control)');
-  if (!haveTimeoutBin) return; const h = mkHookProj(); const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
+ const h = mkHookProj(); const cnt = (r) => { const m = /: (\d+) recorded peer message/.exec(r.stdout); return m ? Number(m[1]) : 0; };
   const id1 = agedAmb(h, 21); const raw = JSON.parse(readFileSync(join(h.inb, `${id1}.json`), 'utf-8')); assert.equal(cnt(h.run()), 1, 'positive control'); writeFileSync(join(h.inb, `${hex(9402)}.json`), JSON.stringify({ ...raw })); assert.equal(cnt(h.run()), 1, 'a record under another file name is not counted by the hook either');
 });
 await t('Q: only a STRICT ISO-8601 UTC ledger timestamp in a sane range is a timestamp: "9999" and "0" neither hide nor inflate an aged record (doctor, pending and hook agree)', async () => {
@@ -445,7 +442,7 @@ await t('Q: only a STRICT ISO-8601 UTC ledger timestamp in a sane range is a tim
   const age = attentionAgeS({ state: 'started', stages: { started: '9999', dispatched: good }, receivedAt: '0' }); assert.ok(age >= 7190 && age <= 7260, `falls back to the valid dispatched stamp, not 0 or 25 years: ${age}`);
   const dir = join(inboxRootFor(P.project), 'inbox'); const id = hex(9403); writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, state: 'started', from: PEER, receivedAt: '0', stages: { started: '9999', dispatched: good } })); deliverTo(P, id);
   assert.ok(JSON.parse(cli(['pending', '--json']).stdout).items.some((i) => i.id === id.slice(0, 20)), 'pending lists it (fallback to dispatched)'); rmSync(join(dir, `${id}.json`), { force: true });
-  if (haveTimeoutBin) { const h = mkHookProj(); const i2 = hex(9404); h.ib.put({ id: i2, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(i2, 'classified'); h.ib.stage(i2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(i2, 'leased'); h.ib.stage(i2, 'dispatched'); h.ib.stage(i2, 'started');
+  { const h = mkHookProj(); const i2 = hex(9404); h.ib.put({ id: i2, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(i2, 'classified'); h.ib.stage(i2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(i2, 'leased'); h.ib.stage(i2, 'dispatched'); h.ib.stage(i2, 'started');
     h.ib.update(i2, (r) => { r.stages.started = '9999'; r.stages.dispatched = good; r.receivedAt = '0'; return r; }); assert.match(h.run().stdout, /: 1 recorded peer message/, 'the hook falls back exactly like pending'); }
 });
 await t('Q: the topic needs a STRING body (a one-element array of a valid signed envelope string is NOT unwrapped); reason codes up to 80 chars are kept (longer: truncated with an ellipsis, never empty)', () => {
@@ -464,7 +461,7 @@ await t('Q: the delivery identity check compares msgId, key and pubkey INDEPENDE
   writeFileSync(st.dpath(key), JSON.stringify(good)); assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('Q hook: the hook only REPORTS what the one node entry point says: a node that fails, hangs-out, prints garbage or a non-numeric pair yields silence; a well-formed answer yields exactly that count and threshold', () => {
-  if (!haveTimeoutBin) return; const h = mkHookProj(); agedAmb(h, 31); agedAmb(h, 32);
+ const h = mkHookProj(); agedAmb(h, 31); agedAmb(h, 32);
   const shim = (body) => { const d = mkdtempSync(join(TMP, 'nodeshim-')); writeFileSync(join(d, 'node'), `#!/bin/sh\n${body}\n`); chmodSync(join(d, 'node'), 0o755); return d; };
   const runWith = (dir) => spawnSync('bash', [join(h.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `shim${Math.random()}`, cwd: h.proj }), encoding: 'utf-8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CLAUDE_PROJECT_DIR: h.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') } });
   for (const body of ['exit 1', 'echo garbage', 'echo "5 abc"', 'echo "abc 5"', 'echo "-1 3600"', 'echo "5"', 'exit 0']) assert.equal(runWith(shim(body)).stdout.trim(), '', `silent for: ${body}`);
@@ -488,7 +485,7 @@ await t('R: impossible calendar dates (2026-02-31) are not timestamps in the JS 
   const rec = { state: 'started', stages: { started: '2026-02-31T12:00:00Z', dispatched: good } }; assert.ok(attentionAgeS(rec) <= 35, 'fell back to the 30 s old dispatched stamp, not a 295-day normalised date');
   const dpDir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(dpDir)) rmSync(join(dpDir, f), { force: true }); const id = hex(9501); writeFileSync(join(dpDir, `${id}.json`), JSON.stringify({ id, state: 'started', from: PEER, stages: rec.stages })); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
   assert.equal(doctor(DP).rep.errors.length, 0, 'doctor: not aged');
-  if (!haveTimeoutBin) return; const h = mkHookProj(); const i2 = hex(9502); h.ib.put({ id: i2, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(i2, 'classified'); h.ib.stage(i2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(i2, 'leased'); h.ib.stage(i2, 'dispatched'); h.ib.stage(i2, 'started');
+ const h = mkHookProj(); const i2 = hex(9502); h.ib.put({ id: i2, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(i2, 'classified'); h.ib.stage(i2, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(i2, 'leased'); h.ib.stage(i2, 'dispatched'); h.ib.stage(i2, 'started');
   h.ib.update(i2, (r) => { r.stages.started = '2026-02-31T12:00:00Z'; r.stages.dispatched = good; return r; }); assert.equal(h.run().stdout.trim(), '', 'hook: the impossible date is skipped (fallback is 30 s old: not aged)');
   const old = new Date(Date.now() - 2 * 3600 * 1000).toISOString(); h.ib.update(i2, (r) => { r.stages.dispatched = old; return r; }); assert.match(h.run().stdout, /: 1 recorded peer message/, 'positive control: with an old valid fallback it IS counted');
   const edge = (secs) => { const x = hex(9503); try { h.ib.put({ id: x, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); } catch {} h.ib.update(i2, (r) => { r.stages.dispatched = new Date(Date.now() - secs * 1000).toISOString(); r.stages.started = r.stages.dispatched; return r; }); return h.run().stdout.trim() !== ''; };
@@ -518,7 +515,7 @@ await t('S: the hook has NO jq/awk record logic any more: it calls the shared no
   const a = readFileSync(join(REPO, 'lib/a2a-attention.mjs'), 'utf-8'); assert.match(a, /export function isUnresolvedCandidate/); for (const f of ['lib/a2a-doctor.mjs', 'lib/a2a-session.mjs']) assert.match(readFileSync(join(REPO, f), 'utf-8'), /isUnresolvedCandidate/);
 });
 await t('S hook: a spool bigger than ARG_MAX still gets its reminder (the node entry point streams the directory); a local DST time zone and a timestamp with a trailing newline do not change the answer', () => {
-  if (!haveTimeoutBin) return; const h = mkHookProj(); const id = agedAmb(h, 41); const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+ const h = mkHookProj(); const id = agedAmb(h, 41); const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
   for (let i = 0; i < 17000; i++) writeFileSync(join(h.inb, `${i.toString(16).padStart(64, 'f')}.json`), '{}');   // 17000 ordinary-length paths: an argument list of them is > 2 MB (E2BIG)
   assert.equal(cntOf(h.run()), 1, 'big spool: still counted');
   for (const f of readdirSync(h.inb)) if (/^f+[0-9a-f]*\.json$/.test(f) && f !== `${id}.json`) rmSync(join(h.inb, f), { force: true });
@@ -529,7 +526,7 @@ await t('S hook: a spool bigger than ARG_MAX still gets its reminder (the node e
   assert.equal(cntOf(h.run()), 2, 'trailing-newline stamp falls back exactly like the JS helper');
 });
 await t('S: the threshold is honoured END TO END (a hardcoded comparison would fail): a 15 minute old in-flight record is NOT counted at the default 3600 s and IS counted at 600 s, and the printed number is the real one; doctor JSON carries errorAfterSec and an accurate oldest age', () => {
-  if (!haveTimeoutBin) return; const h = mkHookProj(); const id = hex(9991); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); h.ib.stage(id, 'started');
+ const h = mkHookProj(); const id = hex(9991); h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); h.ib.stage(id, 'started');
   h.ib.update(id, (r) => { r.stages.started = new Date(Date.now() - 15 * 60 * 1000).toISOString(); return r; });
   const runE = (thr) => spawnSync('bash', [join(h.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: `t${thr}${Math.random()}`, cwd: h.proj }), encoding: 'utf-8', env: { ...process.env, ...(thr ? { A2A_ATTENTION_ERROR_AFTER_SEC: thr } : {}), CLAUDE_PROJECT_DIR: h.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') } });
   assert.equal(cntOf(runE('')), 0, 'default 3600: not overdue'); const r600 = runE('600'); assert.equal(cntOf(r600), 1); assert.match(JSON.parse(r600.stdout).hookSpecificOutput.additionalContext, /more than 600 s/);
@@ -584,6 +581,37 @@ await t('T5a: the NO-TIMEOUT path (node invoked directly, as on the macOS emulat
 await t('T5b: a GENUINELY HANGING helper is killed by the hook\'s timeout: the hook returns within ~6 s with silence (without the wrapper it would hang for the full 40 s)', () => {
   if (!haveTimeoutBin) return; const h = mkHookProj(); agedAmb(h, 91); const d = mkdtempSync(join(TMP, 'hang-')); writeFileSync(join(d, 'node'), '#!/bin/sh\nexec sleep 40\n'); chmodSync(join(d, 'node'), 0o755);
   const t0 = Date.now(); const r = hookRun(h, `${d}:${process.env.PATH}`); const el = Date.now() - t0; assert.equal(r.stdout.trim(), '', 'a hung helper = silence'); assert.ok(el < 20000, `returned in ${el} ms (the timeout bounded it)`); assert.ok(el >= 5500, `the helper really hung until the timeout fired (${el} ms)`);
+});
+
+
+// ---- review u ----
+await t('U1: with NO timeout/gtimeout binary the hook invokes node directly and EMITS the reminder (the macOS emulation shape): asserted on a PATH that truly has no timeout; a failing node there is still silence', () => {
+  const h = mkHookProj(); agedAmb(h, 101); const pd = noTimeoutPath(); assert.ok(!existsSync(join(pd, 'timeout')) && !existsSync(join(pd, 'gtimeout')));
+  const r = hookRun(h, pd); assert.equal(r.status, 0, r.stderr); assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /: 1 recorded peer message/, 'reminder emitted without a timeout wrapper');
+  assert.equal(hookRun(h, noTimeoutPath('exit 3')).stdout.trim(), '', 'a failing node without a wrapper is silence');
+});
+await t('U2: the doctor TEXT report (not only --json) survives and reports a malformed record (no type, odd state, weird stages/events): exit 5 in both modes, no stack trace', () => {
+  const ddir = join(inboxRootFor(DP), 'inbox'); for (const f of readdirSync(ddir)) rmSync(join(ddir, f), { force: true }); const id = hex(9981); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString(); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  for (const rec of [{ id, state: 'ambiguous', from: PEER, receivedAt: old, events: {}, stages: { ambiguous: old } }, { id, state: 'ambiguous', receivedAt: old, stages: { ambiguous: old, x: 5, y: {} }, events: 'x', type: 7 }, { id, state: 'ambiguous', from: PEER, stages: { ambiguous: old }, verdict: 'str' }]) {
+    writeFileSync(join(ddir, `${id}.json`), JSON.stringify(rec)); const j = doctor(DP); assert.equal(j.code, 5, JSON.stringify(rec).slice(0, 60));
+    const txt = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', DP], { encoding: 'utf-8' }); assert.equal(txt.status, 5, `text mode: ${txt.stderr.slice(0, 200)}`); assert.match(txt.stdout, /unattended_aged/); assert.ok(!/TypeError|padEnd|at file:/.test(txt.stderr + txt.stdout));
+  }
+});
+await t('U3: `pending` FAILS CLOSED on a filesystem error (exit 1, nothing listed): an unlistable spool and an unreadable record are never "none" or a partial list; only an absent spool is empty; non-JSON content is just not a record', () => {
+  const P7 = mkProject(); const dir = join(inboxRootFor(P7.project), 'inbox'); const ib7 = new Inbox(inboxRootFor(P7.project)); const id = hex(9982); ib7.put({ id, type: 'dm', from: PEER, to: P7.selfHex, body: '{"a2a":1}', wrap_created_at: 1 }, { route: 'live' }); ib7.stage(id, 'ambiguous', { reason: 'x' });
+  const run = () => spawnSync(process.execPath, [join(REPO, 'lib/a2a-session.mjs'), 'pending', '--json'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_CODE_MESSAGING_SOCKET: sockFor(ME) } });
+  const base = run(); assert.equal(base.status, 0, base.stderr); assert.ok(JSON.parse(base.stdout).items.some((i) => i.id === id.slice(0, 20)), 'positive control');
+  writeFileSync(join(dir, `${'9'.repeat(64)}.json`), 'not json'); assert.equal(run().status, 0, 'non-JSON content is not a record');
+  mkdirSync(join(dir, `${'8'.repeat(64)}.json`)); const eisdir = run(); assert.equal(eisdir.status, 1, 'EISDIR while reading one record: fail closed'); assert.ok(!eisdir.stdout.includes(id.slice(0, 20)), 'no partial list'); assert.match(eisdir.stderr, /cannot read the spool/);
+  rmSync(join(dir, `${'8'.repeat(64)}.json`), { recursive: true, force: true }); renameSync(dir, `${dir}.moved`); writeFileSync(dir, 'a file where the spool directory should be');   // ENOTDIR while listing
+  const enotdir = run(); assert.equal(enotdir.status, 1, enotdir.stderr); assert.match(enotdir.stderr, /cannot list the spool/); rmSync(dir, { force: true }); renameSync(`${dir}.moved`, dir);
+  rmSync(dir, { recursive: true, force: true }); const absent = run(); assert.equal(absent.status, 0, 'an ABSENT spool is simply empty'); assert.equal(JSON.parse(absent.stdout).count >= 0, true);
+});
+await t('U4: the reminder answer is validated BYTE-EXACTLY: a NUL byte, a second trailing newline or a missing newline is silence; the exact "N T\\n" is accepted. `pending --limit 0` is rejected (exit 2) while --limit 1 works', () => {
+  const h = mkHookProj(); agedAmb(h, 111); const shimPath = (body) => { const d = mkdtempSync(join(TMP, 'nul-')); writeFileSync(join(d, 'node'), `#!/bin/sh\n${body}\n`); chmodSync(join(d, 'node'), 0o755); return `${d}:${process.env.PATH}`; };
+  for (const body of ['printf "5 36\\000\\0000\\n"', 'printf "5 3600\\n\\n"', 'printf "5 3600"', 'printf "5 3600\\000\\n"', 'printf "\\n5 3600\\n"']) assert.equal(hookRun(h, shimPath(body)).stdout.trim(), '', `silent for: ${body}`);
+  assert.match(JSON.parse(hookRun(h, shimPath('printf "5 3600\\n"')).stdout).hookSpecificOutput.additionalContext, /: 5 recorded peer message/, 'the exact bytes are accepted');
+  assert.equal(cli(['pending', '--limit', '0']).status, 2, '--limit 0 rejected'); assert.equal(cli(['pending', '--limit', '1']).status, 0); assert.equal(JSON.parse(cli(['pending', '--json', '--limit', '1']).stdout).shown, 1);
 });
 
 w.stop(); bridge.stop(); await sleep(200);

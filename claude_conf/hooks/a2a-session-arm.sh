@@ -116,12 +116,16 @@ COORD=$(( CE + TE + RC_OPEN ))
 # It does NOT prove nobody answered: it asks the session to REVIEW them.
 ATT=0; ATT_THR=3600
 _attention_run() {
-  local helper lib out tmo=""
+  local helper lib out outf size tmo=""
   helper="$( ( . "$ARM_HOOK_DIR/a2a-common.sh" 2>/dev/null && _tc_sphere_helper ) 2>/dev/null )" || return 0; [ -n "$helper" ] || return 0
   lib="$(CDPATH= cd -- "$(dirname -- "$helper")" 2>/dev/null && pwd)" || return 0; [ -f "$lib/a2a-attention.mjs" ] || return 0
   command -v node >/dev/null 2>&1 || return 0
   command -v timeout >/dev/null 2>&1 && tmo="timeout"; [ -n "$tmo" ] || { command -v gtimeout >/dev/null 2>&1 && tmo="gtimeout"; }
-  if [ -n "$tmo" ]; then out="$($tmo 6 node "$lib/a2a-attention.mjs" count --project "$PROJ" 2>/dev/null)" || return 0; else out="$(node "$lib/a2a-attention.mjs" count --project "$PROJ" 2>/dev/null)" || return 0; fi
+  # the answer goes through a FILE and is validated byte-exactly: command substitution would silently drop NUL bytes and trailing newlines
+  outf="$(mktemp "${TMPDIR:-/tmp}/a2a-att-out.XXXXXX" 2>/dev/null)" || return 0
+  if [ -n "$tmo" ]; then $tmo 6 node "$lib/a2a-attention.mjs" count --project "$PROJ" >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; else node "$lib/a2a-attention.mjs" count --project "$PROJ" >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; fi
+  size="$(wc -c <"$outf" 2>/dev/null | tr -d ' ')"; IFS= read -r out <"$outf" 2>/dev/null; rm -f "$outf"
+  [ "$size" = "$(( ${#out} + 1 ))" ] || return 0   # exactly ONE line + ONE newline: a NUL byte, a second newline or a missing newline changes the size and rejects the answer
   printf '%s' "$out"
 }
 ATT_OUT="$(_attention_run 2>/dev/null)"
