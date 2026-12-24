@@ -221,6 +221,14 @@ t('fabricated parents from one author stall nothing beyond maxUnresolvedPerAutho
   assert.equal(recvStep(A, X.hex, child(X, g.mid, [g.mid], [A.hex])).action, 'deliver');
 });
 
+t('a signed envelope with a malformed ts (bad_ts) is REJECTED (skip), never a plain wakeable message', () => {
+  const { A, X } = pair();
+  for (const [i, ts] of ['1798032457660', 1.5, -1, null].entries()) {
+    const env = JSON.parse(genesis(X, [A.hex, X.hex], [A.hex], { text: `bad ts ${i}` }).json);   // a distinct envelope id each time (the inbox dedups by it)
+    const r = recvStep(A, X.hex, { json: JSON.stringify({ ...env, thread: { ...env.thread, ts } }), mid: String(i + 1).repeat(64) });
+    assert.equal(r.action, 'skip', `ts=${JSON.stringify(ts)} ${JSON.stringify(r.flags)}`); assert.match(r.flags[0], /^thread_invalid:(bad_ts|bad_number)$/);
+  }
+});
 t('wrong-thread parent, forged header, flood, wrong sender, non-participant => thread_invalid', () => {
   const { A, X, clk } = pair();
   const Y = mkPeer('Y'); A.reg.set.add(Y.hex);
@@ -867,7 +875,7 @@ t('FIX7 thread claim is decided on the DECODED json: escaped key / duplicate key
   assert.equal(A.svc.isThreadRecord(A.inbox.get(id2)), true);
   const rd = step(A, id2); assert.deepEqual([rd.action, rd.flags], ['plain', ['thread_invalid:dup_key']]);
   const fb = mkv('flt'); const flt = fb.json.replace(/"ts":(\d+)/, '"ts":$1.5');
-  const rf = step(A, recvRaw(A, X.hex, flt)); assert.equal(rf.action, 'plain'); assert.ok(rf.flags[0].startsWith('thread_invalid:'));
+  const rf = step(A, recvRaw(A, X.hex, flt)); assert.equal(rf.action, 'skip');   // a malformed signed time is rejected, not plain assert.ok(rf.flags[0].startsWith('thread_invalid:'));
   assert.equal(step(A, recvRaw(A, X.hex, JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'l1', text: 'thread' }))).action, 'plain');   // legacy stays legacy
   for (let i = 0; i < 12; i++) step(A, recvRaw(A, X.hex, breakIt(mkv(`f${i}`))));
   const last = step(A, recvRaw(A, X.hex, breakIt(mkv('last')))); assert.equal(last.action, 'skip', 'per-peer invalid rate limit applies to claimed-invalid envelopes');

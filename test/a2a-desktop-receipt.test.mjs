@@ -42,7 +42,7 @@ const pointerOf = (k = -1) => { const q = queues().at(k); const m = q[q.indexOf(
 
 const DREF = (i) => `${String(i).padStart(4, '0')}${'e'.repeat(60)}`;
 function world(cfg = {}) {
-  const w = ++n; const dir = join(TMP, `w${w}`); const project = join(dir, 'proj'); const stateDir = join(dir, 'st'); mkdirSync(project, { recursive: true });
+  const w = ++n; const dir = join(TMP, `w${w}`); const project = join(dir, 'proj'); const stateDir = join(dir, 'st'); mkdirSync(join(project, '.claude', 'agent'), { recursive: true }); writeFileSync(join(project, '.claude', 'agent', 'identity.json'), JSON.stringify({ public_key: '02' + BO }));   // the recipient: the envelope alias is per recipient
   const ib = new Inbox(inboxRootFor(project));
   const mk = (extra = {}, ctx = {}) => new CodexDesktopAdapter({ transport: 'bundled-cli', observe: 'receipt', codexBin: FAKE, bindings: { [ID_A]: T1, [ID_B]: T2 }, stateDir, acceptedVersions: ['0.163.0'], maxQueued: 10, cliTimeoutMs: 10000, ...cfg, ...extra }, ctx);
   return { project, stateDir, ib, a: mk(), mk };

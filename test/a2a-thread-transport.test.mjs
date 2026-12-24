@@ -114,7 +114,7 @@ const sha = (s) => createHash('sha256').update(s).digest('hex');
 const answerFor = (tok) => `ANSWER-${sha(tok).slice(0, 8)}`;
 const ibOf = (ag) => new Inbox(ag.root);
 const tsOf = (ag) => new ThreadStore(ag.root);
-const stateOf = (ag, author, mid) => ledgerStateOf(ibOf(ag), author.hex, mid);
+const stateOf = (ag, author, mid) => ledgerStateOf(ibOf(ag), author.hex, mid, ag.hex);
 const OPAQUE = ['skipped', 'denied', 'quarantined', 'review', 'loop_suppressed'];
 const DELIVERED = ['dispatched', 'started', 'finished', 'reply_queued', 'replied', 'ambiguous', 'needs_approval'];
 const msgsOf = (ag, tid) => { try { return tsOf(ag).listMessages(tid).map((r) => r.msg); } catch { return []; } };

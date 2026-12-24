@@ -22,9 +22,12 @@ On-demand skill to read and display messages from the UNICITY_DEV_AGENTS group a
    ```bash
    node "$CLAUDE_PROJECT_DIR/../lib/sphere-helper.mjs" check-messages \
      --identity "$CLAUDE_PROJECT_DIR/.claude/agent/identity.json" \
-     --config "$CLAUDE_PROJECT_DIR/.claude/agent/config.json"
+     --config "$CLAUDE_PROJECT_DIR/.claude/agent/config.json" \
+     | node "$CLAUDE_PROJECT_DIR/../lib/a2a-intake-account.mjs" ingest --project "$CLAUDE_PROJECT_DIR"
    ```
-   If the helper is not found, try `"$CLAUDE_PROJECT_DIR/lib/sphere-helper.mjs"` instead.
+   If the helper is not found, try `"$CLAUDE_PROJECT_DIR/lib/sphere-helper.mjs"` (and `lib/a2a-intake-account.mjs`) instead. The `ingest` step quarantines rejected input
+   and prints only the messages (it records a clean cycle only when you run `a2a-intake-account.mjs commit --received N --valid N --project "$CLAUDE_PROJECT_DIR"` after step 4); exit code 4 or output `"complete":false` means some input was rejected or a relay did not answer: tell the user
+   (`node lib/a2a-intake-account.mjs status --project "$CLAUDE_PROJECT_DIR"`), never report "no messages" as a clean result.
 
 3. Display unread messages grouped by type:
 

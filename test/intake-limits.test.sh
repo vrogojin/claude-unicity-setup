@@ -360,6 +360,43 @@ OUT="$(PATH="$NB" "$NB/bash" "$HK/agent-registry.sh" registry-ok)"; RC=$?
 chk "11: node missing -> exit 5" '[ "$RC" = 5 ] && grep -q "node missing" <<< "$OUT"'
 unset TEAM_SPHERE_HELPER
 
+# ───────────── 12. fallback poll accounting: the floor advances only AFTER the cycle is persisted ─────────────
+echo; echo "── 12. agent-comms-check.sh + accounting module: floor/status only after merge + classify ──"
+mk_project acct
+cp -r "$REPO/lib/." "$P/"                                       # the accounting module sits next to the helper (as deployed)
+cat > "$P/stub-helper.mjs" <<'JS'
+import { readFileSync } from 'node:fs';
+if (process.argv[2] === 'check-messages') process.stdout.write(readFileSync(process.env.STUB_POLL, 'utf-8'));
+JS
+export TEAM_SPHERE_HELPER="$P/stub-helper.mjs" STUB_POLL="$TMP/poll12.json"
+printf '#!/bin/bash\nexit 0\n' > "$HK/classify-inbound.sh"
+statusj() { node "$P/a2a-intake-account.mjs" status --json --project "$P" 2>/dev/null; }
+run12() { rm -f "$SD/agent-comms-last-poll"; echo '{}' | bash "$HK/agent-comms-check.sh" 2>"$TMP/err12.txt"; }
+M1="$(printf '1%.0s' $(seq 1 64))"; M2="$(printf '2%.0s' $(seq 1 64))"; M3="$(printf '3%.0s' $(seq 1 64))"
+FLOOR0=$(( $(now_s) - 3600 )); echo "$FLOOR0" > "$SD/agent-comms-last-ok"
+jq -n --arg from "$STRANGER" --arg i "$M1" '{messages:[{type:"dm",from:$from,body:"a",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$i}], complete:true}' > "$STUB_POLL"
+run12; rc=$?
+chk "clean poll: exit 0, floor advanced, status ok with valid=1" '[ "$rc" = 0 ] && [ "$(cat "$SD/agent-comms-last-ok")" -gt "$FLOOR0" ] && [ "$(statusj | jq -r ".state + \":\" + (.last.valid|tostring)")" = "ok:1" ]'
+echo "$FLOOR0" > "$SD/agent-comms-last-ok"; run12
+chk "the same message again: duplicate=1 valid=0" '[ "$(statusj | jq -r "(.last.valid|tostring) + \":\" + (.last.duplicate|tostring)")" = "0:1" ]'
+# merge failure (state file is not valid JSON): non-zero, floor NOT advanced, status unavailable, lastSuccess kept
+LS="$(statusj | jq -r .lastSuccess)"; echo "$FLOOR0" > "$SD/agent-comms-last-ok"; cp "$MSGFILE" "$TMP/msg.bak"; echo '{garbage' > "$MSGFILE"
+jq -n --arg from "$STRANGER" --arg i "$M2" '{messages:[{type:"dm",from:$from,body:"b",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$i}], complete:true}' > "$STUB_POLL"
+run12; rc=$?
+chk "merge failure: non-zero, floor not advanced, status unavailable, lastSuccess kept" '[ "$rc" != 0 ] && [ "$(cat "$SD/agent-comms-last-ok")" = "$FLOOR0" ] && [ "$(statusj | jq -r .state)" = unavailable ] && [ "$(statusj | jq -r .lastSuccess)" = "$LS" ]'
+cp "$TMP/msg.bak" "$MSGFILE"
+# partial poll: messages merged, floor held, status partial
+echo "$FLOOR0" > "$SD/agent-comms-last-ok"
+jq -n --arg from "$STRANGER" --arg i "$M2" '{messages:[{type:"dm",from:$from,body:"b",timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$i}], complete:false}' > "$STUB_POLL"
+run12
+chk "partial poll: message merged, floor held, status partial" '[ "$(cat "$SD/agent-comms-last-ok")" = "$FLOOR0" ] && [ "$(jq "[.messages[]|select(.id==\"$M2\")]|length" "$MSGFILE")" = 1 ] && [ "$(statusj | jq -r .state)" = partial ]'
+# a message whose signed thread.ts is malformed never reaches the state file (quarantined)
+BADBODY='{"a2a":1,"kind":"a2a.message","id":"x","text":"t","thread":{"ts":"1798032457660","zzz":1}}'
+jq -n --arg from "$STRANGER" --arg b "$BADBODY" --arg i "$M3" '{messages:[{type:"dm",from:$from,body:$b,timestamp:"2026-01-01T00:00:00Z",priority:false,read:false,id:$i}], complete:true}' > "$STUB_POLL"
+run12
+chk "malformed signed time: not merged, quarantined, status partial" '[ "$(jq "[.messages[]|select(.id==\"$M3\")]|length" "$MSGFILE")" = 0 ] && [ "$(statusj | jq -r .state)" = partial ] && [ "$(node "$P/a2a-intake-account.mjs" rejected --project "$P" | wc -l | tr -d " ")" -ge 1 ]'
+unset TEAM_SPHERE_HELPER STUB_POLL
+
 echo
 if [ "$FAIL" = 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi
 exit "$FAIL"

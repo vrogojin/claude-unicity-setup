@@ -16,6 +16,8 @@ import assert from 'node:assert/strict';
 import { Inbox, inboxRootFor } from '../lib/a2a-inbox.mjs';
 import { Worker, loadWakeConfig, rollbackToManual, workspaceRuleViolation } from '../lib/a2a-worker.mjs';
 import { claimOutbox } from '../lib/a2a-thread-runtime.mjs';
+import { buildMessage } from '../lib/a2a-thread.mjs';
+import { mkPeer } from './lib/thread-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)); const REPO = join(HERE, '..');
 const TMP = mkdtempSync(join(tmpdir(), 'a2a-worker-'));
@@ -657,6 +659,27 @@ console.log('\n-- review round 5: binding re-check after dispatch persistence, u
     }
   });
 }
+
+console.log('\n── malformed signed time never reaches a model ──');
+await t('a queued DM whose signed thread.ts is malformed is skipped with the thread service DISABLED: the harness is never invoked', async () => {
+  const P = mkProject(); P.ctl({});   // threads are off by default
+  const X = mkPeer('X'); const built = buildMessage({ privHex: X.priv, ts: 1798032457660, kind: 'a2a.message', tid: null, topic: 't', participants: [X.hex, SELF], to: [SELF], text: 'do the thing' });
+  const e0 = JSON.parse(built.json); const body = JSON.stringify({ ...e0, thread: { ...e0.thread, ts: '1798032457660' } });   // the signed ts as a STRING (Date.parse territory)
+  const id = queue(P, 901, body); await run(P);
+  const r = P.ib.get(id); assert.equal(r.state, 'skipped'); assert.match(r.reason || r.events?.at(-1)?.reason || '', /thread_invalid:(bad_ts|bad_number)/);
+  assert.equal(P.invokes(), 0, 'no harness turn');
+  const ok = queue(P, 902, env('okmsg', 'hello')); await run(P); assert.equal(P.ib.get(ok).state !== 'skipped', true, 'a normal message still wakes');
+});
+
+await t('a malformed signed ts is rejected even beside an unknown field, with NO receipt/reply side effect; a plain JSON DM with a `thread` string and a float is NOT skipped', async () => {
+  const P = mkProject(); P.ctl({});
+  const X = mkPeer('X'); const built = buildMessage({ privHex: X.priv, ts: 1798032457660, kind: 'a2a.message', tid: null, topic: 't', participants: [X.hex, SELF], to: [SELF], text: 'x' });
+  const e0 = JSON.parse(built.json); const body = JSON.stringify({ ...e0, mystery: 1, thread: { ...e0.thread, ts: '1798032457660' } });
+  const bad = queue(P, 911, body); await run(P);
+  assert.equal(P.ib.get(bad).state, 'skipped'); assert.equal(P.invokes(), 0); assert.equal(P.sent().filter((x) => JSON.parse(x.body).kind === 'a2a.receipt').length, 0, 'no received-receipt for a rejected message');
+  const plain = queue(P, 912, JSON.stringify({ a2a: 1, kind: 'a2a.message', id: 'plain1', correlationId: 'c', receipts: true, thread: 'manual', value: 1.2, text: 'report' }));
+  await run(P); assert.notEqual(P.ib.get(plain).state, 'skipped', 'not a signed-time problem'); assert.equal(P.invokes(), 1);
+});
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
