@@ -3,6 +3,7 @@
 #
 #   a2a-proactive.sh allow --peer <hex|npub|name> --thread <tid|prefix> [--label L] [--caller-thread <uuid>] [--max-chars N] [--per-hour N] [--per-day N]
 #                          [--min-interval-sec N] [--max-unanswered N] [--expires 7d] --yes     add ONE grant (one session, one peer, one thread); prints its ROUTE id
+#   a2a-proactive.sh allow --peer <hex|npub|name> --new-thread (--text - | --text-file F) [--topic T] [--label L] --expires <=2h --yes   ONE-SHOT new-thread grant: the owner approves the EXACT text; this process stays in the FOREGROUND as its only publisher
 #   a2a-proactive.sh show [--grant G] [--json]        the grants (shortened) and each one's remaining budget
 #   a2a-proactive.sh revoke (--grant G | --all) --yes   end one grant (the others are untouched); queued intents are refused by the worker
 #   a2a-proactive.sh status [--grant G] [--send-id X] [--json]   intents and their delivery stages (never text)

@@ -73,8 +73,12 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "tid": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "the thread of the route; null ONLY in a one-shot new-thread grant (`genesis`), whose thread is created by its foreground publisher when the one approved message is accepted (the thread id is the message id)"
         },
         "caller": {
           "type": "object",
@@ -212,8 +216,70 @@
           "type": "string",
           "maxLength": 1024,
           "description": "the Desktop project folder whose .codex/config.toml may hold the per-tool approve entry; recorded by unattended-on and KEPT after the window ends so the doctor and unattended-off keep checking it"
+        },
+        "genesis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "topic",
+            "packet",
+            "textSha",
+            "ipc"
+          ],
+          "description": "ONE-SHOT new-thread grant: tid is null, the expiry is at most 2h, there is no unattended window; a FOREGROUND publisher process holds the approved text, the signed message and the frozen gift wrap in memory and sends once; nothing on disk can resurrect it",
+          "properties": {
+            "topic": {
+              "type": "string",
+              "pattern": "^[\\x21-\\x7e](?:[\\x20-\\x7e]{0,62}[\\x21-\\x7e])?$"
+            },
+            "packet": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "id of the complete frozen kind-1059 gift wrap the foreground publisher holds in memory"
+            },
+            "textSha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "sha256 of the exact text the owner approved at allow; the model's call must carry exactly that text"
+            },
+            "ipc": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 260,
+              "description": "the local channel (Unix socket / Windows named pipe) of the grant's foreground publisher"
+            }
+          }
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "genesis"
+          ],
+          "properties": {
+            "tid": {
+              "type": "null"
+            }
+          },
+          "not": {
+            "required": [
+              "unattended"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "genesis"
+            ]
+          },
+          "properties": {
+            "tid": {
+              "type": "string"
+            }
+          }
+        }
+      ]
     }
   }
 }
