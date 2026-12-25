@@ -62,15 +62,23 @@ await t('prerelease 0.180.0-alpha.5.1: exact parse, accepted only when listed, n
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5'] }).ok, false);   // a different pre-release is not it
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5.1'] }).ok, true);
 });
-await t('parseVersion: 4 KiB cutoff never turns a longer token into the accepted pin', () => {
-  assert.equal(parseVersion('codex-cli 0.180.0-alpha.5.1\n'), '0.180.0-alpha.5.1');
-  const pad = ' '.repeat(4080);
-  assert.equal(parseVersion(`${pad}0.174.0-alpha.17.1`), null);             // token cut at the cutoff: incomplete -> refused
-  assert.equal(parseVersion(`${pad}0.174.0-alpha.17.1`.padEnd(5000, 'x')), null);
-  assert.equal(parseVersion(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(9000)}`), '0.174.0-alpha.17');   // complete token well inside the window
-  assert.equal(parseVersion('9'.repeat(96 * 1024)), null);
-  for (const [pad, want] of [[4088, null], [4089, null], [4087, null], [4080, null], [4070, '0.174.0-alpha.17'], [0, '0.174.0-alpha.17']]) assert.equal(parseVersion(`${' '.repeat(pad)}0.174.0-alpha.17\n`), want, `pad ${pad}`);
-  assert.equal(parseVersion(`${' '.repeat(4088)}0.174.0-alpha.17\n`), null);   // the reviewed case: never "0.174.0" (a bare core would wrongly reject the pin)
+await t('parseVersion: anchored to the CLI version line; spoofs, banners, two versions, trailing text -> null', () => {
+  const ok = (txt, want) => assert.equal(parseVersion(txt), want, JSON.stringify(txt.slice(0, 60)));
+  ok('codex-cli 0.180.0-alpha.5.1\n', '0.180.0-alpha.5.1');       // Odin's build
+  ok('codex-cli 0.174.0-alpha.17\r\n', '0.174.0-alpha.17');       // the default pin, CRLF
+  ok('codex 0.177.4\n', '0.177.4'); ok('codex-cli version 0.177.4', '0.177.4'); ok('\n\n  codex-cli 0.177.4  \n', '0.177.4');
+  ok('Update available: 0.174.0-alpha.17\ncodex-cli 0.173.0\n', null);   // the spoof: banner first
+  ok('codex-cli 0.173.0\nUpdate available: 0.174.0-alpha.17\n', null);   // two different versions
+  ok('codex-cli 0.174.0-alpha.17 (build 0.173.0)\n', null);              // trailing text
+  ok('codex-cli 0.174.0-alpha.17 extra\n', null);
+  ok('codex-cli 0.174.0-alpha.17\nsee 0.174.0-alpha.17 notes\n', '0.174.0-alpha.17');   // the same version repeated is not a second version
+  ok('0.174.0-alpha.17\n', null); ok('', null); ok('codex-cli unknown\n', null);
+  // 4 KiB cutoff: a token touching or one short of the window end is incomplete, never a shorter pin
+  const line = (start, tok) => `${' '.repeat(start - 10)}codex-cli ${tok}\n`;   // the token starts at byte `start`
+  for (const [start, want] of [[4080, null], [4087, null], [4088, null], [4089, null], [4070, '0.174.0-alpha.17'], [10, '0.174.0-alpha.17']]) ok(line(start, '0.174.0-alpha.17'), want);
+  ok(line(4080, '0.174.0-alpha.17.1'), null);
+  ok(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(9000)}`, '0.174.0-alpha.17');
+  ok('9'.repeat(96 * 1024), null);
 });
 await t('two accepted pins: setting name and both pins survive the worker persisted reasons (Worker.settle, final 120 and retry 100)', async () => {
   const reason = versionDecision('0.180.0-alpha.5.1', { acceptedVersions: ['0.174.0-alpha.17', '0.178.0-alpha.5'] }).reason;
