@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
-import { VERSION_OUTPUT_MAX, binProblem, samePath, candidates, versionAdvice, probeVersion, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
+import { VERSION_OUTPUT_MAX, binProblem, samePath, candidates, versionAdvice, probeVersion, probeCli, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
 import { Worker } from '../lib/a2a-worker.mjs';
 import { CodexDesktopAdapter, versionDecision } from '../lib/a2a-adapters/codex-desktop.mjs';
 
@@ -21,7 +21,7 @@ const WIN = process.platform === 'win32';
 const CLI = fileURLToPath(new URL('../lib/a2a-desktop-cli.mjs', import.meta.url));
 const ODIN_BIN = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
 // a fake spawn (no process, no shebang): runs natively on every platform and exercises the real parse + guard
-const fakeSpawn = (text, { streamError = false } = {}) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); c.stdout.emit('data', Buffer.from(text)); if (streamError) c.stdout.emit('error', new Error('EIO')); c.emit('close', 0, null); }); return c; };
+const fakeSpawn = (text, { streamError = false, chunks = null } = {}) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); for (const b of (chunks || [Buffer.from(text)])) c.stdout.emit('data', b); if (streamError) c.stdout.emit('error', new Error('EIO')); c.emit('close', 0, null); }); return c; };
 const enoent = () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; };
 
 // ---- path validation: no shebang, runs everywhere (injected stat/platform)
@@ -106,6 +106,20 @@ await t('adapter: stdout read error after a valid prefix, or output over the sha
   assert.equal(await mk(fakeSpawn('codex-cli 0.174.0-alpha.17\n', { streamError: true })).cliVersion(), null);
   assert.equal(await mk(fakeSpawn(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(VERSION_OUTPUT_MAX)}`)).cliVersion(), null);
 });
+await t('adapter: bytes are counted on concatenated Buffers: a multibyte char split across chunks, 16383 valid bytes, passes', async () => {
+  const body = Buffer.from(`codex-cli 0.174.0-alpha.17\n${'\u00e9'.repeat(8178)}`); assert.equal(body.length, 16383);
+  const cut = 27 + 1;   // splits the first two-byte char in half
+  const a = new CodexDesktopAdapter({ codexBin: ODIN_BIN, stateDir: join(TMP, 'st10') }, { spawn: fakeSpawn('', { chunks: [body.subarray(0, cut), body.subarray(cut, 9000), body.subarray(9000)] }) });
+  assert.equal(await a.cliVersion(), '0.174.0-alpha.17');
+  const over = Buffer.concat([body, Buffer.from('xx')]);
+  assert.equal(await new CodexDesktopAdapter({ codexBin: ODIN_BIN, stateDir: join(TMP, 'st11') }, { spawn: fakeSpawn('', { chunks: [over.subarray(0, 100), over.subarray(100)] }) }).cliVersion(), null);
+});
+await t('candidates: the GUI exclusion is case-insensitive and fails closed when realpath fails', () => {
+  const fsx = (real) => ({ stat: () => okStat, readdir: () => [], realpath: real });
+  const gui = candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: fsx((p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/contents/macos/Codex' : p)) }).map((c) => c.path);
+  assert.ok(!gui.includes('/usr/local/bin/codex') && gui.includes('/opt/homebrew/bin/codex'), String(gui));
+  assert.deepEqual(candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: fsx(() => { throw new Error('EACCES'); }) }), []);   // unresolvable: nothing is listed
+});
 await t('candidates: a candidate that resolves into Contents/MacOS (symlink) is never listed', () => {
   const fsx = { stat: () => okStat, readdir: () => [], realpath: (p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/Contents/MacOS/Codex' : p) };
   const r = candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx }).map((c) => c.path);
@@ -178,7 +192,16 @@ if (!WIN) {
     const r = spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', f, '--timeout-ms', '500', '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000 });
     assert.match(r.stdout, /FAIL codex --version/); assert.doesNotMatch(r.stdout, /PASS codex --version/); assert.match(r.stdout, /PROBE RESULT: FAIL/);
     const w = spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', join(d, 'codex'), '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000, env: { ...process.env, A2A_PROBE_PLATFORM: 'win32' } });
-    assert.match(w.stdout, /FAIL codex-bin/); assert.doesNotMatch(w.stdout, /codex --version/);
+    assert.match(w.stdout, /FAIL codex-bin/); assert.doesNotMatch(w.stdout, /codex --version|queue --help/); assert.match(w.stdout, /PROBE RESULT: FAIL/);
+    writeFileSync(join(d, 'mark'), ''); const ex = join(d, 'ran-codex'); writeFileSync(ex, `#!/bin/sh\ntouch "${d}/executed"\necho "codex-cli 0.174.0-alpha.17"\n`); chmodSync(ex, 0o755);
+    spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', ex, '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000, env: { ...process.env, A2A_PROBE_PLATFORM: 'win32' } });
+    assert.ok(!existsSync(join(d, 'executed')), 'a refused codexBin executes nothing (no --version, no queue --help)');
+    // queue --help goes through the same bounded runner: a SIGTERM-ignoring child is SIGKILLed near the timeout, never waited for
+    const hang = join(d, 'hang'); writeFileSync(hang, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.174.0-alpha.17"; exit 0; fi\ntrap "" TERM\nwhile :; do :; done\n'); chmodSync(hang, 0o755);
+    const t0 = Date.now(); const hr = probeCli(hang, ['queue', '--help'], { timeoutMs: 400 });
+    assert.equal(hr.ok, false); assert.ok(Date.now() - t0 < 4000, 'killed promptly');
+    const pr = spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', hang, '--timeout-ms', '400', '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000 });
+    assert.match(pr.stdout, /PASS codex --version/); assert.match(pr.stdout, /FAIL codex queue --help/);
   });
 
   await t('the adapter never falls back to a discovered candidate (HOME/PATH point at one in THIS process)', async () => {

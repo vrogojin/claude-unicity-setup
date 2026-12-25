@@ -141,7 +141,7 @@ worker-side consumer of the answer a Codex DESKTOP thread wrote through `a2a_rep
 
 the explicit `codexDesktop.codexBin` rules + a READ-ONLY candidate listing (docs/codex-desktop-experimental.md, "Choosing codexBin").
 
-* exports: `VERSION_OUTPUT_MAX`, `VERSION_OUTPUT_PROBLEM`, `binProblem`, `candidates`, `parseVersion`, `probeVersion`, `queueHelp`, `samePath`, `versionAdvice`
+* exports: `VERSION_OUTPUT_MAX`, `VERSION_OUTPUT_PROBLEM`, `binProblem`, `candidates`, `parseVersion`, `probeCli`, `probeVersion`, `queueHelp`, `samePath`, `versionAdvice`
 * imports: `a2a-platform.mjs`
 * imported by: `a2a-adapters/codex-desktop.mjs`, `a2a-desktop-cli.mjs`, `a2a-desktop-harness.mjs`
 * imported by tests: `a2a-desktop-bin.test.mjs`
