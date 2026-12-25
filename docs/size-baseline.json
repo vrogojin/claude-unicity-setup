@@ -41,7 +41,7 @@
   "claude_conf/hooks/win-stop-worker.ps1": 123,
   "lib/a2a-adapter-contract.mjs": 530,
   "lib/a2a-adapters/claude.mjs": 208,
-  "lib/a2a-adapters/codex-desktop.mjs": 227,
+  "lib/a2a-adapters/codex-desktop.mjs": 228,
   "lib/a2a-adapters/codex-session.mjs": 282,
   "lib/a2a-adapters/codex.mjs": 244,
   "lib/a2a-adapters/prompt.mjs": 157,

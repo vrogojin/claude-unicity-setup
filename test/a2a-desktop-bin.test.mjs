@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import { binProblem, samePath, candidates, versionAdvice, probeVersion, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
+import { Worker } from '../lib/a2a-worker.mjs';
 import { CodexDesktopAdapter, versionDecision } from '../lib/a2a-adapters/codex-desktop.mjs';
 
 const TMP = mkdtempSync(join(tmpdir(), 'a2adb-'));
@@ -56,7 +57,7 @@ await t('prerelease 0.180.0-alpha.5.1: exact parse, accepted only when listed, n
   const v = await a.cliVersion(); assert.equal(v, '0.180.0-alpha.5.1');
   assert.equal(versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).ok, false);
   const r = versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).reason;
-  assert.match(r.slice(0, 120), /0\.180\.0-alpha\.5\.1/); assert.match(r.slice(0, 100), /\(accepted \[0\.178\.0-alpha\.5\]\)/);   // survives the worker's 120-char persisted error
+  assert.match(r.slice(0, 120), /0\.180\.0-alpha\.5\.1/); assert.match(r.slice(0, 100), /codexDesktop\.acceptedVersions: found 0\.180\.0-alpha\.5\.1, accepted \[0\.178\.0-alpha\.5\]/);   // survives the worker's 120-char persisted error
   assert.equal(versionDecision(v, {}).ok, false);   // not in the default
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5'] }).ok, false);   // a different pre-release is not it
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5.1'] }).ok, true);
@@ -68,10 +69,18 @@ await t('parseVersion: 4 KiB cutoff never turns a longer token into the accepted
   assert.equal(parseVersion(`${pad}0.174.0-alpha.17.1`.padEnd(5000, 'x')), null);
   assert.equal(parseVersion(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(9000)}`), '0.174.0-alpha.17');   // complete token well inside the window
   assert.equal(parseVersion('9'.repeat(96 * 1024)), null);
+  for (const [pad, want] of [[4088, null], [4089, null], [4087, null], [4080, null], [4070, '0.174.0-alpha.17'], [0, '0.174.0-alpha.17']]) assert.equal(parseVersion(`${' '.repeat(pad)}0.174.0-alpha.17\n`), want, `pad ${pad}`);
+  assert.equal(parseVersion(`${' '.repeat(4088)}0.174.0-alpha.17\n`), null);   // the reviewed case: never "0.174.0" (a bare core would wrongly reject the pin)
 });
-await t('two accepted pins both survive the 100-char retry reason', () => {
-  const r = versionDecision('0.180.0-alpha.5.1', { acceptedVersions: ['0.174.0-alpha.17', '0.178.0-alpha.5'] }).reason;
-  assert.match(r.slice(0, 100), /\[0\.174\.0-alpha\.17, 0\.178\.0-alpha\.5\]/);
+await t('two accepted pins: setting name and both pins survive the worker persisted reasons (Worker.settle, final 120 and retry 100)', async () => {
+  const reason = versionDecision('0.180.0-alpha.5.1', { acceptedVersions: ['0.174.0-alpha.17', '0.178.0-alpha.5'] }).reason;
+  for (const max of [1, 3]) {
+    const seen = []; const fake = { stopped: false, fences: new Map(), cfg: { maxDispatchAttempts: max, backoffSec: [1] }, log() {}, setRetry() {},
+      ib: { get: () => ({ attempts: { dispatch: 1 } }), stage: (id, st, ev) => seen.push(ev.reason), rewind: (id, st, why) => seen.push(why) } };
+    await Worker.prototype.settle.call(fake, 'a'.repeat(64), { status: 'failed', error: reason, startedAt: null });
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /codexDesktop\.acceptedVersions: found 0\.180\.0-alpha\.5\.1, accepted \[0\.174\.0-alpha\.17, 0\.178\.0-alpha\.5\]/, seen[0]);
+  }
 });
 await t('queue --help: --thread and --message required, --remote optional (real-help style)', () => {
   const help = 'Queue a message for a thread\n\nUsage: codex queue [OPTIONS] --thread <THREAD_ID> --message <MESSAGE>\n\nOptions:\n      --thread <THREAD_ID>  Thread to queue into\n      --message <MESSAGE>   Message text\n      --remote <ADDR>       Connect to a remote app server\n  -h, --help                Print help\n';
