@@ -1,11 +1,12 @@
 // a2a-desktop-bin.test.mjs — explicit codexBin rules, version advice, read-only candidate listing (lib/a2a-desktop-bin.mjs, docs/codex-desktop-experimental.md).
 // Hermetic: temp dirs, fake CLI scripts, no live Codex.   node test/a2a-desktop-bin.test.mjs
 import { mkdtempSync, rmSync, writeFileSync, chmodSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { binProblem, samePath, candidates, versionAdvice } from '../lib/a2a-desktop-bin.mjs';
+import { binProblem, samePath, candidates, versionAdvice, probeVersion } from '../lib/a2a-desktop-bin.mjs';
 import { CodexDesktopAdapter, versionDecision } from '../lib/a2a-adapters/codex-desktop.mjs';
 
 const TMP = mkdtempSync(join(tmpdir(), 'a2adb-'));
@@ -15,6 +16,9 @@ async function t(name, fn) { try { await fn(); passed++; console.log(`  PASS ${n
 
 const fake = (dir, version) => { mkdirSync(dir, { recursive: true }); const f = join(dir, 'codex'); writeFileSync(f, `#!/bin/sh\necho "codex-cli ${version}"\ntouch "${dir}/ran"\n`); chmodSync(f, 0o755); return f; };
 const WIN = process.platform === 'win32';
+const CLI = fileURLToPath(new URL('../lib/a2a-desktop-cli.mjs', import.meta.url));
+const ODIN_BIN = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
+const enoent = () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; };
 
 // ---- path validation: no shebang, runs everywhere (injected stat/platform)
 const okStat = { isFile: () => true }; const dirStat = { isFile: () => false };
@@ -23,8 +27,11 @@ for (const [name, bin, platform, stat, want] of [
   ['windows path with spaces ok', 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1\\app\\resources\\codex.exe', 'win32', () => okStat, null],
   ['relative path rejected', 'codex', 'linux', () => okStat, /absolute path/],
   ['relative windows path rejected', '.\\codex.exe', 'win32', () => okStat, /absolute path/],
+  ['WindowsApps versioned path with spaces (win32 semantics)', ODIN_BIN, 'win32', () => okStat, null],
+  ['extensionless windows path rejected', 'C:\\Tools\\codex', 'win32', () => okStat, /\.exe/],
+  ['missing old-version path: not found + candidates hint + restart', ODIN_BIN.replace('26.1218.6710.0', '26.1212.2500.0'), 'win32', enoent, /not found.*26\.1212\.2500\.0.*candidates.*restart the worker/s],
   ['unset rejected', undefined, 'linux', () => okStat, /not set/],
-  ['missing file', '/opt/gone/codex', 'linux', () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; }, /ENOENT.*candidates/],
+  ['missing file', '/opt/gone/codex', 'linux', () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; }, /codexBin not found.*candidates/],
   ['directory is not a file', '/opt/codex', 'linux', () => dirStat, /not a file/],
 ]) await t(`binProblem: ${name}`, () => { const r = binProblem(bin, { platform, stat }); if (want === null) assert.equal(r, null); else assert.match(r, want); });
 
@@ -41,20 +48,34 @@ await t('versionDecision: listed ok, unlisted names found + accepted + setting',
   assert.match(r.reason, /0\.190\.0/); assert.match(r.reason, /\[0\.180\.0\]/); assert.match(r.reason, /codexDesktop\.acceptedVersions/); assert.match(r.reason, /codexBin/);
   assert.equal(versionDecision('0.100.0', { acceptedVersions: ['0.100.0'] }).ok, false);   // below the queue API floor: never accepted
 });
+await t('prerelease 0.180.0-alpha.5.1: exact parse, accepted only when listed, never by default', async () => {
+  const dir = join(TMP, 'odin'); const bin = fake(dir, '0.180.0-alpha.5.1');
+  const a = new CodexDesktopAdapter({ codexBin: bin, stateDir: join(TMP, 'st0') });
+  const v = await a.cliVersion(); assert.equal(v, '0.180.0-alpha.5.1');
+  assert.equal(versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).ok, false);
+  const r = versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).reason;
+  assert.match(r.slice(0, 120), /0\.180\.0-alpha\.5\.1/); assert.match(r.slice(0, 120), /codexDesktop\.acceptedVersions/);   // survives the worker's 120-char persisted error
+  assert.equal(versionDecision(v, {}).ok, false);   // not in the default
+  assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5'] }).ok, false);   // a different pre-release is not it
+  assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5.1'] }).ok, true);
+});
 await t('versionAdvice names the setting and the file', () => assert.match(versionAdvice('1.2.3', ['0.1.0']), /a2a-wake\.json/));
 
 // ---- candidates: injected fs, per platform, only existing files, no duplicates
-await t('candidates: windows package dir listing (case-insensitive dedupe)', () => {
-  const files = new Set(['C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1_x64\\app\\resources\\codex.exe']);
-  const fsx = { stat: (p) => { if (!files.has(p)) throw new Error('ENOENT'); return okStat; }, readdir: (d) => (d === 'C:\\Program Files\\WindowsApps' ? ['Other.App_1', 'OpenAI.Codex_26.1_x64'] : []) };
-  const r = candidates({ platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, fsx });
-  assert.equal(r.length, 1); assert.match(r[0].path, /WindowsApps.*codex\.exe$/);
+const mkfs = (set, dirs = {}) => ({ stat: (p) => { if (!set.has(p)) throw new Error('ENOENT'); return okStat; }, readdir: (d) => dirs[d] || [] });
+await t('candidates: windows package dir listing (win32 semantics on any host)', () => {
+  const f = win32.join('C:\\Program Files', 'WindowsApps', 'OpenAI.Codex_26.1218.6710.0_x64__id', 'app', 'resources', 'codex.exe');
+  const r = candidates({ platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, fsx: mkfs(new Set([f]), { 'C:\\Program Files\\WindowsApps': ['Other.App_1', 'OpenAI.Codex_26.1218.6710.0_x64__id'] }) });
+  assert.deepEqual(r.map((c) => c.path), [f]);
 });
-await t('candidates: macOS bundle and linux locations', () => {
-  const mk = (set) => ({ stat: (p) => { if (!set.has(p)) throw new Error('ENOENT'); return okStat; }, readdir: () => [] });
-  assert.deepEqual(candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: mk(new Set(['/Applications/Codex.app/Contents/Resources/codex'])) }).map((c) => c.path), ['/Applications/Codex.app/Contents/Resources/codex']);
-  assert.deepEqual(candidates({ platform: 'linux', env: { HOME: '/home/u' }, fsx: mk(new Set(['/home/u/.local/bin/codex'])) }).map((c) => c.path), ['/home/u/.local/bin/codex']);
-  assert.deepEqual(candidates({ platform: 'linux', env: { HOME: '/home/u' }, fsx: mk(new Set()) }), []);
+await t('candidates: macOS bundle, linux locations (posix semantics on any host); per-user fixtures only on their platform', () => {
+  assert.deepEqual(candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: mkfs(new Set(['/Applications/Codex.app/Contents/Resources/codex', '/Users/u/.local/bin/codex'])) }).map((c) => c.path), ['/Applications/Codex.app/Contents/Resources/codex']);
+  assert.deepEqual(candidates({ platform: 'linux', env: { HOME: '/home/u' }, fsx: mkfs(new Set(['/home/u/.local/bin/codex'])) }).map((c) => c.path), ['/home/u/.local/bin/codex']);
+  assert.deepEqual(candidates({ platform: 'linux', env: { HOME: '/home/u' }, fsx: mkfs(new Set()) }), []);
+});
+await t('candidates: no absolute base (HOME/USERPROFILE unset or relative) -> no per-user location, never cwd-relative', () => {
+  const any = { stat: () => okStat, readdir: () => [] };
+  for (const env of [{}, { HOME: 'rel/home' }]) assert.deepEqual(candidates({ platform: 'linux', env, fsx: any }).map((c) => c.path), ['/usr/local/bin/codex', '/usr/bin/codex']);
 });
 
 // ---- real spawn with a space in the path (posix shebang fake: the suite is @no-win)
@@ -67,22 +88,32 @@ if (!WIN) {
     assert.ok(existsSync(join(TMP, 'dir with space', 'bin', 'ran')));
   });
 
-  await t('doctor candidates is read-only, never changes config, and the worker never runs a discovered candidate', async () => {
+  await t('doctor candidates listing is read-only: executes nothing, never changes config', () => {
     const home = join(TMP, 'home'); const cand = fake(join(home, '.local', 'bin'), '0.180.0');
     const proj = join(TMP, 'proj'); mkdirSync(join(proj, '.claude', 'agent'), { recursive: true });
     const wake = join(proj, '.claude', 'agent', 'a2a-wake.json'); const before = JSON.stringify({ codexDesktop: { codexBin: join(TMP, 'missing', 'codex') } }); writeFileSync(wake, before);
-    const env = { ...process.env, HOME: home, USERPROFILE: home };
-    const r = spawnSync(process.execPath, [join(process.cwd(), 'lib', 'a2a-desktop-cli.mjs'), 'candidates', '--project', proj], { env, encoding: 'utf-8' });
+    const r = spawnSync(process.execPath, [CLI, 'candidates', '--project', proj], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf-8' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, new RegExp(`candidate: ${cand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`)); assert.match(r.stdout, /PROBLEM/); assert.match(r.stdout, /codexBin: "<absolute path>"/);
-    assert.ok(!existsSync(join(home, '.local', 'bin', 'ran')), 'no --versions flag: nothing executed');
+    assert.ok(r.stdout.includes(`candidate: ${cand}`)); assert.match(r.stdout, /not found/); assert.match(r.stdout, /codexBin: "<absolute path>"/);
+    assert.ok(!existsSync(join(home, '.local', 'bin', 'ran')), 'without --versions nothing is executed');
     assert.equal(readFileSync(wake, 'utf-8'), before, 'config untouched');
-    const rv = spawnSync(process.execPath, [join(process.cwd(), 'lib', 'a2a-desktop-cli.mjs'), 'candidates', '--versions', '--project', proj], { env, encoding: 'utf-8' });
-    assert.match(rv.stdout, /version 0\.180\.0/); assert.equal(readFileSync(wake, 'utf-8'), before);
-    rmSync(join(home, '.local', 'bin', 'ran'));
-    const a = new CodexDesktopAdapter({ codexBin: join(TMP, 'missing', 'codex'), stateDir: join(TMP, 'st2') });   // configured path is missing; a candidate exists on this "host"
-    assert.equal(await a.cliVersion(), null);
-    assert.ok(!existsSync(join(home, '.local', 'bin', 'ran')), 'the discovered candidate was never executed');
+  });
+
+  await t('probeVersion: bounded; a child that ignores SIGTERM is SIGKILLed', () => {
+    const d = join(TMP, 'hang'); mkdirSync(d); const f = join(d, 'codex'); writeFileSync(f, '#!/bin/sh\ntrap "" TERM\nwhile :; do :; done\n'); chmodSync(f, 0o755);
+    const t0 = Date.now(); const r = probeVersion(f, { timeoutMs: 300 });
+    assert.equal(r.version, null); assert.ok(Date.now() - t0 < 5000, 'returned promptly');
+    assert.equal(probeVersion(fake(join(TMP, 'pv'), '0.180.0-alpha.5.1')).version, '0.180.0-alpha.5.1');
+  });
+
+  await t('the adapter never falls back to a discovered candidate (HOME/PATH point at one in THIS process)', async () => {
+    const home = join(TMP, 'home2'); const cand = fake(join(home, '.local', 'bin'), '0.180.0');
+    const keep = { HOME: process.env.HOME, PATH: process.env.PATH }; process.env.HOME = home; process.env.PATH = `${join(home, '.local', 'bin')}:${keep.PATH}`;
+    try {
+      const a = new CodexDesktopAdapter({ codexBin: join(TMP, 'missing', 'codex'), stateDir: join(TMP, 'st2') });
+      assert.equal(await a.cliVersion(), null);
+      assert.ok(!existsSync(join(home, '.local', 'bin', 'ran')), `${cand} was never executed`);
+    } finally { process.env.HOME = keep.HOME; process.env.PATH = keep.PATH; }
   });
 }
 

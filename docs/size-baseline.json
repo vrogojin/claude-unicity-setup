@@ -54,7 +54,7 @@
   "lib/a2a-codex-register.mjs": 117,
   "lib/a2a-codex-rpc.mjs": 167,
   "lib/a2a-desktop-answer.mjs": 78,
-  "lib/a2a-desktop-bin.mjs": 39,
+  "lib/a2a-desktop-bin.mjs": 49,
   "lib/a2a-desktop-cli.mjs": 292,
   "lib/a2a-desktop-harness.mjs": 259,
   "lib/a2a-desktop-ledger.mjs": 46,
