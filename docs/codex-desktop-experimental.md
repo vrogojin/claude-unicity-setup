@@ -82,7 +82,7 @@ shell) on those files. It writes no config and the worker never uses a candidate
 |---|---|---|---|
 | Windows (Desktop, MSIX) | `C:\Program Files\WindowsApps\OpenAI.Codex_<ver>_<arch>__<id>\app\resources\codex.exe` (the folder name changes on every upgrade; WindowsApps may need elevated read access) | `candidates`, or PowerShell `Get-AppxPackage *Codex*` (InstallLocation) | `codex.exe --version` |
 | Windows (CLI) | `%LOCALAPPDATA%\Programs\codex\codex.exe` | `candidates` | `codex.exe --version` |
-| macOS (Desktop) | `/Applications/Codex.app/Contents/Resources/codex` (or `~/Applications/...`; the GUI executable in `Contents/MacOS` is never listed or run) | `candidates` | `codex --version` |
+| macOS (Desktop) | `/Applications/Codex.app/Contents/Resources/codex` (or `~/Applications/...`; a path under `Contents/MacOS`, or one whose real path resolves there, is never listed or run; other renamed copies of the GUI are not detected) | `candidates` | `codex --version` |
 | macOS (CLI) | `/opt/homebrew/bin/codex`, `/usr/local/bin/codex` | `candidates` | `codex --version` |
 | Linux | `/usr/local/bin/codex`, `/usr/bin/codex`, `~/.local/bin/codex`, `~/.npm-global/bin/codex` | `candidates` | `codex --version` |
 

@@ -21,7 +21,7 @@ const WIN = process.platform === 'win32';
 const CLI = fileURLToPath(new URL('../lib/a2a-desktop-cli.mjs', import.meta.url));
 const ODIN_BIN = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
 // a fake spawn (no process, no shebang): runs natively on every platform and exercises the real parse + guard
-const fakeSpawn = (text) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); c.stdout.emit('data', Buffer.from(text)); c.emit('close', 0, null); }); return c; };
+const fakeSpawn = (text, { streamError = false } = {}) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); c.stdout.emit('data', Buffer.from(text)); if (streamError) c.stdout.emit('error', new Error('EIO')); c.emit('close', 0, null); }); return c; };
 const enoent = () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; };
 
 // ---- path validation: no shebang, runs everywhere (injected stat/platform)
@@ -100,6 +100,17 @@ await t('queue --help: --thread and --message required, --remote optional (real-
   assert.deepEqual(queueHelp(help.replace(/.*--remote.*\n/, '')), { ok: true, remote: false });   // --remote absent is fine
   assert.equal(queueHelp(help.replace(/.*--message.*\n/g, '')).ok, false);
 });
+await t('adapter: stdout read error after a valid prefix, or output over the shared 16 KiB cap -> rejected even with exit 0', async () => {
+  const mk = (sp) => new CodexDesktopAdapter({ codexBin: ODIN_BIN, stateDir: join(TMP, 'st9') }, { spawn: sp });
+  assert.equal(await mk(fakeSpawn('codex-cli 0.174.0-alpha.17\n')).cliVersion(), '0.174.0-alpha.17');
+  assert.equal(await mk(fakeSpawn('codex-cli 0.174.0-alpha.17\n', { streamError: true })).cliVersion(), null);
+  assert.equal(await mk(fakeSpawn(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(VERSION_OUTPUT_MAX)}`)).cliVersion(), null);
+});
+await t('candidates: a candidate that resolves into Contents/MacOS (symlink) is never listed', () => {
+  const fsx = { stat: () => okStat, readdir: () => [], realpath: (p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/Contents/MacOS/Codex' : p) };
+  const r = candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx }).map((c) => c.path);
+  assert.ok(!r.includes('/usr/local/bin/codex') && r.includes('/opt/homebrew/bin/codex'), String(r));
+});
 await t('versionAdvice names the setting and the file', () => assert.match(versionAdvice('1.2.3', ['0.1.0']), /a2a-wake\.json/));
 
 // ---- candidates: injected fs, per platform, only existing files, no duplicates
@@ -160,6 +171,14 @@ if (!WIN) {
     const big = join(TMP, 'big'); mkdirSync(big); const bgf = join(big, 'codex'); writeFileSync(bgf, '#!/bin/sh\necho "codex-cli 0.174.0-alpha.17"\nhead -c 40000 /dev/zero | tr "\\0" x\n'); chmodSync(bgf, 0o755);
     assert.equal(probeVersion(bgf).version, null);   // output over the byte cap: refused, never parsed
     assert.equal(probeVersion(fake(join(TMP, 'pv'), '0.180.0-alpha.5.1')).version, '0.180.0-alpha.5.1');
+  });
+
+  await t('probe uses the shared runner: accepted version + exit 0 + a descendant holding stdout is NOT a pass; windows probe applies binProblem first', () => {
+    const d = join(TMP, 'pb'); mkdirSync(d); const f = join(d, 'codex'); writeFileSync(f, '#!/bin/sh\nsleep 4 &\necho "codex-cli 0.174.0-alpha.17"\n'); chmodSync(f, 0o755);
+    const r = spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', f, '--timeout-ms', '500', '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000 });
+    assert.match(r.stdout, /FAIL codex --version/); assert.doesNotMatch(r.stdout, /PASS codex --version/); assert.match(r.stdout, /PROBE RESULT: FAIL/);
+    const w = spawnSync(process.execPath, [CLI, 'probe', '--codex-bin', join(d, 'codex'), '--project', join(TMP, 'noproj')], { encoding: 'utf-8', timeout: 120000, env: { ...process.env, A2A_PROBE_PLATFORM: 'win32' } });
+    assert.match(w.stdout, /FAIL codex-bin/); assert.doesNotMatch(w.stdout, /codex --version/);
   });
 
   await t('the adapter never falls back to a discovered candidate (HOME/PATH point at one in THIS process)', async () => {
