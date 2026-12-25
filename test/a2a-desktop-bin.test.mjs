@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
-import { binProblem, samePath, candidates, versionAdvice, probeVersion, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
+import { VERSION_OUTPUT_MAX, binProblem, samePath, candidates, versionAdvice, probeVersion, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
 import { Worker } from '../lib/a2a-worker.mjs';
 import { CodexDesktopAdapter, versionDecision } from '../lib/a2a-adapters/codex-desktop.mjs';
 
@@ -73,11 +73,15 @@ await t('parseVersion: anchored to the CLI version line; spoofs, banners, two ve
   ok('codex-cli 0.174.0-alpha.17 extra\n', null);
   ok('codex-cli 0.174.0-alpha.17\nsee 0.174.0-alpha.17 notes\n', '0.174.0-alpha.17');   // the same version repeated is not a second version
   ok('0.174.0-alpha.17\n', null); ok('', null); ok('codex-cli unknown\n', null);
-  // 4 KiB cutoff: a token touching or one short of the window end is incomplete, never a shorter pin
-  const line = (start, tok) => `${' '.repeat(start - 10)}codex-cli ${tok}\n`;   // the token starts at byte `start`
-  for (const [start, want] of [[4080, null], [4087, null], [4088, null], [4089, null], [4070, '0.174.0-alpha.17'], [10, '0.174.0-alpha.17']]) ok(line(start, '0.174.0-alpha.17'), want);
-  ok(line(4080, '0.174.0-alpha.17.1'), null);
-  ok(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(9000)}`, '0.174.0-alpha.17');
+  // no window: the whole (small) output is judged; output at/over the byte cap is refused
+  const pad = (n) => `codex-cli 0.174.0-alpha.17\n${'x'.repeat(n)}`;
+  ok(pad(VERSION_OUTPUT_MAX - 1 - 27), '0.174.0-alpha.17');            // just under the cap
+  ok(pad(VERSION_OUTPUT_MAX - 27), null); ok(pad(VERSION_OUTPUT_MAX + 5000), null);   // at / over
+  ok(`codex-cli 0.174.0-alpha.17\n${' '.repeat(4090)}0.173.0\n`, null);   // a second version anywhere in the allowed output
+  ok(`${'codex-cli 0.174.0-alpha.17'.padEnd(4096)} extra\n`, null);        // trailing text after the old window
+  const mb = `codex-cli 0.174.0-alpha.17\n${'\u00e9'.repeat(8200)}`;     // 8200 chars = 16400 bytes + 27: UTF-16 length is under the cap, bytes are over
+  assert.ok(mb.length < VERSION_OUTPUT_MAX && Buffer.byteLength(mb) >= VERSION_OUTPUT_MAX); ok(mb, null);
+  ok(`codex-cli 0.174.0-alpha.17\n${'\u00e9'.repeat(100)}`, '0.174.0-alpha.17');
   ok('9'.repeat(96 * 1024), null);
 });
 await t('two accepted pins: setting name and both pins survive the worker persisted reasons (Worker.settle, final 120 and retry 100)', async () => {
@@ -115,6 +119,11 @@ await t('candidates: windows bases are validated before joining (LOCALAPPDATA=D:
   assert.deepEqual(candidates({ platform: 'win32', env: { LOCALAPPDATA: 'D:', ProgramFiles: 'rel\\pf' }, fsx }), []);
   assert.ok(seen.every((p) => /^C:\\Program Files/.test(p)), `no relative/drive-relative path touched: ${seen}`);
 });
+await t('candidates (macOS): the GUI executable is never listed or run, even on a case-insensitive volume', () => {
+  const real = new Set(['/Applications/Codex.app/Contents/MacOS/Codex', '/Applications/Codex.app/Contents/Resources/codex']);
+  const ci = { stat: (p) => { if (![...real].some((r) => r.toLowerCase() === p.toLowerCase())) throw new Error('ENOENT'); return okStat; }, readdir: () => [] };   // simulated case-insensitive fs
+  assert.deepEqual(candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: ci }).map((c) => c.path), ['/Applications/Codex.app/Contents/Resources/codex']);
+});
 await t('candidates: no absolute base (HOME/USERPROFILE unset or relative) -> no per-user location, never cwd-relative', () => {
   const any = { stat: () => okStat, readdir: () => [] };
   for (const env of [{}, { HOME: 'rel/home' }]) assert.deepEqual(candidates({ platform: 'linux', env, fsx: any }).map((c) => c.path), ['/usr/local/bin/codex', '/usr/bin/codex']);
@@ -148,6 +157,8 @@ if (!WIN) {
     const bg = join(TMP, 'bg'); mkdirSync(bg); const bf = join(bg, 'codex'); writeFileSync(bf, '#!/bin/sh\nsleep 3 &\necho "codex-cli 0.174.0-alpha.17"\n'); chmodSync(bf, 0o755);
     const rb = probeVersion(bf, { timeoutMs: 400 });   // a background child keeps stdout open: the timeout fires, the printed version is NOT accepted
     assert.equal(rb.version, null); assert.equal(rb.why, 'ETIMEDOUT');
+    const big = join(TMP, 'big'); mkdirSync(big); const bgf = join(big, 'codex'); writeFileSync(bgf, '#!/bin/sh\necho "codex-cli 0.174.0-alpha.17"\nhead -c 40000 /dev/zero | tr "\\0" x\n'); chmodSync(bgf, 0o755);
+    assert.equal(probeVersion(bgf).version, null);   // output over the byte cap: refused, never parsed
     assert.equal(probeVersion(fake(join(TMP, 'pv'), '0.180.0-alpha.5.1')).version, '0.180.0-alpha.5.1');
   });
 

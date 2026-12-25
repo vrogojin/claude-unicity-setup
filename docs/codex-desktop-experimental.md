@@ -70,10 +70,10 @@ The worker runs ONLY the binary named in the config. It never searches `PATH`, n
 | `codexBin` | absolute path of ONE codex executable (required; a relative path, a missing file or a directory is refused with the fix in the message). Spawned as an argv array without a shell, so spaces (`C:\Program Files\WindowsApps\...`) need no quoting. |
 | `acceptedVersions` | list of versions you verified, as printed by `codex --version` (a pre-release matches exactly; a bare `X.Y.Z` admits every build of that core; each must be >= 0.148.0). Default when unset: `["0.174.0-alpha.17"]`. An unlisted version is refused and the message names what was found, what is accepted and this setting. |
 
-After a Desktop or Codex upgrade the install folder and the version both change: run `node lib/a2a-desktop-cli.mjs candidates [--versions]`, pick the path
+After a Desktop or Codex upgrade the install folder and the version both change: run `node lib/a2a-desktop-cli.mjs candidates --project "$P" [--versions]` (`$P` = the project whose `.claude/agent/a2a-wake.json` holds the Desktop config; from the wrong folder it reports an unset or unrelated config), pick the path
 yourself and make the SMALLEST change: back up `.claude/agent/a2a-wake.json`, edit only `codexDesktop.codexBin` (`"<absolute path>"`) and
 `codexDesktop.acceptedVersions` (add the verified version, e.g. `["0.178.0-alpha.5", "0.180.0-alpha.5.1"]`) and save. Do NOT re-run `enable` for this: it REBUILDS the whole
-`codexDesktop` block (answerTimeoutSec, maxInFlight, release policies and earlier accepted versions are lost; `--accepted-version` sets a single pin). **Then restart the worker**: it caches the first `--version` it reads, so an in-place upgrade or a config edit is only honoured by a fresh process. On Windows `codexBin` must be the `.exe` itself (an extensionless path is refused). `candidates --versions` kills a candidate that does not answer within 10 s (`--timeout-ms` to change); per-user locations are skipped when `HOME`/`USERPROFILE` is not an absolute path.
+`codexDesktop` block (answerTimeoutSec, maxInFlight, release policies and earlier accepted versions are lost; `--accepted-version` sets a single pin). **Then restart the worker**: it caches the first `--version` it reads, so an in-place upgrade or a config edit is only honoured by a fresh process. On Windows `codexBin` must be the `.exe` itself (an extensionless path is refused). `--version` output is capped at 16 KiB and must be exactly a `codex-cli X.Y.Z` first line with no other version in it. `candidates --versions` kills a candidate that does not answer within 10 s (`--timeout-ms` to change); per-user locations are skipped when `HOME`/`USERPROFILE` is not an absolute path.
 
 `candidates` is READ-ONLY: it lists files that exist in the known locations below; only with `--versions` does it run `<candidate> --version` (10 s cap, argv, no
 shell) on those files. It writes no config and the worker never uses a candidate. Windows path comparison is case- and slash-insensitive.
@@ -82,7 +82,7 @@ shell) on those files. It writes no config and the worker never uses a candidate
 |---|---|---|---|
 | Windows (Desktop, MSIX) | `C:\Program Files\WindowsApps\OpenAI.Codex_<ver>_<arch>__<id>\app\resources\codex.exe` (the folder name changes on every upgrade; WindowsApps may need elevated read access) | `candidates`, or PowerShell `Get-AppxPackage *Codex*` (InstallLocation) | `codex.exe --version` |
 | Windows (CLI) | `%LOCALAPPDATA%\Programs\codex\codex.exe` | `candidates` | `codex.exe --version` |
-| macOS (Desktop) | `/Applications/Codex.app/Contents/Resources/codex` (or `~/Applications/...`; `Contents/MacOS/codex` also checked) | `candidates` | `codex --version` |
+| macOS (Desktop) | `/Applications/Codex.app/Contents/Resources/codex` (or `~/Applications/...`; the GUI executable in `Contents/MacOS` is never listed or run) | `candidates` | `codex --version` |
 | macOS (CLI) | `/opt/homebrew/bin/codex`, `/usr/local/bin/codex` | `candidates` | `codex --version` |
 | Linux | `/usr/local/bin/codex`, `/usr/bin/codex`, `~/.local/bin/codex`, `~/.npm-global/bin/codex` | `candidates` | `codex --version` |
 
