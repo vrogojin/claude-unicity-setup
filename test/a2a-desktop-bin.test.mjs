@@ -21,7 +21,7 @@ const WIN = process.platform === 'win32';
 const CLI = fileURLToPath(new URL('../lib/a2a-desktop-cli.mjs', import.meta.url));
 const ODIN_BIN = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
 // a fake spawn (no process, no shebang): runs natively on every platform and exercises the real parse + guard
-const fakeSpawn = (text, { streamError = false, chunks = null } = {}) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); for (const b of (chunks || [Buffer.from(text)])) c.stdout.emit('data', b); if (streamError) c.stdout.emit('error', new Error('EIO')); c.emit('close', 0, null); }); return c; };
+const fakeSpawn = (text, { streamError = false, chunks = null, stderr = '' } = {}) => () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; setImmediate(() => { c.emit('spawn'); for (const b of (chunks || [Buffer.from(text)])) c.stdout.emit('data', b); if (stderr) c.stderr.emit('data', Buffer.from(stderr)); if (streamError) c.stdout.emit('error', new Error('EIO')); c.emit('close', 0, null); }); return c; };
 const enoent = () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; };
 
 // ---- path validation: no shebang, runs everywhere (injected stat/platform)
@@ -119,6 +119,18 @@ await t('candidates: the GUI exclusion is case-insensitive and fails closed when
   const gui = candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: fsx((p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/contents/macos/Codex' : p)) }).map((c) => c.path);
   assert.ok(!gui.includes('/usr/local/bin/codex') && gui.includes('/opt/homebrew/bin/codex'), String(gui));
   assert.deepEqual(candidates({ platform: 'darwin', env: { HOME: '/Users/u' }, fsx: fsx(() => { throw new Error('EACCES'); }) }), []);   // unresolvable: nothing is listed
+});
+await t('adapter: a smaller configured cliMaxOutputBytes still refuses (as on main); the 16 KiB version cap never raises it', async () => {
+  const good = 'codex-cli 0.174.0-alpha.17\n'; const mk = (cfg, o) => new CodexDesktopAdapter({ codexBin: ODIN_BIN, stateDir: join(TMP, 'st12'), ...cfg }, { spawn: fakeSpawn(good, o) });
+  assert.equal(await mk({ cliMaxOutputBytes: 256 }, { stderr: 'e'.repeat(310) }).cliVersion(), null);      // stdout + stderr over the configured 256
+  assert.equal(await mk({ cliMaxOutputBytes: 256 }, { stderr: 'e'.repeat(100) }).cliVersion(), '0.174.0-alpha.17');
+  assert.equal(await mk({}, { stderr: 'e'.repeat(310) }).cliVersion(), '0.174.0-alpha.17');               // default limit: fine
+});
+await t('queueHelp matches complete option names (--thread vs --thread-id, --message vs --message-file)', () => {
+  assert.equal(queueHelp('  --thread-id <ID>\n  --message-file <F>\n').ok, false);
+  assert.equal(queueHelp('  --thread-id <ID>\n  --message <M>\n').ok, false);
+  assert.equal(queueHelp('Usage: codex queue --thread <T> --message <M>\n').ok, true);
+  assert.deepEqual(queueHelp('  --thread <T>\n  --message <M>\n  --remote-auth <X>\n'), { ok: true, remote: false });
 });
 await t('candidates: a candidate that resolves into Contents/MacOS (symlink) is never listed', () => {
   const fsx = { stat: () => okStat, readdir: () => [], realpath: (p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/Contents/MacOS/Codex' : p) };
