@@ -58,8 +58,8 @@ The jq PATH shim (`claude_conf/hooks/shim/jq`, installed for the daemon's and wo
 fail-closed worker stop on Windows and the Windows absolute-path rule (`isAbsPath`) are on main since PR #120; this harness uses them (`isAbsPath` for
 `codexBin`/`stateDir`/`--workspace`, `renameRetry` for its atomic record and config writes) and duplicates none of them. The probe checks the shim at
 `claude_conf/hooks/shim` in the clone (override: `A2A_JQ_SHIM_DIR`): `FAIL jq shim` on Windows when it is missing or unclean, `INFO` on Linux/macOS (the
-hooks run the host jq directly there). The Desktop suites run on Linux and macOS CI; on the Windows CI job they are tagged `@no-win=posix-shebang-fakes`
-(they drive a fake `codex` through a `#!/usr/bin/env node` shebang), so Windows coverage is the shared portability suites plus the prototype's live run.
+hooks run the host jq directly there). The Desktop suites that drive a fake `codex` through a `#!/usr/bin/env node` shebang run on Linux and macOS CI and are tagged `@no-win=posix-shebang-fakes`;
+`test/a2a-desktop-bin.test.mjs` (codexBin rules, version guard, candidates) runs on the Windows job too (only its shell-stub cases skip), so Windows coverage is that suite, the shared portability suites and the prototype's live run.
 
 ## Choosing codexBin (explicit; discovery is diagnostic only)
 
@@ -71,7 +71,9 @@ The worker runs ONLY the binary named in the config. It never searches `PATH`, n
 | `acceptedVersions` | list of versions you verified, as printed by `codex --version` (a pre-release matches exactly; a bare `X.Y.Z` admits every build of that core; each must be >= 0.148.0). Default when unset: `["0.174.0-alpha.17"]`. An unlisted version is refused and the message names what was found, what is accepted and this setting. |
 
 After a Desktop or Codex upgrade the install folder and the version both change: run `node lib/a2a-desktop-cli.mjs candidates [--versions]`, pick the path
-yourself, set `codexBin: "<absolute path>"` (or re-run `enable --project <P> --thread-id <uuid> --state-dir <abs> --codex-bin "<path>" --accepted-version <V>`; without `--accepted-version` enable resets the pin to the default), and add the version to `acceptedVersions` once you have verified it. **Then restart the worker**: it caches the first `--version` it reads, so an in-place upgrade or a config edit is only honoured by a fresh process. On Windows `codexBin` must be the `.exe` itself (an extensionless path is refused). `candidates --versions` kills a candidate that does not answer within 10 s (`--timeout-ms` to change); per-user locations are skipped when `HOME`/`USERPROFILE` is not an absolute path.
+yourself and make the SMALLEST change: back up `.claude/agent/a2a-wake.json`, edit only `codexDesktop.codexBin` (`"<absolute path>"`) and
+`codexDesktop.acceptedVersions` (add the verified version, e.g. `["0.178.0-alpha.5", "0.180.0-alpha.5.1"]`) and save. Do NOT re-run `enable` for this: it REBUILDS the whole
+`codexDesktop` block (answerTimeoutSec, maxInFlight, release policies and earlier accepted versions are lost; `--accepted-version` sets a single pin). **Then restart the worker**: it caches the first `--version` it reads, so an in-place upgrade or a config edit is only honoured by a fresh process. On Windows `codexBin` must be the `.exe` itself (an extensionless path is refused). `candidates --versions` kills a candidate that does not answer within 10 s (`--timeout-ms` to change); per-user locations are skipped when `HOME`/`USERPROFILE` is not an absolute path.
 
 `candidates` is READ-ONLY: it lists files that exist in the known locations below; only with `--versions` does it run `<candidate> --version` (10 s cap, argv, no
 shell) on those files. It writes no config and the worker never uses a candidate. Windows path comparison is case- and slash-insensitive.
@@ -90,7 +92,7 @@ Only the Windows Desktop-bundled CLI at the prototype pin is live-verified; the 
 
 | Behaviour | Hermetic (this branch) | Live (prototype pin `d0037a1`, UNIBRO-WIN) |
 |---|---|---|
-| Windows | Linux/macOS hermetic suites + the Windows CI job (shared portability suites; the Desktop suites are `@no-win=posix-shebang-fakes`) | live only on the prototype pin |
+| Windows | Linux/macOS hermetic suites + the Windows CI job (shared portability suites; the shebang-fake Desktop suites are `@no-win=posix-shebang-fakes`; the codexBin/version suite runs there) | live only on the prototype pin |
 | probe + version pin (exact prerelease) | `test/a2a-desktop-passthrough.test.mjs`, `test/a2a-codex-desktop.test.mjs` | yes |
 | one round trip Claude -> Desktop -> same Claude, answer exactly once | e2e "one round trip" | yes (correlated canary) |
 | 6 sequential + 2 busy, one pointer at a time, in order | e2e "short loop" | yes |

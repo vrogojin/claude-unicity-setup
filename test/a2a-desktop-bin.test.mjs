@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
-import { binProblem, samePath, candidates, versionAdvice, probeVersion } from '../lib/a2a-desktop-bin.mjs';
+import { binProblem, samePath, candidates, versionAdvice, probeVersion, parseVersion, queueHelp } from '../lib/a2a-desktop-bin.mjs';
 import { CodexDesktopAdapter, versionDecision } from '../lib/a2a-adapters/codex-desktop.mjs';
 
 const TMP = mkdtempSync(join(tmpdir(), 'a2adb-'));
@@ -56,10 +56,28 @@ await t('prerelease 0.180.0-alpha.5.1: exact parse, accepted only when listed, n
   const v = await a.cliVersion(); assert.equal(v, '0.180.0-alpha.5.1');
   assert.equal(versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).ok, false);
   const r = versionDecision(v, { acceptedVersions: ['0.178.0-alpha.5'] }).reason;
-  assert.match(r.slice(0, 120), /0\.180\.0-alpha\.5\.1/); assert.match(r.slice(0, 120), /codexDesktop\.acceptedVersions \(accepted \[0\.178\.0-alpha\.5\]\)/);   // survives the worker's 120-char persisted error
+  assert.match(r.slice(0, 120), /0\.180\.0-alpha\.5\.1/); assert.match(r.slice(0, 100), /\(accepted \[0\.178\.0-alpha\.5\]\)/);   // survives the worker's 120-char persisted error
   assert.equal(versionDecision(v, {}).ok, false);   // not in the default
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5'] }).ok, false);   // a different pre-release is not it
   assert.equal(versionDecision(v, { acceptedVersions: ['0.180.0-alpha.5.1'] }).ok, true);
+});
+await t('parseVersion: 4 KiB cutoff never turns a longer token into the accepted pin', () => {
+  assert.equal(parseVersion('codex-cli 0.180.0-alpha.5.1\n'), '0.180.0-alpha.5.1');
+  const pad = ' '.repeat(4080);
+  assert.equal(parseVersion(`${pad}0.174.0-alpha.17.1`), null);             // token cut at the cutoff: incomplete -> refused
+  assert.equal(parseVersion(`${pad}0.174.0-alpha.17.1`.padEnd(5000, 'x')), null);
+  assert.equal(parseVersion(`codex-cli 0.174.0-alpha.17\n${'x'.repeat(9000)}`), '0.174.0-alpha.17');   // complete token well inside the window
+  assert.equal(parseVersion('9'.repeat(96 * 1024)), null);
+});
+await t('two accepted pins both survive the 100-char retry reason', () => {
+  const r = versionDecision('0.180.0-alpha.5.1', { acceptedVersions: ['0.174.0-alpha.17', '0.178.0-alpha.5'] }).reason;
+  assert.match(r.slice(0, 100), /\[0\.174\.0-alpha\.17, 0\.178\.0-alpha\.5\]/);
+});
+await t('queue --help: --thread and --message required, --remote optional (real-help style)', () => {
+  const help = 'Queue a message for a thread\n\nUsage: codex queue [OPTIONS] --thread <THREAD_ID> --message <MESSAGE>\n\nOptions:\n      --thread <THREAD_ID>  Thread to queue into\n      --message <MESSAGE>   Message text\n      --remote <ADDR>       Connect to a remote app server\n  -h, --help                Print help\n';
+  assert.deepEqual(queueHelp(help), { ok: true, remote: true });
+  assert.deepEqual(queueHelp(help.replace(/.*--remote.*\n/, '')), { ok: true, remote: false });   // --remote absent is fine
+  assert.equal(queueHelp(help.replace(/.*--message.*\n/g, '')).ok, false);
 });
 await t('versionAdvice names the setting and the file', () => assert.match(versionAdvice('1.2.3', ['0.1.0']), /a2a-wake\.json/));
 
@@ -85,7 +103,7 @@ await t('candidates: no absolute base (HOME/USERPROFILE unset or relative) -> no
   for (const env of [{}, { HOME: 'rel/home' }]) assert.deepEqual(candidates({ platform: 'linux', env, fsx: any }).map((c) => c.path), ['/usr/local/bin/codex', '/usr/bin/codex']);
 });
 
-// ---- real spawn with a space in the path (posix shebang fake: the suite is @no-win)
+// ---- real spawn with a space in the path (posix shebang fakes: skipped on win32; the rest of the suite runs everywhere)
 if (!WIN) {
   await t('adapter runs a configured codexBin whose path has spaces (argv array, no shell)', async () => {
     const bin = fake(join(TMP, 'dir with space', 'bin'), '0.180.0');
@@ -110,6 +128,9 @@ if (!WIN) {
     const d = join(TMP, 'hang'); mkdirSync(d); const f = join(d, 'codex'); writeFileSync(f, '#!/bin/sh\ntrap "" TERM\nwhile :; do :; done\n'); chmodSync(f, 0o755);
     const t0 = Date.now(); const r = probeVersion(f, { timeoutMs: 300 });
     assert.equal(r.version, null); assert.ok(Date.now() - t0 < 5000, 'returned promptly');
+    const bg = join(TMP, 'bg'); mkdirSync(bg); const bf = join(bg, 'codex'); writeFileSync(bf, '#!/bin/sh\nsleep 3 &\necho "codex-cli 0.174.0-alpha.17"\n'); chmodSync(bf, 0o755);
+    const rb = probeVersion(bf, { timeoutMs: 400 });   // a background child keeps stdout open: the timeout fires, the printed version is NOT accepted
+    assert.equal(rb.version, null); assert.equal(rb.why, 'ETIMEDOUT');
     assert.equal(probeVersion(fake(join(TMP, 'pv'), '0.180.0-alpha.5.1')).version, '0.180.0-alpha.5.1');
   });
 
