@@ -14,6 +14,7 @@ test/ticket-secret-gen.test.sh @no-win=posix-shebang-fakes
 test/gitignore-append.test.sh @no-win=posix-shebang-fakes
 test/remote-sync-fetch-failure.test.sh @no-win=posix-shebang-fakes
 test/a2a-intake-durability.test.sh @no-win=posix-file-modes
+test/a2a-authz-postcondition.test.mjs
 test/a2a-wake-ops.test.sh @no-win=posix-file-modes
 test/codex-desktop-runbook-1b.test.sh @no-win=posix-shebang-fakes
 test/a2a-thread-classifier.test.sh @no-win=posix-shebang-fakes
