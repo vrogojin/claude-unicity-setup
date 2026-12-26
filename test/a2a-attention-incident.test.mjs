@@ -767,6 +767,31 @@ await t('Y3: ONLY the documented positional shape is accepted: `read <id> force-
   assert.equal(cli(['read', i20, '--force-closed']).status, 0, 'positive control'); assert.equal(cli(['pending']).status, 0, 'pending with no positional works');
 });
 
+
+// ---- review z ----
+await t('Z1 forced read: duplicate-id narrowing and the read itself use the RENDERED message: one readable ambiguous record + one failed record whose envelope renders to nothing ({"text":""}) reads the readable one (full id and prefix, exit 0); two blank envelopes are exit 3 (nothing readable), never the exit-2 ambiguity', () => {
+  const Pa = mkProject(); const Pb = mkProject(); const id = hex(7440); const old = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+  const blank = (Q, i) => { writeFileSync(join(inboxRootFor(Q.project), 'inbox', `${i}.json`), JSON.stringify({ id: i, state: 'failed', from: PEER, receivedAt: old, body: '{"a2a":1,"text":""}', stages: { failed: old } })); deliverTo(Q, i); };
+  Pa.ib.put({ id, type: 'dm', from: PEER, to: Pa.selfHex, body: '{"a2a":1,"text":"z1-readable"}', wrap_created_at: 1 }, { route: 'live' }); Pa.ib.stage(id, 'ambiguous', { reason: 'x' }); deliverTo(Pa, id); blank(Pb, id);
+  for (const ref of [id, id.slice(0, 20)]) { const r = cli(['read', ref, '--force-closed']); assert.equal(r.status, 0, `${ref.length}: ${r.stderr}`); assert.ok(r.stdout.includes('z1-readable')); }
+  const id2 = hex(7441); blank(Pa, id2); blank(Pb, id2); const r2 = cli(['read', id2, '--force-closed']); assert.equal(r2.status, 3, r2.stderr); assert.match(r2.stderr, /none has readable content/);
+  const id3 = hex(7442); blank(Pa, id3); const r3 = cli(['read', id3, '--force-closed']); assert.equal(r3.status, 3, 'a single blank envelope: nothing to read'); assert.equal(r3.stdout, '');
+});
+await t('Z2 doctor: the spool scan is READ-ONLY: a readable aged record with a missing tmp/ in a NON-WRITABLE state root (mkdir would fail) still yields exit 5 with unattended_aged, and the doctor creates nothing; an absent spool is simply empty (exit unchanged)', () => {
+  if (process.getuid && process.getuid() === 0) return;   // root ignores directory permissions: the scenario cannot be built
+  const T = mkdtempSync(join(TMP, 'rodoc-')); mkdirSync(join(T, '.claude/agent'), { recursive: true }); const root = inboxRootFor(T); const inb = join(root, 'inbox'); mkdirSync(inb, { recursive: true });
+  const id = hex(7450); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString(); writeFileSync(join(inb, `${id}.json`), JSON.stringify({ id, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } }));
+  const rsd = stateDirFor(T); mkdirSync(rsd, { recursive: true }); writeFileSync(join(rsd, 'sphere-daemon.pid'), String(process.pid)); process.on('exit', () => { try { chmodSync(root, 0o755); rmSync(rsd, { recursive: true, force: true }); } catch {} });
+  chmodSync(root, 0o555); chmodSync(inb, 0o555);
+  try { const j = doctor(T); assert.equal(j.code, 5, JSON.stringify(j.rep.degraded)); assert.ok(j.rep.errors.some((x) => x.code === 'unattended_aged')); assert.ok(!existsSync(join(root, 'tmp')) && !existsSync(join(root, 'locks')), 'the doctor created nothing'); }
+  finally { chmodSync(inb, 0o755); chmodSync(root, 0o755); }
+  const E = mkdtempSync(join(TMP, 'rodoc-e-')); mkdirSync(join(E, '.claude/agent'), { recursive: true }); const ej = doctor(E); assert.ok(!ej.rep.degraded.some((x) => x.code === 'spool_unreadable'), 'an absent spool is empty, not unreadable'); assert.ok(!existsSync(inboxRootFor(E)), 'and nothing was created');
+});
+await t('Z3: an option value must be ONE value: `pending --limit --json --limit 1` and `--limit --json`, a duplicate `--limit`/`--offset`/`--text` are refused (exit 2) with no listing; a normal `--limit 1 --json` still works', () => {
+  for (const args of [['pending', '--limit', '--json', '--limit', '1'], ['pending', '--limit', '--json'], ['pending', '--limit', '1', '--limit', '2'], ['pending', '--offset', '0', '--offset', '1'], ['pending', '--offset', '--limit'], ['pending', '--limit', '-3'], ['reply', ids[1].slice(0, 20), '--text', 'a', '--text', 'b']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', args.join(' ')); }
+  const ok = cli(['pending', '--limit', '1', '--json']); assert.equal(ok.status, 0, ok.stderr); assert.ok(JSON.parse(ok.stdout).shown <= 1);
+});
+
 w.stop(); bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
