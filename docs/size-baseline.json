@@ -90,7 +90,7 @@
   "lib/a2a-proactive.mjs": 144,
   "lib/a2a-safe-dir.mjs": 161,
   "lib/a2a-send.mjs": 110,
-  "lib/a2a-session.mjs": 213,
+  "lib/a2a-session.mjs": 214,
   "lib/a2a-share-backends/gdrive.mjs": 89,
   "lib/a2a-share-backends/http.mjs": 51,
   "lib/a2a-share-backends/index.mjs": 44,

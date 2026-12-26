@@ -743,6 +743,30 @@ await t('X5 doctor: `attempts` is normalised to a bounded plain shape (finite nu
   const txt = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', DP], { encoding: 'utf-8' }); assert.equal(txt.status, 5); assert.ok(!/RangeError/.test(txt.stderr));
 });
 
+
+// ---- review y ----
+await t('Y1 forced read: duplicate-id narrowing considers CONTENT availability: one readable ambiguous record + one retention-pruned `failed` record (both delivered to the caller) reads the readable one by the full id AND the prefix (exit 0); when NO candidate has readable content the answer is exit 3, never the exit-2 ambiguity', () => {
+  const Pa = mkProject(); const Pb = mkProject(); const id = hex(7430); const old = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+  Pa.ib.put({ id, type: 'dm', from: PEER, to: Pa.selfHex, body: '{"a2a":1,"text":"y1-readable"}', wrap_created_at: 1 }, { route: 'live' }); Pa.ib.stage(id, 'ambiguous', { reason: 'x' }); deliverTo(Pa, id);
+  writeFileSync(join(inboxRootFor(Pb.project), 'inbox', `${id}.json`), JSON.stringify({ id, state: 'failed', from: PEER, receivedAt: old, body: '', pruned: old, stages: { failed: old } })); deliverTo(Pb, id);
+  for (const ref of [id, id.slice(0, 20)]) { const r = cli(['read', ref, '--force-closed']); assert.equal(r.status, 0, `${ref.length}: ${r.stderr}`); assert.ok(r.stdout.includes('y1-readable')); }
+  const id2 = hex(7431); for (const Q of [Pa, Pb]) { writeFileSync(join(inboxRootFor(Q.project), 'inbox', `${id2}.json`), JSON.stringify({ id: id2, state: 'failed', from: PEER, receivedAt: old, body: '', pruned: old, stages: { failed: old } })); deliverTo(Q, id2); }
+  const r3 = cli(['read', id2, '--force-closed']); assert.equal(r3.status, 3, r3.stderr); assert.match(r3.stderr, /none has readable content/);
+});
+await t('Y2: a caller-matching registration whose `project` is NUL-containing, relative or otherwise not an absolute path fails the registry validation (exit 1) for pending AND forced read even next to a healthy registration - never a partial list / a silent exclusion', () => {
+  const rf = new BridgeStore().regFile; const orig = readFileSync(rf, 'utf-8'); const reg = JSON.parse(orig);
+  try {
+    for (const bad of ['/broken\u0000path', 'relative/path', './x', '~/x']) { writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, zz: { pid: ME, sessionId: `sid-${ME}`, project: bad } } })); for (const r of [cli(['pending', '--json']), cli(['read', ids[0].slice(0, 20), '--force-closed'])]) { assert.equal(r.status, 1, `${JSON.stringify(bad)}: ${r.stderr}`); assert.match(r.stderr, /malformed entry/); assert.equal(r.stdout.trim(), ''); } }
+  } finally { writeFileSync(rf, orig); }
+  assert.equal(cli(['pending', '--json']).status, 0, 'positive control after restoring the registry');
+});
+await t('Y3: ONLY the documented positional shape is accepted: `read <id> force-closed`, a typographic-dash `—force-closed`, extra tokens for read/ack/reply and any positional for pending are refused (exit 2) BEFORE any side effect (no session_read stamp, no prompt printed)', () => {
+  const id = ids[0]; const rf = join(inboxRootFor(P.project), 'inbox', `${id}.json`); const before = readFileSync(rf, 'utf-8'); const i20 = id.slice(0, 20);
+  for (const args of [['read', i20, 'force-closed'], ['read', i20, '—force-closed'], ['read', i20, '–force-closed'], ['read', i20, '--force-closed', 'extra'], ['ack', i20, 'extra'], ['reply', i20, 'extra'], ['pending', 'extra'], ['pending', '--json', 'extra'], ['read', '—force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', `${args.join(' ')} printed nothing`); }
+  assert.equal(readFileSync(rf, 'utf-8'), before, 'the record was not touched'); assert.ok(!/session_read|sessionReadAt/.test(readFileSync(rf, 'utf-8')));
+  assert.equal(cli(['read', i20, '--force-closed']).status, 0, 'positive control'); assert.equal(cli(['pending']).status, 0, 'pending with no positional works');
+});
+
 w.stop(); bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
