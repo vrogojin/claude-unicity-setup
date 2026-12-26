@@ -263,7 +263,7 @@ await t('L P2: an array-bodied file is not a record and a record whose only time
 });
 await t('L nits: oldest-first ORDER, the offset-past-the-end footer, the floored age agrees with the doctor and the hook, each reply exclusion works on its own', () => {
   const j = JSON.parse(cli(['pending', '--json']).stdout); const ts = j.items.map((i) => i.receivedAt); assert.deepEqual([...ts].sort(), ts, 'oldest first'); assert.match(cli(['pending', '--offset', '999']).stdout, /offset 999 is past the end \(\d+ total\)/);
-  assert.match(readFileSync(join(REPO, 'lib/a2a-attention.mjs'), 'utf-8'), /Math\.floor\(\(nowMs - Date\.parse\(t\)\) \/ 1000\)/); assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /isAged\(r, OVERDUE_S\)/);
+  assert.match(readFileSync(join(REPO, 'lib/a2a-attention.mjs'), 'utf-8'), /Math\.floor\(\(nowMs - Date\.parse\(iso\)\) \/ 1000\)/); assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /isAged\(r, OVERDUE_S\)/);
   for (const [extra, label] of [[{ kind: 'a2a.reply' }, 'kind only'], [{ noReply: true }, 'noReply only']]) { for (const f of readdirSync(join(inboxRootFor(DP), 'inbox'))) rmSync(join(inboxRootFor(DP), 'inbox', f), { force: true }); amb(40 + (label === 'kind only' ? 0 : 1), 5 * 3600 * 1000, extra); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); assert.equal(doctor(DP).rep.errors.length, 0, label); }
   for (const f of readdirSync(join(inboxRootFor(DP), 'inbox'))) rmSync(join(inboxRootFor(DP), 'inbox', f), { force: true }); amb(50, 5 * 3600 * 1000); const inf = doctor(DP, { A2A_ATTENTION_ERROR_AFTER_SEC: 'Infinity' }); assert.ok(inf.rep.errors.some((x) => x.code === 'unattended_aged'), 'Infinity = default 3600: an aged record still alerts');
 });
@@ -790,6 +790,29 @@ await t('Z2 doctor: the spool scan is READ-ONLY: a readable aged record with a m
 await t('Z3: an option value must be ONE value: `pending --limit --json --limit 1` and `--limit --json`, a duplicate `--limit`/`--offset`/`--text` are refused (exit 2) with no listing; a normal `--limit 1 --json` still works', () => {
   for (const args of [['pending', '--limit', '--json', '--limit', '1'], ['pending', '--limit', '--json'], ['pending', '--limit', '1', '--limit', '2'], ['pending', '--offset', '0', '--offset', '1'], ['pending', '--offset', '--limit'], ['pending', '--limit', '-3'], ['reply', ids[1].slice(0, 20), '--text', 'a', '--text', 'b']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', args.join(' ')); }
   const ok = cli(['pending', '--limit', '1', '--json']); assert.equal(ok.status, 0, ok.stderr); assert.ok(JSON.parse(ok.stdout).shown <= 1);
+});
+
+
+// ---- review aa ----
+await t('AA1 hook: the reminder also counts the SEPARATE identity-profile root this session is registered under (registry entry of this session, binding active and owned): workspace empty + one aged ambiguous message in the profile = 1; the matching-root case still counts; a released binding, another session\'s entry or a hostile project path stay silent; workspace + profile are counted ONCE each', () => {
+  const W = mkHookProj(); const PR = mkHookProj(); const rf = new BridgeStore().regFile; const orig = existsSync(rf) ? readFileSync(rf, 'utf-8') : null; const reg = orig ? JSON.parse(orig) : { version: 1, sessions: {} }; let k = 0;
+  // every SessionStart gets a fresh session id (the hook arms once per session id); `entry` is this session's registration (sessionId filled in) or a function of the id
+  const go = (entry) => { const sid = `sidx-${process.pid}-${++k}`; if (entry === 'raw') {} else writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, ...(entry ? { ['aa'.repeat(32)]: entry(sid) } : {}) } }));
+    return cntOf(spawnSync('bash', [join(W.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: W.proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: W.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') } })); };
+  const mine = (over = {}) => (sid) => ({ pid: ME, sessionId: sid, project: PR.proj, ...over });
+  try {
+    agedAmb(PR, 61); assert.equal(go(null), 0, 'unregistered: the profile is not this session\'s root');
+    assert.equal(go(mine()), 1, 'the registered profile root is counted although the workspace inbox is empty');
+    agedAmb(W, 62); assert.equal(go(mine()), 2, 'workspace + profile, each once'); rmSync(join(W.inb, `${hex(9962)}.json`), { force: true }); assert.equal(go(mine()), 1, 'back to the profile only');
+    writeFileSync(join(PR.proj, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: 'x' })); assert.equal(go(mine()), 0, 'a released binding is not eligible'); rmSync(join(PR.proj, '.claude/agent/binding.json'), { force: true });
+    assert.equal(go(() => ({ pid: ME, sessionId: 'someone-else', project: PR.proj })), 0, 'another session\'s registration');
+    assert.equal(go(mine({ project: '/no\u0000where' })), 0, 'a hostile project path is ignored'); assert.equal(go(mine({ project: 'relative/dir' })), 0, 'a relative project path is ignored');
+    writeFileSync(rf, '{torn'); assert.equal(go('raw'), 0, 'an unreadable registry: workspace only (empty here)'); agedAmb(W, 63); assert.equal(go('raw'), 1, 'and the matching-root case still works with it');
+  } finally { if (orig === null) rmSync(rf, { force: true }); else writeFileSync(rf, orig); }
+});
+await t('AA2: the displayed age uses the SHARED floor helper (59.75 s is 59 s, not a rounded minute)', async () => {
+  const { ageSecFloor } = await import(join(REPO, 'lib/a2a-attention.mjs')); const now = Date.parse('2026-12-20T10:00:00.000Z'); assert.equal(ageSecFloor('2026-12-20T09:59:00.250Z', now), 59); assert.equal(ageSecFloor('2026-12-20T09:59:00.000Z', now), 60);
+  assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /const ageStr = \(iso0\) => \{ const sec = ageSecFloor\(iso0\);/, 'pending formats ages from the shared helper');
 });
 
 w.stop(); bridge.stop(); await sleep(200);

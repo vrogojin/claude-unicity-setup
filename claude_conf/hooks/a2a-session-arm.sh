@@ -115,6 +115,8 @@ COORD=$(( CE + TE + RC_OPEN ))
 # (bounded by `timeout`/`gtimeout` when one exists) and prints a reminder when it answers "<count> <threshold>" with count > 0; ANY failure, timeout or other output = silence.
 # It does NOT prove nobody answered: it asks the session to REVIEW them.
 ATT=0; ATT_THR=3600
+# the session id of THIS session (SessionStart payload), only in a safe alphabet: lets the count also cover the separate identity-profile root this session is registered under
+ATT_SID="$(_arm_field '.session_id')"; case "$ATT_SID" in ''|*[!A-Za-z0-9._-]*) ATT_SID="";; esac
 _attention_run() {
   local helper lib out outf size rd tmo=""
   helper="$( ( . "$ARM_HOOK_DIR/a2a-common.sh" 2>/dev/null && _tc_sphere_helper ) 2>/dev/null )" || return 0; [ -n "$helper" ] || return 0
@@ -123,7 +125,7 @@ _attention_run() {
   command -v timeout >/dev/null 2>&1 && tmo="timeout"; [ -n "$tmo" ] || { command -v gtimeout >/dev/null 2>&1 && tmo="gtimeout"; }
   # the answer goes through a FILE and is validated byte-exactly: command substitution would silently drop NUL bytes and trailing newlines
   outf="$(mktemp "${TMPDIR:-/tmp}/a2a-att-out.XXXXXX" 2>/dev/null)" || return 0
-  if [ -n "$tmo" ]; then $tmo 6 node "$lib/a2a-attention.mjs" count --project "$PROJ" >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; else node "$lib/a2a-attention.mjs" count --project "$PROJ" >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; fi
+  if [ -n "$tmo" ]; then $tmo 6 node "$lib/a2a-attention.mjs" count --project "$PROJ" ${ATT_SID:+--session-id "$ATT_SID"} >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; else node "$lib/a2a-attention.mjs" count --project "$PROJ" ${ATT_SID:+--session-id "$ATT_SID"} >"$outf" 2>/dev/null || { rm -f "$outf"; return 0; }; fi
   size="$(wc -c <"$outf" 2>/dev/null | tr -d ' ')"; IFS= read -r out <"$outf" 2>/dev/null; rd=$?; rm -f "$outf"; [ "$rd" = "0" ] || return 0   # `read` succeeds only for a newline-terminated line (a NUL-ended answer without a newline fails here)
   [ "$size" = "$(( ${#out} + 1 ))" ] || return 0   # exactly ONE line + ONE newline: a NUL byte, a second newline or a missing newline changes the size and rejects the answer
   printf '%s' "$out"
