@@ -71,10 +71,12 @@ ARM_MARK_DIR="$STATE_DIR/agent-session-arm"
 mkdir -p "$ARM_MARK_DIR" 2>/dev/null || true
 find "$ARM_MARK_DIR" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # bounded (files; older builds left .d dirs)
 # Atomic once-per-session claim: bash noclobber create (O_EXCL). NOT mkdir: uutils coreutils (Ubuntu 25.10+) lets concurrent mkdirs of one path all succeed.
-( set -C; : > "$ARM_MARK_DIR/$SID_SAFE.mark" ) 2>/dev/null || exit 0
+# The debounce guards ONLY the queue nudge and the watcher arming (ARM_FIRST); the unresolved-messages REMINDER is evaluated on EVERY SessionStart/resume/compact (a message that was young at the
+# first start can be overdue at a later compact of the same session).
+ARM_FIRST=1; ( set -C; : > "$ARM_MARK_DIR/$SID_SAFE.mark" ) 2>/dev/null || ARM_FIRST=0
 
 # --- Best-effort: classify any leftover inbound so counts are fresh (idempotent, bounded).
-if [ -f "$ARM_HOOK_DIR/classify-inbound.sh" ]; then
+if [ "$ARM_FIRST" = "1" ] && [ -f "$ARM_HOOK_DIR/classify-inbound.sh" ]; then
   timeout 6 bash "$ARM_HOOK_DIR/classify-inbound.sh" >/dev/null 2>&1 || true
 fi
 
@@ -92,11 +94,14 @@ _count_queued() {  # <dir>
   done
   echo "$n"
 }
+WI=0; CE=0; TE=0
+if [ "$ARM_FIRST" = "1" ]; then
 WI="$(_count_queued "$STATE_DIR/agent-workitems")"
 # No kind filter — mirror check-diagnostics' consult gate, which counts EVERY queued event in
 # this dir (consult.request / conflict.open / split.propose / area.claim / peer.announce …).
 CE="$(_count_queued "$STATE_DIR/agent-consult-events")"
 TE="$(_count_queued "$STATE_DIR/agent-team-events")"
+fi
 # Open consult THREADS tracked by remote-coord (beyond the per-event queue). Best-effort +
 # bounded; 0 if the lib is absent or slow. NOTE: this covers the QUEUED INBOUND coordination
 # sources (consult/team events + open consults). The Stop-gate ADDITIONALLY gates DERIVED
@@ -104,7 +109,7 @@ TE="$(_count_queued "$STATE_DIR/agent-team-events")"
 # advisory/TTL-dismissable and are intentionally NOT re-counted here (each is a separate
 # remote-coord subprocess, too costly for every SessionStart) — the Stop-gate is their backstop.
 RC_OPEN=0
-if [ -f "$ARM_HOOK_DIR/remote-coord.sh" ]; then
+if [ "$ARM_FIRST" = "1" ] && [ -f "$ARM_HOOK_DIR/remote-coord.sh" ]; then
   RC_OPEN="$(timeout 4 bash "$ARM_HOOK_DIR/remote-coord.sh" consult-list open 2>/dev/null | jq 'length' 2>/dev/null || echo 0)"
   case "$RC_OPEN" in ''|*[!0-9]*) RC_OPEN=0;; esac
 fi
@@ -143,7 +148,7 @@ fi
 # the stale window they may both arm briefly — harmless: the watcher's per-id claim still
 # wakes only one session per new item.)
 WATCH_ARM=0
-if [ "${A2A_SESSION_ARM_WATCH:-1}" != "0" ] && [ -f "$ARM_HOOK_DIR/a2a-queue-watch.sh" ]; then
+if [ "$ARM_FIRST" = "1" ] && [ "${A2A_SESSION_ARM_WATCH:-1}" != "0" ] && [ -f "$ARM_HOOK_DIR/a2a-queue-watch.sh" ]; then
   STALE="${A2A_SESSION_ARM_WATCH_STALE:-20}"; case "$STALE" in ''|*[!0-9]*) STALE=20;; esac
   HB="$STATE_DIR/a2a-queue-watch.heartbeat"; FRESH=0
   if [ -f "$HB" ]; then

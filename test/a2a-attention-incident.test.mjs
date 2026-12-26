@@ -279,7 +279,7 @@ await t('M P1: a MISSING / empty session identity never proves ownership: neithe
   setSid('sid-someone-else'); assert.ok(!cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC'), 'a DIFFERENT delivery session: no topic');
   setSid(undefined); assert.ok(!cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC'), 'a MISSING delivery session id: no topic'); assert.notEqual(cli(['read', id.slice(0, 20), '--force-closed']).status, 0, 'forced read refuses without an affirmative id');
   setSid(`sid-${ME}`); assert.ok(cli(['pending']).stdout.includes('VALID-SIGNED-TOPIC')); assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0);
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /const sidOk = \(x\) => typeof x === 'string' && x\.length > 0;/); assert.ok((src.match(/sidOk\(/g) || []).length >= 4);
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); assert.match(src, /const sidOk = \(x\) => typeof x === 'string' && x\.length > 0;/); assert.ok((src.match(/sidOk\(/g) || []).length >= 2); assert.ok((src.match(/registrationEligible\(/g) || []).length >= 2, 'pending and the forced read use the ONE shared eligibility rule'); assert.match(readFileSync(join(REPO, 'lib/a2a-attention.mjs'), 'utf-8'), /typeof e\.sessionId !== 'string' \|\| !e\.sessionId/, 'which requires a nonempty string session id');
   // the listing carries only the diagnostic CODE, never the free text after it
   const out = cli(['pending']).stdout; assert.ok(!out.includes('an excerpt of the message text')); assert.match(out, /\[timeout\]/); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
@@ -794,11 +794,12 @@ await t('Z3: an option value must be ONE value: `pending --limit --json --limit 
 
 
 // ---- review aa ----
+const noLive = (env) => { const e = { ...env }; delete e.CLAUDE_CODE_MESSAGING_SOCKET; return e; };   // no live session identity: only the SessionStart payload's session id is available
 await t('AA1 hook: the reminder also counts the SEPARATE identity-profile root this session is registered under (registry entry of this session, binding active and owned): workspace empty + one aged ambiguous message in the profile = 1; the matching-root case still counts; a released binding, another session\'s entry or a hostile project path stay silent; workspace + profile are counted ONCE each', () => {
   const W = mkHookProj(); const PR = mkHookProj(); const rf = new BridgeStore().regFile; const orig = existsSync(rf) ? readFileSync(rf, 'utf-8') : null; const reg = orig ? JSON.parse(orig) : { version: 1, sessions: {} }; let k = 0;
   // every SessionStart gets a fresh session id (the hook arms once per session id); `entry` is this session's registration (sessionId filled in) or a function of the id
   const go = (entry) => { const sid = `sidx-${process.pid}-${++k}`; if (entry === 'raw') {} else writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, ...(entry ? { ['aa'.repeat(32)]: entry(sid) } : {}) } }));
-    return cntOf(spawnSync('bash', [join(W.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: W.proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: W.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') } })); };
+    return cntOf(spawnSync('bash', [join(W.proj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: W.proj }), encoding: 'utf-8', env: noLive({ ...process.env, CLAUDE_PROJECT_DIR: W.proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs') }) })); };
   const mine = (over = {}) => (sid) => ({ pid: ME, sessionId: sid, project: PR.proj, ...over });
   try {
     agedAmb(PR, 61); assert.equal(go(null), 0, 'unregistered: the profile is not this session\'s root');
@@ -813,6 +814,32 @@ await t('AA1 hook: the reminder also counts the SEPARATE identity-profile root t
 await t('AA2: the displayed age uses the SHARED floor helper (59.75 s is 59 s, not a rounded minute)', async () => {
   const { ageSecFloor } = await import(join(REPO, 'lib/a2a-attention.mjs')); const now = Date.parse('2026-12-20T10:00:00.000Z'); assert.equal(ageSecFloor('2026-12-20T09:59:00.250Z', now), 59); assert.equal(ageSecFloor('2026-12-20T09:59:00.000Z', now), 60);
   assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /const ageStr = \(iso0\) => \{ const sec = ageSecFloor\(iso0\);/, 'pending formats ages from the shared helper');
+});
+
+
+// ---- review ab ----
+const regEdit = () => { const rf = new BridgeStore().regFile; const orig = existsSync(rf) ? readFileSync(rf, 'utf-8') : null; const reg = orig ? JSON.parse(orig) : { version: 1, sessions: {} }; return { set: (extra) => writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, ...extra } })), restore: () => { if (orig === null) rmSync(rf, { force: true }); else writeFileSync(rf, orig); } }; };
+const hookAs = (proj, sid, env2 = {}, hookProj = proj) => spawnSync('bash', [join(hookProj, '.claude/hooks/a2a-session-arm.sh')], { input: JSON.stringify({ session_id: sid, cwd: proj }), encoding: 'utf-8', env: { ...process.env, CLAUDE_PROJECT_DIR: proj, A2A_SESSION_ARM_WATCH: '0', TEAM_SPHERE_HELPER: join(REPO, 'lib/sphere-helper.mjs'), ...env2 } });
+await t('AB1 hook: the LIVE session identity (pid + session id) is authoritative, the payload session id only a fallback: a STALE registration (other pid, same session id) is not counted when a live identity exists (reminder == pending), and one unreadable inbox does not suppress the count of the others', () => {
+  const W = mkHookProj(); const ST = mkHookProj(); const BAD = mkHookProj(); const sid = `sid-${ME}`; const R = regEdit(); const live = { CLAUDE_CODE_MESSAGING_SOCKET: sockFor(ME) };
+  try {
+    agedAmb(W, 71); agedAmb(ST, 72); R.set({ [`01${'a'.repeat(62)}`]: { pid: ME, sessionId: sid, project: W.proj }, [`02${'a'.repeat(62)}`]: { pid: ME + 7777, sessionId: sid, project: ST.proj } });
+    assert.equal(cntOf(hookAs(W.proj, sid, live)), 1, 'live identity: the stale registration (other pid) is NOT counted');
+    assert.equal(cntOf(hookAs(W.proj, sid, noLive({}))), 2, 'no live identity: the payload session id is the fallback (both registrations match)');
+    rmSync(BAD.inb, { recursive: true, force: true }); writeFileSync(BAD.inb, 'a file where the inbox directory should be');
+    R.set({ [`01${'a'.repeat(62)}`]: { pid: ME, sessionId: sid, project: W.proj }, [`03${'a'.repeat(62)}`]: { pid: ME, sessionId: sid, project: BAD.proj } });
+    assert.equal(cntOf(hookAs(W.proj, sid, live)), 1, 'an unreadable inbox of one eligible root does not suppress the count of the others');
+  } finally { R.restore(); }
+});
+await t('AB2 hook: the reminder is evaluated on EVERY SessionStart/compact of the same session (only the queue nudge / watcher arming stay debounced): a message young at the first start and aged at a later compact is reminded', () => {
+  const W = mkHookProj(); const sid = `ab2-${process.pid}`; const env = noLive({});
+  assert.equal(cntOf(hookAs(W.proj, sid, env)), 0, 'first start: nothing unresolved'); agedAmb(W, 73);
+  assert.equal(cntOf(hookAs(W.proj, sid, env)), 1, 'the same session id again (compact/resume): the aged message is now counted'); assert.equal(cntOf(hookAs(W.proj, sid, env)), 1, 'and it stays reminded');
+});
+await t('AB3 hook: roots are deduplicated by REALPATH: a symlinked workspace and its registered physical path count the same inbox once', () => {
+  const PR = mkHookProj(); const LNK = join(TMP, `lnk-${process.pid}`); symlinkSync(PR.proj, LNK); const sid = `sid-${ME}`; const R = regEdit();
+  try { agedAmb(PR, 74); R.set({ [`04${'a'.repeat(62)}`]: { pid: ME, sessionId: sid, project: PR.proj } }); assert.equal(cntOf(hookAs(LNK, sid, { CLAUDE_CODE_MESSAGING_SOCKET: sockFor(ME) })), 1, 'one record = one reminder count'); }
+  finally { R.restore(); rmSync(LNK, { force: true }); }
 });
 
 w.stop(); bridge.stop(); await sleep(200);
