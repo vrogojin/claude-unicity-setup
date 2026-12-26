@@ -552,9 +552,9 @@ await t('X3: a registry ENTRY that names this caller (pid + session id) with a m
     writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, other: { pid: ME + 1, sessionId: 'someone-else', project: null }, junk: null } })); assert.equal(cli(['pending', '--json']).status, 0, 'entries of OTHER sessions do not matter');
   } finally { writeFileSync(rf, orig); }
 });
-await t('X4: single-dash and unknown options are REFUSED (exit 2) before any side effect on `pending` and on any invocation that mentions force-closed: `read <id> -force-closed` does not enter the ordinary read path (no session_read stamp); ordinary read/reply/ack keep main\'s lax parsing (see AC1)', () => {
+await t('X4: single-dash, unknown and duplicate options are REFUSED (exit 2) before any side effect in strict mode (`pending`, and `read` with the exact `--force-closed` token); ordinary read/reply/ack keep main\'s lax parsing (see AC1)', () => {
   const id = ids[0]; const rf = join(inboxRootFor(P.project), 'inbox', `${id}.json`); const before = readFileSync(rf, 'utf-8');
-  for (const args of [['read', id.slice(0, 20), '-force-closed'], ['read', id.slice(0, 20), '--force-closed', '-f'], ['pending', '-json'], ['pending', '--json', '-limit', '3'], ['read', '-force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.match(r.stderr, /unsupported option|usage/); }
+  for (const args of [['read', id.slice(0, 20), '--force-closed', '-f'], ['read', id.slice(0, 20), '--force-closed', '--force-closed'], ['read', id.slice(0, 20), '--force-closed', '-force-closed'], ['pending', '-json'], ['pending', '--json', '--json'], ['pending', '--json', '-limit', '3'], ['read', '--force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.match(r.stderr, /unsupported option|usage|may be given once/); }
   assert.equal(readFileSync(rf, 'utf-8'), before, 'the record was not touched'); assert.ok(!/session_read|sessionReadAt/.test(readFileSync(rf, 'utf-8')));
   assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0, 'positive control: the double-dash form works');
 });
@@ -584,7 +584,7 @@ await t('Y2: a caller-matching registration whose `project` is NUL-containing, r
 });
 await t('Y3: ONLY the documented positional shape is accepted: `read <id> force-closed`, a typographic-dash `—force-closed`, extra tokens for read/ack/reply and any positional for pending are refused (exit 2) BEFORE any side effect (no session_read stamp, no prompt printed)', () => {
   const id = ids[0]; const rf = join(inboxRootFor(P.project), 'inbox', `${id}.json`); const before = readFileSync(rf, 'utf-8'); const i20 = id.slice(0, 20);
-  for (const args of [['read', i20, 'force-closed'], ['read', i20, '—force-closed'], ['read', i20, '–force-closed'], ['read', i20, '--force-closed', 'extra'], ['pending', 'extra'], ['pending', '--json', 'extra'], ['read', '—force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', `${args.join(' ')} printed nothing`); }
+  for (const args of [['read', i20, '--force-closed', 'force-closed'], ['read', i20, '--force-closed', '—force-closed'], ['read', i20, '--force-closed', '–force-closed'], ['read', i20, '--force-closed', 'extra'], ['pending', 'extra'], ['pending', '--json', 'extra'], ['read', '--force-closed', '—force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', `${args.join(' ')} printed nothing`); }
   assert.equal(readFileSync(rf, 'utf-8'), before, 'the record was not touched'); assert.ok(!/session_read|sessionReadAt/.test(readFileSync(rf, 'utf-8')));
   assert.equal(cli(['read', i20, '--force-closed']).status, 0, 'positive control'); assert.equal(cli(['pending']).status, 0, 'pending with no positional works');
 });
@@ -655,13 +655,18 @@ await t('AC3: the SAME id in two registered profiles (one active, one released):
     rmSync(join(R.project, '.claude/agent/binding.json'), { force: true }); rmSync(join(inboxRootFor(R.project), 'inbox', `${f.id}.json`), { force: true }); }
 });
 
-await t('AC4: ordinary read / reply / ack keep main\'s LAX argument parsing (extra tokens ignored, the later duplicate wins, unknown dashes are not an error); the strict parsing applies only to `pending` and to invocations that mention force-closed', () => {
+await t('AC4: ordinary read / reply / ack keep main\'s LAX argument parsing and main\'s exact usage text: strict mode is ONLY for `pending` and for `read` with an argv token EXACTLY `--force-closed` (never a substring of an answer text, a file name or any other value): the four reported repros behave as on main', () => {
+  const answerOf = (f) => readFileSync(join(sessionDirs(inboxRootFor(f.Q.project)).answers, `${f.id}.json`), 'utf-8');
   const r = acFixture('msg', null); const a1 = cli(['read', r.id20, '-x', 'extra']); assert.equal(a1.status, 0, a1.stderr); assert.ok(a1.stdout.includes('PROMPT-ac-'));
-  const p = acFixture('msg', null); const a2 = cli(['reply', p.id20, 'extra', '--text', 'first', '--text', 'second']); assert.equal(a2.status, 0, a2.stderr);
-  const k = acFixture('reply-kind', null); const a3 = cli(['ack', k.id20, 'extra']); assert.equal(a3.status, 0, a3.stderr);
-  assert.equal(cli(['pending', 'extra']).status, 2, 'pending is strict'); assert.equal(cli(['read', r.id20, 'force-closed']).status, 2, 'anything mentioning force-closed is strict');
+  const p1 = acFixture('msg', null); const b1 = cli(['reply', p1.id20, '--text', 'first', '--text', 'I force-closed the window.']); assert.equal(b1.status, 0, b1.stderr); assert.ok(answerOf(p1).includes('I force-closed the window.') && !answerOf(p1).includes('first'), 'the later duplicate wins, as on main');
+  const p2 = acFixture('msg', null); const b2 = cli(['reply', p2.id20, 'extra', '--text', 'the Force-Closed state']); assert.equal(b2.status, 0, b2.stderr); assert.ok(answerOf(p2).includes('the Force-Closed state'));
+  const p3 = acFixture('msg', null); const fdir = mkdtempSync(join(TMP, 'fc-')); writeFileSync(join(fdir, 'force-closed.txt'), 'text from a force-closed.txt file'); const b3 = cli(['reply', p3.id20, '--unknown', 'foo', '--text-file', join(fdir, 'force-closed.txt')]); assert.equal(b3.status, 0, b3.stderr); assert.ok(answerOf(p3).includes('text from a force-closed.txt file'));
+  const k = acFixture('reply-kind', null); const b4 = cli(['ack', k.id20, 'ignored-force-closed']); assert.equal(b4.status, 0, b4.stderr);
+  const r5 = acFixture('msg', null); const b5 = cli(['read', r5.id20, 'force-closed']); assert.equal(b5.status, 0, 'a token that merely CONTAINS force-closed is not the flag'); assert.ok(b5.stdout.includes('PROMPT-ac-'));
+  assert.equal(cli(['pending', 'extra']).status, 2, 'pending is strict'); assert.equal(cli(['pending', '--json', '--json']).status, 2, 'duplicate boolean option in strict mode'); assert.equal(cli(['read', r.id20, '--force-closed', '--force-closed']).status, 2); assert.equal(cli(['read', r.id20, '--force-closed', 'force-closed']).status, 2, 'extra token next to the exact flag');
+  const MAIN_USAGE = 'a2a-session: usage: a2a-session.mjs read|reply|ack <id> [--text-file F]'; for (const args of [['reply'], ['bogus', 'zz'], ['read'], ['ack']]) assert.equal(cli(args).stderr.trim(), MAIN_USAGE, `ordinary usage text is main's: ${args.join(' ')}`);
+  assert.match(cli(['read', '--force-closed']).stderr, /pending/, 'the extended usage text only for pending / forced review');
 });
-
 w.stop(); bridge.stop(); await sleep(200);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exit(failed ? 1 : 0);
