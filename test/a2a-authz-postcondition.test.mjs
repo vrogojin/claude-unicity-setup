@@ -1,10 +1,10 @@
 // Issue #140 postcondition: a hook that exits 0 is a success only if the classifier wrote a well-formed authorization decision for THAT record.
 // Unit level: validAuthz (the shapes the classifier writes today are accepted, everything else is rejected) and authzProblem (state-file lookup by id).
-import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
-import { validAuthz, authzProblem } from '../lib/sphere-daemon.mjs';
+import { validAuthz, authzProblem, authzProblemInDirs, stateDirCandidates, stateDirFor } from '../lib/sphere-daemon.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-authz-'))); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0;
@@ -23,7 +23,9 @@ for (const [name, a] of [
   ['owner', { role: 'owner', status: 'authorized', classified: true }],
   ['self', { role: 'self', status: 'self', classified: true }],
   ['unattributable', { role: 'unattributable', status: 'denied', classified: true, note: 'x' }],
-  ['ticket verb (no status)', { role: 'agent', ticketVerb: 'ticket.redeem', sifQuarantined: false, classified: true }],
+  ['ticket.redeem (no status)', { role: 'agent', ticketVerb: 'ticket.redeem', sifQuarantined: false, classified: true }],
+  ['ticket.grant (no status)', { role: 'agent', ticketVerb: 'ticket.grant', sifQuarantined: true, classified: true }],
+  ['ticket.deny (no status)', { role: 'agent', ticketVerb: 'ticket.deny', sifQuarantined: false, classified: true }],
 ]) t(`valid: ${name}`, () => assert.equal(validAuthz(a), true));
 
 for (const [name, a] of [
@@ -37,6 +39,9 @@ for (const [name, a] of [
   ['classifier failure marker (classify_failed)', { role: 'agent', status: 'classify_failed', classified: true }],
   ['no status and not a ticket verb', { role: 'agent', classified: true }], ['ticketVerb empty', { role: 'agent', ticketVerb: '', classified: true }],
   ['no status, owner role', { role: 'owner', ticketVerb: 'x', classified: true }],
+  ['recognised status + EMPTY ticketVerb', { role: 'agent', status: 'authorized', ticketVerb: '', classified: true }],
+  ['recognised status + a valid ticketVerb (a ticket stamp has no status)', { role: 'agent', status: 'authorized', ticketVerb: 'ticket.redeem', classified: true }],
+  ['ticketVerb null', { role: 'agent', ticketVerb: null, classified: true }], ['ticketVerb is not a ticket verb', { role: 'agent', ticketVerb: 'ticket.foo', classified: true }],
   ['classified:false with an otherwise complete decision', { role: 'agent', status: 'authorized', classified: false }],
   ['classified is 1 / null / undefined-like', { role: 'agent', status: 'authorized', classified: 1 }],
   ['ticketVerb true', { role: 'agent', ticketVerb: true, classified: true }], ['ticketVerb a number', { role: 'agent', ticketVerb: 1, classified: true }],
@@ -71,9 +76,30 @@ await ta('authzProblem: win32 state-dir mismatch (state file not found there) is
   writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID, { platform: 'win32' }), /^state_unreadable:parse/);   // garbage is not "not found"
 });
 await ta('authzProblem: state file missing / garbage / wrong shape -> rejected', async () => {
-  rmSync(join(TMP, 'agent-messages.json'), { force: true }); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
+  rmSync(join(TMP, 'agent-messages.json'), { force: true });
+  // a missing state file: fails closed everywhere EXCEPT win32, where Node and Git Bash can resolve /tmp differently and it is inconclusive (null)
+  if (process.platform === 'win32') assert.equal(await authzProblem(TMP, ID), null); else assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
+  assert.match(await authzProblem(TMP, ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);
+  assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), null);
   writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
   writeFileSync(join(TMP, 'agent-messages.json'), '{"messages":"x"}'); assert.equal(await authzProblem(TMP, ID), 'no_message');
+});
+// symlinked project: the hook may hash the physical path, the daemon the symlink (or the other way round)
+await ta('stateDirCandidates / authzProblemInDirs: a decision under EITHER spelling of the project dir is accepted; a bad one is still rejected', async () => {
+  const real = join(TMP, 'real-proj'); const link = join(TMP, 'link-proj'); mkdirSync(join(real, '.claude/hooks'), { recursive: true });
+  try { symlinkSync(real, link); } catch (e) { if (process.platform === 'win32') { console.log('  SKIP symlink privilege missing'); return; } throw e; }
+  const hook = join(real, '.claude/hooks/on-dm.sh');
+  const c = stateDirCandidates(link, hook);
+  assert.ok(c.includes(stateDirFor(link)) && c.includes(stateDirFor(realpathSync(link))), `candidates cover both spellings: ${c}`);
+  assert.ok(c.length >= 2 && new Set(c).size === c.length);
+  const dA = join(TMP, 'dirA'); const dB = join(TMP, 'dirB'); mkdirSync(dA); mkdirSync(dB);
+  writeFileSync(join(dB, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: GOOD }] }));
+  assert.equal(await authzProblemInDirs([dA, dB], ID, { platform: 'linux' }), null);                       // found valid under the second candidate
+  assert.equal(await authzProblemInDirs([dB, dA], ID, { platform: 'linux' }), null);
+  writeFileSync(join(dB, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: {} }] }));
+  assert.equal(await authzProblemInDirs([dA, dB], ID, { platform: 'linux' }), 'no_valid_authz');           // found-but-bad is reported, not the missing one
+  assert.match(await authzProblemInDirs([dA, join(TMP, 'dirC')], ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);   // nothing found anywhere: fail closed
+  assert.equal(await authzProblemInDirs([dA, join(TMP, 'dirC')], ID, { platform: 'win32' }), null);          // win32: all inconclusive
 });
 console.log(failed ? `a2a-authz-postcondition: ${failed} failed` : 'a2a-authz-postcondition: all passed');
 process.exit(failed ? 1 : 0);

@@ -253,7 +253,7 @@ chk "desktop/webhook notification does not contain the peer's message text" '[ -
 # ───────────────────────── D. daemon ─────────────────────────
 echo; echo "── D. daemon intake ──"
 # `exec` so $! is the node process itself — otherwise only the wrapping subshell is killed and the daemon leaks
-start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
+start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} exec node "$L/sphere-daemon.mjs" start --project "${DPROJ:-$P}" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
 stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; }
 poll_file() { printf '%s' "$1" > "$P/.claude/agent/stub-poll.json"; }
 cursor() { jq -r '.since // empty' "$SD/poll-cursor.json" 2>/dev/null; }
@@ -319,12 +319,14 @@ stub_hook() { # <authz-json | -> : a hook that exits 0 and writes (or not) the g
     if [ "$1" != "-" ]; then printf 'jq -nc --arg id "$ID" --argjson a '"'"'%s'"'"' '"'"'{unread:false,unread_count:0,priority_count:0,messages:[{id:$id,type:"dm",authz:$a}]}'"'"' > "%s/agent-messages.json"\n' "$1" "$SD"; fi
     printf 'exit 0\n'; } > "$HK/on-dm.sh"
 }
+hb_failures() { jq -r '[.. | .hookFailures? | numbers] | max // empty' "$SD/daemon-heartbeat.json" 2>/dev/null; }
 run_case() { # <idnum> <authz|-> <label> <expect classified|failed>
   CN="$1"; rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook "$2"
   poll_file "$(jq -nc --argjson a "$(msg_json "$1" "$PEER" "postcondition case $1")" '{messages:[$a],complete:true}')"
   MAXA=2 start_daemon
-  if [ "$4" = classified ]; then chk "$3 -> classified (unchanged behavior)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = classified ]"'
-  else chk "$3 -> NOT classified: the existing failure path retries it and ends operator-visible failed (reason hook_failed:no_authz_decision)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]" && inbox get $(hex $CN) | jq -e ".reason|startswith(\"hook_failed:no_authz_decision\")" >/dev/null && [ "$(inbox get $(hex $CN) | jq .attempts.hook)" -ge 2 ]'; fi
+  if [ "$4" = classified ]; then chk "$3 -> classified (unchanged behavior), heartbeat hookFailures stays 0" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = classified ]" && wait_for "[ \"\$(hb_failures)\" = 0 ]"'
+  else chk "$3 -> NOT classified: the existing failure path retries it and ends operator-visible failed (reason hook_failed:no_authz_decision)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]" && inbox get $(hex $CN) | jq -e ".reason|startswith(\"hook_failed:no_authz_decision\")" >/dev/null && [ "$(inbox get $(hex $CN) | jq .attempts.hook)" -ge 2 ]'
+    chk "  ... and the daemon heartbeat counts the rejected runs in hookFailures (>= 2), like any failed hook" 'wait_for "[ \"\$(hb_failures)\" -ge 2 ] 2>/dev/null"'; fi
   stop_daemon
 }
 run_case 60 - "hook exits 0 with NO authz stamp" failed
@@ -332,6 +334,19 @@ run_case 61 '{}' "authz is {}" failed
 run_case 62 '{"role":"agent","status":"indeterminate","classified":false}' "authz is {status:indeterminate, classified:false}" failed
 run_case 63 '{"role":"agent","status":"classify_failed","classified":true}' "authz is the classifier's own classify_failed marker" failed
 run_case 64 '{"role":"agent","status":"authorized","classified":true}' "a valid authorization decision" classified
+# --project names a SYMLINK while the hook's state dir hashes the physical path (state-dir.sh derives it from the hook's own location): a healthy classification
+# is still seen (the daemon tries the as-given spelling, its realpath and the hook path's root), and a missing decision still fails closed
+ln -s "$P" "$TMP/proj-link"
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook '{"role":"agent","status":"authorized","classified":true}'
+poll_file "$(jq -nc --argjson a "$(msg_json 67 "$PEER" "symlinked project, valid decision")" '{messages:[$a],complete:true}')"
+DPROJ="$TMP/proj-link" MAXA=2 start_daemon
+chk "daemon started with --project <symlink>, hook wrote its decision under the physical path -> classified" 'wait_for "[ \"\$(inbox state $(hex 67))\" = classified ]"'
+stop_daemon
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook -
+poll_file "$(jq -nc --argjson a "$(msg_json 68 "$PEER" "symlinked project, no decision")" '{messages:[$a],complete:true}')"
+DPROJ="$TMP/proj-link" MAXA=2 start_daemon
+chk "daemon started with --project <symlink>, hook wrote NO decision -> still failed (fails closed under every spelling)" 'wait_for "[ \"\$(inbox state $(hex 68))\" = failed ]"'
+stop_daemon
 # a hook that is a NO-OP for a record whose valid decision is ALREADY in the state file (a daemon crash after the hook, an idempotent re-run): classified, exactly as on main.
 # (The stamp proves a real classification of THIS record happened; on main the real classifier is equally a no-op for it. A freshness proof per run would need the
 # classifier to cooperate - out of scope, see the PR description.)
