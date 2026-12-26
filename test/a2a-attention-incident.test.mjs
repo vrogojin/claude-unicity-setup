@@ -552,9 +552,9 @@ await t('X3: a registry ENTRY that names this caller (pid + session id) with a m
     writeFileSync(rf, JSON.stringify({ ...reg, sessions: { ...reg.sessions, other: { pid: ME + 1, sessionId: 'someone-else', project: null }, junk: null } })); assert.equal(cli(['pending', '--json']).status, 0, 'entries of OTHER sessions do not matter');
   } finally { writeFileSync(rf, orig); }
 });
-await t('X4: single-dash and unknown options are REFUSED (exit 2) before any side effect: `read <id> -force-closed` does not enter the ordinary read path (no session_read stamp), and `-json` / `-x` are refused for pending / read / reply', () => {
+await t('X4: single-dash and unknown options are REFUSED (exit 2) before any side effect on `pending` and on any invocation that mentions force-closed: `read <id> -force-closed` does not enter the ordinary read path (no session_read stamp); ordinary read/reply/ack keep main\'s lax parsing (see AC1)', () => {
   const id = ids[0]; const rf = join(inboxRootFor(P.project), 'inbox', `${id}.json`); const before = readFileSync(rf, 'utf-8');
-  for (const args of [['read', id.slice(0, 20), '-force-closed'], ['read', id.slice(0, 20), '-x'], ['read', id.slice(0, 20), '--force-closed', '-f'], ['pending', '-json'], ['pending', '--json', '-limit', '3'], ['reply', id.slice(0, 20), '-text', 'hi'], ['read', '-force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.match(r.stderr, /unsupported option|usage/); }
+  for (const args of [['read', id.slice(0, 20), '-force-closed'], ['read', id.slice(0, 20), '--force-closed', '-f'], ['pending', '-json'], ['pending', '--json', '-limit', '3'], ['read', '-force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.match(r.stderr, /unsupported option|usage/); }
   assert.equal(readFileSync(rf, 'utf-8'), before, 'the record was not touched'); assert.ok(!/session_read|sessionReadAt/.test(readFileSync(rf, 'utf-8')));
   assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0, 'positive control: the double-dash form works');
 });
@@ -584,7 +584,7 @@ await t('Y2: a caller-matching registration whose `project` is NUL-containing, r
 });
 await t('Y3: ONLY the documented positional shape is accepted: `read <id> force-closed`, a typographic-dash `—force-closed`, extra tokens for read/ack/reply and any positional for pending are refused (exit 2) BEFORE any side effect (no session_read stamp, no prompt printed)', () => {
   const id = ids[0]; const rf = join(inboxRootFor(P.project), 'inbox', `${id}.json`); const before = readFileSync(rf, 'utf-8'); const i20 = id.slice(0, 20);
-  for (const args of [['read', i20, 'force-closed'], ['read', i20, '—force-closed'], ['read', i20, '–force-closed'], ['read', i20, '--force-closed', 'extra'], ['ack', i20, 'extra'], ['reply', i20, 'extra'], ['pending', 'extra'], ['pending', '--json', 'extra'], ['read', '—force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', `${args.join(' ')} printed nothing`); }
+  for (const args of [['read', i20, 'force-closed'], ['read', i20, '—force-closed'], ['read', i20, '–force-closed'], ['read', i20, '--force-closed', 'extra'], ['pending', 'extra'], ['pending', '--json', 'extra'], ['read', '—force-closed']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', `${args.join(' ')} printed nothing`); }
   assert.equal(readFileSync(rf, 'utf-8'), before, 'the record was not touched'); assert.ok(!/session_read|sessionReadAt/.test(readFileSync(rf, 'utf-8')));
   assert.equal(cli(['read', i20, '--force-closed']).status, 0, 'positive control'); assert.equal(cli(['pending']).status, 0, 'pending with no positional works');
 });
@@ -610,7 +610,7 @@ await t('Z2 doctor: the spool scan is READ-ONLY: a readable aged record with a m
   const E = mkdtempSync(join(TMP, 'rodoc-e-')); mkdirSync(join(E, '.claude/agent'), { recursive: true }); const ej = doctor(E); assert.ok(!ej.rep.degraded.some((x) => x.code === 'spool_unreadable'), 'an absent spool is empty, not unreadable'); assert.ok(!existsSync(inboxRootFor(E)), 'and nothing was created');
 });
 await t('Z3: an option value must be ONE value: `pending --limit --json --limit 1` and `--limit --json`, a duplicate `--limit`/`--offset`/`--text` are refused (exit 2) with no listing; a normal `--limit 1 --json` still works', () => {
-  for (const args of [['pending', '--limit', '--json', '--limit', '1'], ['pending', '--limit', '--json'], ['pending', '--limit', '1', '--limit', '2'], ['pending', '--offset', '0', '--offset', '1'], ['pending', '--offset', '--limit'], ['pending', '--limit', '-3'], ['reply', ids[1].slice(0, 20), '--text', 'a', '--text', 'b']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', args.join(' ')); }
+  for (const args of [['pending', '--limit', '--json', '--limit', '1'], ['pending', '--limit', '--json'], ['pending', '--limit', '1', '--limit', '2'], ['pending', '--offset', '0', '--offset', '1'], ['pending', '--offset', '--limit'], ['pending', '--limit', '-3']]) { const r = cli(args); assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`); assert.equal(r.stdout, '', args.join(' ')); }
   const ok = cli(['pending', '--limit', '1', '--json']); assert.equal(ok.status, 0, ok.stderr); assert.ok(JSON.parse(ok.stdout).shown <= 1);
 });
 
@@ -624,21 +624,42 @@ await t('AA2: the displayed age uses the SHARED floor helper (59.75 s is 59 s, n
 
 // ---- review ac ----
 const { sessionDirs } = await import(join(REPO, 'lib/a2a-adapters/session.mjs'));
-await t('AC1: the ORDINARY read / reply / ack paths behave exactly as on main when the spool has no locks/ or no tmp/ directory (they construct the Inbox the original way and create what they need): same exit codes as with a complete state root, never "no such message" or an uncaught ENOENT; and a command name like `constructor` is a usage error (exit 2), not a TypeError', () => {
-  const build = (label, breakDir) => { const Q = mkProject(); const id = hex(7460 + label); const old = new Date(Date.now() - 600 * 1000).toISOString();
-    Q.ib.put({ id, type: 'dm', from: PEER, to: Q.selfHex, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `ac${label}`, text: `ac1-${label}` }), wrap_created_at: 1 }, { route: 'live' });
-    for (const st of ['classified', 'queued', 'leased', 'dispatched', 'started']) Q.ib.stage(id, st, st === 'queued' ? { verdict: { wake: true, kind: 'a2a.message' } } : undefined);
-    const dirs = sessionDirs(inboxRootFor(Q.project)); mkdirSync(dirs.prompts, { recursive: true }); writeFileSync(join(dirs.prompts, `${id}.txt`), `PROMPT-ac1-${label}\n`); deliverTo(Q, id);
-    if (breakDir) rmSync(join(inboxRootFor(Q.project), breakDir), { recursive: true, force: true });
-    return { Q, id20: id.slice(0, 20), id }; };
-  const outcome = (label, breakDir) => { const { Q, id20, id } = build(label, breakDir); const r = cli(['read', id20]); const rep2 = cli(['reply', id20], { input: 'ac1 answer' }); const ak = cli(['ack', id20]);
-    return { read: r.status, readOut: r.stdout.includes(`PROMPT-ac1-${label}`), readErr: r.stderr, reply: rep2.status, replyErr: rep2.stderr, ack: ak.status, ackErr: ak.stderr, stamped: JSON.parse(readFileSync(join(inboxRootFor(Q.project), 'inbox', `${id}.json`), 'utf-8')).sessionReadAt !== undefined }; };
-  const full = outcome(1, null); assert.equal(full.read, 0, full.readErr); assert.ok(full.readOut, 'positive control: the stored prompt is printed'); assert.ok(full.stamped, 'and the read is stamped');
-  for (const [label, dir] of [[2, 'locks'], [3, 'tmp'], [4, 'leases']]) { const o = outcome(label, dir);
-    assert.equal(o.read, full.read, `${dir} missing: read exit ${o.read} ${o.readErr}`); assert.ok(o.readOut && o.stamped, `${dir} missing: read prints the prompt and stamps`);
-    assert.equal(o.reply, full.reply, `${dir} missing: reply exit ${o.reply} (complete root: ${full.reply}) ${o.replyErr}`); assert.equal(o.ack, full.ack, `${dir} missing: ack exit ${o.ack} (complete root: ${full.ack}) ${o.ackErr}`);
-    for (const e of [o.readErr, o.replyErr, o.ackErr]) assert.ok(!/no such message|ENOENT/.test(e), `${dir} missing: ${e.slice(0, 120)}`); }
-  const ctor = cli(['constructor', '--json']); assert.equal(ctor.status, 2, ctor.stderr); assert.match(ctor.stderr, /usage|unsupported/); assert.ok(!/TypeError/.test(ctor.stderr)); assert.equal(cli(['__proto__', 'x']).status, 2);
+// An ORDINARY-command fixture: a started record (kind `msg` or a peer REPLY) with a stored prompt and a valid delivery to this session, in its OWN project (so no command repairs the directories for the next)
+let acN = 0;
+const acFixture = (kind, breakDir) => { const Q = mkProject(); const id = hex(7460 + ++acN); const isReply = kind === 'reply-kind';
+  Q.ib.put({ id, type: 'dm', from: PEER, to: Q.selfHex, body: JSON.stringify({ a2a: 1, kind: isReply ? 'a2a.reply' : 'a2a.message', id: `ac${acN}`, text: `ac-${acN}` }), wrap_created_at: 1 }, { route: 'live' });
+  for (const st of ['classified', 'queued', 'leased', 'dispatched', 'started']) Q.ib.stage(id, st, st === 'queued' ? { verdict: { wake: true, kind: isReply ? 'a2a.reply' : 'a2a.message', noReply: isReply } } : undefined);
+  const dirs = sessionDirs(inboxRootFor(Q.project)); mkdirSync(dirs.prompts, { recursive: true }); writeFileSync(join(dirs.prompts, `${id}.txt`), `PROMPT-ac-${acN}\n`); deliverTo(Q, id);
+  if (breakDir) rmSync(join(inboxRootFor(Q.project), breakDir), { recursive: true, force: true });
+  return { Q, id, id20: id.slice(0, 20) }; };
+const acRun = (cmdName, f, ref) => cmdName === 'read' ? cli(['read', ref]) : cmdName === 'reply' ? cli(['reply', ref], { input: 'ac answer' }) : cli(['ack', ref]);
+const acKind = { read: 'msg', reply: 'msg', ack: 'reply-kind' };
+await t('AC1: the ORDINARY read / reply / ack behave exactly as on main when the spool has no locks/, tmp/ or leases/: each command on its OWN fixture (nothing repairs the directories first), including a SUCCESSFUL ack, gives main\'s exit code (0) and no "no such message" / ENOENT; `constructor --json` is a usage error (exit 2), not a TypeError', () => {
+  for (const cmdName of ['read', 'reply', 'ack']) for (const brk of [null, 'locks', 'tmp', 'leases']) {
+    const f = acFixture(acKind[cmdName], brk); const r = acRun(cmdName, f, f.id20); assert.equal(r.status, 0, `${cmdName} with ${brk || 'a complete root'}: exit ${r.status} ${r.stderr}`);
+    if (cmdName === 'read') { assert.ok(r.stdout.includes('PROMPT-ac-'), 'the stored prompt is printed'); assert.ok(JSON.parse(readFileSync(join(inboxRootFor(f.Q.project), 'inbox', `${f.id}.json`), 'utf-8')).sessionReadAt, 'and the read is stamped'); } }
+  const ctor = cli(['constructor', '--json']); assert.equal(ctor.status, 2, ctor.stderr); assert.match(ctor.stderr, /usage/); assert.ok(!/TypeError/.test(ctor.stderr)); assert.equal(cli(['__proto__', 'x']).status, 2);
+});
+await t('AC2: an UNRELATED registered project whose inbox/ is unreadable (replaced by a file) does not block ordinary read / reply / ack in another project (main: findByMsg skips it), by prefix and by the full 64-hex id; only the forced review fails closed on it', () => {
+  const B = mkProject(); const binb = join(inboxRootFor(B.project), 'inbox'); rmSync(binb, { recursive: true, force: true }); writeFileSync(binb, 'a file where the inbox directory should be');
+  try {
+    for (const cmdName of ['read', 'reply', 'ack']) for (const full of [false, true]) { const f = acFixture(acKind[cmdName], null); const r = acRun(cmdName, f, full ? f.id : f.id20); assert.equal(r.status, 0, `${cmdName} ${full ? 'full id' : 'prefix'} next to a broken project: exit ${r.status} ${r.stderr}`); }
+    const g = acFixture('msg', null); g.Q.ib.update(g.id, (r) => { r.state = 'ambiguous'; return r; }); const forced = cli(['read', g.id20, '--force-closed']); assert.equal(forced.status, 1, 'the FORCED review still fails closed on an unreadable registered spool: ' + forced.stderr);
+  } finally { rmSync(binb, { force: true }); mkdirSync(binb, { recursive: true }); }
+});
+await t('AC3: the SAME id in two registered profiles (one active, one released): the ORDINARY read / reply / ack keep main\'s ambiguity refusal (exit 2, "ambiguous") instead of silently picking the active profile; the narrowing exists only for the forced review', () => {
+  for (const cmdName of ['read', 'reply', 'ack']) { const f = acFixture(acKind[cmdName], null); const R = mkProject();
+    R.ib.put({ id: f.id, type: 'dm', from: PEER, to: R.selfHex, body: '{"a2a":1,"text":"dup"}', wrap_created_at: 1 }, { route: 'live' }); writeFileSync(join(R.project, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: `sid-${ME}` }));
+    for (const ref of [f.id20, f.id]) { const r = acRun(cmdName, f, ref); assert.equal(r.status, 2, `${cmdName} ${ref.length}: exit ${r.status} ${r.stderr}`); assert.match(r.stderr, /ambiguous/); }
+    assert.ok(!JSON.parse(readFileSync(join(inboxRootFor(f.Q.project), 'inbox', `${f.id}.json`), 'utf-8')).sessionReadAt, `${cmdName}: nothing was stamped`);
+    rmSync(join(R.project, '.claude/agent/binding.json'), { force: true }); rmSync(join(inboxRootFor(R.project), 'inbox', `${f.id}.json`), { force: true }); }
+});
+
+await t('AC4: ordinary read / reply / ack keep main\'s LAX argument parsing (extra tokens ignored, the later duplicate wins, unknown dashes are not an error); the strict parsing applies only to `pending` and to invocations that mention force-closed', () => {
+  const r = acFixture('msg', null); const a1 = cli(['read', r.id20, '-x', 'extra']); assert.equal(a1.status, 0, a1.stderr); assert.ok(a1.stdout.includes('PROMPT-ac-'));
+  const p = acFixture('msg', null); const a2 = cli(['reply', p.id20, 'extra', '--text', 'first', '--text', 'second']); assert.equal(a2.status, 0, a2.stderr);
+  const k = acFixture('reply-kind', null); const a3 = cli(['ack', k.id20, 'extra']); assert.equal(a3.status, 0, a3.stderr);
+  assert.equal(cli(['pending', 'extra']).status, 2, 'pending is strict'); assert.equal(cli(['read', r.id20, 'force-closed']).status, 2, 'anything mentioning force-closed is strict');
 });
 
 w.stop(); bridge.stop(); await sleep(200);
