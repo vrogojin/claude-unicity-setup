@@ -43,6 +43,7 @@ test/a2a-codex-rpc.test.mjs @no-win=posix-ipc
 test/a2a-codex-delivery.test.mjs
 test/a2a-codex-session.test.mjs @no-win=posix-ipc
 test/a2a-codex-desktop.test.mjs @no-win=posix-shebang-fakes
+test/a2a-desktop-bin.test.mjs
 test/a2a-desktop-receipt.test.mjs @no-win=posix-shebang-fakes
 test/a2a-desktop-answer.test.mjs @no-win=posix-shebang-fakes
 test/a2a-desktop-passthrough.test.mjs @no-win=posix-shebang-fakes
