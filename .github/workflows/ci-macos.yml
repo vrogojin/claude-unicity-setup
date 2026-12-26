@@ -1,0 +1,102 @@
+name: ci-macos
+
+# macOS portability leg, split out of ci.yml. macOS is intentionally DEFERRED on pull requests: this workflow does not run on
+# PRs, so a PR carries NO macOS result (UNVERIFIED, never PASS). It runs on pushes to main and on manual dispatch:
+#   gh workflow run ci-macos.yml --ref main -f sha=<full 40-character lowercase hex commit sha>
+# The steps below are the macos-latest leg of the former ci.yml `portability` matrix, copied verbatim (checkout is pinned to the requested sha).
+# The bash-3.2/BSD emulation (test/ci-macos-emulation/run-ci.sh) was never a step of that leg; it is a local/container tool.
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Full 40-character lowercase hex commit SHA to verify on macOS'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  portability:
+    name: portability (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 45 # macOS is unmeasured: raise or lower once a real run is timed
+    steps:
+      - name: Resolve and validate the requested SHA (40-character lowercase hex)
+        id: sha
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ] && [ -z "$INPUT_SHA" ]; then
+            echo "::error::workflow_dispatch requires a non-empty sha input"; exit 1
+          fi
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          case "$sha" in
+            *[!0-9a-f]*|"") echo "::error::sha must be 40 lowercase hex characters"; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::sha must be 40 hex characters, got ${#sha}"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify the checked-out commit is the requested SHA
+        env:
+          REQUESTED_SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$REQUESTED_SHA" ]; then
+            echo "::error::checked out $actual but $REQUESTED_SHA was requested"; exit 1
+          fi
+          echo "Verified commit: \`$actual\` (macos-latest)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: "Install dependencies (the SDK must resolve - setup.sh's transport preflight, the helper and several suites need it)"
+        run: npm ci --no-audit --no-fund
+
+      - name: Report shell + userland (macos-latest ships bash 3.2)
+        run: |
+          echo "bash: $(/bin/bash --version | head -1)"
+          echo "uname: $(uname -a)"
+          for t in setsid flock sed mktemp pnpm yarn; do
+            printf '  %-8s %s\n' "$t" "$(command -v "$t" 2>/dev/null || echo '(absent)')"
+          done
+
+      - name: Syntax sweep — every shell script (uses the runner's /bin/bash)
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            if /bin/bash -n "$f"; then echo "  ok   $f"; else echo "  FAIL $f"; rc=1; fi
+          done < <(find . -name '*.sh' -not -path './.git/*')
+          exit $rc
+
+      - name: Syntax check — every JS module
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            if node --check "$f"; then echo "  ok   $f"; else echo "  FAIL $f"; rc=1; fi
+          done < <(find . -name '*.mjs' -not -path './.git/*' -not -path './node_modules/*')
+          exit $rc
+
+      - name: "Hermetic suites (parallel runner; the list is test/suites.list, the single source of truth, soak included)"
+        # --jobs 2: hosted runners have ~4 cores and several suites (bridge-races, core-races, round10) have timing windows that flake
+        # under load. Every suite gets its own TMPDIR/HOME; failures print their captured output.
+        # --retry-flaky 1 re-runs a failed suite once and reports it FLAKY (a ::warning annotation); a suite that fails on both attempts fails
+        # the job, and more than 2 flaky suites fail it too (--max-flaky), so flakes cannot accumulate unseen.
+        run: node test/run-suites.mjs --jobs 2 --retry-flaky 1 --max-flaky 2
+
+      - name: setup.sh --dry-run smoke (exercises sed/mktemp/arrays/helper-path on this OS)
+        run: |
+          target="$(mktemp -d)"
+          git init -q "$target"            # setup.sh requires the target to be a git repo
+          # A dry-run must complete cleanly on both userlands and make NO changes.
+          bash setup.sh "$target" --dry-run --yes

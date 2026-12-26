@@ -4,8 +4,8 @@ name: ci
 # bash 3.2 + BSD userland (no setsid, no flock, GNU-incompatible sed/mktemp). A whole
 # cluster of "Setup Complete but transport unusable" bugs shipped because nothing ever
 # ran setup.sh on a Mac. This workflow runs the syntax sweep, the hermetic test suite,
-# and a dry-run install on BOTH ubuntu-latest AND macos-latest so BSD-userland
-# regressions are caught before release, not by the next Mac user. ubuntu-24.04-arm runs the same list on aarch64.
+# and a dry-run install on ubuntu-latest and ubuntu-24.04-arm (aarch64). The macOS leg lives in ci-macos.yml (main pushes + manual
+# dispatch only): a PR has NO macOS result, so macOS is UNVERIFIED there, never PASS.
 # The `windows` job runs native Windows (Node + Git Bash) with core.autocrlf=true set BEFORE checkout, so a missing eol=lf pin fails it.
 
 on:
@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest ]   # ubuntu-24.04-arm = the hermetic Linux ARM column (same list as ubuntu)
+        os: [ ubuntu-latest, ubuntu-24.04-arm ]   # ubuntu-24.04-arm = the hermetic Linux ARM column (same list as ubuntu)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45 # macOS is unmeasured: raise or lower once a real run is timed
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -31,7 +31,7 @@ jobs:
       - name: "Install dependencies (the SDK must resolve - setup.sh's transport preflight, the helper and several suites need it)"
         run: npm ci --no-audit --no-fund
 
-      - name: Report shell + userland (macos-latest ships bash 3.2)
+      - name: Report shell + userland (the runner's bash)
         run: |
           echo "bash: $(/bin/bash --version | head -1)"
           echo "uname: $(uname -a)"

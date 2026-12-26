@@ -20,7 +20,8 @@ test/*-live.mjs, a2a-live.mjs   LIVE gates (real relay + real claude/codex); not
 test/ci-macos-emulation/    run-ci.sh: bash 3.2 + BSD-userland emulation of CI
 docs/                       specs and operator guides (see the "Spec" column)
 schemas/                    a2a-attachments.schema.json (must agree with LIMITS in lib/a2a-share-lib.mjs)
-.github/workflows/ci.yml    CI (ubuntu + macOS)
+.github/workflows/ci.yml    CI (Linux x64 + ARM, Windows); macOS is NOT here, see ci-macos.yml
+.github/workflows/ci-macos.yml   macOS leg (main pushes + manual dispatch only; UNVERIFIED on PRs)
 ```
 
 ## lib/ modules (one line each: responsibility; main exports/entry; callers; spec)
@@ -130,6 +131,11 @@ suites not in the CI list: `test/a2a-transport.test.mjs`, `test/a2a-thread-trans
 so they cannot diverge; `test/suites-list.test.mjs` fails on a second copy, a missing file, or a `test/*.test.*` file that is neither listed nor deliberately excluded.
 The one documented difference is the `@ci-only` tag (`lib/size-lint.mjs` and the soak `test/a2a-conversation-soak.test.mjs --n 60`), skipped by `--profile emu`
 (the emulation is how a macOS-only break is caught without a Mac). Run the suite set with the runner (parallel), not in a sequential `for` loop; a single suite is fine through `node test/run-suites.mjs --only <name>` or directly while iterating.
+
+**macOS CI is deferred on PRs.** The macOS leg lives in `.github/workflows/ci-macos.yml` and does NOT run on pull requests, so a PR has no macOS result: report macOS as
+UNVERIFIED, never PASS. It runs on pushes to `main` and on manual dispatch with the full commit sha:
+`gh workflow run ci-macos.yml --ref main -f sha=<40-character lowercase hex sha>` (the job fails unless `git rev-parse HEAD` equals that sha). Its steps are the former macos-latest leg of
+`ci.yml`, verbatim, and `test/suites-list.test.mjs` also guards its runner invocation. `test/ci-macos-emulation/run-ci.sh` is unchanged and still runs the same list (`--profile emu`).
 
 ## What NOT to do
 
