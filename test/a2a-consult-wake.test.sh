@@ -1,7 +1,7 @@
 #!/bin/bash
 # a2a-consult-wake.test.sh — issue #140: a bare-DM consult.request from an authorized peer must reach the worker's wake path
-# (ledger `queued`) and authorization must stay default-deny. The decision matrix lives in test/a2a-wake-precheck.test.mjs (the helper);
-# this suite proves the classify-inbound.sh integration: exit codes, side effects (event / stage), the fault loop, and the real guard script.
+# (ledger `queued`) and authorization must stay default-deny; an indeterminate wake state must retry (exit non-zero, trigger-scoped), never end as a
+# silent record-only success. Hermetic: no relay, no model.
 # No network, no identities, no model.  Run:  bash test/a2a-consult-wake.test.sh
 set -uo pipefail
 
@@ -28,7 +28,7 @@ CHATPEER="$(printf 'a%.0s' $(seq 1 63))6"
 P="$TMP/project"; L="$TMP/lib"
 mkdir -p "$P/.claude/agent" "$L"
 cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
-for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs a2a-hook-exec.mjs a2a-hook-env.mjs a2a-hook-term.mjs a2a-hook-run.mjs a2a-hook-release.mjs a2a-intake-sched.mjs a2a-thread.mjs a2a-thread-crypto.mjs a2a-wake-precheck.mjs; do cp "$REPO/lib/$_m" "$L/"; done
+for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs a2a-hook-exec.mjs a2a-hook-env.mjs a2a-hook-term.mjs a2a-hook-run.mjs a2a-hook-release.mjs a2a-intake-sched.mjs a2a-thread.mjs a2a-thread-crypto.mjs; do cp "$REPO/lib/$_m" "$L/"; done
 echo "// stub" > "$L/sphere-helper.mjs"
 printf '{"public_key":"02%s"}' "$SELF" > "$P/.claude/agent/identity.json"
 printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
@@ -176,6 +176,11 @@ EV0="$(evn)"; deliver 88 "$CONSULTER" "$(cenv consult.request)"
 chk "zero-byte identity but wake DISABLED -> record-only, hook ok (wake-specific fault does not block a definite no-wake)" '[ "$HOOKRC" = 0 ] && [ "$(state 88)" = classified ] && [ "$(evn)" = "$((EV0 + 1))" ]'
 cp "$TMP/identity.keep" "$P/.claude/agent/identity.json"; wakecfg true
 # the ledger CLI / helper cannot be located: a non-zero exit that never burns the retry budget into a silent success
+# ledger CLI missing + a sender OFF the (readable) allowlist: definitely record-only (hook ok, event published); a LISTED sender is still retried
+rm -f "$SD/agent-messages.json"; wakecfg true "$OFFLIST"; mv "$L/a2a-inbox.mjs" "$L/a2a-inbox.mjs.away"
+EV0="$(evn)"; deliver 89 "$CONSULTER" "$(cenv consult.request)"
+mv "$L/a2a-inbox.mjs.away" "$L/a2a-inbox.mjs"; wakecfg true
+chk "ledger CLI missing + OFF-list sender -> record-only: hook ok, coordinator event published" '[ "$HOOKRC" = 0 ] && [ "$(evn)" = "$((EV0 + 1))" ]'
 rm -f "$SD/agent-messages.json"; mv "$L/a2a-inbox.mjs" "$L/a2a-inbox.mjs.away"
 m="$(jq -nc --arg id "$(hex 85)" --arg from "$CONSULTER" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
 HRC=0; for _i in 1 2 3 4 5 6 7; do echo "$m" | CLASSIFY_MAX_FAILS=3 bash "$HK/on-dm.sh" >/dev/null 2>&1; HRC=$?; done
@@ -185,6 +190,42 @@ rm -f "$SD/agent-messages.json"
 # the state file
 : > "$SD/agent-messages.json"; bash "$HK/classify-inbound.sh" >/dev/null 2>&1; ERC=$?
 chk "empty state file -> classifier exits nonzero (not 'nothing to classify')" '[ "$ERC" != 0 ]'
+rm -f "$SD/agent-messages.json"
+
+echo; echo "── 3b. trigger-scoped postcondition, trigger-first scan, symlinked project path ──"
+rm -f "$SD/agent-messages.json"
+# a run whose trigger id is NOT in the state file may not exit 0 (75), whatever else is classified
+printf '{"unread":false,"unread_count":0,"priority_count":0,"messages":[{"type":"dm","from":"%s","body":"x","timestamp":"2026-01-01T00:00:00Z","id":"%s","authz":{"role":"agent","status":"authorized","classified":true}}]}' "$CONSULTER" "$(hex 90)" > "$SD/agent-messages.json"
+A2A_TRIGGER_ID="$(hex 91)" bash "$HK/classify-inbound.sh" >/dev/null 2>&1; TRC=$?
+chk "trigger absent from the state file -> exit 75 (never 0)" '[ "$TRC" = 75 ]'
+A2A_TRIGGER_ID="$(hex 90)" bash "$HK/classify-inbound.sh" >/dev/null 2>&1; TRC=$?
+chk "trigger present and stamped -> exit 0" '[ "$TRC" = 0 ]'
+rm -f "$SD/agent-messages.json"
+# the TRIGGER is scanned first and the exit code is the trigger's alone: an older record stuck on an unreadable wake config does not fail a healthy newer hook
+: > "$P/.claude/agent/a2a-wake.json"
+EXPECT_HOOK_FAIL=1 deliver 92 "$CONSULTER" "$(cenv consult.request)"
+chk "stuck consult (empty wake config) as the trigger -> non-zero, stays received" '[ "$HOOKRC" != 0 ] && [ "$(state 92)" = received ]'
+EV0="$(evn)"; deliver 93 "$CONSULTONLY" "$(cenv consult.request)"
+chk "  ... a LATER healthy consult-only DM (trigger) succeeds although record 92 is still pending" '[ "$HOOKRC" = 0 ] && [ "$(state 93)" = classified ] && [ "$(evn)" = "$((EV0 + 1))" ]'
+chk "  ... and record 92 is still pending in the state file (not stamped, not counted)" '[ "$(jq "[.messages[] | select(.id == \"$(hex 92)\" and .authz == null)] | length" "$SD/agent-messages.json")" = 1 ]'
+wakecfg true
+EV0="$(evn)"; deliver 94 "$CONSULTER" "$(cenv consult.request)"
+chk "  ... once the config is back, the next hook classifies BOTH (the older record 92 is woken too)" '[ "$HOOKRC" = 0 ] && [ "$(state 94)" = queued ]'
+rm -f "$SD/agent-messages.json"
+# a plain DM from an authorized chat peer: an UNKNOWN wake state is a retry, never a legacy work item
+: > "$P/.claude/agent/a2a-wake.json"
+EXPECT_HOOK_FAIL=1 deliver 95 "$CHATPEER" "plain text while the wake config is unreadable"
+chk "unknown wake state + ordinary DM -> hook fails (retry), NOT classified as a legacy record" '[ "$HOOKRC" != 0 ] && [ "$(state 95)" = received ]'
+wakecfg true; rm -f "$SD/agent-messages.json"
+# invoked THROUGH a symlinked project path (macOS: /tmp -> /private/tmp, /var -> /private/var)
+ln -s "$P" "$TMP/proj-link"
+m="$(jq -nc --arg id "$(hex 96)" --arg from "$CONSULTER" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
+echo "$m" | inbox put >/dev/null
+LRC=0; echo "$m" | CLAUDE_PROJECT_DIR="$TMP/proj-link" bash "$HK/on-dm.sh" >/dev/null 2>&1 || LRC=$?
+chk "hook invoked through a SYMLINKED project path: ok and the wake is queued" '[ "$LRC" = 0 ] && [ "$(state 96)" = queued ]'
+ln -s "$AGENT_REGISTRY_FILE" "$TMP/registry-link.json"
+O="$(AGENT_REGISTRY_FILE="$TMP/registry-link.json" bash "$HK/agent-registry.sh" status --strict "$CONSULTER" 2>/dev/null)"; ORC=$?
+chk "strict registry status through a SYMLINKED registry file: authorized, exit 0" '[ "$ORC" = 0 ] && [ "$O" = authorized ]'
 rm -f "$SD/agent-messages.json"
 
 echo; echo "── 4. the REAL guard script ──"
@@ -200,6 +241,10 @@ GOUT="$(echo body | bash "$HK/sif-guard.sh" check --direction outbound 2>/dev/nu
 chk "zero-byte config -> exit 10 + status error-failclosed + reason guard-config-unreadable (outbound: guard_unavailable), not a disabled pass" '[ "$GRC" = 10 ] && [ "$(jq -r .status <<<"$GOUT")" = error-failclosed ] && [ "$(jq -r ".reasons[0]" <<<"$GOUT")" = guard-config-unreadable ]'
 EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 75 "$CONSULTER" "$(cenv consult.request)"
 chk "inbound with a zero-byte guard config -> hook fails (retry), NOT quarantined, NOT queued, no event" '[ "$HOOKRC" != 0 ] && [ "$(state 75)" = received ] && [ "$(evn)" = "$EV0" ]'
+# an unreadable guard config is TRANSIENT: more attempts than the retry budget still never end as a success
+rm -f "$SD/agent-messages.json"; m="$(jq -nc --arg id "$(hex 97)" --arg from "$CONSULTER" --arg body "$(cenv consult.request)" --arg to "$SELF" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:false,read:false}')"
+echo "$m" | inbox put >/dev/null; GRC2=0; for _i in 1 2 3 4 5 6 7; do echo "$m" | CLASSIFY_MAX_FAILS=3 bash "$HK/on-dm.sh" >/dev/null 2>&1; GRC2=$?; done
+chk "zero-byte guard config: still non-zero after MORE attempts than the retry budget (never a silent success)" '[ "$GRC2" != 0 ] && [ "$(state 97)" = received ]'
 rm -f "$SD/agent-messages.json"; EXPECT_HOOK_FAIL=1 deliver 86 "$CHATPEER" "ordinary plain DM"
 chk "an ordinary authorized DM while the guard config is unreadable -> retry, NOT quarantined" '[ "$HOOKRC" != 0 ] && [ "$(state 86)" = received ]'
 chk "the 'config' diagnostic reports the unreadable config (not 'disabled')" '[ "$(bash "$HK/sif-guard.sh" config 2>/dev/null | jq -r .error)" = guard-config-unreadable ]'
