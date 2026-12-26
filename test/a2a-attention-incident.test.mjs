@@ -2,7 +2,7 @@
 // `a2a-session pending`, `read --force-closed`, and the doctor ERROR (exit 5). Read-side only; no lifecycle writes. It does NOT prove nobody answered.
 //   node test/a2a-attention-incident.test.mjs
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync, symlinkSync, renameSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, mkdtempSync, chmodSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -348,7 +348,7 @@ await t('P: a spool record whose id is not canonical 64-hex (a newline + a fake 
   const r = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout.split('</peer_message>').length, 2, 'the sanitised closing tag is neutralised by fence (sanitise BEFORE fence)'); P.ib.stage(id, 'skipped', { reason: 'x' }, { force: true });
 });
 await t('P: the read paths take NO lock and construct NO ledger object (any helper that locked/updated would be caught): pending and forced-read source slices are lock-free', () => {
-  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); const pend = src.slice(src.indexOf("if (cmd === 'pending')"), src.indexOf('const NOPE =')); const forced = src.slice(src.indexOf("if (cmd === 'read' && opt['force-closed'])"), src.indexOf('let ib = null;'));
+  const src = readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'); const pend = src.slice(src.indexOf("if (cmd === 'pending')"), src.indexOf('const NOPE =')); const forced = src.slice(src.indexOf("if (cmd === 'read' && opt['force-closed'])"), src.indexOf('const ib = new Inbox(inboxRootFor(entry.project));'));
   for (const [name, blk] of [['pending', pend], ['forced', forced]]) { assert.ok(blk.length > 300, name); assert.ok(!/new Inbox|withLock|\.update\(|\.stage\(|\.rewind\(|mkdirSync|writeFileSync|openSync/.test(blk), `${name}: no ledger object, lock or write`); }
 });
 
@@ -528,7 +528,7 @@ await t('X1: ONE shared normalizer: `skeleton:"false"` (a string) is NOT a skele
   assert.equal(isCand(rec({ verdict: { noReply: 'false' } }), `${id}.json`), true); assert.equal(isCand(rec({ verdict: { noReply: true } }), `${id}.json`), false); assert.equal(isCand(rec({ verdict: { kind: ['a2a.reply'] } }), `${id}.json`), true);
   const n = normRec(rec({ attempts: { dispatch: [[[1]]], hook: 2, reply: NaN, x: 'y', ['k'.repeat(40)]: 1 }, skeleton: 'false', verdict: { kind: { toString: null }, noReply: 'true' } })); assert.deepEqual(n.attempts, { hook: 2 }); assert.equal(n.skeleton, false); assert.equal(n.verdict.noReply, false); assert.equal(n.verdict.kind, undefined);
   assert.ok(Object.keys(normRec({ attempts: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, i])) }).attempts).length <= 16, 'attempts is bounded');
-  // the three consumers agree on a started record with skeleton:"false"
+  // the doctor and `pending` agree on a started record with skeleton:"false"
   const ddir = resetDp(); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); writeFileSync(join(ddir, `${id}.json`), JSON.stringify(rec({ skeleton: 'false' })));
   assert.equal(doctor(DP).code, 5, 'doctor counts it');
   const dir = join(inboxRootFor(P.project), 'inbox'); writeFileSync(join(dir, `${id}.json`), JSON.stringify(rec({ skeleton: 'false' }))); deliverTo(P, id); assert.ok(JSON.parse(cli(['pending', '--json']).stdout).items.some((i) => i.id === id.slice(0, 20)), 'pending lists it'); rmSync(join(dir, `${id}.json`), { force: true });
@@ -619,6 +619,26 @@ await t('Z3: an option value must be ONE value: `pending --limit --json --limit 
 await t('AA2: the displayed age uses the SHARED floor helper (59.75 s is 59 s, not a rounded minute)', async () => {
   const { ageSecFloor } = await import(join(REPO, 'lib/a2a-attention.mjs')); const now = Date.parse('2026-12-20T10:00:00.000Z'); assert.equal(ageSecFloor('2026-12-20T09:59:00.250Z', now), 59); assert.equal(ageSecFloor('2026-12-20T09:59:00.000Z', now), 60);
   assert.match(readFileSync(join(REPO, 'lib/a2a-session.mjs'), 'utf-8'), /const ageStr = \(iso0\) => \{ const sec = ageSecFloor\(iso0\);/, 'pending formats ages from the shared helper');
+});
+
+
+// ---- review ac ----
+const { sessionDirs } = await import(join(REPO, 'lib/a2a-adapters/session.mjs'));
+await t('AC1: the ORDINARY read / reply / ack paths behave exactly as on main when the spool has no locks/ or no tmp/ directory (they construct the Inbox the original way and create what they need): same exit codes as with a complete state root, never "no such message" or an uncaught ENOENT; and a command name like `constructor` is a usage error (exit 2), not a TypeError', () => {
+  const build = (label, breakDir) => { const Q = mkProject(); const id = hex(7460 + label); const old = new Date(Date.now() - 600 * 1000).toISOString();
+    Q.ib.put({ id, type: 'dm', from: PEER, to: Q.selfHex, body: JSON.stringify({ a2a: 1, kind: 'a2a.message', id: `ac${label}`, text: `ac1-${label}` }), wrap_created_at: 1 }, { route: 'live' });
+    for (const st of ['classified', 'queued', 'leased', 'dispatched', 'started']) Q.ib.stage(id, st, st === 'queued' ? { verdict: { wake: true, kind: 'a2a.message' } } : undefined);
+    const dirs = sessionDirs(inboxRootFor(Q.project)); mkdirSync(dirs.prompts, { recursive: true }); writeFileSync(join(dirs.prompts, `${id}.txt`), `PROMPT-ac1-${label}\n`); deliverTo(Q, id);
+    if (breakDir) rmSync(join(inboxRootFor(Q.project), breakDir), { recursive: true, force: true });
+    return { Q, id20: id.slice(0, 20), id }; };
+  const outcome = (label, breakDir) => { const { Q, id20, id } = build(label, breakDir); const r = cli(['read', id20]); const rep2 = cli(['reply', id20], { input: 'ac1 answer' }); const ak = cli(['ack', id20]);
+    return { read: r.status, readOut: r.stdout.includes(`PROMPT-ac1-${label}`), readErr: r.stderr, reply: rep2.status, replyErr: rep2.stderr, ack: ak.status, ackErr: ak.stderr, stamped: JSON.parse(readFileSync(join(inboxRootFor(Q.project), 'inbox', `${id}.json`), 'utf-8')).sessionReadAt !== undefined }; };
+  const full = outcome(1, null); assert.equal(full.read, 0, full.readErr); assert.ok(full.readOut, 'positive control: the stored prompt is printed'); assert.ok(full.stamped, 'and the read is stamped');
+  for (const [label, dir] of [[2, 'locks'], [3, 'tmp'], [4, 'leases']]) { const o = outcome(label, dir);
+    assert.equal(o.read, full.read, `${dir} missing: read exit ${o.read} ${o.readErr}`); assert.ok(o.readOut && o.stamped, `${dir} missing: read prints the prompt and stamps`);
+    assert.equal(o.reply, full.reply, `${dir} missing: reply exit ${o.reply} (complete root: ${full.reply}) ${o.replyErr}`); assert.equal(o.ack, full.ack, `${dir} missing: ack exit ${o.ack} (complete root: ${full.ack}) ${o.ackErr}`);
+    for (const e of [o.readErr, o.replyErr, o.ackErr]) assert.ok(!/no such message|ENOENT/.test(e), `${dir} missing: ${e.slice(0, 120)}`); }
+  const ctor = cli(['constructor', '--json']); assert.equal(ctor.status, 2, ctor.stderr); assert.match(ctor.stderr, /usage|unsupported/); assert.ok(!/TypeError/.test(ctor.stderr)); assert.equal(cli(['__proto__', 'x']).status, 2);
 });
 
 w.stop(); bridge.stop(); await sleep(200);
