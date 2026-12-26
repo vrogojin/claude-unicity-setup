@@ -625,7 +625,8 @@ await t('V1 doctor: malformed records (type {toString:null}, two `{}`, a non-str
 });
 await t('V2 doctor: I/O errors are SURFACED, never an OK: an unreadable record (EISDIR) is `spool_io_errors`, an unlistable inbox (ENOTDIR) is `spool_unreadable`, invalid JSON is `spool_record_malformed`; the report stays complete for the readable rest', () => {
   const ddir = resetDp(); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid)); const base = doctor(DP); assert.ok(!base.rep.degraded.some((x) => /^spool_(io|unreadable|record)/.test(x.code)), 'positive control: a clean spool reports none of them');
-  mkdirSync(join(ddir, `${'a'.repeat(64)}.json`)); const eio = doctor(DP); const f = eio.rep.degraded.find((x) => x.code === 'spool_io_errors'); assert.ok(f, 'unreadable record surfaced'); assert.equal(f.detail.count, 1); assert.match(f.detail.sample[0], /EISDIR/); assert.notEqual(eio.code, 0);
+  mkdirSync(join(ddir, `${'a'.repeat(64)}.json`)); const eio = doctor(DP); const f = eio.rep.degraded.find((x) => x.code === 'spool_io_errors'); assert.ok(f, 'unreadable record surfaced'); assert.equal(f.detail.count, 1); assert.match(f.detail.sample[0], /EISDIR/);
+  assert.equal(eio.rep.degraded.length, base.rep.degraded.length + 1, 'EXACTLY one extra finding over the clean baseline'); assert.equal(eio.rep.status, 'DEGRADED'); assert.equal(eio.code, 4, 'exit 4'); assert.equal(eio.rep.errors.length, 0);
   rmSync(join(ddir, `${'a'.repeat(64)}.json`), { recursive: true, force: true }); writeFileSync(join(ddir, `${'b'.repeat(64)}.json`), 'not json'); assert.ok(doctor(DP).rep.degraded.some((x) => x.code === 'spool_record_malformed'), 'invalid JSON surfaced'); rmSync(join(ddir, `${'b'.repeat(64)}.json`), { force: true });
   rmSync(ddir, { recursive: true, force: true }); writeFileSync(ddir, 'a FILE where the inbox directory should be'); const enotdir = doctor(DP); assert.ok(enotdir.rep.degraded.some((x) => x.code === 'spool_unreadable' && /INCOMPLETE/.test(x.detail)), 'unlistable inbox surfaced'); assert.notEqual(enotdir.code, 0); rmSync(ddir, { force: true });
 });
@@ -647,6 +648,44 @@ await t('V5 hook: the byte check respects the exit status of `read`: a NUL-termi
   const h = mkHookProj(); agedAmb(h, 121); const shimPath = (body) => { const d = mkdtempSync(join(TMP, 'nul2-')); writeFileSync(join(d, 'node'), `#!/bin/sh\n${body}\n`); chmodSync(join(d, 'node'), 0o755); return `${d}:${process.env.PATH}`; };
   for (const body of ['printf "5 3600\\000"', 'printf "5 360\\0000"', 'printf "5 3600\\000\\000"']) assert.equal(hookRun(h, shimPath(body)).stdout.trim(), '', `silent for: ${body}`);
   assert.match(JSON.parse(hookRun(h, shimPath('printf "5 3600\\n"')).stdout).hookSpecificOutput.additionalContext, /: 5 recorded peer message/, 'positive control');
+});
+
+
+// ---- review w ----
+await t('W1 doctor: every field is coerced BY TYPE - verdict.kind {toString:null}, a started record whose `started` is {toString:null} but dispatched is valid, a queued record with nextAttemptAt {toString:null} and a template-hostile attempts/events: each shape alone leaves the report intact (exit 5 with unattended_aged, text AND JSON)', () => {
+  const T = { toString: null, valueOf: null }; const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString(); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  const shapes = [['verdict.kind', { verdict: { kind: T } }], ['started stamp', { stages: { dispatched: old, started: T } }], ['nextAttemptAt', { _queued: true }], ['verdict.reason', { verdict: { reason: T, kind: 'a2a.message' } }], ['events entries', { events: [T, null, 5, { reason: T }] }], ['attempts', { attempts: T }], ['receivedAt/from', { receivedAt: T, from: T }], ['skeleton', { skeleton: T }]];
+  for (const [name, patch] of shapes) { const ddir = resetDp(); const id = hex(9300); const aged = hex(9301);
+    writeFileSync(join(ddir, `${aged}.json`), JSON.stringify({ id: aged, state: 'ambiguous', from: PEER, receivedAt: old, stages: { ambiguous: old } }));
+    const rec = patch._queued ? { id, state: 'queued', from: PEER, receivedAt: old, stages: { queued: old }, nextAttemptAt: T, verdict: { wake: true } } : { id, state: 'started', from: PEER, receivedAt: old, stages: { dispatched: old, started: old }, ...patch };
+    writeFileSync(join(ddir, `${id}.json`), JSON.stringify(rec)); const j = doctor(DP); assert.equal(j.code, 5, `${name}: JSON`); assert.ok(j.rep.errors.some((x) => x.code === 'unattended_aged'), name);
+    const txt = spawnSync(process.execPath, [join(REPO, 'lib/a2a-doctor.mjs'), '--project', DP], { encoding: 'utf-8' }); assert.equal(txt.status, 5, `${name}: text ${txt.stderr.slice(0, 160)}`); assert.ok(!/TypeError|RangeError|at file:/.test(txt.stderr)); }
+});
+await t('W2: noReply counts ONLY as boolean true: an aged started record with verdict {kind:"a2a.message", noReply:"false"} is a MESSAGE - exit 5 in the doctor, counted by the reminder, labelled `message` by pending; a real noReply:true / kind a2a.reply stays excluded', () => {
+  const ddir = resetDp(); const id = hex(9310); const old = new Date(Date.now() - 6 * 3600 * 1000).toISOString(); writeFileSync(join(sd, 'sphere-daemon.pid'), String(process.pid));
+  const rec = (verdict) => ({ id, state: 'started', from: PEER, receivedAt: old, stages: { started: old }, verdict }); writeFileSync(join(ddir, `${id}.json`), JSON.stringify(rec({ kind: 'a2a.message', noReply: 'false' })));
+  assert.equal(doctor(DP).code, 5, '"false" (a truthy string) is NOT a reply'); for (const v of [{ kind: 'a2a.message', noReply: true }, { kind: 'a2a.reply' }]) { writeFileSync(join(ddir, `${id}.json`), JSON.stringify(rec(v))); assert.equal(doctor(DP).rep.errors.length, 0, JSON.stringify(v)); }
+  const h = mkHookProj(); const mk = (verdict) => { h.ib.put({ id, type: 'dm', from: PEER, to: SELF, body: '{}', wrap_created_at: 1 }, { route: 'live' }); h.ib.stage(id, 'classified'); h.ib.stage(id, 'queued', { verdict: { wake: true, kind: 'a2a.message' } }); h.ib.stage(id, 'leased'); h.ib.stage(id, 'dispatched'); h.ib.stage(id, 'started'); h.ib.update(id, (r) => { r.stages.started = old; r.verdict = verdict; return r; }); };
+  mk({ kind: 'a2a.message', noReply: 'false' }); assert.equal(cntOf(h.run()), 1, 'the reminder counts it');
+  const dir = join(inboxRootFor(P.project), 'inbox'); const pid = hex(9311); writeFileSync(join(dir, `${pid}.json`), JSON.stringify({ id: pid, state: 'started', from: PEER, receivedAt: old, stages: { started: old }, verdict: { kind: 'a2a.message', noReply: 'false' } })); deliverTo(P, pid);
+  assert.equal(JSON.parse(cli(['pending', '--json']).stdout).items.find((i) => i.id === pid.slice(0, 20)).kind, 'message', 'pending labels it a message'); rmSync(join(dir, `${pid}.json`), { force: true });
+});
+await t('W3 forced read: binding ELIGIBILITY is applied BEFORE the search: a released profile that keeps its registration with an UNLISTABLE spool does not block reading a valid message in another active project', () => {
+  const Pa = mkProject(); const Pb = mkProject(); const id = hex(9320); Pa.ib.put({ id, type: 'dm', from: PEER, to: Pa.selfHex, body: '{"a2a":1,"text":"w3"}', wrap_created_at: 1 }, { route: 'live' }); Pa.ib.stage(id, 'ambiguous', { reason: 'x' }); deliverTo(Pa, id);
+  assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 0, 'positive control');
+  rmSync(join(inboxRootFor(Pb.project), 'inbox'), { recursive: true, force: true }); writeFileSync(join(inboxRootFor(Pb.project), 'inbox'), 'a file where the spool directory should be');   // Pb: unlistable
+  assert.equal(cli(['read', id.slice(0, 20), '--force-closed']).status, 1, 'an ELIGIBLE project with an unlistable spool still fails closed');
+  writeFileSync(join(Pb.project, '.claude/agent/binding.json'), JSON.stringify({ id: 'b'.repeat(64), state: 'released', epoch: 2, native_ref: `sid-${ME}` }));   // Pb is a RELEASED profile: not eligible
+  const r = cli(['read', id.slice(0, 20), '--force-closed']); assert.equal(r.status, 0, r.stderr); assert.ok(r.stdout.includes('w3')); rmSync(join(inboxRootFor(Pb.project), 'inbox'), { force: true }); rmSync(join(Pb.project, '.claude/agent/binding.json'), { force: true });
+});
+await t('W4: the bridge registry is read STRICTLY: an I/O error, invalid JSON or {"sessions":null} is exit 1 with an explicit error for pending AND read (never an empty list / an uncaught TypeError); an ABSENT registry is simply no registration', () => {
+  const st = new BridgeStore(); const rf = st.regFile; const orig = readFileSync(rf, 'utf-8'); const pj = () => cli(['pending', '--json']); const rd = () => cli(['read', ids[0].slice(0, 20), '--force-closed']);
+  try {
+    assert.equal(pj().status, 0, 'positive control');
+    for (const bad of ['{"sessions":null}', '{"sessions":[]}', '{"sessions":"x"}', 'null', '{torn', '[]']) { writeFileSync(rf, bad); for (const r of [pj(), rd()]) { assert.equal(r.status, 1, `${bad}: ${r.stderr.slice(0, 120)}`); assert.match(r.stderr, /bridge registry/); assert.ok(!/TypeError/.test(r.stderr)); assert.equal(r.stdout.trim(), '', 'nothing listed'); } }
+    rmSync(rf, { force: true }); mkdirSync(rf); const eisdir = pj(); assert.equal(eisdir.status, 1, 'EISDIR reading the registry'); assert.match(eisdir.stderr, /cannot read the bridge registry \(EISDIR\)/); rmSync(rf, { recursive: true, force: true });
+    const absent = pj(); assert.equal(absent.status, 0, 'an absent registry = no registrations'); assert.match(absent.stdout, /count|no unresolved/);
+  } finally { rmSync(rf, { recursive: true, force: true }); writeFileSync(rf, orig); }
 });
 
 w.stop(); bridge.stop(); await sleep(200);
