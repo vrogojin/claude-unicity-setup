@@ -212,6 +212,9 @@ if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
     exit "$rc"
   }
   rm -f "$STATE_DIR/classify.stderr.$$"
+else
+  echo "on-group-message.sh: classify-inbound.sh is missing — no authorization decision is possible (exit 75: the daemon retries)" >&2
+  exit 75
 fi
 
 exit 0

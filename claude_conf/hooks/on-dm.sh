@@ -222,6 +222,9 @@ if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   # Timing lines (counts and ids only) go to the daemon's stderr; every other classifier diagnostic is dropped, as before.
   grep '^A2A_TIMING ' "$STATE_DIR/classify.stderr.$$" >&2 || :
   rm -f "$STATE_DIR/classify.stderr.$$"
+else
+  echo "on-dm.sh: classify-inbound.sh is missing — no authorization decision is possible (exit 75: the daemon retries)" >&2
+  exit 75
 fi
 
 exit 0

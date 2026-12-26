@@ -76,12 +76,18 @@ A2A_WAKE_CFG="${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}/.claude/agent/a2a-wake.json
 # wake_pmode: the allowlist verdict for $FROM from the ONE wake-config snapshot: none | member | nonmember | bad (not a list of exactly-64-lowercase-hex strings)
 wake_pmode() { jq -r --arg f "$FROM" 'def hex64: type == "string" and length == 64 and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))); if has("peers") | not then "none" elif (.peers | type) == "array" and (.peers | all(.[]; hex64)) then (if (.peers | length) == 0 then "none" elif (.peers | index($f)) != null then "member" else "nonmember" end) else "bad" end' 2>/dev/null <<<"$A2A_WAKE_SNAP"; }
 # trigger_stamped: 0 iff the triggering message (A2A_TRIGGER_ID) carries an authz stamp in the state file. A run triggered by a message may exit 0 ONLY then.
-trigger_stamped() { [ -f "$STATE_FILE" ] || return 1; jq_yn --arg id "$A2A_TRIGGER_ID" 'if any(.messages[]?; .id == $id and .authz != null) then "yes" else "no" end' < "$STATE_FILE"; }
+trigger_stamped() { [ -f "$STATE_FILE" ] || return 1; jq_yn --arg id "$A2A_TRIGGER_ID" 'if any(.messages[]?; .id == $id and .authz != null and .authz.status != "classify_failed") then "yes" else "no" end' < "$STATE_FILE"; }
 # jq_yn <jq args...>: JSON on stdin; the filter must print exactly "yes" or "no". rc 0 = yes, 1 = no, 2 = INDETERMINATE (jq failed, or printed anything else:
 # an empty answer, an exit-1 failure without output ... can never read as "no"). Every routing yes/no read goes through this.
 jq_yn() { local o; o="$(jq -r "$@" 2>/dev/null)" || return 2; case "$o" in yes) return 0 ;; no) return 1 ;; *) return 2 ;; esac; }
 # A guard whose own configuration was unreadable reports reason guard-config-unreadable: UNAVAILABLE (retry), never a permanent quarantine.
-sif_cfg_unavail() { printf '%s' "$1" | jq_yn '[.reasons[]? | select(. == "guard-config-unreadable")] | if length > 0 then "yes" else "no" end'; }
+sif_cfg_unavail() { printf '%s' "$1" | jq_yn '[.reasons[]? | select(. == "guard-config-unreadable" or . == "guard-unreachable")] | if length > 0 then "yes" else "no" end'; }
+# sif_verdict: $SIF_OUT -> SIF_Q=1 (content flagged) or SIF_UNAVAIL=1 (guard crashed / printed nothing / garbage / reported an OUTAGE: transient retry, never a pass, never a quarantine)
+sif_verdict() {
+  SIF_Q=0; SIF_UNAVAIL=0; local d
+  d="$(printf '%s' "$SIF_OUT" | jq -r 'if type == "object" and (.decision | type) == "string" then (if .decision == "quarantine" and ([.reasons[]? | select(. == "guard-config-unreadable" or . == "guard-unreachable")] | length) > 0 then "unavailable" else .decision end) else "bad" end' 2>/dev/null)" || { SIF_UNAVAIL=1; return 0; }
+  case "$d" in pass) ;; quarantine) SIF_Q=1 ;; *) SIF_UNAVAIL=1 ;; esac
+}
 # The wake config is read ONCE into a single validated snapshot (non-empty, one JSON object); the enabled flag AND the allowlist are both derived from
 # that snapshot, so they can never come from two different versions of the file. Any failure / empty / non-object = indeterminate (A2A_WAKE_ERR).
 A2A_WAKE_ON=0; A2A_WAKE_ERR=0; A2A_WAKE_CLI_MISSING=0; A2A_WAKE_SNAP=""
@@ -360,7 +366,7 @@ ledger_rearm() {  # <msgid> ; rc 0 = nothing to do or re-armed
   rec="$(node "$A2A_INBOX_CLI" get "$mid" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" 2>/dev/null)" || return 1
   printf '%s' "$rec" | jq_yn 'if (.state == "review") and ((.verdict.reason // .reason // "") == "state_backlog_overflow") then "yes" else "no" end'
   case $? in 0) ;; 1) return 0 ;; *) return 1 ;; esac
-  node "$A2A_INBOX_CLI" rewind "$mid" classified --reason overflow_reevaluated --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1
+  node "$A2A_INBOX_CLI" rewind "$mid" received --reason overflow_reevaluated --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1
 }
 
 # Nothing to scan yet — still refresh the surface (reflects registry edits) and exit.
@@ -407,12 +413,17 @@ REEVAL_IDS="$(jq -r '.messages[]? | select(.authz == null and .reeval == true) |
 REEVAL_IDS="$(printf '%s' "$REEVAL_IDS" | tr '\n' ' ')"
 UNCLASSIFIED_MSGS="$(jq -c --arg t "${A2A_TRIGGER_ID:-}" '[.messages[]? | select(.authz == null)] | reverse | (map(select($t != "" and .id == $t)) + map(select($t == "" or .id != $t))) | .[]' "$STATE_FILE" 2>/dev/null)" || { echo "classify-inbound: cannot read $STATE_FILE" >&2; exit 1; }   # newest first
 
+ITER=0; TRIG_PRESENT=0
+if [ -n "${A2A_TRIGGER_ID:-}" ]; then jq_yn --arg t "$A2A_TRIGGER_ID" 'if any(.messages[]?; .id == $t and .authz == null) then "yes" else "no" end' < "$STATE_FILE"; [ $? -eq 0 ] && TRIG_PRESENT=1; fi
 while IFS= read -r MSG <&3; do
   [ -n "$MSG" ] || continue
+  ITER=$((ITER + 1))
+  # OWN: this record's failures count (it is the triggering message, listed first) or the run has no trigger (poll fallback: legacy semantics)
+  OWN=0; { [ -z "${A2A_TRIGGER_ID:-}" ] || { [ "$ITER" = "1" ] && [ "$TRIG_PRESENT" = "1" ]; }; } && OWN=1
   # time budget: stop taking new messages once it is spent; the rest stays unclassified for the next run (NOT a failure)
   # (the TRIGGERING message is exempt from the time budget: a run it triggered may only exit 0 once it is stamped)
   if [ $(( $(date +%s) - CLS_START )) -ge "$CLS_BUDGET_S" ]; then
-    if [ -n "${A2A_TRIGGER_ID:-}" ] && printf '%s' "$MSG" | jq_yn --arg t "$A2A_TRIGGER_ID" 'if .id == $t then "yes" else "no" end'; then :; else CLS_LEFT=$((CLS_LEFT + 1)); continue; fi
+    if [ -n "${A2A_TRIGGER_ID:-}" ] && [ "$ITER" = "1" ] && [ "$TRIG_PRESENT" = "1" ]; then :; else CLS_LEFT=$((CLS_LEFT + 1)); continue; fi
   fi
 
   # EVERY read that feeds a routing decision is tri-state: a failed read (KIND_FAIL) aborts the classification (CLS_FAIL, nothing routed, the daemon retries)
@@ -437,16 +448,10 @@ while IFS= read -r MSG <&3; do
   # capability enum), and a human-readable message. Plain-text bodies fall through.
   # The claimed name is display/intent only — NEVER an identity (that is the pubkey).
   CLAIMED_NAME="$FROMNAME"
-  REARM_GAVE_UP=0; REARM_PENDING=0
+  REARM_PENDING=0
   case " $REEVAL_IDS " in *" $MSGID "*) [ -n "$MSGID" ] && {
-    # a failing re-arm is retried, but BOUNDED (CLASSIFY_REARM_MAX, default 5 attempts per id): then it gives up, the message is stamped rearmFailed
-    if ledger_rearm "$MSGID"; then rm -f "$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}" 2>/dev/null
-    else
-      mkdir -p "$STATE_DIR/classify-fails" 2>/dev/null || true
-      _rf="$STATE_DIR/classify-fails/rearm-${MSGID//[^A-Za-z0-9]/_}"; _rn=$(( $(cat "$_rf" 2>/dev/null || echo 0) + 1 )); echo "$_rn" > "$_rf" 2>/dev/null || true
-      if [ "$_rn" -ge "${CLASSIFY_REARM_MAX:-5}" ]; then REARM_GAVE_UP=1; echo "classify-inbound: ledger re-arm failed $_rn times for message ${MSGID:0:12} — giving up (stamped rearmFailed)" >&2
-      else CLS_FAIL_T=1; REARM_PENDING=1; fi
-    fi; } ;; esac
+    # a failing re-arm is ALWAYS a retry (never bounded into a publication): nothing is routed, published or stamped until the ledger record is re-armed
+    if ledger_rearm "$MSGID"; then :; else CLS_FAIL_T=1; REARM_PENDING=1; TRANSIENT_WHY="overflow re-arm failed"; fi; } ;; esac
   REQ_SKILL=""
   ENV_KIND=""
   ENV_TEAM=""
@@ -528,9 +533,7 @@ while IFS= read -r MSG <&3; do
     SIF_Q=0
     if [ -f "$SIF_GUARD" ]; then
       SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
-      [ -n "$SIF_OUT" ] || SIF_OUT='{}'
-      [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
-      if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
+      sif_verdict
     fi
     if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL_T=1; TRANSIENT_WHY="guard configuration unreadable"; elif [ "$SIF_Q" = "1" ]; then
       quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$CLAIMED_NAME" "$ENV_NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
@@ -570,9 +573,7 @@ while IFS= read -r MSG <&3; do
               SIF_Q=0
               if [ -f "$SIF_GUARD" ]; then
                 SIF_OUT="$(printf '%s' "$BODY" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
-                [ -n "$SIF_OUT" ] || SIF_OUT='{}'
-                [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
-                if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
+                sif_verdict
               fi
               if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL_T=1; TRANSIENT_WHY="guard configuration unreadable"; elif [ "$SIF_Q" = "1" ]; then
                 quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
@@ -617,7 +618,7 @@ while IFS= read -r MSG <&3; do
               printf '%s' "$SIF_OUT" | jq_yn -s 'if length == 1 and (.[0] | type) == "object" then "yes" else "no" end' || SIF_BAD=1
               SIF_DEC="$(printf '%s' "$SIF_OUT" | jq -n --stream -r '[inputs] as $e | [$e[] | select(length == 2 and .[0] == ["decision"])] as $d | [$e[] | select((.[0] | length) >= 2 and .[0][0] == "decision")] as $n | if ($d | length) == 1 and ($n | length) == 0 and $d[0][1] == "pass" then "PASS" elif ($d | length) == 1 and ($n | length) == 0 and $d[0][1] == "quarantine" then "QUARANTINE" else "BAD" end' 2>/dev/null)" || SIF_BAD=1
               # a guard whose own configuration was unreadable is UNAVAILABLE (retry), not a content verdict: never a permanent quarantine
-              if [ "$SIF_DEC" = "QUARANTINE" ]; then printf '%s' "$SIF_OUT" | jq_yn '[.reasons[]? | select(. == "guard-config-unreadable")] | if length > 0 then "yes" else "no" end'; case $? in 1) ;; 0) SIF_BAD_T=1 ;; *) SIF_BAD=1 ;; esac; fi
+              if [ "$SIF_DEC" = "QUARANTINE" ]; then printf '%s' "$SIF_OUT" | jq_yn '[.reasons[]? | select(. == "guard-config-unreadable" or . == "guard-unreachable")] | if length > 0 then "yes" else "no" end'; case $? in 1) ;; 0) SIF_BAD_T=1 ;; *) SIF_BAD=1 ;; esac; fi
               case "$SIF_DEC" in
                 PASS) if [ "$SIF_RC" = "0" ]; then SIF_VOK=1; else SIF_BAD=1; fi ;;
                 QUARANTINE) SIF_Q=1 ;;
@@ -653,8 +654,6 @@ while IFS= read -r MSG <&3; do
                       # the wake config is readable and enabled but the ledger CLI cannot be located: only a sender OFF the well-formed allowlist is definitely record-only
                       PMODE="$(wake_pmode)" || PMODE=bad
                       [ "$PMODE" = "nonmember" ] || WAKE_ABORT_T=1
-                    elif [ "$SELF_FAIL" = "1" ]; then
-                      WAKE_ABORT_T=1
                     else
                       # ONE read decides the allowlist: "none" (absent/empty) | "member" | "nonmember" | "bad" (not a list of exactly-64-lowercase-hex strings)
                       PMODE="$(wake_pmode)" || WAKE_ABORT=1
@@ -663,7 +662,7 @@ while IFS= read -r MSG <&3; do
                       if [ "$SIF_VOK" != "1" ]; then WAKE_ABORT=1; fi
                       if [ "$WAKE_ABORT" != "1" ]; then
                         case "$PMODE" in
-                          none|member) WAKE_NEW=1 ;;
+                          none|member) if [ "$SELF_FAIL" = "1" ]; then WAKE_ABORT_T=1; else WAKE_NEW=1; fi ;;   # the identity matters only for a sender the allowlist lets through
                           nonmember) ;;
                           *) WAKE_ABORT=1 ;;   # unreadable config or a malformed `peers` value: never treated as unrestricted
                         esac
@@ -673,7 +672,10 @@ while IFS= read -r MSG <&3; do
                   *) WAKE_ABORT=1 ;;
                 esac
               fi
-              if [ "$WAKE_ABORT_T" = "1" ]; then CLS_FAIL_T=1
+              if [ "$WAKE_NEW" = "1" ]; then
+                node "$A2A_INBOX_CLI" get "$MSGID" --project "${CLAUDE_PROJECT_DIR:-$HOOK_DIR/../..}" >/dev/null 2>&1; case $? in 0|3) ;; *) WAKE_ABORT_T=1; WAKE_NEW=0 ;; esac   # 0 found, 3 no spool record; anything else = the ledger CLI is failing
+              fi
+              if [ "$WAKE_ABORT_T" = "1" ]; then CLS_FAIL_T=1; TRANSIENT_WHY="wake configuration / identity / ledger CLI unavailable"
               elif [ "$WAKE_ABORT" = "1" ]; then CLS_FAIL=1
               else
                 rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
@@ -701,9 +703,7 @@ while IFS= read -r MSG <&3; do
             # the quarantine signal, not a failure, and would corrupt the captured JSON).
             SIF_TEXT="$DISPLAY_BODY"; [ -n "$ENV_TOPIC" ] && SIF_TEXT="$DISPLAY_BODY"$'\n'"$ENV_TOPIC"
             SIF_OUT="$(printf '%s' "$SIF_TEXT" | bash "$SIF_GUARD" check --direction inbound --principal "$FROM" --source agent-comms 2>/dev/null)"
-            [ -n "$SIF_OUT" ] || SIF_OUT='{}'
-            [ "$(echo "$SIF_OUT" | jq -r '.decision // "pass"' 2>/dev/null)" = "quarantine" ] && SIF_Q=1
-            if [ "$SIF_Q" = "1" ]; then sif_cfg_unavail "$SIF_OUT"; case $? in 0) SIF_Q=0; SIF_UNAVAIL=1 ;; 1) ;; *) SIF_Q=0; SIF_UNAVAIL=1 ;; esac; fi
+            sif_verdict
           fi
           if [ "$SIF_UNAVAIL" = "1" ]; then CLS_FAIL_T=1; TRANSIENT_WHY="guard configuration unreadable"; elif [ "$SIF_Q" = "1" ]; then
             quarantine_message "$FROM" "$TS" "$DISPLAY_BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "$SIF_OUT" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
@@ -740,13 +740,19 @@ while IFS= read -r MSG <&3; do
               PEER_OK=1
               # Destructive/outward capabilities (rebuild-reload-service, review-merge-pr) need OWNER confirmation,
               # enforced only on the legacy path — a headless wake must never act on them.
-              [ "$(bash "$REGISTRY" is-destructive-cap "$NEED_CAP" 2>/dev/null)" = "yes" ] && PEER_OK=0
-              if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
-                jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
-              fi
-              if [ "$PEER_OK" = "1" ] && echo "$CAPS" | jq -e --arg c "$NEED_CAP" 'index($c)' >/dev/null 2>&1; then
-                VERDICT="$(jq -nc --arg k "$WAKE_KIND" --arg skill "$REQ_SKILL" --arg rt "$ENV_REPLYTO" \
-                  '{wake:true, kind:$k, skill:$skill, inReplyTo:$rt, noReply:($k=="a2a.reply")}')"
+              ROUTE_FAIL=0
+              DESTR="$(bash "$REGISTRY" is-destructive-cap "$NEED_CAP" 2>/dev/null)"   # exit 0/1 both carry an answer on stdout; anything but yes|no is an outage
+              case "$DESTR" in yes) PEER_OK=0 ;; no) ;; *) ROUTE_FAIL=1 ;; esac
+              printf '%s' "$A2A_WAKE_SNAP" | jq_yn --arg f "$FROM" '(.peers // []) as $p | if ($p | type) != "array" then "no" elif ($p | length) == 0 or ($p | index($f)) != null then "yes" else "no" end'
+              case $? in 0) ;; 1) PEER_OK=0 ;; *) ROUTE_FAIL=1 ;; esac
+              printf '%s' "$CAPS" | jq_yn --arg c "$NEED_CAP" 'if index($c) != null then "yes" else "no" end'; CAPOK=$?
+              [ "$CAPOK" -gt 1 ] && ROUTE_FAIL=1
+              VERDICT="$(jq -nc --arg k "$WAKE_KIND" --arg skill "$REQ_SKILL" --arg rt "$ENV_REPLYTO" \
+                '{wake:true, kind:$k, skill:$skill, inReplyTo:$rt, noReply:($k=="a2a.reply")}' 2>/dev/null)" || ROUTE_FAIL=1
+              printf '%s' "$VERDICT" | jq_yn --arg k "$WAKE_KIND" 'if .wake == true and .kind == $k then "yes" else "no" end' || ROUTE_FAIL=1   # a verdict without wake:true is ignored by the worker forever
+              if [ "$ROUTE_FAIL" = "1" ]; then
+                CLS_FAIL_T=1; TRANSIENT_WHY="wake routing lookup failed"
+              elif [ "$PEER_OK" = "1" ] && [ "$CAPOK" = "0" ]; then
                 ledger_stage "$MSGID" queued "$VERDICT" || CLS_FAIL=1
                 # No spool record (message came via the polling fallback) → nowhere durable for the
                 # worker to find it: hand it to the legacy work item instead of stamping it into a void.
@@ -814,13 +820,20 @@ while IFS= read -r MSG <&3; do
   fi
 
   # A message that is NOT the triggering one is simply left pending (never counted, never failing this run): its own hook run owns its retries.
-  if { [ "$CLS_FAIL" = "1" ] || [ "$CLS_FAIL_T" = "1" ]; } && [ -n "${A2A_TRIGGER_ID:-}" ] && [ "$MSGID" != "$A2A_TRIGGER_ID" ] && [ "$KIND_FAIL" != "1" ]; then
+  if { [ "$CLS_FAIL" = "1" ] || [ "$CLS_FAIL_T" = "1" ]; } && [ "$OWN" != "1" ]; then
     echo "classify-inbound: message ${MSGID:0:12} (not the trigger) is not classifiable right now — left pending" >&2
     continue
   fi
   if [ "$CLS_FAIL" != "1" ] && [ "$CLS_FAIL_T" = "1" ]; then
-    echo "classify-inbound: transient failure (${TRANSIENT_WHY:-registry lock timeout / ledger re-arm}) for message ${MSGID:0:12} — left unclassified for retry (not counted against the retry budget)" >&2
-    RC=1
+    echo "classify-inbound: transient failure (${TRANSIENT_WHY:-registry lock timeout}) for message ${MSGID:0:12} — left unclassified for retry (not counted against the retry budget)" >&2
+    RC=1; [ -n "${A2A_TRIGGER_ID:-}" ] && RC=75
+    continue
+  fi
+  if [ "$CLS_FAIL" = "1" ] && [ -n "${A2A_TRIGGER_ID:-}" ]; then
+    # A hook run triggered by a message NEVER stamps a failure and never consumes the classifier's own budget: it exits 75 (infrastructure: the daemon retries
+    # without counting it toward terminal `failed`). Only an untriggered run (poll fallback) keeps the bounded legacy semantics below.
+    echo "classify-inbound: durable write / lookup failed for message ${MSGID:0:12} — left unclassified, exit 75 so the daemon retries" >&2
+    RC=75
     continue
   fi
   if [ "$CLS_FAIL" = "1" ]; then
@@ -835,7 +848,8 @@ while IFS= read -r MSG <&3; do
     FN="$(( $(cat "$FAILDIR/$FKEY" 2>/dev/null || echo 0) + 1 ))"; echo "$FN" > "$FAILDIR/$FKEY" 2>/dev/null || true
     if [ "$FN" -ge "${CLASSIFY_MAX_FAILS:-5}" ]; then
       echo "classify-inbound: message ${MSGID:0:12} failed $FN times — marked classify_failed (operator-visible), not retried further" >&2
-      ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || true
+      # the terminal ledger write must SUCCEED before the failure stamp is applied (a swallowed failure would let the daemon record `classified` over a record still `received`)
+      ledger_stage "$MSGID" failed '{"reason":"classify_failed_repeatedly"}' || { echo "classify-inbound: could not record the failed state in the ledger — left pending" >&2; RC=1; continue; }
       stamp_body_file
       jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
         '{id:$id, from:$from, ts:$ts, authz:{role:"agent", status:"classify_failed", classified:true}} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
@@ -845,7 +859,6 @@ while IFS= read -r MSG <&3; do
     RC=1
     continue
   fi
-  [ "$REARM_GAVE_UP" = 1 ] && AUTHZJSON="$(printf '%s' "$AUTHZJSON" | jq -c '.rearmFailed = true' 2>/dev/null || printf '%s' "$AUTHZJSON")"
   stamp_body_file
   jq -nc --arg from "$FROM" --arg ts "$TS" --rawfile body "$STAMP_BODYF" --arg id "$MSGID" \
     --argjson authz "$AUTHZJSON" '{id:$id, from:$from, ts:$ts, authz:$authz} + (if $id == "" then {body:$body} else {} end)' >> "$STAMPS_FILE"
@@ -887,7 +900,7 @@ fi
 rebuild_pending_surface || { [ "$RC" -ne 0 ] || RC=74; }
 # POSTCONDITION: a run triggered by a message exits 0 ONLY if that message now carries an authz stamp in the state file. Anything else (a transient fault,
 # an unreadable config, a failed re-arm, a message another path left pending) is 75: the daemon retries it. A success can never mean "left unclassified".
-if [ "$RC" -eq 0 ] && [ -n "${A2A_TRIGGER_ID:-}" ] && [ -f "$STATE_FILE" ]; then
+if [ "$RC" -eq 0 ] && [ -n "${A2A_TRIGGER_ID:-}" ]; then
   trigger_stamped
   case $? in 0) ;; *) echo "classify-inbound: trigger ${A2A_TRIGGER_ID:0:12} has no authz stamp (or the state file is unreadable) — exit 75 so the daemon retries" >&2; RC=75 ;; esac
 fi

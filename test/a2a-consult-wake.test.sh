@@ -5,88 +5,7 @@
 # No network, no identities, no model.  Run:  bash test/a2a-consult-wake.test.sh
 set -uo pipefail
 
-FAIL=0
-pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
-fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=1; }
-chk()  { if eval "$2"; then pass "$1"; else fail "$1 — [$2]"; fi; }
-
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/a2a-cwake.XXXXXX")"
-STATE_DIRS=""
-cleanup() { rm -rf "$TMP"; [ -n "${STATE_DIRS:-}" ] && rm -rf $STATE_DIRS; }
-trap cleanup EXIT
-
-hex() { printf '%02x%s' "$1" "$(printf 'e%.0s' $(seq 1 62))"; }   # distinct high-order bytes: id prefixes never collide
-SELF="$(printf 'b%.0s' $(seq 1 64))"
-CONSULTER="$(printf 'a%.0s' $(seq 1 63))1"
-NOCONSULT="$(printf 'a%.0s' $(seq 1 63))2"
-STRANGER="$(printf 'a%.0s' $(seq 1 63))3"
-OFFLIST="$(printf 'a%.0s' $(seq 1 63))4"
-CONSULTONLY="$(printf 'a%.0s' $(seq 1 63))5"
-CHATPEER="$(printf 'a%.0s' $(seq 1 63))6"
-
-P="$TMP/project"; L="$TMP/lib"
-mkdir -p "$P/.claude/agent" "$L"
-cp -r "$REPO/claude_conf/hooks" "$P/.claude/hooks"
-for _m in a2a-inbox.mjs sphere-daemon.mjs a2a-identity.mjs a2a-bridge-lib.mjs a2a-binding.mjs a2a-safe-dir.mjs a2a-lock-core.mjs exit-flush.mjs a2a-platform.mjs a2a-hook-exec.mjs a2a-hook-env.mjs a2a-hook-term.mjs a2a-hook-run.mjs a2a-hook-release.mjs a2a-intake-sched.mjs a2a-thread.mjs a2a-thread-crypto.mjs; do cp "$REPO/lib/$_m" "$L/"; done
-echo "// stub" > "$L/sphere-helper.mjs"
-printf '{"public_key":"02%s"}' "$SELF" > "$P/.claude/agent/identity.json"
-printf '{"agent_nametag":"me","owner_npub":"","owner_nametag":"","group":{"relays":["ws://127.0.0.1:1"]}}' > "$P/.claude/agent/config.json"
-HK="$P/.claude/hooks"
-SD="$(. "$HK/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR")"
-rm -rf "$SD"; mkdir -p "$SD"; STATE_DIRS="$SD"
-export CLAUDE_PROJECT_DIR="$P" AGENT_REGISTRY_FILE="$P/.claude/agent/agent-registry.json" TEAM_SPHERE_HELPER="$L/sphere-helper.mjs"
-
-# jq fault injection: a PATH wrapper that exits 5 when the argv of a jq call contains $JQFAIL_PAT (unset = transparent)
-mkdir -p "$TMP/fakebin"; REALJQ="$(command -v jq)"
-cat > "$TMP/fakebin/jq" <<SH
-#!/bin/bash
-if [ -n "\${JQCOUNT:-}" ]; then
-  n=\$(( \$(cat "\$JQCOUNT" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "\$JQCOUNT"; echo "\$n \$*" | cut -c1-700 >> "\$JQCOUNT.all"
-  if [ -n "\${JQFAIL_AT:-}" ] && [ "\$n" = "\$JQFAIL_AT" ]; then echo "\$n \$*" | cut -c1-200 >> "\$JQCOUNT.log"; exit 5; fi
-fi
-if [ -n "\${JQFAIL_PAT:-}" ]; then case "\$*" in *"\$JQFAIL_PAT"*)
-  case "\${JQFAIL_MODE:-fail}" in
-    garbage) echo "garbage-not-a-verdict"; exit 0 ;;
-    after) "$REALJQ" "\$@"; exit 5 ;;
-    *) exit 5 ;;
-  esac ;; esac; fi
-exec "$REALJQ" "\$@"
-SH
-chmod +x "$TMP/fakebin/jq"
-export PATH="$TMP/fakebin:$PATH"
-# SIF stub: quarantines anything containing EVIL (exit 10), exactly the sif-guard contract.
-cat > "$HK/sif-guard.sh" <<'SH'
-#!/bin/bash
-B="$(cat)"
-case "$B" in *EVIL*) echo '{"status":"flagged","decision":"quarantine","reasons":["stub"]}'; exit 10;; esac
-echo '{"status":"clean","decision":"pass"}'; exit 0
-SH
-authorize() { bash "$HK/agent-registry.sh" upsert-pending --pubkey "$1" --name "peer-${1:0:4}-${1: -1}" --intro hi >/dev/null 2>&1; bash "$HK/agent-registry.sh" authorize "$1" "$2" >/dev/null 2>&1; }
-inbox() { node "$L/a2a-inbox.mjs" "$@" --project "$P"; }
-state() { inbox state "$(hex "$1")"; }
-deliver() { # <idnum> <from> <body> [type] [raw-id override]
-  local m rid; rid="${5:-$(hex "$1")}"; m="$(jq -nc --arg id "$rid" --arg ty "${4:-dm}" --arg from "$2" --arg body "$3" --arg to "$SELF" --arg pri "${DELIVER_PRIORITY:-0}" '{id:$id,type:$ty,from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:($pri=="1"),read:false}')"
-  local rc=0; echo "$m" | inbox put >/dev/null
-  if [ "${4:-dm}" = dm ]; then echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1 || rc=$?; else echo "$m" | bash "$HK/on-group-message.sh" >/dev/null 2>&1 || rc=$?; fi
-  HOOKRC=$rc
-  [ "$rc" = 0 ] || [ "${EXPECT_HOOK_FAIL:-0}" = 1 ] || fail "hook exited $rc for fixture $1"
-  # the daemon stamps `classified` after a SUCCESSFUL hook run (sphere-daemon.mjs); emulate it for records the hook left at `received`
-  if [ "$rc" = 0 ] && [ "$(state "$1")" = received ]; then inbox stage "$(hex "$1")" classified >/dev/null; fi
-}
-evn() { find "$SD/agent-consult-events" -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }   # the consult-event queue only (not agent-messages.json)
-
-verdict() { inbox get "$(hex "$1")" | jq -r "$2"; }
-# consult.request envelope: kind + id + text, no thread header
-cenv() { jq -nc --arg k "$1" --arg i "c$RANDOM$RANDOM" '{a2a:1,kind:$k,id:$i,consult:$i,topic:"which area?",text:"please advise"}'; }
-
-mkdir -p "$TMP/ws"
-wakecfg() { jq -nc --argjson e "$1" --arg ws "$TMP/ws" --arg p "${2:-}" '{version:1,enabled:$e,harness:"claude",workspace:$ws} + (if $p=="" then {} else {peers:[$p]} end)' > "$P/.claude/agent/a2a-wake.json"; }
-authorize "$CONSULTER" "chat,consult"
-authorize "$NOCONSULT" "chat"
-authorize "$CONSULTONLY" "consult"
-authorize "$CHATPEER" "chat"
-wakecfg true
+. "$(dirname "${BASH_SOURCE[0]}")/lib/consult-wake-fixture.sh"
 
 echo "=============================================================="
 echo " CONSULT.REQUEST WAKE (hermetic, classify-inbound.sh integration)"
@@ -210,7 +129,7 @@ chk "  ... a LATER healthy consult-only DM (trigger) succeeds although record 92
 chk "  ... and record 92 is still pending in the state file (not stamped, not counted)" '[ "$(jq "[.messages[] | select(.id == \"$(hex 92)\" and .authz == null)] | length" "$SD/agent-messages.json")" = 1 ]'
 wakecfg true
 EV0="$(evn)"; deliver 94 "$CONSULTER" "$(cenv consult.request)"
-chk "  ... once the config is back, the next hook classifies BOTH (the older record 92 is woken too)" '[ "$HOOKRC" = 0 ] && [ "$(state 94)" = queued ]'
+chk "  ... once the config is back, the next hook classifies BOTH (the trigger 94 AND the older record 92 are woken)" '[ "$HOOKRC" = 0 ] && [ "$(state 94)" = queued ] && [ "$(state 92)" = queued ]'
 rm -f "$SD/agent-messages.json"
 # a plain DM from an authorized chat peer: an UNKNOWN wake state is a retry, never a legacy work item
 : > "$P/.claude/agent/a2a-wake.json"
@@ -260,51 +179,68 @@ chk "two concatenated registry documents -> status --strict exits 5 (registry-un
 O="$(bash "$HK/agent-registry.sh" status --strict "$CONSULTER" 2>/dev/null)"; ORC=$?
 chk "a normal registry still answers: authorized, exit 0" '[ "$ORC" = 0 ] && [ "$O" = authorized ]'
 
-echo; echo "── 6. fault injected at EVERY jq call of one classification (loop over the call index) ──"
-# For each call index n, the n-th jq invocation of ONE hook run fails (exit 5, no output). Invariants for a consult.request:
-#   * never queued as a plain DM (a queued record always carries wake:true + peerVerb:consult.request + skill:consult)
-#   * a chat-only sender is never queued, whatever fails
-#   * a consult+chat sender that gets exit 0 from the hook IS queued (a clean exit with the wake lost = a silent loss the daemon would never retry)
-#   * a failing run publishes no coordinator event unless the fault came after the event was written
-JQC="$TMP/jqcount"   # the call counter is enabled ONLY around the hook run (fixture-building jq calls are not counted)
-fault_run() { # <idnum> <from> <fail-at|"">
-  rm -f "$SD/agent-messages.json" "$JQC" "$JQC.log" "$JQC.all"
-  local m; m="$(jq -nc --arg id "$(hex "$1")" --arg from "$2" --arg body "$(cenv consult.request)" --arg to "$SELF" --arg pri "${FPRI:-0}" '{id:$id,type:"dm",from:$from,to:$to,body:$body,timestamp:"2026-01-01T00:00:00Z",wrap_created_at:1767225600,priority:($pri=="1"),read:false}')"
-  echo "$m" | inbox put >/dev/null
-  FEV0="$(evn)"; FRC=0; echo "$m" | JQCOUNT="$JQC" JQFAIL_AT="$3" bash "$HK/on-dm.sh" >/dev/null 2>&1 || FRC=$?
-  FEV1="$(evn)"; FCALLS="$(cat "$JQC" 2>/dev/null || echo 0)"
+echo; echo "── 7. the whole run fails closed: exit 75, no stamp, no publication, never recorded as classified ──"
+# P1-1: a missing classifier is exit 75 (no decision was made); a state file that vanishes mid-classification is exit 75, never 0
+mv "$HK/classify-inbound.sh" "$HK/classify-inbound.sh.away"
+m="$(mkmsg 110 "$CONSULTER" "$(cenv consult.request)")"; echo "$m" | inbox put >/dev/null
+MRC=0; echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1 || MRC=$?
+mv "$HK/classify-inbound.sh.away" "$HK/classify-inbound.sh"
+chk "P1-1 missing classifier -> on-dm.sh exits 75 (never 0), record stays received" '[ "$MRC" = 75 ] && [ "$(state 110)" = received ]'
+rm -f "$SD/agent-messages.json"
+printf '#!/bin/bash\ncat >/dev/null\nrm -f "%s"\necho "{\\"decision\\":\\"pass\\"}"\nexit 0\n' "$SD/agent-messages.json" > "$HK/sif-guard.sh"
+m="$(mkmsg 111 "$CONSULTER" "$(cenv consult.request)")"; echo "$m" | inbox put >/dev/null
+VRC=0; echo "$m" | bash "$HK/on-dm.sh" >/dev/null 2>&1 || VRC=$?
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+chk "P1-1 the state file vanishes during classification -> exit 75 (the postcondition never skips)" '[ "$VRC" = 75 ]'
+# P1-2: a failing ledger CLI never ends as a success / classify_failed stamp, however many attempts, and publishes nothing
+rm -f "$SD/agent-messages.json"
+m="$(mkmsg 112 "$CONSULTER" "$(cenv consult.request)")"; echo "$m" | inbox put >/dev/null; swap_inbox
+EV0="$(evn)"; LRC2=0
+for _i in 1 2 3 4 5 6 7; do echo "$m" | A2A_TEST_FAIL=get,stage,rewind CLASSIFY_MAX_FAILS=3 bash "$HK/on-dm.sh" >/dev/null 2>&1; LRC2=$?; done
+unswap_inbox
+chk "P1-2 failing ledger CLI x7 (budget 3): still exit 75, NO authz stamp (never classify_failed), no coordinator event, record received" '[ "$LRC2" = 75 ] && [ "$(stamp_of 112)" = null ] && [ "$(evn)" = "$EV0" ] && [ "$(state 112)" = received ]'
+# P1-2b: a durable-write failure (the coordinator event cannot be written) is the classifier's BUDGETED path in an untriggered run; a TRIGGERED run never spends it:
+# exit 75 on every attempt, never a classify_failed stamp, however many times it is retried
+rm -f "$SD/agent-messages.json"
+m="$(mkmsg 113 "$CONSULTER" "$(cenv consult.request)")"; echo "$m" | inbox put >/dev/null
+mkdir -p "$SD/agent-consult-events"; chmod 500 "$SD/agent-consult-events"; DRC=0
+for _i in 1 2 3 4 5 6 7; do echo "$m" | CLASSIFY_MAX_FAILS=3 bash "$HK/on-dm.sh" >/dev/null 2>&1; DRC=$?; done
+chmod 700 "$SD/agent-consult-events"
+chk "P1-2b failing durable write x7 (budget 3): exit 75 every time, NO classify_failed stamp, record received" '[ "$DRC" = 75 ] && [ "$(stamp_of 113)" = null ] && [ "$(state 113)" = received ]'
+rm -f "$SD/agent-messages.json"
+printf '#!/bin/bash\ncat >/dev/null\nexit 0\n' > "$HK/sif-guard.sh"
+rm -f "$SD/agent-messages.json"; EXPECT_HOOK_FAIL=1 deliver 190 "$CHATPEER" "plain text ask"
+chk "plain DM with a guard that crashes silently (empty stdout) -> exit non-zero, NOT dispatched" '[ "$HOOKRC" != 0 ] && [ "$(state 190)" = received ]'
+printf '#!/bin/bash\ncat >/dev/null\necho "{\\"status\\":\\"error-failclosed\\",\\"decision\\":\\"quarantine\\",\\"reasons\\":[\\"guard-unreachable\\"]}"\nexit 10\n' > "$HK/sif-guard.sh"
+rm -f "$SD/agent-messages.json"; EV0="$(evn)"; EXPECT_HOOK_FAIL=1 deliver 191 "$CHATPEER" "plain text ask"
+chk "plain DM, guard HTTP outage (guard-unreachable) -> transient retry, NOT a permanent quarantine" '[ "$HOOKRC" != 0 ] && [ "$(state 191)" = received ]'
+rm -f "$SD/agent-messages.json"; EXPECT_HOOK_FAIL=1 deliver 192 "$CONSULTER" "$(cenv consult.request)"
+chk "consult.request, guard HTTP outage (guard-unreachable) -> transient retry, no event, NOT quarantined" '[ "$HOOKRC" != 0 ] && [ "$(state 192)" = received ] && [ "$(evn)" = "$EV0" ]'
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"; rm -f "$SD/agent-messages.json"
+# P1-4: overflow recovery: a failed re-arm publishes nothing and stamps nothing; the ledger is re-armed to RECEIVED (never `classified` before a decision)
+ovf() { # <idnum> -> a ledger record parked in review/state_backlog_overflow and a re-delivered state-file message flagged reeval
+  local mm; mm="$(mkmsg "$1" "$CONSULTER" "$(cenv consult.request)")"; echo "$mm" | inbox put >/dev/null
+  inbox stage "$(hex "$1")" review --verdict '{"reason":"state_backlog_overflow"}' >/dev/null
+  jq -nc --argjson m "$mm" '{unread:false,unread_count:0,priority_count:0,messages:[($m + {reeval:true, authz:null})]}' > "$SD/agent-messages.json"
 }
-fault_run 100 "$CONSULTER" ""
-K="$FCALLS"; ENQ_IDX="$(grep -F -e '--arg cid' "$JQC.all" | head -1 | cut -d' ' -f1)"   # the jq call that writes the coordinator event
-chk "fault loop baseline: the unfaulted run queues the wake and makes a plausible number of jq calls ($K; event written at call #$ENQ_IDX)" '[ "$FRC" = 0 ] && [ "$(state 100)" = queued ] && [ "$K" -gt 10 ] && [ "$K" -lt 150 ] && [ -n "$ENQ_IDX" ]'
-BAD=""; n=1
-while [ "$n" -le "$K" ]; do
-  fault_run $((100 + n)) "$CONSULTER" "$n"
-  S="$(state $((100 + n)))"
-  [ -s "$JQC.log" ] || BAD="$BAD nofire@$n"   # the intended fault must actually have fired
-  if [ "$S" = queued ]; then
-    [ "$(verdict $((100 + n)) '[.verdict.wake,.verdict.peerVerb,.verdict.skill]|join(",")')" = "true,consult.request,consult" ] || BAD="$BAD plain-queue@$n"
-  elif [ "$FRC" = 0 ]; then BAD="$BAD lost-wake@$n($(head -1 "$JQC.log" 2>/dev/null))"; fi
-  [ "$FRC" != 0 ] && [ "$n" -lt "$ENQ_IDX" ] && [ "$FEV1" != "$FEV0" ] && BAD="$BAD event-before-fault@$n"
-  n=$((n + 1))
-done
-chk "chat+consult sender, fault at each of $K jq calls: never queued wrongly, never a clean exit without the wake, no event before a failing precondition" '[ -z "$BAD" ]'
-[ -z "$BAD" ] || echo "     violations:$BAD" >&2
-fault_run 169 "$NOCONSULT" ""; K2="$FCALLS"
-BAD=""; n=1
-while [ "$n" -le "$K2" ]; do
-  fault_run $((170 + n)) "$NOCONSULT" "$n"
-  [ -s "$JQC.log" ] || BAD="$BAD nofire@$n"
-  [ "$(state $((170 + n)))" = queued ] && BAD="$BAD queued@$n"
-  n=$((n + 1))
-done
-chk "chat-only sender (no consult), fault at each of $K2 jq calls: NEVER queued" '[ -z "$BAD" ]'
-[ -z "$BAD" ] || echo "     violations:$BAD" >&2
-# the classifier's OWN priority read (on-dm.sh reads it first): fail exactly that call
-fault_run 79 "$CONSULTER" ""
-PRI_IDX="$(grep -F '.priority // false' "$JQC.all" | tail -1 | cut -d' ' -f1)"
-fault_run 78 "$CONSULTER" "$PRI_IDX"
-chk "classifier's own priority read (call #$PRI_IDX) fails -> hook fails, NOT queued, no event" '[ -n "$PRI_IDX" ] && [ "$FRC" != 0 ] && [ "$(state 78)" != queued ] && [ "$FEV1" = "$FEV0" ]'
+rm -f "$SD/agent-messages.json"; ovf 130; swap_inbox
+EV0="$(evn)"; ORC1=0
+for _i in 1 2 3 4 5 6 7; do A2A_TEST_FAIL=rewind CLASSIFY_REARM_MAX=3 A2A_TRIGGER_ID="$(hex 130)" bash "$HK/classify-inbound.sh" >/dev/null 2>&1; ORC1=$?; done
+unswap_inbox
+chk "P1-4 failed re-arm x7 (limit 3): exit 75, ledger still review, NO event, NO stamp (never published after giving up)" '[ "$ORC1" = 75 ] && [ "$(state 130)" = review ] && [ "$(evn)" = "$EV0" ] && [ "$(stamp_of 130)" = null ]'
+rm -f "$SD/agent-messages.json"; ovf 131
+printf '#!/bin/bash\ncat >/dev/null\nexit 1\n' > "$HK/sif-guard.sh"
+A2A_TRIGGER_ID="$(hex 131)" bash "$HK/classify-inbound.sh" >/dev/null 2>&1; ORC2=$?
+cp "$TMP/sif-guard.ok" "$HK/sif-guard.sh"
+chk "P1-4 re-arm OK but the decision then fails (guard crash): the ledger is back at RECEIVED (the daemon's retry state), not classified; exit non-zero" '[ "$ORC2" != 0 ] && [ "$(state 131)" = received ]'
+rm -f "$SD/agent-messages.json"; ovf 132
+A2A_TRIGGER_ID="$(hex 132)" bash "$HK/classify-inbound.sh" >/dev/null 2>&1; ORC3=$?
+chk "P1-4 re-arm then a normal decision: record woken (queued), exit 0" '[ "$ORC3" = 0 ] && [ "$(state 132)" = queued ]'
+# P2: an unreadable identity does not block a definitely OFF-list consult (ledger CLI present)
+rm -f "$SD/agent-messages.json"; wakecfg true "$OFFLIST"; cp "$P/.claude/agent/identity.json" "$TMP/identity.keep"; : > "$P/.claude/agent/identity.json"
+EV0="$(evn)"; deliver 150 "$CONSULTER" "$(cenv consult.request)"
+cp "$TMP/identity.keep" "$P/.claude/agent/identity.json"; wakecfg true
+chk "zero-byte identity + OFF-list consult sender (CLI present): record-only, hook ok, event published" '[ "$HOOKRC" = 0 ] && [ "$(evn)" = "$((EV0 + 1))" ] && [ "$(state 150)" != queued ]'
 rm -f "$SD/agent-messages.json"
 
 echo

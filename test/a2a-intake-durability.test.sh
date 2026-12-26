@@ -238,9 +238,12 @@ chk "…and the hostile id never escaped the team-events dir" '[ ! -e "$SD/evil.
 # retry budget: a message that can never be written must not fail the classifier forever
 printf '{"version":1,"enabled":false}' > "$P/.claude/agent/a2a-wake.json"   # legacy path: the failing write is the work item
 put 45 "$PEER" "never writable"; chmod 500 "$WI"
-for i in 1 2; do echo "$(msg_json 45 "$PEER" "never writable")" | CLASSIFY_MAX_FAILS=2 bash "$HK/on-dm.sh" >/dev/null 2>&1; rc=$?; done
+for i in 1 2 3; do echo "$(msg_json 45 "$PEER" "never writable")" | CLASSIFY_MAX_FAILS=2 bash "$HK/on-dm.sh" >/dev/null 2>&1; trc=$?; done
+chk "a hook run TRIGGERED by the message never spends the classifier's budget or stamps a failure: exit 75 on every attempt, still unstamped" '[ "$trc" = 75 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz // \"none\"" "$MSGFILE" | head -1)" = none ]'
+# an UNTRIGGERED run (poll fallback) keeps the bounded legacy semantics
+for i in 1 2; do CLASSIFY_MAX_FAILS=2 bash "$HK/classify-inbound.sh" >/dev/null 2>&1; rc=$?; done
 chmod 700 "$WI"
-chk "after the retry budget the message is stamped classify_failed and the classifier stops failing" '[ $rc -eq 0 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz.status" "$MSGFILE")" = classify_failed ]'
+chk "untriggered runs: after the retry budget the message is stamped classify_failed and the classifier stops failing" '[ $rc -eq 0 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz.status" "$MSGFILE")" = classify_failed ]'
 chk "…and the failure is operator-visible in the ledger" '[ "$(inbox state "$(hex 45)")" = failed ]'
 deliver 46 "$PEER" "healthy message after the poisoned one"
 chk "a later healthy message is classified normally (not poisoned by the earlier failure)" '[ "$(jq -r --arg id "$(hex 46)" ".messages[]|select(.id==\$id)|.authz.classified" "$MSGFILE")" = true ]'
@@ -253,7 +256,7 @@ chk "desktop/webhook notification does not contain the peer's message text" '[ -
 # ───────────────────────── D. daemon ─────────────────────────
 echo; echo "── D. daemon intake ──"
 # `exec` so $! is the node process itself — otherwise only the wrapping subshell is killed and the daemon leaks
-start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
+start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} A2A_HOOK_TRANSIENT_MS=${A2A_HOOK_TRANSIENT_MS:-} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
 stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; }
 poll_file() { printf '%s' "$1" > "$P/.claude/agent/stub-poll.json"; }
 cursor() { jq -r '.since // empty' "$SD/poll-cursor.json" 2>/dev/null; }
@@ -311,6 +314,18 @@ MAXA=3 start_daemon
 chk "bounded retries: becomes operator-visible 'failed', raw message retained" 'wait_for "[ \"\$(inbox state $(hex 46))\" = failed ]" && inbox get $(hex 46) | jq -e ".reason|startswith(\"hook_failed\")" >/dev/null && inbox get $(hex 46) | jq -e ".body==\"hook never works\"" >/dev/null'
 stop_daemon
 cp "$TMP/on-dm.real" "$HK/on-dm.sh"
+
+# a hook that reports an INFRASTRUCTURE fault (exit 75) is retried and NEVER counted toward terminal `failed`, however many runs (real failures above still are)
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"
+printf '#!/bin/bash\ncat >/dev/null\nexit 75\n' > "$HK/on-dm.sh"
+M49="$(msg_json 49 "$PEER" "infrastructure fault")"
+poll_file "$(jq -nc --argjson a "$M49" '{messages:[$a],complete:true}')"
+MAXA=3 A2A_HOOK_TRANSIENT_MS=300 start_daemon
+sleep 6
+chk "exit 75 x many (budget 3): the record is still 'received' (not failed), attempts not accumulated" '[ "$(inbox state $(hex 49))" = received ] && [ "$(inbox get $(hex 49) | jq .attempts.hook)" -le 1 ]'
+cp "$TMP/on-dm.real" "$HK/on-dm.sh"
+chk "the fault clears -> the SAME record is classified" 'wait_for "[ \"\$(inbox state $(hex 49))\" = classified ]"'
+stop_daemon
 
 # restart: a record left at 'received' by a crash is replayed on startup
 rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"; poll_file '{"messages":[],"complete":true}'

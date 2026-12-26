@@ -366,13 +366,6 @@ registry_status_strict() {
   printf '%s\n' "$st"
 }
 
-# 0 iff the registry file exists but cannot be read / parsed as the expected shape (an absent file is an empty registry, not an error).
-_ar_file_unreadable() {
-  [ -e "$AGENT_REGISTRY_FILE" ] || [ -L "$AGENT_REGISTRY_FILE" ] || return 1
-  [ -f "$AGENT_REGISTRY_FILE" ] && [ -r "$AGENT_REGISTRY_FILE" ] || return 0
-  jq -e '(type=="object") and ((.agents // null)|type=="object")' "$AGENT_REGISTRY_FILE" >/dev/null 2>&1 || return 0
-  return 1
-}
 
 # registry_has_cap <query> <capability> : exit 0 iff authorized AND cap granted
 registry_has_cap() {
