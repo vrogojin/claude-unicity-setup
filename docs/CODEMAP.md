@@ -71,7 +71,7 @@ worker adapter for an INTERACTIVE Claude Code session reached through the per-ho
 
 (no header comment)
 
-* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionAgeS`, `attentionSince`, `attentionThresholdS`, `canonicalRecord`, `countAged`, `isAged`, `isUnresolvedCandidate`, `validTimestamp`
+* exports: `DEFAULT_ATTENTION_AFTER_S`, `attentionAgeS`, `attentionSince`, `attentionThresholdS`, `canonicalRecord`, `countAged`, `isAged`, `isReplyRecord`, `isUnresolvedCandidate`, `normalizeRecord`, `validTimestamp`
 * imports: (none)
 * imported by: `a2a-doctor.mjs`, `a2a-session.mjs`
 
