@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync, mkdirSync, symlinkSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
-import { validAuthz, authzProblem, authzProblemInDirs, stateDirCandidates, stateDirFor } from '../lib/sphere-daemon.mjs';
+import { validAuthz, authzProblem, hookStateDir, stateDirFor } from '../lib/sphere-daemon.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-authz-'))); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0;
@@ -38,7 +38,7 @@ for (const [name, a] of [
   ['status wrong type', { role: 'agent', status: ['authorized'], classified: true }], ['unknown status', { role: 'agent', status: 'maybe', classified: true }],
   ['classifier failure marker (classify_failed)', { role: 'agent', status: 'classify_failed', classified: true }],
   ['no status and not a ticket verb', { role: 'agent', classified: true }], ['ticketVerb empty', { role: 'agent', ticketVerb: '', classified: true }],
-  ['no status, owner role', { role: 'owner', ticketVerb: 'x', classified: true }],
+  ['ticket verb on a non-agent role (a RECOGNISED verb: only the role restriction fails)', { role: 'owner', ticketVerb: 'ticket.redeem', classified: true }],
   ['recognised status + EMPTY ticketVerb', { role: 'agent', status: 'authorized', ticketVerb: '', classified: true }],
   ['recognised status + a valid ticketVerb (a ticket stamp has no status)', { role: 'agent', status: 'authorized', ticketVerb: 'ticket.redeem', classified: true }],
   ['ticketVerb null', { role: 'agent', ticketVerb: null, classified: true }], ['ticketVerb is not a ticket verb', { role: 'agent', ticketVerb: 'ticket.foo', classified: true }],
@@ -84,22 +84,32 @@ await ta('authzProblem: state file missing / garbage / wrong shape -> rejected',
   writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
   writeFileSync(join(TMP, 'agent-messages.json'), '{"messages":"x"}'); assert.equal(await authzProblem(TMP, ID), 'no_message');
 });
-// symlinked project: the hook may hash the physical path, the daemon the symlink (or the other way round)
-await ta('stateDirCandidates / authzProblemInDirs: a decision under EITHER spelling of the project dir is accepted; a bad one is still rejected', async () => {
-  const real = join(TMP, 'real-proj'); const link = join(TMP, 'link-proj'); mkdirSync(join(real, '.claude/hooks'), { recursive: true });
-  try { symlinkSync(real, link); } catch (e) { if (process.platform === 'win32') { console.log('  SKIP symlink privilege missing'); return; } throw e; }
-  const hook = join(real, '.claude/hooks/on-dm.sh');
-  const c = stateDirCandidates(link, hook);
-  assert.ok(c.includes(stateDirFor(link)) && c.includes(stateDirFor(realpathSync(link))), `candidates cover both spellings: ${c}`);
-  assert.ok(c.length >= 2 && new Set(c).size === c.length);
-  const dA = join(TMP, 'dirA'); const dB = join(TMP, 'dirB'); mkdirSync(dA); mkdirSync(dB);
-  writeFileSync(join(dB, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: GOOD }] }));
-  assert.equal(await authzProblemInDirs([dA, dB], ID, { platform: 'linux' }), null);                       // found valid under the second candidate
-  assert.equal(await authzProblemInDirs([dB, dA], ID, { platform: 'linux' }), null);
-  writeFileSync(join(dB, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: {} }] }));
-  assert.equal(await authzProblemInDirs([dA, dB], ID, { platform: 'linux' }), 'no_valid_authz');           // found-but-bad is reported, not the missing one
-  assert.match(await authzProblemInDirs([dA, join(TMP, 'dirC')], ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);   // nothing found anywhere: fail closed
-  assert.equal(await authzProblemInDirs([dA, join(TMP, 'dirC')], ID, { platform: 'win32' }), null);          // win32: all inconclusive
+// ONE authoritative state dir, derived exactly as the executor resolves the configured hook path (pure functions + fake paths: no symlink or filesystem needed)
+t('hookStateDir: a relative hook keys on <project>', () => assert.equal(hookStateDir('/w/proj', '.claude/hooks/on-dm.sh'), stateDirFor('/w/proj')));
+t('hookStateDir: a RELOCATED relative hook (resolved against the project by the executor) keys on its own root', () => {
+  assert.equal(hookStateDir('/w/proj', '../shared/.claude/hooks/on-dm.sh'), stateDirFor('/w/shared'));
+  assert.notEqual(hookStateDir('/w/proj', '../shared/.claude/hooks/on-dm.sh'), stateDirFor('/w/proj'));
+});
+t('hookStateDir: a relocated ABSOLUTE hook keys on its own root', () => assert.equal(hookStateDir('/w/proj', '/opt/agents/x/.claude/hooks/on-group-message.sh'), stateDirFor('/opt/agents/x')));
+t('hookStateDir: a symlink SPELLING is kept lexically, exactly as `cd ...; pwd` in state-dir.sh prints it (no realpath: that would hash another spelling than the hook does)', () => {
+  assert.equal(hookStateDir('/tmp/link-to-proj', '.claude/hooks/on-dm.sh'), stateDirFor('/tmp/link-to-proj'));
+  assert.equal(hookStateDir('/tmp/link-to-proj', '/real/proj/.claude/hooks/on-dm.sh'), stateDirFor('/real/proj'));
+  assert.notEqual(stateDirFor('/tmp/link-to-proj'), stateDirFor('/real/proj'));
+});
+t('hookStateDir: a WRAPPER hook outside a .claude/hooks layout (it delegates to the real hook elsewhere) -> the project dir', () => {
+  assert.equal(hookStateDir('/w/proj', '/repo/test/lib/slow-hook.sh'), stateDirFor('/w/proj'));
+  assert.equal(hookStateDir('/w/proj', 'tools/run-hook.sh'), stateDirFor('/w/proj'));
+  assert.equal(hookStateDir('/w/proj', '/opt/x/.claude/other/on-dm.sh'), stateDirFor('/w/proj'));
+});
+t('hookStateDir: no hook configured -> the project dir', () => { assert.equal(hookStateDir('/w/proj', undefined), stateDirFor('/w/proj')); assert.equal(hookStateDir('/w/proj', ''), stateDirFor('/w/proj')); });
+t('hookStateDir: `..` is collapsed lexically like the executor (resolve) and `cd -L` do', () => assert.equal(hookStateDir('/w/proj', 'a/../.claude/hooks/on-dm.sh'), stateDirFor('/w/proj')));
+await ta('authzProblem looks ONLY in the given dir: a valid row for the id in ANOTHER dir never satisfies it', async () => {
+  const dOld = join(TMP, 'old'); const dNew = join(TMP, 'new'); mkdirSync(dOld); mkdirSync(dNew);
+  writeFileSync(join(dOld, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: GOOD }] }));      // stale, valid
+  writeFileSync(join(dNew, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: {} }] }));       // the hook's current dir: invalid
+  assert.equal(await authzProblem(dNew, ID, { platform: 'linux' }), 'no_valid_authz');
+  assert.equal(await authzProblem(dNew, ID, { platform: 'win32' }), 'no_valid_authz');
+  assert.equal(await authzProblem(dOld, ID, { platform: 'linux' }), null);
 });
 console.log(failed ? `a2a-authz-postcondition: ${failed} failed` : 'a2a-authz-postcondition: all passed');
 process.exit(failed ? 1 : 0);

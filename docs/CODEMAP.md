@@ -221,7 +221,7 @@ how Node spawns OUR hook scripts: `bash -p` with an environment scrubbed of the 
 
 run ONE daemon hook (on-dm.sh / on-group-message.sh) as a child process and report its outcome.
 
-* exports: `HOOK_TIMEOUT_MS`, `drainHooks`, `hookTimeoutMs`, `inflightHookCount`, `newExecTag`, `parseTimingLine`, `runHook`, `safeGroup`
+* exports: `HOOK_TIMEOUT_MS`, `drainHooks`, `hookTimeoutMs`, `inflightHookCount`, `newExecTag`, `parseTimingLine`, `resolveHookPath`, `runHook`, `safeGroup`
 * imports: `a2a-hook-env.mjs`, `a2a-hook-term.mjs`
 * imported by: `a2a-hook-run.mjs`, `sphere-daemon.mjs`
 * imported by tests: `a2a-hook-env.test.mjs`, `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-intake-scheduler.test.mjs`
@@ -627,7 +627,7 @@ ratcheting file-size lint: docs/size-baseline.json records the line count of eve
 
 Background daemon that polls for Nostr messages and triggers hook scripts for the Claude Code agent.
 
-* exports: `BACKFILL_MAX_AGE_S`, `BACKFILL_MAX_BACKOFF_MS`, `BACKFILL_MIN_GAP_MS`, `HOOK_TIMEOUT_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquireHookLockAsync`, `acquirePidfile`, `atomicWrite`, `authzProblem`, `authzProblemInDirs`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookHash`, `hookLockFileOf`, `hookLockState`, `inflightHookCount`, `initOwnStart`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `lockOwnerAlive`, `makePidIdentity`, `markStopping`, `nextCursor`, `parsePidfile`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readGenerational`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `removeLockIfUnchanged`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirCandidates`, `stateDirFor`, `validAuthz`, `winOwnerGone`, `writeGenerational`
+* exports: `BACKFILL_MAX_AGE_S`, `BACKFILL_MAX_BACKOFF_MS`, `BACKFILL_MIN_GAP_MS`, `HOOK_TIMEOUT_MS`, `ackBackfillRequests`, `acquireHookLock`, `acquireHookLockAsync`, `acquirePidfile`, `atomicWrite`, `authzProblem`, `backfillBackoffMs`, `boundedCursor`, `consumeBackfillRequest`, `createExclusive`, `drainHooks`, `driveLetterNormalize`, `freshPartial`, `heartbeatStale`, `hookHash`, `hookLockFileOf`, `hookLockState`, `hookStateDir`, `inflightHookCount`, `initOwnStart`, `loadCursor`, `loadCursorDetailed`, `loadSeen`, `lockOwnerAlive`, `makePidIdentity`, `markStopping`, `nextCursor`, `parsePidfile`, `persistSeen`, `pidfileContent`, `pidfileState`, `processStartToken`, `pruneSeen`, `readGenerational`, `readHeartbeat`, `recoverBackfillRequests`, `releaseHookLock`, `releasePidfile`, `removeLockIfUnchanged`, `runHook`, `safeGroup`, `saveCursor`, `seenPruneFloor`, `stateDirFor`, `validAuthz`, `winOwnerGone`, `writeGenerational`
 * imports: `a2a-hook-exec.mjs`, `a2a-hook-release.mjs`, `a2a-hook-run.mjs`, `a2a-hook-term.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-intake-sched.mjs`, `a2a-platform.mjs`
 * imported by: `a2a-doctor.mjs`, `a2a-worker.mjs`
 * imported by tests: `a2a-authz-postcondition.test.mjs`, `a2a-bridge.test.mjs`, `a2a-daemon-races.test.mjs`, `a2a-hook-release.test.mjs`, `a2a-hook-term.test.mjs`, `a2a-identity-live.mjs`, `a2a-identity.test.mjs`, `a2a-thread-cli.test.mjs`, `poller-nip59.test.mjs`

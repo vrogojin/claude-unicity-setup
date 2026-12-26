@@ -314,10 +314,11 @@ cp "$TMP/on-dm.real" "$HK/on-dm.sh"
 
 # ── issue #140 postcondition: exit 0 is a success ONLY with a well-formed authorization decision for THAT record ──
 echo; echo "── F. a hook that exits 0 without a real authorization decision never ends as classified ──"
-stub_hook() { # <authz-json | -> : a hook that exits 0 and writes (or not) the given authz for the record it was handed into the shared state file
+stub_hook() { # <authz-json | -> [hook file] [state dir]: a hook that exits 0 and writes (or not) the given authz for the record it was handed into the shared state file
+  local f="${2:-$HK/on-dm.sh}" sdir="${3:-$SD}"
   { printf '#!/bin/bash\nM="$(cat)"; ID="$(echo "$M" | jq -r .id)"\n'
-    if [ "$1" != "-" ]; then printf 'jq -nc --arg id "$ID" --argjson a '"'"'%s'"'"' '"'"'{unread:false,unread_count:0,priority_count:0,messages:[{id:$id,type:"dm",authz:$a}]}'"'"' > "%s/agent-messages.json"\n' "$1" "$SD"; fi
-    printf 'exit 0\n'; } > "$HK/on-dm.sh"
+    if [ "$1" != "-" ]; then printf 'jq -nc --arg id "$ID" --argjson a '"'"'%s'"'"' '"'"'{unread:false,unread_count:0,priority_count:0,messages:[{id:$id,type:"dm",authz:$a}]}'"'"' > "%s/agent-messages.json"\n' "$1" "$sdir"; fi
+    printf 'exit 0\n'; } > "$f"
 }
 hb_failures() { jq -r '[.. | .hookFailures? | numbers] | max // empty' "$SD/daemon-heartbeat.json" 2>/dev/null; }
 run_case() { # <idnum> <authz|-> <label> <expect classified|failed>
@@ -325,8 +326,8 @@ run_case() { # <idnum> <authz|-> <label> <expect classified|failed>
   poll_file "$(jq -nc --argjson a "$(msg_json "$1" "$PEER" "postcondition case $1")" '{messages:[$a],complete:true}')"
   MAXA=2 start_daemon
   if [ "$4" = classified ]; then chk "$3 -> classified (unchanged behavior), heartbeat hookFailures stays 0" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = classified ]" && wait_for "[ \"\$(hb_failures)\" = 0 ]"'
-  else chk "$3 -> NOT classified: the existing failure path retries it and ends operator-visible failed (reason hook_failed:no_authz_decision)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]" && inbox get $(hex $CN) | jq -e ".reason|startswith(\"hook_failed:no_authz_decision\")" >/dev/null && [ "$(inbox get $(hex $CN) | jq .attempts.hook)" -ge 2 ]'
-    chk "  ... and the daemon heartbeat counts the rejected runs in hookFailures (>= 2), like any failed hook" 'wait_for "[ \"\$(hb_failures)\" -ge 2 ] 2>/dev/null"'; fi
+  else chk "$3 -> NOT classified: the existing failure path retries it and ends operator-visible failed (reason hook_failed:no_authz_decision)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]" && inbox get $(hex $CN) | jq -e ".reason|startswith(\"hook_failed:no_authz_decision\")" >/dev/null && [ "$(inbox get $(hex $CN) | jq .attempts.hook)" = 2 ]'
+    chk "  ... and the daemon heartbeat counts the rejected runs in hookFailures (exactly 2 with MAXA=2), like any failed hook" 'wait_for "[ \"\$(hb_failures)\" = 2 ]"'; fi
   stop_daemon
 }
 run_case 60 - "hook exits 0 with NO authz stamp" failed
@@ -334,19 +335,42 @@ run_case 61 '{}' "authz is {}" failed
 run_case 62 '{"role":"agent","status":"indeterminate","classified":false}' "authz is {status:indeterminate, classified:false}" failed
 run_case 63 '{"role":"agent","status":"classify_failed","classified":true}' "authz is the classifier's own classify_failed marker" failed
 run_case 64 '{"role":"agent","status":"authorized","classified":true}' "a valid authorization decision" classified
-# --project names a SYMLINK while the hook's state dir hashes the physical path (state-dir.sh derives it from the hook's own location): a healthy classification
-# is still seen (the daemon tries the as-given spelling, its realpath and the hook path's root), and a missing decision still fails closed
-ln -s "$P" "$TMP/proj-link"
-rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook '{"role":"agent","status":"authorized","classified":true}'
-poll_file "$(jq -nc --argjson a "$(msg_json 67 "$PEER" "symlinked project, valid decision")" '{messages:[$a],complete:true}')"
-DPROJ="$TMP/proj-link" MAXA=2 start_daemon
-chk "daemon started with --project <symlink>, hook wrote its decision under the physical path -> classified" 'wait_for "[ \"\$(inbox state $(hex 67))\" = classified ]"'
-stop_daemon
-rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook -
-poll_file "$(jq -nc --argjson a "$(msg_json 68 "$PEER" "symlinked project, no decision")" '{messages:[$a],complete:true}')"
-DPROJ="$TMP/proj-link" MAXA=2 start_daemon
-chk "daemon started with --project <symlink>, hook wrote NO decision -> still failed (fails closed under every spelling)" 'wait_for "[ \"\$(inbox state $(hex 68))\" = failed ]"'
-stop_daemon
+# ── ONE authoritative state dir: the daemon looks exactly where the hook really writes (state-dir.sh keys on the hook script's own location, spelled as `cd; pwd` prints it) ──
+# the daemon resolves the configured hook path with the executor's own function (relative paths are relative to the project), so symlinked projects, a symlinked
+# TMPDIR and RELOCATED hooks (relative or absolute) all agree; a stale valid row in ANY OTHER dir never satisfies the record.
+PHYS="$(cd "$P" && pwd -P)"; LINK="$TMP/proj-link"; ln -s "$PHYS" "$LINK"
+SHARED="$(dirname "$P")/shared"; mkdir -p "$SHARED/.claude"; cp -r "$HK" "$SHARED/.claude/hooks"
+TLINK="${TMP}-tmplink"; ln -s "$TMP" "$TLINK"
+sd_of() { ( . "$1/state-dir.sh" 2>/dev/null && printf '%s' "$STATE_DIR" ); }   # the state dir the hook at <hooks dir> derives for itself (sourced through the SAME spelling)
+GOODA='{"role":"agent","status":"authorized","classified":true}'
+sym_case() { # <id> <project spelling> <on_dm config> <hook file to stub> <hooks dir spelling> <authz|-> <stale dir|-> <classified|failed> <label>
+  local id="$1" proj="$2" cfg="$3" hf="$4" hd="$5" authz="$6" stale="$7" expect="$8" label="$9" sdir; CN="$id"
+  sdir="$(sd_of "$hd")"; mkdir -p "$sdir"; STATE_DIRS="$STATE_DIRS $sdir"
+  printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":"%s","on_group_message":".claude/hooks/on-group-message.sh"}}' "$cfg" > "$P/.claude/agent/daemon.json"
+  rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$sdir/poll-cursor.json" "$sdir/seen-events.json" "$sdir/agent-messages.json"
+  stub_hook "$authz" "$hf" "$sdir"
+  if [ "$stale" != - ]; then mkdir -p "$stale"; jq -nc --arg id "$(hex $id)" --argjson a "$GOODA" '{messages:[{id:$id,type:"dm",authz:$a}]}' > "$stale/agent-messages.json"; fi
+  poll_file "$(jq -nc --argjson a "$(msg_json "$id" "$PEER" "$label")" '{messages:[$a],complete:true}')"
+  DPROJ="$proj" MAXA=2 start_daemon
+  if [ "$expect" = classified ]; then chk "$label -> classified" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = classified ]"'
+  else chk "$label -> NOT classified (failed after the existing attempt limit)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]"'; fi
+  stop_daemon
+  [ "$stale" = - ] || rm -f "$stale/agent-messages.json"
+}
+SDP="$(sd_of "$PHYS/.claude/hooks")"; SDLINK="$(sd_of "$LINK/.claude/hooks")"; SDSH="$(sd_of "$SHARED/.claude/hooks")"
+chk "fixture: the symlinked, physical and relocated spellings really hash to three different state dirs" '[ "$SDP" != "$SDLINK" ] && [ "$SDP" != "$SDSH" ] && [ "$SDLINK" != "$SDSH" ]'
+REL='.claude/hooks/on-dm.sh'
+sym_case 67 "$LINK" "$REL" "$HK/on-dm.sh" "$LINK/.claude/hooks" "$GOODA" - classified "--project <symlink>, relative hook (keyed on the symlink spelling), decision written there"
+sym_case 68 "$LINK" "$REL" "$HK/on-dm.sh" "$LINK/.claude/hooks" - - failed "--project <symlink>, relative hook, NO decision written"
+sym_case 69 "$LINK" "$REL" "$HK/on-dm.sh" "$LINK/.claude/hooks" '{}' "$SDP" failed "--project <symlink>, hook wrote an INVALID row in its dir while a STALE valid row sits in the physical project's dir (symlink re-pointed)"
+sym_case 70 "$LINK" "$PHYS/.claude/hooks/on-dm.sh" "$HK/on-dm.sh" "$PHYS/.claude/hooks" "$GOODA" - classified "--project <symlink>, ABSOLUTE physical hook (keyed on the physical path), decision written there"
+sym_case 71 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" "$GOODA" - classified "RELOCATED RELATIVE hook ../shared/.claude/hooks/on-dm.sh (resolved against the project)"
+sym_case 72 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" '{}' "$SD" failed "relocated relative hook wrote an INVALID row in its dir while a stale valid row sits in the project's dir"
+sym_case 73 "$P" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" "$GOODA" - classified "RELOCATED ABSOLUTE hook"
+sym_case 74 "$TLINK/$(basename "$(dirname "$P")")/project" ".claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks" "$GOODA" - classified "project spelled through a SYMLINKED TMPDIR (the macOS emulation shape)"
+printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":".claude/hooks/on-dm.sh","on_group_message":".claude/hooks/on-group-message.sh"}}' > "$P/.claude/agent/daemon.json"
+cp "$TMP/on-dm.real" "$HK/on-dm.sh"; rm -f "$TLINK"
+
 # a hook that is a NO-OP for a record whose valid decision is ALREADY in the state file (a daemon crash after the hook, an idempotent re-run): classified, exactly as on main.
 # (The stamp proves a real classification of THIS record happened; on main the real classifier is equally a no-op for it. A freshness proof per run would need the
 # classifier to cooperate - out of scope, see the PR description.)
