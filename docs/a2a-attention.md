@@ -1,11 +1,11 @@
 # A2A attention (visibility slice)
 
-Goal: a recorded peer message that is still unresolved must never go unnoticed. This slice is **visibility only**. It adds read-side code, a doctor alert and a session-start reminder. It changes **no** record lifecycle: no new states, no requeue/rewind/recovery/publication changes, no new writes to the ledger.
+Goal: a recorded peer message that is still unresolved must never go unnoticed. This slice is **visibility only**. It adds read-side code (`a2a-session pending`, `read --force-closed`) and a doctor alert. It changes **no** record lifecycle: no new states, no requeue/rewind/recovery/publication changes, no new writes to the ledger.
 
 ## The guarantee (and what it is not)
 Unresolved recorded messages are **discoverable and surfaced for review**. That is all. An entry does **not** prove that nobody answered: a message may have been answered through the thread (`a2a-send --reply-to`), by another session, or by a worker turn the ledger never recorded. Review the thread before acting. Nothing here answers, re-runs, requeues or dismisses a message.
 
-"Unresolved recorded" means a ledger record that is `ambiguous`, or still `dispatched` / `started` for longer than `A2A_ATTENTION_ERROR_AFTER_SEC` (default 3600 s; a custom threshold is your choice). The threshold has ONE parser (`lib/a2a-attention.mjs`, mirrored in the hook): a positive integer of at most 9 digits; unset, 0, negative, fractional, hex, `Infinity` or text all mean 3600. Peer replies (which only need an ack) are not counted by the doctor and alert hook.
+"Unresolved recorded" means a ledger record that is `ambiguous`, or still `dispatched` / `started` for longer than `A2A_ATTENTION_ERROR_AFTER_SEC` (default 3600 s; a custom threshold is your choice). The threshold has ONE parser (`lib/a2a-attention.mjs`): a positive integer of at most 9 digits; unset, 0, negative, fractional, hex, `Infinity` or text all mean 3600. Peer replies (which only need an ack) are not counted by the doctor.
 
 ## Read paths (`lib/a2a-session.mjs`, registered session only)
 - `pending [--json] [--limit N] [--offset N]`: those records, oldest first, with peer prefix (8 hex), age, state and the recorded reason. No bodies; peer-controlled metadata (a thread topic) is cleaned to one line and framed as untrusted. Paginated honestly (`--offset`; the footer always says how many of the total are NOT shown). Strictly read-only: nothing is stamped, locked or created (the spool is read straight from its files; no ledger object is constructed). Any other caller gets the same empty answer.
@@ -14,8 +14,6 @@ Unresolved recorded messages are **discoverable and surfaced for review**. That 
 ## Doctor
 `unattended_aged` is an **ERROR** (exit 5; precedence 3 > 5 > 4; `errors[]` in `--json`) when any unresolved recorded non-reply message is older than the threshold. Younger ambiguous records keep the existing DEGRADED `messages_ambiguous` line. Counts and 8-hex peer prefixes only, never text.
 
-## Session-start reminder (`claude_conf/hooks/a2a-session-arm.sh`)
-One informational line in the SessionStart context when aged unresolved records exist. The hook has **no record logic of its own**: it runs ONE node entry point (`lib/a2a-attention.mjs count --project DIR`, bounded by `timeout`/`gtimeout` when one exists) that applies the same `canonicalRecord` / `validTimestamp` / `attentionAgeS` / threshold code as `pending` and the doctor, one file at a time (no argument lists, no shell time zone). It prints a reminder only when the answer is `<count> <threshold>` with count > 0 (the printed threshold is the real one); any failure, timeout or other output is silence. Always exit 0; nothing is blocked. An unparseable, empty or concatenated file is simply not a record (exactly as for `pending`). The count covers the workspace root AND, when this session is registered with the host bridge under a separate identity-profile root (registry entry of this session, binding active and owned by it), that profile root too, each once; an unreadable registry means the workspace only.
-
 ## Not in this slice (a later redesign)
+A SessionStart reminder (a hook line when aged unresolved records exist) is a **follow-up** (branch `feat/a2a-attention-reminder`), not part of this slice: today unattended messages are found with the doctor (`unattended_aged`, exit 5) and `a2a-session pending`.
 Parking states, dismissal, requeue/reopen, recovery changes, out-of-band auto-resolve, digest pointers, Stop hooks. The lifecycle machinery attempted earlier was removed after review found concurrency defects in effects that run outside a single fenced write; it is preserved as a patch for the redesign, not shipped.
