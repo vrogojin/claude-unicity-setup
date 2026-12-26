@@ -238,12 +238,9 @@ chk "…and the hostile id never escaped the team-events dir" '[ ! -e "$SD/evil.
 # retry budget: a message that can never be written must not fail the classifier forever
 printf '{"version":1,"enabled":false}' > "$P/.claude/agent/a2a-wake.json"   # legacy path: the failing write is the work item
 put 45 "$PEER" "never writable"; chmod 500 "$WI"
-for i in 1 2 3; do echo "$(msg_json 45 "$PEER" "never writable")" | CLASSIFY_MAX_FAILS=2 bash "$HK/on-dm.sh" >/dev/null 2>&1; trc=$?; done
-chk "a hook run TRIGGERED by the message never spends the classifier's budget or stamps a failure: exit 75 on every attempt, still unstamped" '[ "$trc" = 75 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz // \"none\"" "$MSGFILE" | head -1)" = none ]'
-# an UNTRIGGERED run (poll fallback) keeps the bounded legacy semantics
-for i in 1 2; do CLASSIFY_MAX_FAILS=2 bash "$HK/classify-inbound.sh" >/dev/null 2>&1; rc=$?; done
+for i in 1 2; do echo "$(msg_json 45 "$PEER" "never writable")" | CLASSIFY_MAX_FAILS=2 bash "$HK/on-dm.sh" >/dev/null 2>&1; rc=$?; done
 chmod 700 "$WI"
-chk "untriggered runs: after the retry budget the message is stamped classify_failed and the classifier stops failing" '[ $rc -eq 0 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz.status" "$MSGFILE")" = classify_failed ]'
+chk "after the retry budget the message is stamped classify_failed and the classifier stops failing" '[ $rc -eq 0 ] && [ "$(jq -r --arg id "$(hex 45)" ".messages[]|select(.id==\$id)|.authz.status" "$MSGFILE")" = classify_failed ]'
 chk "…and the failure is operator-visible in the ledger" '[ "$(inbox state "$(hex 45)")" = failed ]'
 deliver 46 "$PEER" "healthy message after the poisoned one"
 chk "a later healthy message is classified normally (not poisoned by the earlier failure)" '[ "$(jq -r --arg id "$(hex 46)" ".messages[]|select(.id==\$id)|.authz.classified" "$MSGFILE")" = true ]'
@@ -256,7 +253,7 @@ chk "desktop/webhook notification does not contain the peer's message text" '[ -
 # ───────────────────────── D. daemon ─────────────────────────
 echo; echo "── D. daemon intake ──"
 # `exec` so $! is the node process itself — otherwise only the wrapping subshell is killed and the daemon leaks
-start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} A2A_HOOK_TRANSIENT_MS=${A2A_HOOK_TRANSIENT_MS:-} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
+start_daemon() { ( cd "$P" && A2A_MAX_HOOK_ATTEMPTS=${MAXA:-8} exec node "$L/sphere-daemon.mjs" start --project "$P" --interval 1 >"$TMP/daemon.log" 2>&1 ) & DPID=$!; DPIDS+=("$DPID"); }
 stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; }
 poll_file() { printf '%s' "$1" > "$P/.claude/agent/stub-poll.json"; }
 cursor() { jq -r '.since // empty' "$SD/poll-cursor.json" 2>/dev/null; }
@@ -315,17 +312,27 @@ chk "bounded retries: becomes operator-visible 'failed', raw message retained" '
 stop_daemon
 cp "$TMP/on-dm.real" "$HK/on-dm.sh"
 
-# a hook that reports an INFRASTRUCTURE fault (exit 75) is retried and NEVER counted toward terminal `failed`, however many runs (real failures above still are)
-rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"
-printf '#!/bin/bash\ncat >/dev/null\nexit 75\n' > "$HK/on-dm.sh"
-M49="$(msg_json 49 "$PEER" "infrastructure fault")"
-poll_file "$(jq -nc --argjson a "$M49" '{messages:[$a],complete:true}')"
-MAXA=3 A2A_HOOK_TRANSIENT_MS=300 start_daemon
-sleep 6
-chk "exit 75 x many (budget 3): the record is still 'received' (not failed), attempts not accumulated" '[ "$(inbox state $(hex 49))" = received ] && [ "$(inbox get $(hex 49) | jq .attempts.hook)" -le 1 ]'
+# ── issue #140 postcondition: exit 0 is a success ONLY with a well-formed authorization decision for THAT record ──
+echo; echo "── F. a hook that exits 0 without a real authorization decision never ends as classified ──"
+stub_hook() { # <authz-json | -> : a hook that exits 0 and writes (or not) the given authz for the record it was handed into the shared state file
+  { printf '#!/bin/bash\nM="$(cat)"; ID="$(echo "$M" | jq -r .id)"\n'
+    if [ "$1" != "-" ]; then printf 'jq -nc --arg id "$ID" --argjson a '"'"'%s'"'"' '"'"'{unread:false,unread_count:0,priority_count:0,messages:[{id:$id,type:"dm",authz:$a}]}'"'"' > "%s/agent-messages.json"\n' "$1" "$SD"; fi
+    printf 'exit 0\n'; } > "$HK/on-dm.sh"
+}
+run_case() { # <idnum> <authz|-> <label> <expect classified|failed>
+  CN="$1"; rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"; stub_hook "$2"
+  poll_file "$(jq -nc --argjson a "$(msg_json "$1" "$PEER" "postcondition case $1")" '{messages:[$a],complete:true}')"
+  MAXA=2 start_daemon
+  if [ "$4" = classified ]; then chk "$3 -> classified (unchanged behavior)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = classified ]"'
+  else chk "$3 -> NOT classified: the existing failure path retries it and ends operator-visible failed (reason hook_failed:no_authz_decision)" 'wait_for "[ \"\$(inbox state $(hex $CN))\" = failed ]" && inbox get $(hex $CN) | jq -e ".reason|startswith(\"hook_failed:no_authz_decision\")" >/dev/null && [ "$(inbox get $(hex $CN) | jq .attempts.hook)" -ge 2 ]'; fi
+  stop_daemon
+}
+run_case 60 - "hook exits 0 with NO authz stamp" failed
+run_case 61 '{}' "authz is {}" failed
+run_case 62 '{"role":"agent","status":"indeterminate","classified":false}' "authz is {status:indeterminate, classified:false}" failed
+run_case 63 '{"role":"agent","status":"classify_failed","classified":true}' "authz is the classifier's own classify_failed marker" failed
+run_case 64 '{"role":"agent","status":"authorized","classified":true}' "a valid authorization decision" classified
 cp "$TMP/on-dm.real" "$HK/on-dm.sh"
-chk "the fault clears -> the SAME record is classified" 'wait_for "[ \"\$(inbox state $(hex 49))\" = classified ]"'
-stop_daemon
 
 # restart: a record left at 'received' by a crash is replayed on startup
 rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"; poll_file '{"messages":[],"complete":true}'

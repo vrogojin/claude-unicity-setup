@@ -213,7 +213,7 @@ _ar_snapshot() {
     [ -f "$f" ] && [ -r "$f" ] || return 5
     _AR_SNAP="$(cat "$f" 2>/dev/null)" || return 5
     [ -n "$_AR_SNAP" ] || return 5
-    printf '%s' "$_AR_SNAP" | jq -s -e 'length == 1 and (.[0] | type == "object") and ((.[0].agents // null) | type == "object")' >/dev/null 2>&1 || return 5   # exactly ONE document
+    printf '%s' "$_AR_SNAP" | jq -e '(type=="object") and ((.agents // null)|type=="object")' >/dev/null 2>&1 || return 5
   else
     _AR_SNAP="$_AR_EMPTY"
   fi
@@ -357,15 +357,13 @@ registry_status() {
   _ar_read -r --arg k "$key" '.agents[$k].status // "unknown"'
 }
 
-# Same answer, but a FAILED jq read (key resolution or status lookup) is exit 5 + "registry-unavailable", never "unknown" (`status --strict`).
-registry_status_strict() {
-  local key krc st; key="$(_ar_resolve_key "$1")"; krc=$?
-  if [ "$krc" = 5 ]; then echo "registry-unavailable"; return 5; fi
-  if [ -z "$key" ] || [ "$key" = "__AMBIGUOUS__" ]; then echo "unknown"; return 0; fi
-  st="$(_ar_read -r --arg k "$key" '.agents[$k].status // "unknown"')" || { echo "registry-unavailable"; return 5; }
-  printf '%s\n' "$st"
+# 0 iff the registry file exists but cannot be read / parsed as the expected shape (an absent file is an empty registry, not an error).
+_ar_file_unreadable() {
+  [ -e "$AGENT_REGISTRY_FILE" ] || [ -L "$AGENT_REGISTRY_FILE" ] || return 1
+  [ -f "$AGENT_REGISTRY_FILE" ] && [ -r "$AGENT_REGISTRY_FILE" ] || return 0
+  jq -e '(type=="object") and ((.agents // null)|type=="object")' "$AGENT_REGISTRY_FILE" >/dev/null 2>&1 || return 0
+  return 1
 }
-
 
 # registry_has_cap <query> <capability> : exit 0 iff authorized AND cap granted
 registry_has_cap() {
@@ -636,10 +634,9 @@ _ar_cli() {
     status)  # status [--strict] <query>: --strict exits 5 (no answer printed) when the registry cannot be read, instead of "unknown"
       if [ "${1:-}" = "--strict" ]; then
         shift
-        # ONE validated snapshot (exactly one registry document); key resolution and the status lookup both query THAT snapshot
-        local sst; _ar_snapshot || { echo "registry-unavailable"; return 5; }
-        _AR_USE_SNAP=1; sst="$(registry_status_strict "${1:-}")" || { _AR_USE_SNAP=0; echo "registry-unavailable"; return 5; }
-        _AR_USE_SNAP=0; printf '%s\n' "$sst"
+        local sst; sst="$(registry_status "${1:-}")"
+        if [ "$sst" != authorized ] && _ar_file_unreadable; then echo "registry-unavailable"; return 5; fi
+        printf '%s\n' "$sst"
       else registry_status "${1:-}"; fi
       ;;
 

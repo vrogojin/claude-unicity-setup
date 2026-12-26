@@ -233,9 +233,9 @@ chk "failing re-arm, attempt 1: not stamped (left unclassified for retry), hook 
 for k in 2 3 4; do bash "$HK/classify-inbound.sh" >/dev/null 2>&1; done
 chk "failing re-arm, attempt 4: still unclassified (retried)" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz // \"null\" | tostring" "$MSGFILE")" = null ]'
 bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err5.txt"
-chk "failing re-arm, attempt 5: STILL not stamped and NOT published (a failed re-arm never gives up into a publication)" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz // \"null\" | tostring" "$MSGFILE")" = null ] && ! grep -q "giving up" "$TMP/err5.txt"'
+chk "failing re-arm, attempt 5: gives up (stamped authz.rearmFailed:true) and logs one line" '[ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz.rearmFailed" "$MSGFILE")" = true ] && [ "$(grep -c "giving up" "$TMP/err5.txt")" = 1 ]'
 bash "$HK/classify-inbound.sh" >/dev/null 2>"$TMP/err6.txt"; rc=$?
-chk "attempt 6: still a retry (non-zero), never a silent success" '[ "$rc" != 0 ] && [ "$(jq -r --arg id "$RID" "[.messages[] | select(.id == \$id)][0].authz // \"null\" | tostring" "$MSGFILE")" = null ]'
+chk "after giving up it is never retried (run 6 is quiet and exits 0)" '[ "$rc" = 0 ] && ! grep -q "re-arm" "$TMP/err6.txt"'
 export TEAM_SPHERE_HELPER="$REPO/lib/sphere-helper.mjs"
 # an overflowed AUTHORIZED peer message (state written by an older version) is re-evaluated even while the backlog is above the cap
 mk_project seven_b

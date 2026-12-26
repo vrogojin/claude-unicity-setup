@@ -1,0 +1,56 @@
+// Issue #140 postcondition: a hook that exits 0 is a success only if the classifier wrote a well-formed authorization decision for THAT record.
+// Unit level: validAuthz (the shapes the classifier writes today are accepted, everything else is rejected) and authzProblem (state-file lookup by id).
+import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import assert from 'node:assert/strict';
+import { validAuthz, authzProblem } from '../lib/sphere-daemon.mjs';
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-authz-'))); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
+let failed = 0;
+const t = (name, fn) => { try { fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${e.message}`); } };
+const ta = async (name, fn) => { try { await fn(); console.log(`  PASS ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}\n        ${e.message}`); } };
+
+// every decision shape classify-inbound.sh / on-dm.sh write today
+for (const [name, a] of [
+  ['authorized agent', { role: 'agent', status: 'authorized', unicityName: 'x', capabilities: ['chat'], classified: true }],
+  ['peer verb (consult.request)', { role: 'agent', status: 'authorized', peerVerb: 'consult.request', sifQuarantined: false, classified: true }],
+  ['team verb', { role: 'agent', status: 'authorized', teamVerb: 'team.invite', classified: true }],
+  ['denied', { role: 'agent', status: 'denied', classified: true }],
+  ['pending', { role: 'agent', status: 'pending', unicityName: '', deferred: false, classified: true }],
+  ['pending_cap', { role: 'agent', status: 'pending_cap', classified: true }],
+  ['overflow stamp', { role: 'agent', status: 'overflow', classified: true, reason: 'state-file backlog cap' }],
+  ['owner', { role: 'owner', status: 'authorized', classified: true }],
+  ['self', { role: 'self', status: 'self', classified: true }],
+  ['unattributable', { role: 'unattributable', status: 'denied', classified: true, note: 'x' }],
+  ['ticket verb (no status)', { role: 'agent', ticketVerb: 'ticket.redeem', sifQuarantined: false, classified: true }],
+]) t(`valid: ${name}`, () => assert.equal(validAuthz(a), true));
+
+for (const [name, a] of [
+  ['missing', undefined], ['null', null], ['empty object', {}], ['array', []], ['string', 'authorized'],
+  ['indeterminate, classified:false', { role: 'agent', status: 'indeterminate', classified: false }],
+  ['indeterminate status even when classified:true', { role: 'agent', status: 'indeterminate', classified: true }],
+  ['classified is a string', { role: 'agent', status: 'authorized', classified: 'true' }],
+  ['classified missing', { role: 'agent', status: 'authorized' }],
+  ['role missing', { status: 'authorized', classified: true }], ['role wrong type', { role: 7, status: 'authorized', classified: true }], ['unknown role', { role: 'root', status: 'authorized', classified: true }],
+  ['status wrong type', { role: 'agent', status: ['authorized'], classified: true }], ['unknown status', { role: 'agent', status: 'maybe', classified: true }],
+  ['classifier failure marker (classify_failed)', { role: 'agent', status: 'classify_failed', classified: true }],
+  ['no status and not a ticket verb', { role: 'agent', classified: true }], ['ticketVerb empty', { role: 'agent', ticketVerb: '', classified: true }],
+  ['no status, owner role', { role: 'owner', ticketVerb: 'x', classified: true }],
+]) t(`invalid: ${name}`, () => assert.equal(validAuthz(a), false));
+
+const ID = 'a'.repeat(64); const OTHER = 'b'.repeat(64);
+const state = (messages) => { writeFileSync(join(TMP, 'agent-messages.json'), JSON.stringify({ messages })); };
+const GOOD = { role: 'agent', status: 'authorized', classified: true };
+await ta('authzProblem: valid decision for exactly this id -> null', async () => { state([{ id: OTHER, authz: null }, { id: ID, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID), null); });
+await ta('authzProblem: another record has a decision, this one does not -> rejected', async () => { state([{ id: OTHER, authz: GOOD }, { id: ID, authz: null }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz'); });
+await ta('authzProblem: record absent from the state file -> rejected', async () => { state([{ id: OTHER, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID), 'no_message'); });
+await ta('authzProblem: authz {} -> rejected', async () => { state([{ id: ID, authz: {} }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz'); });
+await ta('authzProblem: indeterminate/classified:false -> rejected', async () => { state([{ id: ID, authz: { role: 'agent', status: 'indeterminate', classified: false } }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz'); });
+await ta('authzProblem: state file missing / garbage / wrong shape -> rejected', async () => {
+  rmSync(join(TMP, 'agent-messages.json'), { force: true }); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
+  writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
+  writeFileSync(join(TMP, 'agent-messages.json'), '{"messages":"x"}'); assert.equal(await authzProblem(TMP, ID), 'no_message');
+});
+console.log(failed ? `a2a-authz-postcondition: ${failed} failed` : 'a2a-authz-postcondition: all passed');
+process.exit(failed ? 1 : 0);

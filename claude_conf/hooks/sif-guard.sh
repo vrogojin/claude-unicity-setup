@@ -30,30 +30,19 @@ umask 077
 HOOK_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
 CONFIG_FILE="${CLAUDE_PROJECT_DIR:-}"
-if [ -n "$CONFIG_FILE" ] && { [ -e "$CONFIG_FILE/.claude/agent/config.json" ] || [ -L "$CONFIG_FILE/.claude/agent/config.json" ]; }; then
+if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE/.claude/agent/config.json" ]; then
   CONFIG_FILE="$CONFIG_FILE/.claude/agent/config.json"
 else
   CONFIG_FILE="$HOOK_DIR/../agent/config.json"
 fi
-# a config read that FAILS (unreadable/garbage file, jq error) is not "disabled / not required": CFG_FAIL makes the check fail closed (quarantine) below
-CFG_FAIL=0
-# The config is read ONCE into a snapshot that must be exactly one JSON object; every setting comes from that snapshot. An existing config that is a
-# directory / dangling symlink / empty (truncated) / several documents / not an object is unreadable (the guard is UNAVAILABLE), never "disabled".
-SIF_SNAP='{}'
-if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
-  if [ -f "$CONFIG_FILE" ]; then
-    SIF_SNAP="$(cat "$CONFIG_FILE" 2>/dev/null)" || CFG_FAIL=1
-    printf '%s' "$SIF_SNAP" | jq -s -e 'length == 1 and (.[0] | type) == "object"' >/dev/null 2>&1 || CFG_FAIL=1
-  else CFG_FAIL=1; fi
-fi
-_cfg() { printf '%s' "$SIF_SNAP" | jq -r "$1 // empty" 2>/dev/null; }
+_cfg() { [ -f "$CONFIG_FILE" ] && jq -r "$1 // empty" "$CONFIG_FILE" 2>/dev/null || true; }
 
-SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}" || CFG_FAIL=1
-SIF_URL="${SIF_GUARD_URL:-$(_cfg '.sif.url')}" || CFG_FAIL=1
-SIF_TOKEN="${SIF_GUARD_TOKEN:-$(_cfg '.sif.token')}" || CFG_FAIL=1
-SIF_REQUIRED="${SIF_REQUIRED:-$(_cfg '.sif.required')}" || CFG_FAIL=1
-SIF_HOST="${SIF_GUARD_HOST:-$(_cfg '.sif.host_header')}" || CFG_FAIL=1
-SIF_TIMEOUT_MS="${SIF_GUARD_TIMEOUT_MS:-$(_cfg '.sif.timeout_ms')}" || CFG_FAIL=1
+SIF_ENABLED="${SIF_ENABLED:-$(_cfg '.sif.enabled')}"
+SIF_URL="${SIF_GUARD_URL:-$(_cfg '.sif.url')}"
+SIF_TOKEN="${SIF_GUARD_TOKEN:-$(_cfg '.sif.token')}"
+SIF_REQUIRED="${SIF_REQUIRED:-$(_cfg '.sif.required')}"
+SIF_HOST="${SIF_GUARD_HOST:-$(_cfg '.sif.host_header')}"
+SIF_TIMEOUT_MS="${SIF_GUARD_TIMEOUT_MS:-$(_cfg '.sif.timeout_ms')}"
 [ -n "$SIF_TIMEOUT_MS" ] || SIF_TIMEOUT_MS=4000
 
 _verdict() { # status decision reasons(pipe-joined) detail
@@ -76,7 +65,6 @@ done
 
 # `config` subcommand: report the effective knobs (for debugging / docs).
 if [ "$CMD" = "config" ]; then
-  [ "$CFG_FAIL" = "0" ] || { jq -nc '{error:"guard-config-unreadable", detail:"the guard configuration could not be read: check would report the guard unavailable"}'; exit 1; }
   jq -nc --arg e "$SIF_ENABLED" --arg u "$SIF_URL" --arg r "$SIF_REQUIRED" \
      --arg h "$SIF_HOST" --arg t "$SIF_TIMEOUT_MS" \
      '{enabled:($e=="true" or $e=="1" or $e=="yes"), url:$u,
@@ -85,7 +73,6 @@ if [ "$CMD" = "config" ]; then
 fi
 
 BODY="$(cat)"
-[ "$CFG_FAIL" = "0" ] || _quarantine "error-failclosed" "guard-config-unreadable" "the guard configuration could not be read (guard unavailable: retry)"
 
 # Disabled → inert pass-through (default; dev-safe).
 case "$SIF_ENABLED" in

@@ -213,7 +213,7 @@ fi
 # and the spool record stays `received`, so the daemon retries instead of recording progress.
 if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   # --a2a-exec=<tag> (the daemon's execution identity) is handed down so every process of this run carries it on its command line.
-  A2A_TRIGGER_ID="$MSG_ID" bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
+  bash "$HOOK_DIR/classify-inbound.sh" ${A2A_EXEC_ARG:+"$A2A_EXEC_ARG"} >/dev/null 2>"$STATE_DIR/classify.stderr.$$" || {
     rc=$?
     echo "on-dm.sh: classify-inbound.sh failed (exit $rc): $(head -c 300 "$STATE_DIR/classify.stderr.$$" | tr '\n' ' ')" >&2
     rm -f "$STATE_DIR/classify.stderr.$$"
@@ -222,9 +222,6 @@ if [ -f "$HOOK_DIR/classify-inbound.sh" ]; then
   # Timing lines (counts and ids only) go to the daemon's stderr; every other classifier diagnostic is dropped, as before.
   grep '^A2A_TIMING ' "$STATE_DIR/classify.stderr.$$" >&2 || :
   rm -f "$STATE_DIR/classify.stderr.$$"
-else
-  echo "on-dm.sh: classify-inbound.sh is missing — no authorization decision is possible (exit 75: the daemon retries)" >&2
-  exit 75
 fi
 
 exit 0
