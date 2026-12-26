@@ -37,6 +37,10 @@ for (const [name, a] of [
   ['classifier failure marker (classify_failed)', { role: 'agent', status: 'classify_failed', classified: true }],
   ['no status and not a ticket verb', { role: 'agent', classified: true }], ['ticketVerb empty', { role: 'agent', ticketVerb: '', classified: true }],
   ['no status, owner role', { role: 'owner', ticketVerb: 'x', classified: true }],
+  ['classified:false with an otherwise complete decision', { role: 'agent', status: 'authorized', classified: false }],
+  ['classified is 1 / null / undefined-like', { role: 'agent', status: 'authorized', classified: 1 }],
+  ['ticketVerb true', { role: 'agent', ticketVerb: true, classified: true }], ['ticketVerb a number', { role: 'agent', ticketVerb: 1, classified: true }],
+  ['ticketVerb an object', { role: 'agent', ticketVerb: { x: 1 }, classified: true }], ['ticketVerb an array', { role: 'agent', ticketVerb: ['ticket.redeem'], classified: true }],
 ]) t(`invalid: ${name}`, () => assert.equal(validAuthz(a), false));
 
 const ID = 'a'.repeat(64); const OTHER = 'b'.repeat(64);
@@ -47,6 +51,25 @@ await ta('authzProblem: another record has a decision, this one does not -> reje
 await ta('authzProblem: record absent from the state file -> rejected', async () => { state([{ id: OTHER, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID), 'no_message'); });
 await ta('authzProblem: authz {} -> rejected', async () => { state([{ id: ID, authz: {} }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz'); });
 await ta('authzProblem: indeterminate/classified:false -> rejected', async () => { state([{ id: ID, authz: { role: 'agent', status: 'indeterminate', classified: false } }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz'); });
+await ta('authzProblem: ids are compared in FULL (a record sharing a long prefix does not satisfy this one)', async () => {
+  const A = 'a'.repeat(10) + 'b'.repeat(54); const B = 'a'.repeat(10) + 'c'.repeat(54);
+  state([{ id: B, authz: GOOD }, { id: A, authz: null }]); assert.equal(await authzProblem(TMP, A), 'no_valid_authz');
+  state([{ id: B, authz: GOOD }]); assert.equal(await authzProblem(TMP, A), 'no_message');
+});
+await ta('authzProblem: conflicting duplicate rows for the id: ALL must be valid', async () => {
+  state([{ id: ID, authz: GOOD }, { id: ID, authz: {} }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz');
+  state([{ id: ID, authz: null }, { id: ID, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz');
+  state([{ id: ID, authz: GOOD }, { id: ID, authz: { ...GOOD, status: 'denied' } }]); assert.equal(await authzProblem(TMP, ID), null);
+});
+await ta('authzProblem: win32 state-dir mismatch (state file not found there) is INCONCLUSIVE; a found state file still fails closed; other platforms fail closed', async () => {
+  const gone = join(TMP, 'no-such-dir');   // stands in for the directory Git Bash wrote to while Node resolves another one
+  assert.equal(await authzProblem(gone, ID, { platform: 'win32' }), null);
+  assert.match(await authzProblem(gone, ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);
+  assert.match(await authzProblem(gone, ID, { platform: 'darwin' }), /^state_unreadable:ENOENT/);
+  state([{ id: ID, authz: {} }]); assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), 'no_valid_authz');   // found + malformed: rejected on win32 too
+  state([{ id: OTHER, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), 'no_message');   // found, record absent: rejected
+  writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID, { platform: 'win32' }), /^state_unreadable:parse/);   // garbage is not "not found"
+});
 await ta('authzProblem: state file missing / garbage / wrong shape -> rejected', async () => {
   rmSync(join(TMP, 'agent-messages.json'), { force: true }); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
   writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);

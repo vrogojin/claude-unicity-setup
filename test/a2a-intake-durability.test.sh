@@ -332,6 +332,23 @@ run_case 61 '{}' "authz is {}" failed
 run_case 62 '{"role":"agent","status":"indeterminate","classified":false}' "authz is {status:indeterminate, classified:false}" failed
 run_case 63 '{"role":"agent","status":"classify_failed","classified":true}' "authz is the classifier's own classify_failed marker" failed
 run_case 64 '{"role":"agent","status":"authorized","classified":true}' "a valid authorization decision" classified
+# a hook that is a NO-OP for a record whose valid decision is ALREADY in the state file (a daemon crash after the hook, an idempotent re-run): classified, exactly as on main.
+# (The stamp proves a real classification of THIS record happened; on main the real classifier is equally a no-op for it. A freshness proof per run would need the
+# classifier to cooperate - out of scope, see the PR description.)
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"
+jq -nc --arg id "$(hex 65)" '{unread:false,unread_count:0,priority_count:0,messages:[{id:$id,type:"dm",authz:{role:"agent",status:"authorized",classified:true}}]}' > "$SD/agent-messages.json"
+printf '#!/bin/bash\ncat >/dev/null\nexit 0\n' > "$HK/on-dm.sh"
+poll_file "$(jq -nc --argjson a "$(msg_json 65 "$PEER" "idempotent re-run")" '{messages:[$a],complete:true}')"
+MAXA=2 start_daemon
+chk "no-op hook after a PRE-EXISTING valid stamp for the same id -> classified (idempotent re-run works as on main)" 'wait_for "[ \"\$(inbox state $(hex 65))\" = classified ]"'
+stop_daemon
+# a stamp for ANOTHER id does not satisfy this record, and conflicting duplicate rows are rejected
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json"
+jq -nc --arg a "$(hex 90)" --arg b "$(hex 66)" '{unread:false,unread_count:0,priority_count:0,messages:[{id:$a,type:"dm",authz:{role:"agent",status:"authorized",classified:true}},{id:$b,type:"dm",authz:{role:"agent",status:"authorized",classified:true}},{id:$b,type:"dm",authz:{}}]}' > "$SD/agent-messages.json"
+poll_file "$(jq -nc --argjson a "$(msg_json 66 "$PEER" "conflicting duplicate rows")" '{messages:[$a],complete:true}')"
+MAXA=2 start_daemon
+chk "no-op hook, state file holds a valid row AND an invalid row for the id -> NOT classified (failed after the existing attempt limit)" 'wait_for "[ \"\$(inbox state $(hex 66))\" = failed ]"'
+stop_daemon
 cp "$TMP/on-dm.real" "$HK/on-dm.sh"
 
 # restart: a record left at 'received' by a crash is replayed on startup

@@ -558,20 +558,6 @@ while IFS= read -r MSG <&3; do
               quarantine_message "$FROM" "$TS" "$BODY" "$TYPE" "$GROUP" "$NAME" "$NPUB" "${SIF_OUT:-{}}" "$MSGID" || CLS_FAIL=1; ledger_stage "$MSGID" quarantined '{"reason":"sif"}' || CLS_FAIL=1
             else
               rc_enqueue_event "$FROM" "$TS" "$BODY" "$NPUB" "$NAME" >/dev/null 2>&1 || CLS_FAIL=1
-              # (issue #140) A bare-DM consult.request is a question that needs an answer: besides the consult-event record above (the coordinator
-              # review path stays), hand it to the worker's normal wake path when wake is on, so it is not left silently `classified`. Only a sender that
-              # holds BOTH `consult` (checked above) and `chat` (a consult alone never buys a model turn) and passes the optional peer allowlist; a DM with a
-              # canonical id; after the unchanged SIF gate. The worker re-checks authorization at dispatch. Other peer verbs stay record-only.
-              if [ "$CLS_FAIL" != "1" ] && [ "$ENV_KIND" = "consult.request" ] && [ "$A2A_WAKE_ON" = "1" ] && [ "$TYPE" = "dm" ] && [[ "$MSGID" =~ ^[0-9a-f]{64}$ ]] \
-                 && echo "$CAPS" | jq -e 'index("chat")' >/dev/null 2>&1; then
-                PEER_OK=1
-                if [ "$(jq -r '(.peers // []) | length' "$A2A_WAKE_CFG" 2>/dev/null || echo 0)" -gt 0 ]; then
-                  jq -e --arg f "$FROM" '(.peers // []) | index($f)' "$A2A_WAKE_CFG" >/dev/null 2>&1 || PEER_OK=0
-                fi
-                if [ "$PEER_OK" = "1" ]; then
-                  ledger_stage "$MSGID" queued "$(jq -nc --arg skill "$REQ_CAP" --arg v "$ENV_KIND" '{wake:true, kind:"a2a.message", skill:$skill, peerVerb:$v, noReply:false}')" || CLS_FAIL=1
-                fi
-              fi
             fi
             AUTHZJSON="$(jq -nc --arg name "$NAME" --arg kind "$ENV_KIND" --argjson q "$SIF_Q" \
               '{role:"agent", status:"authorized", unicityName:$name, peerVerb:$kind, sifQuarantined:($q==1), classified:true}')"
