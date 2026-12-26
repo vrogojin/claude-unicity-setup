@@ -245,7 +245,7 @@ Then verify:
 ```bash
 sleep 5
 node "$CLONE/lib/sphere-daemon.mjs" status --project "$PROJ"      # "Daemon is running"
-node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok / 4 degraded / 3 down
+node "$CLONE/lib/a2a-doctor.mjs" --project "$PROJ"                 # exit 0 ok / 4 degraded / 5 ERROR (unresolved recorded peer messages: review with a2a-session.mjs pending) / 3 down; a2a-wake.sh enable ends in this check and may exit 5
 tail -n 15 "$STATE_DIR/sphere-daemon.log"                          # "Daemon running", "Poll cursor", "subscribed on wss://…"; no new errors after the restart
 ```
 Expected: `live watcher true`, last poll `ok=true`. `DEGRADED` with only `wake_not_configured` is fine (R11). Anything about `intake_hook_failures_seen`, relays, or the daemon: follow the printed `→` advice, then re-run the doctor. Old errors above the restart line in the log are history (the log is appended to).
