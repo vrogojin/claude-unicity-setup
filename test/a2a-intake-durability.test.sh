@@ -368,6 +368,14 @@ sym_case 71 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm
 sym_case 72 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" '{}' "$SD" failed "relocated relative hook wrote an INVALID row in its dir while a stale valid row sits in the project's dir"
 sym_case 73 "$P" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" "$GOODA" - classified "RELOCATED ABSOLUTE hook"
 sym_case 74 "$TLINK/$(basename "$(dirname "$P")")/project" ".claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks" "$GOODA" - classified "project spelled through a SYMLINKED TMPDIR (the macOS emulation shape)"
+# a WRAPPER hook (outside a <root>/.claude/hooks layout: its real hook's state dir is not known) is NOT checked: it keeps the pre-change behaviour (exit 0 = classified)
+mkdir -p "$TMP/wrapper"; printf '#!/bin/bash\ncat >/dev/null\nexit 0\n' > "$TMP/wrapper/run-hook.sh"
+printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":"%s","on_group_message":".claude/hooks/on-group-message.sh"}}' "$TMP/wrapper/run-hook.sh" > "$P/.claude/agent/daemon.json"
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"
+poll_file "$(jq -nc --argjson a "$(msg_json 75 "$PEER" "wrapper hook, nothing written")" '{messages:[$a],complete:true}')"
+MAXA=2 start_daemon
+chk "wrapper hook outside the .claude/hooks layout exits 0 with no decision -> classified (check skipped: its state dir is not known)" 'wait_for "[ \"\$(inbox state $(hex 75))\" = classified ]"'
+stop_daemon
 printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":".claude/hooks/on-dm.sh","on_group_message":".claude/hooks/on-group-message.sh"}}' > "$P/.claude/agent/daemon.json"
 cp "$TMP/on-dm.real" "$HK/on-dm.sh"; rm -f "$TLINK"
 

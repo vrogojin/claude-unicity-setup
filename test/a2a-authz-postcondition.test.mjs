@@ -1,10 +1,10 @@
 // Issue #140 postcondition: a hook that exits 0 is a success only if the classifier wrote a well-formed authorization decision for THAT record.
 // Unit level: validAuthz (the shapes the classifier writes today are accepted, everything else is rejected) and authzProblem (state-file lookup by id).
-import { mkdtempSync, writeFileSync, rmSync, realpathSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, realpathSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
-import { validAuthz, authzProblem, hookStateDir, stateDirFor } from '../lib/sphere-daemon.mjs';
+import { validAuthz, authzProblem, hookStateDir, hookAuthzProblem, stateDirFor } from '../lib/sphere-daemon.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'a2a-authz-'))); process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }); } catch {} });
 let failed = 0;
@@ -66,21 +66,9 @@ await ta('authzProblem: conflicting duplicate rows for the id: ALL must be valid
   state([{ id: ID, authz: null }, { id: ID, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID), 'no_valid_authz');
   state([{ id: ID, authz: GOOD }, { id: ID, authz: { ...GOOD, status: 'denied' } }]); assert.equal(await authzProblem(TMP, ID), null);
 });
-await ta('authzProblem: win32 state-dir mismatch (state file not found there) is INCONCLUSIVE; a found state file still fails closed; other platforms fail closed', async () => {
-  const gone = join(TMP, 'no-such-dir');   // stands in for the directory Git Bash wrote to while Node resolves another one
-  assert.equal(await authzProblem(gone, ID, { platform: 'win32' }), null);
-  assert.match(await authzProblem(gone, ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);
-  assert.match(await authzProblem(gone, ID, { platform: 'darwin' }), /^state_unreadable:ENOENT/);
-  state([{ id: ID, authz: {} }]); assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), 'no_valid_authz');   // found + malformed: rejected on win32 too
-  state([{ id: OTHER, authz: GOOD }]); assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), 'no_message');   // found, record absent: rejected
-  writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID, { platform: 'win32' }), /^state_unreadable:parse/);   // garbage is not "not found"
-});
 await ta('authzProblem: state file missing / garbage / wrong shape -> rejected', async () => {
   rmSync(join(TMP, 'agent-messages.json'), { force: true });
-  // a missing state file: fails closed everywhere EXCEPT win32, where Node and Git Bash can resolve /tmp differently and it is inconclusive (null)
-  if (process.platform === 'win32') assert.equal(await authzProblem(TMP, ID), null); else assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
-  assert.match(await authzProblem(TMP, ID, { platform: 'linux' }), /^state_unreadable:ENOENT/);
-  assert.equal(await authzProblem(TMP, ID, { platform: 'win32' }), null);
+  assert.match(await authzProblem(TMP, ID), /^state_unreadable:ENOENT/);   // a missing state file fails closed (the win32 skip is one level up: hookAuthzProblem)
   writeFileSync(join(TMP, 'agent-messages.json'), '{not json'); assert.match(await authzProblem(TMP, ID), /^state_unreadable/);
   writeFileSync(join(TMP, 'agent-messages.json'), '{"messages":"x"}'); assert.equal(await authzProblem(TMP, ID), 'no_message');
 });
@@ -96,20 +84,37 @@ t('hookStateDir: a symlink SPELLING is kept lexically, exactly as `cd ...; pwd` 
   assert.equal(hookStateDir('/tmp/link-to-proj', '/real/proj/.claude/hooks/on-dm.sh'), stateDirFor('/real/proj'));
   assert.notEqual(stateDirFor('/tmp/link-to-proj'), stateDirFor('/real/proj'));
 });
-t('hookStateDir: a WRAPPER hook outside a .claude/hooks layout (it delegates to the real hook elsewhere) -> the project dir', () => {
-  assert.equal(hookStateDir('/w/proj', '/repo/test/lib/slow-hook.sh'), stateDirFor('/w/proj'));
-  assert.equal(hookStateDir('/w/proj', 'tools/run-hook.sh'), stateDirFor('/w/proj'));
-  assert.equal(hookStateDir('/w/proj', '/opt/x/.claude/other/on-dm.sh'), stateDirFor('/w/proj'));
+t('hookStateDir: a WRAPPER hook outside a .claude/hooks layout (it delegates to the real hook elsewhere) -> NO known state dir (null; nothing is guessed)', () => {
+  assert.equal(hookStateDir('/w/proj', '/repo/test/lib/slow-hook.sh'), null);
+  assert.equal(hookStateDir('/w/proj', 'tools/run-hook.sh'), null);
+  assert.equal(hookStateDir('/w/proj', '/opt/x/.claude/other/on-dm.sh'), null);
 });
-t('hookStateDir: no hook configured -> the project dir', () => { assert.equal(hookStateDir('/w/proj', undefined), stateDirFor('/w/proj')); assert.equal(hookStateDir('/w/proj', ''), stateDirFor('/w/proj')); });
+t('hookStateDir: no hook configured -> null', () => { assert.equal(hookStateDir('/w/proj', undefined), null); assert.equal(hookStateDir('/w/proj', ''), null); });
 t('hookStateDir: `..` is collapsed lexically like the executor (resolve) and `cd -L` do', () => assert.equal(hookStateDir('/w/proj', 'a/../.claude/hooks/on-dm.sh'), stateDirFor('/w/proj')));
 await ta('authzProblem looks ONLY in the given dir: a valid row for the id in ANOTHER dir never satisfies it', async () => {
   const dOld = join(TMP, 'old'); const dNew = join(TMP, 'new'); mkdirSync(dOld); mkdirSync(dNew);
   writeFileSync(join(dOld, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: GOOD }] }));      // stale, valid
   writeFileSync(join(dNew, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: {} }] }));       // the hook's current dir: invalid
-  assert.equal(await authzProblem(dNew, ID, { platform: 'linux' }), 'no_valid_authz');
-  assert.equal(await authzProblem(dNew, ID, { platform: 'win32' }), 'no_valid_authz');
-  assert.equal(await authzProblem(dOld, ID, { platform: 'linux' }), null);
+  assert.equal(await authzProblem(dNew, ID), 'no_valid_authz');
+  assert.equal(await authzProblem(dOld, ID), null);
+});
+// hookAuthzProblem: the entry point. A real state dir (unique fake project path, cleaned up) holds an INVALID decision for the record.
+const FAKE = join(TMP, 'fake-project'); const FAKE_SD = stateDirFor(FAKE);
+mkdirSync(FAKE_SD, { recursive: true }); process.on('exit', () => { try { rmSync(FAKE_SD, { recursive: true, force: true }); } catch {} });
+writeFileSync(join(FAKE_SD, 'agent-messages.json'), JSON.stringify({ messages: [{ id: ID, authz: {} }] }));
+const HOOK = '.claude/hooks/on-dm.sh';
+await ta('hookAuthzProblem: a hook in the .claude/hooks layout with an invalid decision in ITS state dir -> rejected (posix)', async () => {
+  assert.equal(await hookAuthzProblem(FAKE, HOOK, ID, { platform: 'linux' }), 'no_valid_authz');
+  assert.equal(await hookAuthzProblem(FAKE, HOOK, ID, { platform: 'darwin' }), 'no_valid_authz');
+});
+await ta('hookAuthzProblem: a WRAPPER hook outside the layout is SKIPPED (null), even though the project dir holds an invalid decision: a dir not known to be the hook\'s own is never checked', async () => {
+  assert.equal(await hookAuthzProblem(FAKE, '/repo/test/lib/slow-hook.sh', ID, { platform: 'linux' }), null);
+  assert.equal(await hookAuthzProblem(FAKE, 'tools/run-hook.sh', ID, { platform: 'linux' }), null);
+  assert.equal(await hookAuthzProblem(FAKE, undefined, ID, { platform: 'linux' }), null);
+});
+await ta('hookAuthzProblem: on win32 the lookup is SKIPPED entirely (Node and Git Bash hash different spellings), whatever the state dir holds', async () => {
+  assert.equal(await hookAuthzProblem(FAKE, HOOK, ID, { platform: 'win32' }), null);
+  assert.equal(await hookAuthzProblem('C:\\work\\app', HOOK, ID, { platform: 'win32' }), null);
 });
 console.log(failed ? `a2a-authz-postcondition: ${failed} failed` : 'a2a-authz-postcondition: all passed');
 process.exit(failed ? 1 : 0);
