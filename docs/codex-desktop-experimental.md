@@ -91,14 +91,13 @@ Only the Windows Desktop-bundled CLI at the prototype pin is live-verified; the 
 ## Cold threads: opt-in `codexDesktop.queueResume`
 
 A live test showed that `codex queue` can succeed for a cold (unloaded) thread that is then never loaded, so nothing runs. `codexDesktop.queueResume`
-(boolean, default off: the argv is then exactly the old one) adds Codex's own `--resume` to the queue call. Before the first queue the adapter reads
-`codex queue --help` and requires clean exit, a recognizable usage line and an options-list line declaring `--resume` (a mention in prose does not count).
-A probe that fails or is unrecognizable is a retryable deferral: nothing queued or recorded, the dispatch attempt is not counted (so `maxDispatchAttempts: 1`
-does not fail it), nothing is cached and the next attempt probes again. Recognizable help without `--resume` is a definitive refusal naming the setting
-(cached for the worker's life: upgrade codex or turn the setting off, then restart the worker). A FAILED resume only prints a warning and the command still
-exits 0, so it is never proof of pickup: the delivery stays "queued, unproven" until the claim receipt, nothing is ever resent, and when a warning line is
-detected only the fixed text "codex reported a resume warning" is recorded (no output of the binary is stored or returned). `--remote` is not passed.
-To enable: back up `.claude/agent/a2a-wake.json`, edit ONLY `codexDesktop.queueResume` to `true` (a string is refused), restart the worker.
+(boolean, default off: the argv and the process calls are then exactly the old ones) appends Codex's own `--resume` to the queue call. The adapter does NOT
+probe for support: the operator checks it. Setup: run `<codexBin> queue --help` for the exact installed version and confirm it declares `--resume`; back up
+`.claude/agent/a2a-wake.json`; edit ONLY `codexDesktop.queueResume` to `true` (a string or number is refused); restart the worker. Re-verify after every codex
+version change (`acceptedVersions` still applies). A CLI that rejects `--resume` fails the queue call, which takes the normal ambiguous path (held, never
+resent). A FAILED resume only prints a warning and the command still exits 0, so it is never proof of pickup: the delivery stays "queued, unproven" until the
+native claim receipt, and when a warning line is detected only the fixed text "codex reported a resume warning" is recorded (nothing the binary printed is
+stored or returned). `--remote` is not passed.
 
 ## Verification matrix
 

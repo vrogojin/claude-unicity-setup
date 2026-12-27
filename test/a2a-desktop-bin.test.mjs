@@ -96,8 +96,8 @@ await t('two accepted pins: setting name and both pins survive the worker persis
 });
 await t('queue --help: --thread and --message required, --remote optional (real-help style)', () => {
   const help = 'Queue a message for a thread\n\nUsage: codex queue [OPTIONS] --thread <THREAD_ID> --message <MESSAGE>\n\nOptions:\n      --thread <THREAD_ID>  Thread to queue into\n      --message <MESSAGE>   Message text\n      --remote <ADDR>       Connect to a remote app server\n  -h, --help                Print help\n';
-  assert.deepEqual(queueHelp(help), { ok: true, remote: true, resume: false });
-  assert.deepEqual(queueHelp(help.replace(/.*--remote.*\n/, '')), { ok: true, remote: false, resume: false });   // --remote absent is fine
+  assert.deepEqual(queueHelp(help), { ok: true, remote: true });
+  assert.deepEqual(queueHelp(help.replace(/.*--remote.*\n/, '')), { ok: true, remote: false });   // --remote absent is fine
   assert.equal(queueHelp(help.replace(/.*--message.*\n/g, '')).ok, false);
 });
 await t('adapter: stdout read error after a valid prefix, or output over the shared 16 KiB cap -> rejected even with exit 0', async () => {
@@ -130,7 +130,7 @@ await t('queueHelp matches complete option names (--thread vs --thread-id, --mes
   assert.equal(queueHelp('  --thread-id <ID>\n  --message-file <F>\n').ok, false);
   assert.equal(queueHelp('  --thread-id <ID>\n  --message <M>\n').ok, false);
   assert.equal(queueHelp('Usage: codex queue --thread <T> --message <M>\n').ok, true);
-  assert.deepEqual(queueHelp('  --thread <T>\n  --message <M>\n  --remote-auth <X>\n'), { ok: true, remote: false, resume: false });
+  assert.deepEqual(queueHelp('  --thread <T>\n  --message <M>\n  --remote-auth <X>\n'), { ok: true, remote: false });
 });
 await t('candidates: a candidate that resolves into Contents/MacOS (symlink) is never listed', () => {
   const fsx = { stat: () => okStat, readdir: () => [], realpath: (p) => (p === '/usr/local/bin/codex' ? '/Applications/Codex.app/Contents/MacOS/Codex' : p) };
