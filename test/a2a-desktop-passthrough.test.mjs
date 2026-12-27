@@ -40,11 +40,11 @@ const VERSION = '0.174.0-alpha.17';
 const RELAY = join(TMP, 'relay.jsonl'); const FAKE_CODEX = join(TMP, 'codex');
 writeFileSync(FAKE_CODEX, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs';
-const a = process.argv.slice(2); appendFileSync(process.env.FAKE_DESKTOP_ARGV, JSON.stringify(a) + '\\n');
+const raw = process.argv.slice(2); appendFileSync(process.env.FAKE_DESKTOP_ARGV, JSON.stringify(raw) + '\\n'); const a = raw.filter((x) => x !== '--resume');   // --resume is accepted and logged; matching ignores it
 let mode = 'ok'; try { mode = readFileSync(process.env.FAKE_DESKTOP_MODE, 'utf-8').trim() || 'ok'; } catch {}
 if (a[0] === '--version') { console.log('codex-cli ${VERSION}'); process.exit(0); }
 if (a[0] === 'app-server') { console.error('proxy: An address incompatible with the requested protocol was used. (os error 10050)'); process.exit(1); }
-if (a[0] === 'queue' && a[1] === '--help') { console.log('Usage: codex queue --thread <THREAD> --message <MESSAGE> [--resume]'); process.exit(0); }
+if (a[0] === 'queue' && a[1] === '--help') { if (mode === 'help_fail') { console.error('transient'); process.exit(1); } console.log('Usage: codex queue [OPTIONS]\\n\\nOptions:\\n  --thread <THREAD>\\n  --message <MESSAGE>\\n      --resume  resume the thread after queueing'); process.exit(0); }
 if (a[0] === 'queue' && a.length === 5 && a[1] === '--thread' && a[3] === '--message' && a[2] !== '${THREAD}') { console.error('Error: thread not found: ' + a[2]); process.exit(1); }   // the app server knows only the bound thread
 if (a[0] === 'queue' && a.length === 5 && a[1] === '--thread' && a[3] === '--message') {
   const id = 'qs-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8);
@@ -332,6 +332,21 @@ await t('a forged turn (another thread, or no Codex metadata) gets no body and c
     const rp2 = await S.mcp.tool('a2a_reply', { ...p, text: 'SECOND' }, { 'x-codex-turn-metadata': { thread_id: THREAD, turn_id: 'turn-99' } }); assert.equal(rp2.isError, true, 'another turn of the same thread cannot answer');
     for (let i = 0; i < 6; i++) await step(S);
     assert.equal(repliesTo(S, 'FORGED').length + repliesTo(S, 'SECOND').length, 0); assert.equal(repliesTo(S, 'ANSWER-forge').length, 1);
+  } finally { stopAll(S); }
+});
+
+await t('queueResume (worker level): a failing queue --help defers (no queue call, dispatch budget not consumed, even with maxDispatchAttempts 1) and a restart with a healthy CLI delivers; --resume passed once', async () => {
+  const S = mkLoop({ cd: { queueResume: true } }); const wf = join(S.D.project, '.claude/agent/a2a-wake.json'); const w0 = JSON.parse(readFileSync(wf, 'utf-8')); w0.maxDispatchAttempts = 1; writeFileSync(wf, JSON.stringify(w0));
+  writeFileSync(S.mode, 'help_fail'); S.dw = await startWorker(S.D); S.cw = await startWorker(S.C);
+  const qOnly = () => lines(S.argv).filter((x) => x[0] === 'queue' && x[1] === '--thread');
+  try {
+    const sent = claudeSend(S, 'CHALLENGE:qr1');
+    for (let i = 0; i < 12; i++) await step(S);
+    assert.equal(qOnly().length, 0, 'no queue call while the probe fails'); assert.equal(pointers(S), 0);
+    const [rec] = dRec(S, (r) => r.verdict?.kind === 'a2a.message'); assert.ok(rec, 'the message is held locally'); assert.notEqual(rec.state, 'failed'); assert.ok(!['failed', 'ambiguous'].includes(rec.state), rec.state); assert.equal(rec.attempts.dispatch || 0, 0, 'budget not consumed');
+    S.dw.stop(); writeFileSync(S.mode, 'ok'); S.dw = await startWorker(S.D);
+    await until(S, () => roundTripDone(S, sent, 'qr1'));
+    const q = qOnly(); assert.equal(q.length, 1); assert.equal(q[0].filter((x) => x === '--resume').length, 1); assert.ok(!q[0].includes('--remote')); assert.equal(pointers(S), 1);
   } finally { stopAll(S); }
 });
 
