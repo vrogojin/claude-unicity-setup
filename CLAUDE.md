@@ -40,7 +40,7 @@ bash .claude/hooks/a2a-bridge.sh register     # run INSIDE an interactive sessio
 node test/a2a-transport.test.mjs              # real relay protocol + real DMs: outage/backfill/restart/hostile payloads (no model)
 node test/a2a-live.mjs --count 20 --burst 5   # LIVE gate: real claude + codex, private relay; exits 3 if a harness is unavailable
 bash .claude/hooks/a2a-wake.sh enable --harness claude|codex --workspace /abs/dir   # opt an already-paired agent in; `disable` = rollback to manual
-node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 0 ok / 4 degraded / 3 down)
+node lib/a2a-doctor.mjs --project .           # read-only A2A wake health (exit 0 ok / 4 degraded / 5 error / 3 down)
 node test/a2a-identity.test.mjs               # identity profiles: two-profile isolation (hermetic); CLI: test/a2a-identity-cli.test.mjs
 node test/a2a-adapter-contract.test.mjs       # vendor-neutral adapter contract conformance (fake harness)
 node test/a2a-codex-session.test.mjs          # interactive Codex wake: adapter + MCP + worker (fake App Server); also a2a-codex-{rpc,delivery,bridge}.test.mjs
