@@ -88,6 +88,17 @@ shell) on those files. It writes no config and the worker never uses a candidate
 
 Only the Windows Desktop-bundled CLI at the prototype pin is live-verified; the other rows are where the listing looks, not a statement that they were tested.
 
+## Cold threads: opt-in `codexDesktop.queueResume`
+
+A live test showed that `codex queue` can succeed for a cold (unloaded) thread that is then never loaded, so nothing runs. `codexDesktop.queueResume`
+(boolean, default off: the argv and the process calls are then exactly the old ones) appends Codex's own `--resume` to the queue call. The adapter does NOT
+probe for support: the operator checks it. Setup: run `<codexBin> queue --help` for the exact installed version and confirm it declares `--resume`; back up
+`.claude/agent/a2a-wake.json`; edit ONLY `codexDesktop.queueResume` to `true` (a string or number is refused); restart the worker. Re-verify after every codex
+version change (`acceptedVersions` still applies). A CLI that rejects `--resume` fails the queue call, which takes the normal ambiguous path (held, never
+resent). A FAILED resume only prints a warning and the command still exits 0, so it is never proof of pickup: the delivery stays "queued, unproven" until the
+native claim receipt, and when a warning line is detected only the fixed text "codex reported a resume warning" is recorded (nothing the binary printed is
+stored or returned). `--remote` is not passed.
+
 ## Verification matrix
 
 | Behaviour | Hermetic (this branch) | Live (prototype pin `d0037a1`, UNIBRO-WIN) |
