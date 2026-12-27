@@ -368,6 +368,28 @@ sym_case 71 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm
 sym_case 72 "$P" "../shared/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" '{}' "$SD" failed "relocated relative hook wrote an INVALID row in its dir while a stale valid row sits in the project's dir"
 sym_case 73 "$P" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks/on-dm.sh" "$SHARED/.claude/hooks" "$GOODA" - classified "RELOCATED ABSOLUTE hook"
 sym_case 74 "$TLINK/$(basename "$(dirname "$P")")/project" ".claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks/on-dm.sh" "$TLINK/$(basename "$(dirname "$P")")/project/.claude/hooks" "$GOODA" - classified "project spelled through a SYMLINKED TMPDIR (the macOS emulation shape)"
+# the postcondition's terminal `failed` never overwrites an ADVANCED record: the hook exits 0 with NO decision after the record was already queued / started / replied
+# (attempt limit 1), the state must stay as it is; a record still `received` at the limit ends `failed` (covered by run_case above, here with limit 1)
+adv_case() { # <idnum> <stage...>
+  local id="$1"; shift; local stages="$*"; CN="$id"
+  { printf '#!/bin/bash\nM="$(cat)"; ID="$(echo "$M" | jq -r .id)"\n'
+    for st in $stages; do printf 'node "%s/a2a-inbox.mjs" stage "$ID" %s --project "%s" >/dev/null\n' "$L" "$st" "$P"; done
+    printf 'rm -f "%s/agent-messages.json"\nexit 0\n' "$SD"; } > "$HK/on-dm.sh"
+  rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"
+  poll_file "$(jq -nc --argjson a "$(msg_json "$id" "$PEER" "advanced record $stages")" '{messages:[$a],complete:true}')"
+  MAXA=1 start_daemon
+  chk "exit-0 hook, no decision, attempt limit, record advanced to ${stages##* } by then -> state UNCHANGED (not overwritten by failed)" 'wait_for "grep -q \"left as is\" \"$TMP/daemon.log\"" && [ "$(inbox state $(hex $CN))" = "${stages##* }" ]'
+  stop_daemon
+}
+adv_case 76 queued
+adv_case 77 queued leased dispatched started
+adv_case 78 queued leased dispatched started finished reply_queued replied
+rm -f "$SD/poll-cursor.json" "$SD/seen-events.json" "$SD/agent-messages.json"
+printf '#!/bin/bash\ncat >/dev/null\nexit 0\n' > "$HK/on-dm.sh"
+poll_file "$(jq -nc --argjson a "$(msg_json 79 "$PEER" "still received at the limit")" '{messages:[$a],complete:true}')"
+MAXA=1 start_daemon
+chk "exit-0 hook, no decision, attempt limit 1, record still received -> failed" 'wait_for "[ \"\$(inbox state $(hex 79))\" = failed ]"'
+stop_daemon
 # a WRAPPER hook (outside a <root>/.claude/hooks layout: its real hook's state dir is not known) is NOT checked: it keeps the pre-change behaviour (exit 0 = classified)
 mkdir -p "$TMP/wrapper"; printf '#!/bin/bash\ncat >/dev/null\nexit 0\n' > "$TMP/wrapper/run-hook.sh"
 printf '{"relays":["ws://127.0.0.1:1"],"hooks":{"on_dm":"%s","on_group_message":".claude/hooks/on-group-message.sh"}}' "$TMP/wrapper/run-hook.sh" > "$P/.claude/agent/daemon.json"

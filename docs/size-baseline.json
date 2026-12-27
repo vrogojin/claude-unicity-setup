@@ -111,7 +111,7 @@
   "lib/exit-flush.mjs": 23,
   "lib/gen-codemap.mjs": 103,
   "lib/size-lint.mjs": 69,
-  "lib/sphere-daemon.mjs": 1272,
+  "lib/sphere-daemon.mjs": 1286,
   "lib/sphere-helper.mjs": 1336,
   "setup.sh": 1560
 }
