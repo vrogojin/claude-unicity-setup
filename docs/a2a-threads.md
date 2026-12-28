@@ -694,6 +694,15 @@ registry read failure (no stale snapshot is used). A read failure holds the queu
 (not `recipient_not_authorized`); `a2a-thread.sh resend --tid <tid>` re-arms it once the registry reads again, and the CLI message names
 that command.
 
+**Registry unavailable vs denied; optional `thread.registryBash`.** A refusal caused by an unreadable registry says
+`registry unavailable (fail-closed, nothing sent): <class>` and never "not authorized"; the decision is still deny. `<class>` is one of
+`helper-start-failed-0xC0000142` (Windows NTSTATUS 3221225794, DLL initialization failed), `timeout`, `shell-not-found`, `bad-output`,
+`bad-config`, `exit-<n>`, `error`; no stderr, stdout or path is ever included. The last class is `registryLastFailure` in the thread stats
+(`node lib/a2a-doctor.mjs --project <root>`, run from the ordinary shell). Optionally, `"thread": {"registryBash": "<absolute path to bash>"}`
+in `a2a-wake.json` makes the registry child calls (only those) use that shell instead of the bare `bash`; unset = unchanged behaviour; a present
+but non-absolute/empty value fails closed (`bad-config`), with no PATH fallback. Honest limit: pinning a path does not fix a restricted token
+that cannot start any MSYS process, so `0xC0000142` may persist in a restricted executor; use the doctor from the ordinary shell to check.
+
 "Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
 per TTL, not per author): a revocation or a new authorization takes effect within that TTL after a successful refresh. If the registry cannot be read (error, timeout or oversize output) the last good snapshot keeps being served and a revoked peer may keep authorized limits for up to 10 minutes (the stale cap); after that, or if there never was a good snapshot, all peers are treated as unauthorized (fail closed). A counts-only warning is logged once per failure streak and `registryRefreshFailures` / `registrySnapshotAgeMs` appear in `stats()`. An operator who sets only a plain key
 gets that value for everyone.

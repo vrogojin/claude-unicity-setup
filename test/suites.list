@@ -104,6 +104,7 @@ RATE_ONLY=3. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
 RATE_ONLY=5. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
 RATE_ONLY=2.,4.,6.,7.,8.,9. test/a2a-sustained-rate.test.mjs @no-win=posix-shebang-fakes
 test/a2a-thread-snapshot.test.mjs @no-win=posix-shebang-fakes
+test/a2a-registry-unavailable.test.mjs @no-win=posix-shebang-fakes
 test/a2a-outbound-guard.test.mjs @no-win=posix-signals
 test/a2a-thread-guard.test.mjs @no-win=posix-shebang-fakes
 test/a2a-worker-drain.test.mjs @no-win=posix-shebang-fakes
