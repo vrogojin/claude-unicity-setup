@@ -223,7 +223,7 @@ how Node spawns OUR hook scripts: `bash -p` with an environment scrubbed of the 
 * exports: `HOOK_BASH_FLAGS`, `hookBashArgs`, `hookSpawnEnv`, `isScrubbedName`
 * imports: (none)
 * imported by: `a2a-hook-exec.mjs`, `a2a-outbound-guard.mjs`, `a2a-thread-runtime.mjs`, `a2a-worker.mjs`
-* imported by tests: `a2a-hook-env.test.mjs`
+* imported by tests: `a2a-hook-env.test.mjs`, `a2a-registry-unavailable.test.mjs`
 
 ### `lib/a2a-hook-exec.mjs`
 
@@ -397,7 +397,7 @@ the OPERATOR's verbs for the proactive send GRANTS (docs/a2a-proactive-send.md).
 * exports: `runCli`
 * imports: `a2a-binding.mjs`, `a2a-inbox.mjs`, `a2a-platform.mjs`, `a2a-plugins.mjs`, `a2a-proactive-acl.mjs`, `a2a-proactive-store.mjs`, `a2a-proactive.mjs`, `a2a-share-lib.mjs`, `a2a-thread-runtime.mjs`, `a2a-thread.mjs`, `exit-flush.mjs`
 * imported by: (entry point or run directly)
-* imported by tests: `a2a-private-state.test.mjs`, `a2a-proactive-policy.test.mjs`
+* imported by tests: `a2a-private-state.test.mjs`, `a2a-proactive-policy.test.mjs`, `a2a-registry-unavailable.test.mjs`
 
 ### `lib/a2a-proactive-gate.mjs`
 
@@ -555,10 +555,10 @@ zero-dependency BIP-340 Schnorr (secp256k1) for signing A2A thread message ids.
 
 wires the thread service to a real project: identity, signing key, registry adapter, config, stores.
 
-* exports: `BINDING_RETRY_MS`, `CLAIM_HARD_MS`, `CLAIM_STALE_MS`, `HOLD_LOCK_TIMEOUT`, `HOLD_RETRY_MS`, `MAX_SEND_ATTEMPTS_KEPT`, `REARMABLE_HOLDS`, `THREAD_DEFAULTS`, `claimOutbox`, `clearClaim`, `defaultHelper`, `finalizeOutbox`, `holdOutbox`, `isThreadOutbox`, `lastAttemptExtra`, `ledgerStateOf`, `makeCanSendTo`, `makeRegistry`, `mergeSendAttempts`, `npubToHex`, `openStores`, `openThreadRuntime`, `outboxClaimable`, `outboxDueAt`, `plainSendPolicy`, `projectSendGate`, `readSelfHex`, `readThreadConfig`, `rearmAfterHoldTimeout`, `recordInFlight`, `relaySend`, `relaysFor`, `releaseForBinding`, `resolvePeer`, `runThreadSend`, `sendOutboxIds`, `sendOutboxRecord`, `touchClaim`
+* exports: `BINDING_RETRY_MS`, `CLAIM_HARD_MS`, `CLAIM_STALE_MS`, `HOLD_LOCK_TIMEOUT`, `HOLD_RETRY_MS`, `MAX_SEND_ATTEMPTS_KEPT`, `REARMABLE_HOLDS`, `THREAD_DEFAULTS`, `claimOutbox`, `clearClaim`, `defaultHelper`, `finalizeOutbox`, `holdOutbox`, `isThreadOutbox`, `lastAttemptExtra`, `ledgerStateOf`, `makeCanSendTo`, `makeRegistry`, `mergeSendAttempts`, `npubToHex`, `openStores`, `openThreadRuntime`, `outboxClaimable`, `outboxDueAt`, `plainSendPolicy`, `projectSendGate`, `readSelfHex`, `readThreadConfig`, `rearmAfterHoldTimeout`, `recordInFlight`, `registryFailureClass`, `registryShell`, `registryUnavailableText`, `relaySend`, `relaysFor`, `releaseForBinding`, `resolvePeer`, `resolvePeerEx`, `runThreadSend`, `sendOutboxIds`, `sendOutboxRecord`, `touchClaim`
 * imports: `a2a-binding.mjs`, `a2a-hook-env.mjs`, `a2a-identity.mjs`, `a2a-inbox.mjs`, `a2a-outbound-guard.mjs`, `a2a-platform.mjs`, `a2a-thread-crypto.mjs`, `a2a-thread-store.mjs`, `a2a-thread.mjs`
 * imported by: `a2a-proactive-cli.mjs`, `a2a-proactive-worker.mjs`, `a2a-send.mjs`, `a2a-thread-cli.mjs`, `a2a-thread-service.mjs`, `a2a-worker.mjs`
-* imported by tests: `a2a-core-races.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-snapshot.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker.test.mjs`
+* imported by tests: `a2a-core-races.test.mjs`, `a2a-outbound-guard.test.mjs`, `a2a-registry-class.test.mjs`, `a2a-registry-unavailable.test.mjs`, `a2a-sustained-rate.test.mjs`, `a2a-thread-cli.test.mjs`, `a2a-thread-guard.test.mjs`, `a2a-thread-races.test.mjs`, `a2a-thread-snapshot.test.mjs`, `a2a-thread-transport.test.mjs`, `a2a-thread-worker.test.mjs`, `a2a-worker.test.mjs`
 
 ### `lib/a2a-thread-service.mjs`
 

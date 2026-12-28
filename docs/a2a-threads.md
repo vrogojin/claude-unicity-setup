@@ -694,6 +694,20 @@ registry read failure (no stale snapshot is used). A read failure holds the queu
 (not `recipient_not_authorized`); `a2a-thread.sh resend --tid <tid>` re-arms it once the registry reads again, and the CLI message names
 that command.
 
+**Registry unavailable vs denied; optional `thread.registryBash`.** Covered: the thread registry adapter (`makeRegistry`, send-time check) and the
+named-peer lookup (`agent-registry.sh get`) in thread send and `a2a-proactive allow`. A refusal caused by an unreadable registry says
+`registry unavailable (fail-closed, nothing sent): <class>` and never "not authorized"; the decision is still deny, exit codes are unchanged. A
+named peer the registry answered "not found" (exit 1) still says `cannot resolve`. `<class>` is one of `helper-start-failed-0xC0000142`
+(Windows NTSTATUS 3221225794, DLL initialization failed), `timeout`, `shell-not-found`, `bad-output`, `bad-config`, `exit-<n>`, `error`; no
+stderr, stdout or path is ever included. Optionally `"thread": {"registryBash": "<absolute path to bash>"}` in `a2a-wake.json` makes those
+registry child calls (only those) use that shell instead of the bare `bash`. Only an absent key selects bare `bash`; any present value that is not
+a non-empty, NUL-free, natively absolute path (null, empty, relative, `C:\...` on POSIX) is `bad-config`, as is an `a2a-wake.json` that exists but
+cannot be read or parsed: fail closed, no PATH fallback.
+**Not covered:** the worker's own registry calls (`lib/a2a-worker.mjs`) are unchanged and still log raw stderr (up to 120 chars) on failure (known
+follow-up); the doctor builds its own registry, so it will NOT show the restricted executor's failure; `registryLastFailure` is only in the stats of a
+process that ran the failing call (`node lib/a2a-doctor.mjs --project <root> --json`, from the ordinary shell, reports the ordinary shell's view).
+Honest limit: pinning a path does not fix a restricted token that cannot start any MSYS process, so `0xC0000142` may persist in a restricted executor.
+
 "Authorized" means registry-authorized **with `chat`**, decided at admission time from a registry snapshot at most 10 s old (one registry call
 per TTL, not per author): a revocation or a new authorization takes effect within that TTL after a successful refresh. If the registry cannot be read (error, timeout or oversize output) the last good snapshot keeps being served and a revoked peer may keep authorized limits for up to 10 minutes (the stale cap); after that, or if there never was a good snapshot, all peers are treated as unauthorized (fail closed). A counts-only warning is logged once per failure streak and `registryRefreshFailures` / `registrySnapshotAgeMs` appear in `stats()`. An operator who sets only a plain key
 gets that value for everyone.
